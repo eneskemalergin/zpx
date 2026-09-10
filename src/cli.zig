@@ -1,0 +1,45 @@
+//! Command-line argument handling and process statuses.
+
+pub const Status = enum(u8) {
+    success = 0,
+    failure = 1,
+    usage = 2,
+};
+
+pub const Error = error{
+    MissingOptionValue,
+    UnexpectedArgument,
+};
+
+/// Advances through the arguments after the executable name.
+pub const Args = struct {
+    values: []const []const u8,
+    index: usize = 0,
+
+    /// Creates a cursor over `values` without taking ownership of the slice.
+    pub fn init(values: []const []const u8) Args {
+        return .{ .values = values };
+    }
+
+    pub fn next(self: *Args) ?[]const u8 {
+        if (self.index == self.values.len) return null;
+        const value = self.values[self.index];
+        self.index += 1;
+        return value;
+    }
+
+    pub fn peek(self: *const Args) ?[]const u8 {
+        if (self.index == self.values.len) return null;
+        return self.values[self.index];
+    }
+
+    /// Returns the value following an option, or a missing-value error.
+    pub fn requireValue(self: *Args) Error![]const u8 {
+        return self.next() orelse error.MissingOptionValue;
+    }
+
+    /// Rejects any argument left after a command has parsed its grammar.
+    pub fn requireEnd(self: *Args) Error!void {
+        if (self.next() != null) return error.UnexpectedArgument;
+    }
+};

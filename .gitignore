@@ -1,0 +1,22 @@
+# Zig build artifacts
+.zig*
+zig*
+
+# Development related folder
+experiments/
+data/
+!tests/data/
+!tests/data/**
+plan/
+wiki/
+ref/
+
+# Maintained tools; installations, downloads, and caches stay ignored
+/tools/*
+!/tools/README.md
+!/tools/check.sh
+!/tools/install.sh
+!/tools/versions.sh
+!/tools/requirements.txt
+!/tools/adapters/
+/tools/adapters/**/target/

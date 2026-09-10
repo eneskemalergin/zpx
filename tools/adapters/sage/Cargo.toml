@@ -1,0 +1,15 @@
+[package]
+name = "sage-digest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sage-core = { path = "../../src/sage-0.14.7/crates/sage" }
+rayon = "=1.9.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

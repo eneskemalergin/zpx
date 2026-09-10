@@ -1,0 +1,124 @@
+//! Builds the private `zpx` executable and its tests.
+
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    if (optimize == .ReleaseSmall) {
+        @panic("ReleaseSmall is not supported; use Debug or ReleaseFast");
+    }
+
+    const package_module = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const cli_module = b.createModule(.{
+        .root_source_file = b.path("src/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const fasta_module = b.createModule(.{
+        .root_source_file = b.path("src/fasta.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const occurrence_module = b.createModule(.{
+        .root_source_file = b.path("src/occurrence.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    occurrence_module.addImport("fasta", fasta_module);
+
+    const output_module = b.createModule(.{
+        .root_source_file = b.path("src/output.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const rules_module = b.createModule(.{
+        .root_source_file = b.path("src/digest/rules.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const cleavage_module = b.createModule(.{
+        .root_source_file = b.path("src/digest/cleavage.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cleavage_module.addImport("rules", rules_module);
+
+    const digest_module = b.createModule(.{
+        .root_source_file = b.path("src/digest/digest.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    digest_module.addImport("cli", cli_module);
+    digest_module.addImport("fasta", fasta_module);
+    digest_module.addImport("occurrence", occurrence_module);
+    digest_module.addImport("output", output_module);
+    digest_module.addImport("rules", rules_module);
+    digest_module.addImport("cleavage", cleavage_module);
+
+    const executable_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = optimize == .ReleaseFast,
+    });
+    executable_module.addImport("zpeptide", package_module);
+    executable_module.addImport("cli", cli_module);
+    executable_module.addImport("digest", digest_module);
+
+    const executable = b.addExecutable(.{
+        .name = "zpx",
+        .root_module = executable_module,
+    });
+    b.installArtifact(executable);
+
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_module.addImport("zpeptide", package_module);
+    test_module.addImport("cli", cli_module);
+    test_module.addImport("digest", digest_module);
+
+    const tests = b.addTest(.{ .root_module = test_module });
+    const run_tests = b.addRunArtifact(tests);
+    const test_step = b.step("test", "Run the root tests");
+    test_step.dependOn(&run_tests.step);
+
+    const fasta_tests = b.addTest(.{ .root_module = fasta_module });
+    const run_fasta_tests = b.addRunArtifact(fasta_tests);
+    test_step.dependOn(&run_fasta_tests.step);
+
+    const occurrence_tests = b.addTest(.{ .root_module = occurrence_module });
+    const run_occurrence_tests = b.addRunArtifact(occurrence_tests);
+    test_step.dependOn(&run_occurrence_tests.step);
+
+    const output_tests = b.addTest(.{ .root_module = output_module });
+    const run_output_tests = b.addRunArtifact(output_tests);
+    test_step.dependOn(&run_output_tests.step);
+
+    const rules_tests = b.addTest(.{ .root_module = rules_module });
+    const run_rules_tests = b.addRunArtifact(rules_tests);
+    test_step.dependOn(&run_rules_tests.step);
+
+    const digest_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/test_digest.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    digest_test_module.addImport("fasta", fasta_module);
+    digest_test_module.addImport("digest", digest_module);
+    digest_test_module.addImport("cleavage", cleavage_module);
+    digest_test_module.addImport("rules", rules_module);
+
+    const digest_tests = b.addTest(.{ .root_module = digest_test_module });
+    const run_digest_tests = b.addRunArtifact(digest_tests);
+    test_step.dependOn(&run_digest_tests.step);
+}
