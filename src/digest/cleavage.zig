@@ -6,6 +6,8 @@ const rules = @import("rules");
 
 const SIMD_CHUNK: usize = 32;
 const SimdBytes = @Vector(SIMD_CHUNK, u8);
+const K_SET = rules.ByteSet.init("K");
+const KR_SET = rules.ByteSet.init("KR");
 
 pub const Error = error{
     InvalidLength,
@@ -17,14 +19,11 @@ pub const Error = error{
 ///
 /// The caller supplies `out.len >= sequence.len`; capacity is not checked here.
 /// The last residue never produces a site.
-pub fn findSites(resolved: rules.Profile, sequence: []const u8, out: []usize) usize {
-    return switch (resolved.rule) {
-        .scan => |rule| switch (rule) {
-            .lysc => findSitesSimdResidue(sequence, 'K', out),
-            .trypsin_p => findSitesSimdKr(sequence, out),
-            .expasy_trypsin => findSitesExpasyTrypsin(sequence, out),
-        },
-        .residue => |rule| findSitesResidue(rule, sequence, out),
+pub fn findSites(compiled: rules.CompiledRule, sequence: []const u8, out: []usize) usize {
+    return switch (compiled) {
+        .residue => |residue_rule| findSitesResidue(residue_rule, sequence, out),
+        .context => |context_rule| findSitesContext(context_rule, sequence, out),
+        .no_cleavage => 0,
     };
 }
 
@@ -225,38 +224,195 @@ fn findSitesSimdKr(sequence: []const u8, out: []usize) usize {
     return count;
 }
 
-fn findSitesExpasyTrypsin(sequence: []const u8, out: []usize) usize {
+fn findSitesContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) usize {
+    return switch (rule.kernel) {
+        .generic => findSitesGenericContext(rule, sequence, out),
+        .single_and_pair_alternatives => findSitesSingleAndPairContext(rule, sequence, out),
+    };
+}
+
+fn findSitesSingleAndPairContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) usize {
+    if (sequence.len < 2) return 0;
+
+    const first = rule.alternatives[0];
     var count: usize = 0;
     var index: usize = 0;
-    while (index < sequence.len) : (index += 1) {
-        const residue = sequence[index];
-        var cut = false;
-        if ((residue == 'K' or residue == 'R') and index + 1 < sequence.len) {
-            cut = sequence[index + 1] != 'P';
+    while (index + 1 < sequence.len) : (index += 1) {
+        const bond = index + 1;
+        var accepted = first.match.before[0].contains(sequence[index]);
+        if (accepted) {
+            for (first.reject) |pattern| {
+                if (patternMatches(pattern, sequence, bond)) {
+                    accepted = false;
+                    break;
+                }
+            }
         }
-        if (!cut and index > 0 and index + 1 < sequence.len) {
-            cut = (residue == 'K' and sequence[index - 1] == 'W' and sequence[index + 1] == 'P') or
-                (residue == 'R' and sequence[index - 1] == 'M' and sequence[index + 1] == 'P');
+        if (!accepted and index > 0) {
+            for (rule.alternatives[1..]) |alternative| {
+                const match = alternative.match;
+                if (match.before[0].contains(sequence[index]) and
+                    match.before[1].contains(sequence[index - 1]) and
+                    match.after[0].contains(sequence[index + 1]))
+                {
+                    accepted = true;
+                    break;
+                }
+            }
         }
-        if (!cut) continue;
-        const site = index + 1;
-        if (site < sequence.len) {
-            out[count] = site;
-            count += 1;
+        if (!accepted) continue;
+        for (rule.reject) |pattern| {
+            if (patternMatches(pattern, sequence, bond)) {
+                accepted = false;
+                break;
+            }
         }
+        if (!accepted) continue;
+        out[count] = bond;
+        count += 1;
     }
     return count;
 }
 
-fn findSitesResidue(rule: rules.ResidueRule, sequence: []const u8, out: []usize) usize {
+fn findSitesGenericContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) usize {
     var count: usize = 0;
-    var index: usize = 0;
-    while (index < sequence.len) : (index += 1) {
-        if (!rule.cut_after.contains(sequence[index])) continue;
-        const site = index + 1;
-        if (site >= sequence.len or rule.restrict_next.contains(sequence[site])) continue;
-        out[count] = site;
+    var bond: usize = 1;
+    while (bond < sequence.len) : (bond += 1) {
+        if (!contextAccepts(rule, sequence, bond)) continue;
+        out[count] = bond;
         count += 1;
     }
     return count;
+}
+
+fn contextAccepts(rule: rules.ContextRule, sequence: []const u8, bond: usize) bool {
+    var accepted = false;
+    for (rule.alternatives) |alternative| {
+        if (!patternMatches(alternative.match, sequence, bond)) continue;
+        var rejected = false;
+        for (alternative.reject) |pattern| {
+            if (patternMatches(pattern, sequence, bond)) {
+                rejected = true;
+                break;
+            }
+        }
+        if (!rejected) {
+            accepted = true;
+            break;
+        }
+    }
+    if (!accepted) return false;
+    for (rule.reject) |pattern| {
+        if (patternMatches(pattern, sequence, bond)) return false;
+    }
+    return true;
+}
+
+fn patternMatches(pattern: rules.Pattern, sequence: []const u8, bond: usize) bool {
+    if (bond < pattern.before.len or sequence.len - bond < pattern.after.len) return false;
+    if (pattern.anchor == .start and bond != pattern.before.len) return false;
+    for (pattern.before, 0..) |set, offset| {
+        if (!set.contains(sequence[bond - 1 - offset])) return false;
+    }
+    for (pattern.after, 0..) |set, offset| {
+        if (!set.contains(sequence[bond + offset])) return false;
+    }
+    return true;
+}
+
+fn findSitesResidue(rule: rules.ResidueRule, sequence: []const u8, out: []usize) usize {
+    if (rule.direction == .after and rule.restrict.isEmpty()) {
+        if (rule.kernel == .after_single and rule.cut.eql(K_SET)) {
+            return findSitesSimdResidue(sequence, 'K', out);
+        }
+        if (rule.kernel == .after_pair and rule.cut.eql(KR_SET)) {
+            return findSitesSimdKr(sequence, out);
+        }
+    }
+    return findSitesResidueGeneric(rule, sequence, out);
+}
+
+fn findSitesResidueGeneric(rule: rules.ResidueRule, sequence: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    switch (rule.direction) {
+        .after => {
+            var index: usize = 0;
+            while (index < sequence.len) : (index += 1) {
+                if (!rule.cut.contains(sequence[index])) continue;
+                const site = index + 1;
+                if (site >= sequence.len or rule.restrict.contains(sequence[site])) continue;
+                out[count] = site;
+                count += 1;
+            }
+        },
+        .before => {
+            var index: usize = 1;
+            while (index < sequence.len) : (index += 1) {
+                if (!rule.cut.contains(sequence[index]) or rule.restrict.contains(sequence[index])) continue;
+                out[count] = index;
+                count += 1;
+            }
+        },
+    }
+    return count;
+}
+
+// --- Tests ---
+
+test "[unit] - [context kernel]: applies local rejection before alternatives" {
+    const blocked = [_]rules.Pattern{
+        .{
+            .before = &.{rules.ByteSet.init("K")},
+            .after = &.{rules.ByteSet.init("P")},
+        },
+    };
+    const alternatives = [_]rules.ContextAlternative{
+        .{
+            .match = .{ .before = &.{rules.ByteSet.init("K")} },
+            .reject = blocked[0..],
+        },
+        .{
+            .match = .{
+                .before = &.{ rules.ByteSet.init("K"), rules.ByteSet.init("W") },
+                .after = &.{rules.ByteSet.init("P")},
+            },
+        },
+    };
+    const rule = rules.ContextRule{
+        .alternatives = alternatives[0..],
+    };
+    var sites: [16]usize = undefined;
+    const count = findSitesGenericContext(rule, "AKPAWKP", &sites);
+    try std.testing.expectEqualSlices(usize, &.{6}, sites[0..count]);
+}
+
+test "[property] - [context kernel]: shape-specialized evaluation matches generic evaluation" {
+    const resolved = try rules.resolve("trypsin-with-exceptions");
+    const sequence = "WAKRPAKXRMKRPWKRPAKCDKDACKHACRKARRH" ** 4;
+    var specialized_sites: [256]usize = undefined;
+    var generic_sites: [256]usize = undefined;
+    const specialized_count = findSites(resolved.rule, sequence, &specialized_sites);
+    const generic_count = switch (resolved.rule) {
+        .context => |rule| findSitesGenericContext(rule, sequence, &generic_sites),
+        else => unreachable,
+    };
+    try std.testing.expectEqual(generic_count, specialized_count);
+    try std.testing.expectEqualSlices(
+        usize,
+        generic_sites[0..generic_count],
+        specialized_sites[0..specialized_count],
+    );
+}
+
+test "[edge] - [context rules]: Cleaver pepsin preserves start-of-sequence alternatives" {
+    const anchored = try rules.resolve("pepsin-ph2-start-anchored");
+    const pyteomics = try rules.resolve("pepsin-ph2");
+    var anchored_sites: [8]usize = undefined;
+    var pyteomics_sites: [8]usize = undefined;
+
+    const anchored_count = findSites(anchored.rule, "AALQ", &anchored_sites);
+    const pyteomics_count = findSites(pyteomics.rule, "AALQ", &pyteomics_sites);
+
+    try std.testing.expectEqualSlices(usize, &.{2}, anchored_sites[0..anchored_count]);
+    try std.testing.expectEqual(@as(usize, 0), pyteomics_count);
 }

@@ -10,6 +10,7 @@ data/
 plan/
 wiki/
 ref/
+tmp/
 
 # Maintained tools; installations, downloads, and caches stay ignored
 /tools/*

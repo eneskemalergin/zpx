@@ -27,6 +27,8 @@ script_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 root_dir=$(CDPATH='' cd -- "$script_dir/.." && pwd -P)
 cd -- "$root_dir"
 
+# --- Toolchain and build checks ---
+
 "$ZIG" fmt --check src tests build.zig build.zig.zon
 "$ZIG" build test --summary all
 "$ZIG" build test -Doptimize=ReleaseFast --summary all
@@ -46,6 +48,8 @@ fi
 
 check_dir=$(mktemp -d "${TMPDIR:-/tmp}/z-peptide-check.XXXXXX")
 trap 'rm -rf -- "$check_dir"' EXIT
+
+# --- Installed command checks ---
 
 "$binary" --help >"$check_dir/help.out" 2>"$check_dir/help.err"
 printf '%s\n' 'Usage: zpx [--help|--version|digest]' >"$check_dir/help.expected"
@@ -68,9 +72,13 @@ printf '%s\n%s\n' \
     'Usage: zpx [--help|--version|digest]' >"$check_dir/unknown.expected"
 cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
+# --- Digest behavior checks ---
+
 "$binary" digest --help >"$check_dir/digest-help.out" 2>"$check_dir/digest-help.err"
 printf '%s\n' \
-    'Usage: zpx digest INPUT --digest DIALECT:NAME [--missed N] [--length MIN:MAX] [--format tsv|count]' \
+    'Usage: zpx digest INPUT --digest NAME [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]' \
+    '       zpx digest --list-profiles' \
+    '       zpx digest --explain NAME' \
     '' \
     'INPUT is a FASTA path or - for standard input.' \
     'Defaults: --missed 0 --length 1: --format tsv' \
@@ -79,39 +87,77 @@ printf '%s\n' \
     'Peptides start and end at cleavage sites or protein ends. No empty peptides are emitted.' \
     'Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.' \
     'TSV preserves duplicate occurrences in input, start, then end order.' \
+    'FASTA emits one record per accepted occurrence using the input identifier token as its header.' \
+    'FASTA preserves duplicate occurrences in input, start, then end order.' \
     'Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.' \
     'Count output reports records, residues, internal sites, and accepted occurrences.' \
     '' \
-    'Profiles are case-sensitive. All cuts are after the listed residues:' \
-    '  expasy:trypsin    K,R; not before P, except in WKP and MRP.' \
-    '  expasy:trypsin_p  K,R; no restriction. Project rule, not an Expasy catalog entry.' \
-    '  expasy:lysc       K; no restriction.' \
-    '  openms:Trypsin    K,R,X; not before P.' \
-    '  openms:Trypsin/P  K,R,X; no restriction.' \
-    '  openms:Lys-C      K,X; not before P.' \
-    '  openms:Lys-C/P    K,X; no restriction.' \
+    'Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.' \
+    'Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.' \
+    'Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.' \
+    'For --cut-after, --restrict excludes the next residue; for --cut-before, it excludes the cut residue.' \
+    'Custom rules are bounded residue sets or fixed-width contexts; arbitrary regular expressions are not accepted.' \
     >"$check_dir/digest-help.expected"
 cmp -- "$check_dir/digest-help.expected" "$check_dir/digest-help.out"
 [[ ! -s $check_dir/digest-help.err ]]
 
-"$binary" digest tests/data/digest.fa --digest expasy:trypsin_p --missed 1 --format count \
+"$binary" digest --list-profiles >"$check_dir/profiles.out" 2>"$check_dir/profiles.err"
+[[ ! -s $check_dir/profiles.err ]]
+IFS= read -r profile_header <"$check_dir/profiles.out"
+[[ $profile_header == $'name\tstatus\tshape\tsummary\tevidence' ]]
+grep -Fq $'trypsin\tsupported\tfixed_context\t' "$check_dir/profiles.out"
+grep -Fq 'OpenMS Enzymes.xml:Trypsin' "$check_dir/profiles.out"
+
+"$binary" digest --explain trypsin-no-proline >"$check_dir/explain.out" 2>"$check_dir/explain.err"
+[[ ! -s $check_dir/explain.err ]]
+grep -Fqx 'profile: trypsin-no-proline' "$check_dir/explain.out"
+grep -Fqx 'shape: residue_set' "$check_dir/explain.out"
+grep -Fqx '  cut: [KR]' "$check_dir/explain.out"
+grep -Fqx '  coordinates: zero-based half-open [start,end)' "$check_dir/explain.out"
+grep -Fqx '    fixture: validated' "$check_dir/explain.out"
+
+"$binary" digest tests/data/digest.fa --digest trypsin-no-proline --missed 1 --format count \
     >"$check_dir/count-path.out" 2>"$check_dir/count-path.err"
 printf '%s\n' 'records=4	residues=19	sites=7	peptides=17' >"$check_dir/count.expected"
 cmp -- "$check_dir/count.expected" "$check_dir/count-path.out"
 [[ ! -s $check_dir/count-path.err ]]
 
-"$binary" digest - --digest expasy:trypsin_p --missed 1 --format count \
+"$binary" digest tests/data/digest.fa --cut-after K --format count \
+    >"$check_dir/custom-count.out" 2>"$check_dir/custom-count.err"
+printf '%s\n' 'records=4	residues=19	sites=4	peptides=7' >"$check_dir/custom-count.expected"
+cmp -- "$check_dir/custom-count.expected" "$check_dir/custom-count.out"
+[[ ! -s $check_dir/custom-count.err ]]
+
+"$binary" digest - --digest trypsin-no-proline --missed 1 --format count \
     < tests/data/digest.fa >"$check_dir/count-stdin.out" 2>"$check_dir/count-stdin.err"
 cmp -- "$check_dir/count-path.out" "$check_dir/count-stdin.out"
 [[ ! -s $check_dir/count-stdin.err ]]
 
-"$binary" digest tests/data/digest.fa --digest expasy:trypsin_p --missed 1 --format tsv \
+"$binary" digest tests/data/digest.fa --digest trypsin-no-proline --missed 1 --format tsv \
     >"$check_dir/tsv-path.out" 2>"$check_dir/tsv-path.err"
-"$binary" digest - --digest expasy:trypsin_p --missed 1 --format tsv \
+"$binary" digest - --digest trypsin-no-proline --missed 1 --format tsv \
     < tests/data/digest.fa >"$check_dir/tsv-stdin.out" 2>"$check_dir/tsv-stdin.err"
 cmp -- "$check_dir/tsv-path.out" "$check_dir/tsv-stdin.out"
 [[ ! -s $check_dir/tsv-path.err ]]
 [[ ! -s $check_dir/tsv-stdin.err ]]
+
+"$binary" digest tests/data/digest.fa --digest lys-c --format fasta \
+    >"$check_dir/fasta-path.out" 2>"$check_dir/fasta-path.err"
+"$binary" digest - --digest lys-c --format fasta \
+    < tests/data/digest.fa >"$check_dir/fasta-stdin.out" 2>"$check_dir/fasta-stdin.err"
+cmp -- "$check_dir/fasta-path.out" "$check_dir/fasta-stdin.out"
+printf '%s\n' \
+    '>alpha' 'MK' \
+    '>alpha' 'WK' \
+    '>alpha' 'RPAAK' \
+    '>lowercase' 'AAK' \
+    '>lowercase' 'RP' \
+    '>lowercase' 'AAK' \
+    '>lowercase' 'RP' \
+    >"$check_dir/fasta.expected"
+cmp -- "$check_dir/fasta.expected" "$check_dir/fasta-path.out"
+[[ ! -s $check_dir/fasta-path.err ]]
+[[ ! -s $check_dir/fasta-stdin.err ]]
 
 expect_error() {
     local expected_status=$1 message=$2
@@ -124,30 +170,41 @@ expect_error() {
     cmp -- "$check_dir/error.expected" "$check_dir/error.err"
 }
 
-expect_error 1 'sequence before FASTA header' digest tests/data/digest-invalid.fa --digest expasy:trypsin_p
+# --- Digest validation and profile checks ---
+
+expect_error 1 'sequence before FASTA header' digest tests/data/digest-invalid.fa --digest trypsin-no-proline
 expect_error 2 'missing FASTA input' digest
-expect_error 2 'unknown digest profile' digest "$check_dir/missing.fa" --digest Trypsin
-expect_error 1 'cannot open FASTA input' digest "$check_dir/missing.fa" --digest expasy:trypsin
+expect_error 2 'unknown digest profile' digest "$check_dir/missing.fa" --digest 'openms:Trypsin'
+expect_error 1 'cannot open FASTA input' digest "$check_dir/missing.fa" --digest trypsin
 expect_error 2 'unexpected argument' digest --help extra
-expect_error 2 'unknown option' digest tests/data/digest.fa --digest=expasy:trypsin
-for option in --digest --missed --length --format; do
+expect_error 2 'unknown option' digest tests/data/digest.fa --digest=trypsin
+for option in --digest --missed --length --format --cut-after --cut-before --restrict; do
     expect_error 2 'missing option value' digest tests/data/digest.fa "$option"
 done
+expect_error 2 'missing option value' digest --explain
 for value in '' -1 +1 ' 1' '1 ' 1x 18446744073709551616; do
-    expect_error 2 'invalid numeric value' digest "$check_dir/missing.fa" --digest expasy:trypsin --missed "$value"
+    expect_error 2 'invalid numeric value' digest "$check_dir/missing.fa" --digest trypsin --missed "$value"
 done
 for value in '' :4 4 0:4 5:4 1:-1 1:2:3 1:18446744073709551616; do
-    expect_error 2 'invalid length range' digest "$check_dir/missing.fa" --digest expasy:trypsin --length "$value"
+    expect_error 2 'invalid length range' digest "$check_dir/missing.fa" --digest trypsin --length "$value"
 done
-expect_error 2 'repeated option' digest tests/data/digest.fa --digest expasy:trypsin --digest expasy:lysc
-expect_error 2 'repeated option' digest tests/data/digest.fa --digest expasy:trypsin --length 1: --length 2:
-expect_error 2 'repeated option' digest tests/data/digest.fa --digest expasy:trypsin --format count --format tsv
-expect_error 2 'invalid output format' digest "$check_dir/missing.fa" --digest expasy:trypsin --format fasta
+expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --digest lys-c
+expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --length 1: --length 2:
+expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --format count --format tsv
+expect_error 2 'profile and custom rule are both specified' digest tests/data/digest.fa --digest trypsin --cut-after K
+expect_error 2 'custom rule has invalid residue set' digest tests/data/digest.fa --cut-after k
+expect_error 2 'empty custom rule' digest tests/data/digest.fa --restrict P
+expect_error 2 'invalid output format' digest "$check_dir/missing.fa" --digest trypsin --format invalid
 
 printf '>dense\r\nKKKK\r\n> \t\r\nKKKK\r\n' > "$check_dir/empty-id.fa"
 printf '>dense\nKKKK\n' > "$check_dir/dense.fa"
 printf 'records=1\tresidues=4\tsites=3\tpeptides=6\n' > "$check_dir/max-missed.expected"
-for profile in expasy:trypsin expasy:trypsin_p expasy:lysc openms:Trypsin openms:Trypsin/P openms:Lys-C openms:Lys-C/P; do
+core_profiles=(
+    trypsin trypsin-with-exceptions trypsin-no-proline
+    trypsin-with-x trypsin-with-x-no-proline
+    lys-c lys-c-with-x lys-c-with-x-no-proline
+)
+for profile in "${core_profiles[@]}"; do
     expect_error 1 'empty FASTA identifier' digest "$check_dir/empty-id.fa" --digest "$profile" --format count
     expect_error 1 'empty FASTA identifier' digest - --digest "$profile" --format tsv < "$check_dir/empty-id.fa"
     "$binary" digest "$check_dir/dense.fa" --digest "$profile" --missed 18446744073709551615 --length 2: --format count \
@@ -156,13 +213,25 @@ for profile in expasy:trypsin expasy:trypsin_p expasy:lysc openms:Trypsin openms
     [[ ! -s $check_dir/max-missed.err ]]
 done
 
+while IFS=$'\t' read -r profile status _; do
+    [[ $profile == name ]] && continue
+    [[ -n $profile && -n $status ]] || {
+        printf 'error: malformed profile listing row\n' >&2
+        exit 1
+    }
+    [[ $status == supported ]] || continue
+    expect_error 1 'empty FASTA identifier' digest "$check_dir/empty-id.fa" --digest "$profile" --format count
+done < "$check_dir/profiles.out"
+
+# --- Output failure checks ---
+
 printf 'error: output write failed\n' > "$check_dir/write-error.expected"
 awk 'BEGIN { for (i = 0; i < 300; i++) print ">protein\nAAKRR" }' > "$check_dir/many.fa"
-for format in count tsv; do
+for format in count tsv fasta; do
     # The input line holds the child until the parent closes the output pipe.
     coproc {
         read -r
-        "$binary" digest "$check_dir/many.fa" --digest expasy:trypsin --format "$format" \
+        "$binary" digest "$check_dir/many.fa" --digest trypsin --format "$format" \
             2> "$check_dir/pipe.err"
     }
     pipe_pid=$COPROC_PID
@@ -179,15 +248,17 @@ done
 
 if [[ -c /dev/full ]]; then
     status=0
-    "$binary" digest tests/data/digest.fa --digest expasy:trypsin --format count \
+    "$binary" digest tests/data/digest.fa --digest trypsin --format count \
         > /dev/full 2> "$check_dir/full.err" || status=$?
     [[ $status -eq 1 ]]
     cmp -- "$check_dir/write-error.expected" "$check_dir/full.err"
-    status=0
-    "$binary" digest "$check_dir/many.fa" --digest expasy:trypsin --format tsv \
-        > /dev/full 2> "$check_dir/full.err" || status=$?
-    [[ $status -eq 1 ]]
-    cmp -- "$check_dir/write-error.expected" "$check_dir/full.err"
+    for format in tsv fasta; do
+        status=0
+        "$binary" digest "$check_dir/many.fa" --digest trypsin --format "$format" \
+            > /dev/full 2> "$check_dir/full.err" || status=$?
+        [[ $status -eq 1 ]]
+        cmp -- "$check_dir/write-error.expected" "$check_dir/full.err"
+    done
     status=0
     "$binary" --unknown > "$check_dir/stderr-full.out" 2> /dev/full || status=$?
     [[ $status -eq 1 ]]

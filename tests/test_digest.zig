@@ -15,7 +15,7 @@ fn scalarSites(resolved: rules.Profile, sequence: []const u8, out: []usize) usiz
     for (sequence, 0..) |residue, index| {
         const next = if (index + 1 < sequence.len) sequence[index + 1] else null;
         const previous = if (index > 0) sequence[index - 1] else null;
-        const cuts = scalarCut(resolved.identity, residue, previous, next);
+        const cuts = scalarCut(resolved.canonical_id, residue, previous, next);
         if (!cuts or index + 1 == sequence.len) continue;
         out[count] = index + 1;
         count += 1;
@@ -24,31 +24,55 @@ fn scalarSites(resolved: rules.Profile, sequence: []const u8, out: []usize) usiz
 }
 
 fn scalarCut(
-    identity: []const u8,
+    canonical_id: []const u8,
     residue: u8,
     previous: ?u8,
     next: ?u8,
 ) bool {
-    if (std.mem.eql(u8, identity, "expasy:lysc")) return residue == 'K';
-    if (std.mem.eql(u8, identity, "expasy:trypsin_p")) return residue == 'K' or residue == 'R';
-    if (std.mem.eql(u8, identity, "expasy:trypsin")) {
-        if ((residue == 'K' or residue == 'R') and next != null and next.? != 'P') return true;
-        return previous != null and next != null and
+    if (std.mem.eql(u8, canonical_id, "lys-c")) return residue == 'K';
+    if (std.mem.eql(u8, canonical_id, "trypsin-no-proline")) {
+        return residue == 'K' or residue == 'R';
+    }
+    if (std.mem.eql(u8, canonical_id, "trypsin") or
+        std.mem.eql(u8, canonical_id, "trypsin-with-exceptions"))
+    {
+        if ((residue == 'K' or residue == 'R') and next != null and next.? != 'P') {
+            return std.mem.eql(u8, canonical_id, "trypsin") or
+                !isTrypsinException(previous, residue, next);
+        }
+        const positive_exception = previous != null and next != null and
             ((residue == 'K' and previous.? == 'W' and next.? == 'P') or
                 (residue == 'R' and previous.? == 'M' and next.? == 'P'));
+        if (positive_exception) return true;
+        return false;
     }
 
-    const cut_after = if (std.mem.eql(u8, identity, "openms:Trypsin") or
-        std.mem.eql(u8, identity, "openms:Trypsin/P"))
+    const cut_after = if (std.mem.eql(u8, canonical_id, "trypsin-with-x") or
+        std.mem.eql(u8, canonical_id, "trypsin-with-x-no-proline"))
         "KRX"
-    else if (std.mem.eql(u8, identity, "openms:Lys-C") or
-        std.mem.eql(u8, identity, "openms:Lys-C/P"))
+    else if (std.mem.eql(u8, canonical_id, "lys-c-with-x") or
+        std.mem.eql(u8, canonical_id, "lys-c-with-x-no-proline"))
         "KX"
     else
         return false;
-    const restrict_next = if (std.mem.endsWith(u8, identity, "/P")) "" else "P";
+    const restrict_next = if (std.mem.eql(u8, canonical_id, "trypsin-with-x-no-proline") or
+        std.mem.eql(u8, canonical_id, "lys-c-with-x-no-proline"))
+        ""
+    else
+        "P";
     return std.mem.indexOfScalar(u8, cut_after, residue) != null and
         next != null and std.mem.indexOfScalar(u8, restrict_next, next.?) == null;
+}
+
+fn isTrypsinException(previous: ?u8, residue: u8, next: ?u8) bool {
+    if (previous == null or next == null) return false;
+    return (residue == 'K' and next.? == 'D' and
+        (previous.? == 'C' or previous.? == 'D')) or
+        (residue == 'K' and previous.? == 'C' and
+            (next.? == 'H' or next.? == 'Y')) or
+        (residue == 'R' and previous.? == 'C' and next.? == 'K') or
+        (residue == 'R' and previous.? == 'R' and
+            (next.? == 'H' or next.? == 'R'));
 }
 
 fn expectSitePrefixes(resolved: rules.Profile, sequence: []const u8) !void {
@@ -56,11 +80,107 @@ fn expectSitePrefixes(resolved: rules.Profile, sequence: []const u8) !void {
     var expected: [128]usize = undefined;
     for (0..sequence.len + 1) |length| {
         errdefer std.debug.print("profile={s}, length={d}, sequence={s}\n", .{
-            resolved.identity, length, sequence[0..length],
+            resolved.canonical_id, length, sequence[0..length],
         });
-        const optimized_count = cleavage.findSites(resolved, sequence[0..length], &optimized);
+        const optimized_count = cleavage.findSites(resolved.rule, sequence[0..length], &optimized);
         const expected_count = scalarSites(resolved, sequence[0..length], &expected);
         try std.testing.expectEqualSlices(usize, expected[0..expected_count], optimized[0..optimized_count]);
+    }
+}
+
+fn scalarResidueSites(
+    direction: rules.Direction,
+    cut: []const u8,
+    restrict: []const u8,
+    sequence: []const u8,
+    out: []usize,
+) usize {
+    var count: usize = 0;
+    switch (direction) {
+        .after => {
+            for (sequence, 0..) |residue, index| {
+                const site = index + 1;
+                if (std.mem.indexOfScalar(u8, cut, residue) == null or site >= sequence.len) continue;
+                if (std.mem.indexOfScalar(u8, restrict, sequence[site]) != null) continue;
+                out[count] = site;
+                count += 1;
+            }
+        },
+        .before => {
+            if (sequence.len < 2) return count;
+            for (1..sequence.len) |site| {
+                if (std.mem.indexOfScalar(u8, cut, sequence[site]) == null) continue;
+                if (std.mem.indexOfScalar(u8, restrict, sequence[site]) != null) continue;
+                out[count] = site;
+                count += 1;
+            }
+        },
+    }
+    return count;
+}
+
+fn expectResiduePrefixes(
+    resolved: rules.Profile,
+    direction: rules.Direction,
+    cut: []const u8,
+    restrict: []const u8,
+    sequence: []const u8,
+) !void {
+    var optimized: [128]usize = undefined;
+    var expected: [128]usize = undefined;
+    for (0..sequence.len + 1) |length| {
+        const prefix = sequence[0..length];
+        const optimized_count = cleavage.findSites(resolved.rule, prefix, &optimized);
+        const expected_count = scalarResidueSites(direction, cut, restrict, prefix, &expected);
+        try std.testing.expectEqualSlices(
+            usize,
+            expected[0..expected_count],
+            optimized[0..optimized_count],
+        );
+    }
+}
+
+fn scalarFormicSites(sequence: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    if (sequence.len < 2) return 0;
+    for (0..sequence.len - 1) |index| {
+        if (std.mem.indexOfScalar(u8, "DBX", sequence[index]) == null or
+            std.mem.indexOfScalar(u8, "DBX", sequence[index + 1]) == null) continue;
+        out[count] = index + 1;
+        count += 1;
+    }
+    return count;
+}
+
+fn scalarProlineEndopeptidaseSites(sequence: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    if (sequence.len < 3) return 0;
+    for (1..sequence.len - 1) |index| {
+        if (std.mem.indexOfScalar(u8, "PX", sequence[index]) == null or
+            std.mem.indexOfScalar(u8, "HKRX", sequence[index - 1]) == null or
+            sequence[index + 1] == 'P') continue;
+        out[count] = index + 1;
+        count += 1;
+    }
+    return count;
+}
+
+fn expectContextPrefixes(
+    resolved: rules.Profile,
+    sequence: []const u8,
+    scalar: *const fn ([]const u8, []usize) usize,
+) !void {
+    var optimized: [128]usize = undefined;
+    var expected: [128]usize = undefined;
+    for (0..sequence.len + 1) |length| {
+        const prefix = sequence[0..length];
+        const optimized_count = cleavage.findSites(resolved.rule, prefix, &optimized);
+        const expected_count = scalar(prefix, &expected);
+        try std.testing.expectEqualSlices(
+            usize,
+            expected[0..expected_count],
+            optimized[0..optimized_count],
+        );
     }
 }
 
@@ -91,6 +211,8 @@ fn scalarWindows(
     return count;
 }
 
+// --- Digest output and window enumeration ---
+
 test "[integration] - [digest]: emits ordered coordinates and borrowed peptides" {
     var reader = std.Io.Reader.fixed(">protein description\nAAKRR\n");
     var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
@@ -100,7 +222,7 @@ test "[integration] - [digest]: emits ordered coordinates and borrowed peptides"
     var writer = std.Io.Writer.fixed(&output_buffer);
     const stats = try digest.runReader(std.testing.allocator, &fasta_reader, .{
         .input = "fixture",
-        .profile = try rules.resolve("expasy:trypsin_p"),
+        .profile = try rules.resolve("trypsin-no-proline"),
         .missed = 1,
         .min_len = 1,
         .max_len = 5,
@@ -128,7 +250,7 @@ test "[integration] - [digest]: count mode matches occurrence totals without row
     var writer = std.Io.Writer.fixed(&output_buffer);
     const stats = try digest.runReader(std.testing.allocator, &fasta_reader, .{
         .input = "fixture",
-        .profile = try rules.resolve("expasy:trypsin_p"),
+        .profile = try rules.resolve("trypsin-no-proline"),
         .missed = 1,
         .min_len = 2,
         .max_len = 4,
@@ -212,6 +334,8 @@ test "[failure] - [windows]: rejects zero and inverted length filters" {
     }
 }
 
+// --- FASTA and output failure paths ---
+
 test "[integration] - [digest]: preserves duplicate records and normalizes sequence lines" {
     var reader = std.Io.Reader.fixed(VALID_FIXTURE);
     var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
@@ -221,7 +345,7 @@ test "[integration] - [digest]: preserves duplicate records and normalizes seque
     var writer = std.Io.Writer.fixed(&output_buffer);
     const stats = try digest.runReader(std.testing.allocator, &fasta_reader, .{
         .input = "fixture",
-        .profile = try rules.resolve("expasy:lysc"),
+        .profile = try rules.resolve("lys-c"),
         .format = .tsv,
     }, &writer);
 
@@ -239,10 +363,38 @@ test "[integration] - [digest]: preserves duplicate records and normalizes seque
     );
 }
 
+test "[integration] - [digest]: emits one FASTA record per accepted occurrence" {
+    var reader = std.Io.Reader.fixed(">protein description\nAAKRR\n");
+    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+    defer fasta_reader.deinit();
+
+    var output_buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&output_buffer);
+    const stats = try digest.runReader(std.testing.allocator, &fasta_reader, .{
+        .input = "fixture",
+        .profile = try rules.resolve("trypsin-no-proline"),
+        .missed = 1,
+        .min_len = 1,
+        .max_len = 5,
+        .format = .fasta,
+    }, &writer);
+
+    try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 5, .sites = 2, .peptides = 5 }, stats);
+    try std.testing.expectEqualStrings(
+        ">protein\nAAK\n" ++
+            ">protein\nAAKR\n" ++
+            ">protein\nR\n" ++
+            ">protein\nRR\n" ++
+            ">protein\nR\n",
+        writer.buffered(),
+    );
+}
+
 test "[integration] - [digest]: propagates failures in headers, rows, and count output" {
     const cases = [_]struct { format: digest.Format, capacity: usize }{
         .{ .format = .tsv, .capacity = 32 },
         .{ .format = .tsv, .capacity = 80 },
+        .{ .format = .fasta, .capacity = 16 },
         .{ .format = .count, .capacity = 8 },
     };
     for (cases) |case| {
@@ -254,16 +406,17 @@ test "[integration] - [digest]: propagates failures in headers, rows, and count 
         var writer = std.Io.Writer.fixed(output_buffer[0..case.capacity]);
         try std.testing.expectError(error.WriteFailed, digest.runReader(std.testing.allocator, &fasta_reader, .{
             .input = "fixture",
-            .profile = try rules.resolve("expasy:trypsin_p"),
+            .profile = try rules.resolve("trypsin-no-proline"),
             .format = case.format,
         }, &writer));
-        const expected = if (case.format == .count)
-            "records=1\tresidues=5\tsites=2\tpeptides=3\n"
-        else
-            "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
+        const expected = switch (case.format) {
+            .count => "records=1\tresidues=5\tsites=2\tpeptides=3\n",
+            .fasta => ">protein\nAAK\n>protein\nR\n>protein\nR\n",
+            .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
                 "0\tprotein\t0\t3\t0\tAAK\n" ++
                 "0\tprotein\t3\t4\t0\tR\n" ++
-                "0\tprotein\t4\t5\t0\tR\n";
+                "0\tprotein\t4\t5\t0\tR\n",
+        };
         try std.testing.expectEqualStrings(expected[0..case.capacity], writer.buffered());
     }
 }
@@ -277,7 +430,7 @@ fn runDigestWithAllocator(allocator: std.mem.Allocator, format: digest.Format) !
     var writer = std.Io.Writer.fixed(&output_buffer);
     _ = try digest.runReader(allocator, &fasta_reader, .{
         .input = "fixture",
-        .profile = try rules.resolve("expasy:trypsin_p"),
+        .profile = try rules.resolve("trypsin-no-proline"),
         .missed = 1,
         .min_len = 1,
         .max_len = 8,
@@ -286,7 +439,7 @@ fn runDigestWithAllocator(allocator: std.mem.Allocator, format: digest.Format) !
 }
 
 test "[integration] - [digest]: releases reader and growing scratch on allocation failure" {
-    for ([_]digest.Format{ .count, .tsv }) |format| {
+    for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
         try std.testing.checkAllAllocationFailures(
             std.testing.allocator,
             runDigestWithAllocator,
@@ -397,7 +550,7 @@ test "[edge] - [protein reader]: preserves long headers across buffers and subse
 }
 
 test "[integration] - [digest]: propagates a read failure after a complete record" {
-    for ([_]digest.Format{ .count, .tsv }) |format| {
+    for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
         var reader_buffer = ">first\nAK\n>second\nRR".*;
         var reader = std.Io.Reader.failing;
         reader.buffer = &reader_buffer;
@@ -409,10 +562,14 @@ test "[integration] - [digest]: propagates a read failure after a complete recor
         var writer = std.Io.Writer.fixed(&output_buffer);
         try std.testing.expectError(error.ReadFailed, digest.runReader(std.testing.allocator, &fasta_reader, .{
             .input = "fixture",
-            .profile = try rules.resolve("expasy:trypsin_p"),
+            .profile = try rules.resolve("trypsin-no-proline"),
             .format = format,
         }, &writer));
-        const expected = if (format == .count) "" else "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n";
+        const expected = switch (format) {
+            .count => "",
+            .fasta => ">first\nAK\n",
+            .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
+        };
         try std.testing.expectEqualStrings(expected, writer.buffered());
     }
 }
@@ -428,7 +585,7 @@ test "[integration] - [digest]: rejects malformed later records without a succes
         .{ .tail = ">bad\nAC1\n", .err = error.InvalidSequenceByte },
     };
     for (cases) |case| {
-        for ([_]digest.Format{ .count, .tsv }) |format| {
+        for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
             var input: [128]u8 = undefined;
             const bytes = try std.fmt.bufPrint(&input, ">first\nAK\n>empty\n{s}", .{case.tail});
             var reader = std.Io.Reader.fixed(bytes);
@@ -439,10 +596,14 @@ test "[integration] - [digest]: rejects malformed later records without a succes
             var writer = std.Io.Writer.fixed(&output_buffer);
             try std.testing.expectError(case.err, digest.runReader(std.testing.allocator, &fasta_reader, .{
                 .input = "fixture",
-                .profile = try rules.resolve("expasy:trypsin_p"),
+                .profile = try rules.resolve("trypsin-no-proline"),
                 .format = format,
             }, &writer));
-            const expected = if (format == .count) "" else "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n";
+            const expected = switch (format) {
+                .count => "",
+                .fasta => ">first\nAK\n",
+                .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
+            };
             try std.testing.expectEqualStrings(expected, writer.buffered());
         }
     }
@@ -455,7 +616,7 @@ test "[integration] - [digest]: empty or filtered records emit no TSV header" {
         .{ .input = ">one\nak\r\n>empty", .records = 2, .residues = 2 },
     };
     for (cases) |case| {
-        for ([_]digest.Format{ .count, .tsv }) |format| {
+        for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
             var reader = std.Io.Reader.fixed(case.input);
             var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
             defer fasta_reader.deinit();
@@ -463,50 +624,57 @@ test "[integration] - [digest]: empty or filtered records emit no TSV header" {
             var writer = std.Io.Writer.fixed(&output_buffer);
             const counts = try digest.runReader(std.testing.allocator, &fasta_reader, .{
                 .input = "fixture",
-                .profile = try rules.resolve("expasy:trypsin_p"),
+                .profile = try rules.resolve("trypsin-no-proline"),
                 .min_len = 3,
                 .format = format,
             }, &writer);
             try std.testing.expectEqual(digest.Counts{ .records = case.records, .residues = case.residues }, counts);
             var expected_buffer: [128]u8 = undefined;
-            const expected = if (format == .tsv) "" else try std.fmt.bufPrint(
-                &expected_buffer,
-                "records={d}\tresidues={d}\tsites=0\tpeptides=0\n",
-                .{ case.records, case.residues },
-            );
+            const expected = switch (format) {
+                .count => try std.fmt.bufPrint(
+                    &expected_buffer,
+                    "records={d}\tresidues={d}\tsites=0\tpeptides=0\n",
+                    .{ case.records, case.residues },
+                ),
+                .fasta, .tsv => "",
+            };
             try std.testing.expectEqualStrings(expected, writer.buffered());
         }
     }
 }
 
-test "[integration] - [digest profiles]: preserves proline, ambiguity, and terminal differences" {
+// --- Profile and custom rule behavior ---
+
+test "[integration] - [digest profiles]: preserves semantic rule differences" {
     const cases = [_]struct { name: []const u8, sequence: []const u8, sites: []const usize }{
-        .{ .name = "openms:Trypsin", .sequence = "AAKPAKRXPAA", .sites = &.{ 6, 7 } },
-        .{ .name = "openms:Trypsin/P", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 7, 8 } },
-        .{ .name = "openms:Lys-C", .sequence = "AAKPAKRXPAA", .sites = &.{6} },
-        .{ .name = "openms:Lys-C/P", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 8 } },
-        .{ .name = "expasy:trypsin", .sequence = "WKPA", .sites = &.{2} },
-        .{ .name = "expasy:trypsin", .sequence = "MRPA", .sites = &.{2} },
-        .{ .name = "openms:Trypsin", .sequence = "WKPA", .sites = &.{} },
-        .{ .name = "openms:Trypsin", .sequence = "MRPA", .sites = &.{} },
-        .{ .name = "expasy:trypsin_p", .sequence = "AAAK", .sites = &.{} },
+        .{ .name = "trypsin-with-x", .sequence = "AAKPAKRXPAA", .sites = &.{ 6, 7 } },
+        .{ .name = "trypsin-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 7, 8 } },
+        .{ .name = "lys-c-with-x", .sequence = "AAKPAKRXPAA", .sites = &.{6} },
+        .{ .name = "lys-c-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 8 } },
+        .{ .name = "trypsin", .sequence = "WKPA", .sites = &.{2} },
+        .{ .name = "trypsin", .sequence = "MRPA", .sites = &.{2} },
+        .{ .name = "trypsin-with-x", .sequence = "WKPA", .sites = &.{} },
+        .{ .name = "trypsin-with-x", .sequence = "MRPA", .sites = &.{} },
+        .{ .name = "trypsin-no-proline", .sequence = "AAAK", .sites = &.{} },
     };
     for (cases) |case| {
         var sites: [32]usize = undefined;
-        const count = cleavage.findSites(try rules.resolve(case.name), case.sequence, &sites);
+        const profile = try rules.resolve(case.name);
+        const count = cleavage.findSites(profile.rule, case.sequence, &sites);
         try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
     }
 }
 
 test "[property] - [digest profiles]: sites match a scalar oracle across dense cuts and boundaries" {
     const profile_names = [_][]const u8{
-        "expasy:trypsin",
-        "expasy:trypsin_p",
-        "expasy:lysc",
-        "openms:Trypsin",
-        "openms:Trypsin/P",
-        "openms:Lys-C",
-        "openms:Lys-C/P",
+        "trypsin",
+        "trypsin-with-exceptions",
+        "trypsin-no-proline",
+        "lys-c",
+        "trypsin-with-x",
+        "trypsin-with-x-no-proline",
+        "lys-c-with-x",
+        "lys-c-with-x-no-proline",
     };
     const sequences = [_][]const u8{
         "WAKRPAKXRMKRPWKRPAK" ** 4,
@@ -531,19 +699,19 @@ test "[property] - [digest profiles]: sites match a scalar oracle across dense c
     }
 }
 
-test "[integration] - [digest profiles]: preserves private profile differences end to end" {
+test "[integration] - [digest profiles]: preserves canonical profile differences end to end" {
     const cases = [_]struct {
         name: []const u8,
         sites: usize,
         peptides: usize,
     }{
-        .{ .name = "expasy:trypsin", .sites = 4, .peptides = 7 },
-        .{ .name = "expasy:trypsin_p", .sites = 5, .peptides = 8 },
-        .{ .name = "expasy:lysc", .sites = 3, .peptides = 6 },
-        .{ .name = "openms:Trypsin", .sites = 3, .peptides = 6 },
-        .{ .name = "openms:Trypsin/P", .sites = 7, .peptides = 10 },
-        .{ .name = "openms:Lys-C", .sites = 2, .peptides = 5 },
-        .{ .name = "openms:Lys-C/P", .sites = 5, .peptides = 8 },
+        .{ .name = "trypsin", .sites = 4, .peptides = 7 },
+        .{ .name = "trypsin-no-proline", .sites = 5, .peptides = 8 },
+        .{ .name = "lys-c", .sites = 3, .peptides = 6 },
+        .{ .name = "trypsin-with-x", .sites = 3, .peptides = 6 },
+        .{ .name = "trypsin-with-x-no-proline", .sites = 7, .peptides = 10 },
+        .{ .name = "lys-c-with-x", .sites = 2, .peptides = 5 },
+        .{ .name = "lys-c-with-x-no-proline", .sites = 5, .peptides = 8 },
     };
 
     for (cases) |case| {
@@ -564,4 +732,230 @@ test "[integration] - [digest profiles]: preserves private profile differences e
             stats,
         );
     }
+}
+
+test "[integration] - [digest profiles]: executes promoted distinct source semantics" {
+    const cases = [_]struct {
+        name: []const u8,
+        sequence: []const u8,
+        sites: []const usize,
+    }{
+        .{ .name = "arg-c-after-r", .sequence = "ARAA", .sites = &.{2} },
+        .{ .name = "asp-n-before-d", .sequence = "ABD", .sites = &.{2} },
+        .{ .name = "trypsin-simple", .sequence = "AKRA", .sites = &.{ 2, 3 } },
+        .{ .name = "lys-c-followed-by-residue", .sequence = "AKA", .sites = &.{2} },
+        .{ .name = "iodosobenzoate-followed-by-residue", .sequence = "AWA", .sites = &.{2} },
+        .{ .name = "chymotrypsin-high", .sequence = "AFWAG", .sites = &.{ 2, 3 } },
+        .{ .name = "enterokinase", .sequence = "DEDEKAA", .sites = &.{5} },
+        .{ .name = "factor-xa", .sequence = "AADGRA", .sites = &.{5} },
+        .{ .name = "caspase-1", .sequence = "FAHDAA", .sites = &.{4} },
+        .{ .name = "caspase-2", .sequence = "DVADAA", .sites = &.{4} },
+        .{ .name = "caspase-3", .sequence = "DMQDAA", .sites = &.{4} },
+        .{ .name = "caspase-4", .sequence = "LEVDAA", .sites = &.{4} },
+        .{ .name = "caspase-5", .sequence = "LEHDA", .sites = &.{4} },
+        .{ .name = "caspase-6", .sequence = "VEHDAA", .sites = &.{4} },
+        .{ .name = "caspase-7", .sequence = "DEVDAA", .sites = &.{4} },
+        .{ .name = "caspase-8", .sequence = "IETDA", .sites = &.{4} },
+        .{ .name = "caspase-9", .sequence = "LEHDA", .sites = &.{4} },
+        .{ .name = "caspase-10", .sequence = "IEADA", .sites = &.{4} },
+        .{ .name = "hydroxylamine", .sequence = "ANGAA", .sites = &.{2} },
+        .{ .name = "lysarginase", .sequence = "AKAA", .sites = &.{1} },
+        .{ .name = "ntcb-before-c", .sequence = "AACA", .sites = &.{2} },
+        .{ .name = "pepsin-ph2-start-anchored", .sequence = "AALQ", .sites = &.{2} },
+        .{ .name = "pepsin-1-3", .sequence = "AAAFLA", .sites = &.{ 3, 4 } },
+        .{ .name = "proline-endopeptidase-classic", .sequence = "AKPA", .sites = &.{3} },
+        .{ .name = "staphylococcal-peptidase-after-non-e", .sequence = "AEEA", .sites = &.{2} },
+        .{ .name = "thermolysin", .sequence = "AAFA", .sites = &.{ 1, 2, 3 } },
+        .{ .name = "thrombin", .sequence = "GRG", .sites = &.{2} },
+        .{ .name = "unspecific-cleavage", .sequence = "ABCD", .sites = &.{ 1, 2, 3 } },
+        .{ .name = "no-cleavage", .sequence = "AKRPA", .sites = &.{} },
+    };
+
+    for (cases) |case| {
+        const profile = try rules.resolve(case.name);
+        var sites: [32]usize = undefined;
+        const count = cleavage.findSites(profile.rule, case.sequence, &sites);
+        try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
+    }
+}
+
+test "[integration] - [custom rule file]: fixed contexts execute through the digest kernel" {
+    const document =
+        \\{
+        \\  "schema": "zpx.rule.v1",
+        \\  "name": "context-fixture",
+        \\  "kind": "context",
+        \\  "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        \\  "boundary": "internal",
+        \\  "accept": [
+        \\    {
+        \\      "before": ["D", "Q", "M"],
+        \\      "after": [
+        \\        {
+        \\          "include": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        \\          "exclude": "PEDQKR"
+        \\        }
+        \\      ]
+        \\    }
+        \\  ]
+        \\}
+    ;
+    var owned = try rules.compileRuleFile(std.testing.allocator, document);
+    defer owned.deinit();
+
+    const profile = owned.profile();
+    var sites: [16]usize = undefined;
+    const count = cleavage.findSites(profile.rule, "DMQDA", &sites);
+    try std.testing.expectEqualSlices(usize, &.{4}, sites[0..count]);
+}
+
+// --- Catalog rule oracles ---
+
+test "[property] - [rule catalog]: canonical residue shapes match an independent oracle" {
+    const cases = [_]struct {
+        name: []const u8,
+        direction: rules.Direction,
+        cut: []const u8,
+        restrict: []const u8,
+    }{
+        .{ .name = "iodosobenzoate-with-x", .direction = .after, .cut = "WX", .restrict = "" },
+        .{ .name = "alpha-lytic-protease", .direction = .after, .cut = "TASVX", .restrict = "" },
+        .{ .name = "arg-c-with-x", .direction = .after, .cut = "RX", .restrict = "P" },
+        .{ .name = "arg-c-with-x-no-proline", .direction = .after, .cut = "RX", .restrict = "" },
+        .{ .name = "asp-n", .direction = .before, .cut = "DBX", .restrict = "" },
+        .{ .name = "asp-n-without-b", .direction = .before, .cut = "DX", .restrict = "" },
+        .{ .name = "asp-n-with-e-z-x", .direction = .before, .cut = "DBEZX", .restrict = "" },
+        .{ .name = "formic-acid-after-d", .direction = .after, .cut = "D", .restrict = "" },
+        .{ .name = "cnbr-after-m", .direction = .after, .cut = "M", .restrict = "" },
+        .{ .name = "chymotrypsin-with-x", .direction = .after, .cut = "FYWLJX", .restrict = "P" },
+        .{ .name = "chymotrypsin-with-x-no-proline", .direction = .after, .cut = "FYWLJX", .restrict = "" },
+        .{ .name = "acidic-cleavage-with-proline-block", .direction = .after, .cut = "DBEZX", .restrict = "P" },
+        .{ .name = "lys-n-with-x", .direction = .before, .cut = "KX", .restrict = "" },
+        .{ .name = "pepsin-a-with-x", .direction = .after, .cut = "FLJX", .restrict = "" },
+        .{ .name = "pepsin-a-with-x-proline-blocked", .direction = .after, .cut = "FLJX", .restrict = "P" },
+        .{ .name = "trypsin-chymotrypsin-with-x", .direction = .after, .cut = "FYWLJKRX", .restrict = "P" },
+        .{ .name = "v8-e-with-proline-block", .direction = .after, .cut = "EZX", .restrict = "P" },
+        .{ .name = "cnbr-with-x", .direction = .after, .cut = "MX", .restrict = "" },
+        .{
+            .name = "elastase-trypsin-chymotrypsin",
+            .direction = .after,
+            .cut = "ALIVKRWFYX",
+            .restrict = "P",
+        },
+        .{ .name = "glutamyl-with-x", .direction = .after, .cut = "DBEZX", .restrict = "" },
+        .{ .name = "iodosobenzoate", .direction = .after, .cut = "W", .restrict = "" },
+        .{ .name = "leukocyte-elastase-with-x", .direction = .after, .cut = "ALIJVX", .restrict = "P" },
+        .{ .name = "proline-endopeptidase-with-hkr", .direction = .after, .cut = "PX", .restrict = "" },
+        .{ .name = "staphylococcal-protease-with-x", .direction = .after, .cut = "EZX", .restrict = "" },
+    };
+    const sequences = [_][]const u8{
+        "WPAKRMXDBEZXFYWLJALIVKRWFYXPTASV",
+        "A" ** 96,
+        "PXPXHKRX",
+        "DBDBEXZX",
+    };
+
+    for (cases) |case| {
+        const resolved = try rules.resolve(case.name);
+        for (sequences) |sequence| {
+            try expectResiduePrefixes(resolved, case.direction, case.cut, case.restrict, sequence);
+        }
+    }
+}
+
+test "[integration] - [rule catalog]: fixed context and no-cleavage rules preserve boundaries" {
+    const formic = try rules.resolve("formic-acid");
+    const proline = try rules.resolve("proline-endopeptidase");
+    const no_cleavage = try rules.resolve("no-cleavage");
+    try expectContextPrefixes(formic, "ADBXXDPA", scalarFormicSites);
+    try expectContextPrefixes(proline, "AKPAPHRXAP", scalarProlineEndopeptidaseSites);
+
+    var sites: [64]usize = undefined;
+    for (0..6) |length| {
+        const sequence = "AKRPA"[0..@min(length, 5)];
+        const count = cleavage.findSites(no_cleavage.rule, sequence, &sites);
+        try std.testing.expectEqual(@as(usize, 0), count);
+    }
+
+    var count = cleavage.findSites(formic.rule, "ADBXXDPA", &sites);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5 }, sites[0..count]);
+
+    count = cleavage.findSites(proline.rule, "AKPAPHRXAP", &sites);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 8 }, sites[0..count]);
+
+    count = cleavage.findSites(no_cleavage.rule, "AKRPA", &sites);
+    try std.testing.expectEqual(@as(usize, 0), count);
+}
+
+test "[property] - [digest profiles]: canonical rules match scalar boundaries" {
+    const profile_names = [_][]const u8{
+        "trypsin",
+        "trypsin-with-exceptions",
+        "trypsin-no-proline",
+        "lys-c",
+        "trypsin-with-x",
+        "trypsin-with-x-no-proline",
+        "lys-c-with-x",
+        "lys-c-with-x-no-proline",
+    };
+    const sequences = [_][]const u8{
+        "WKP",
+        "MRP",
+        "CKD",
+        "DKD",
+        "CKH",
+        "CKY",
+        "CRK",
+        "RRH",
+        "RRR",
+        "A" ** 96,
+        "WAKRPAKXRMKRPWKRPAK" ** 3,
+    };
+
+    for (profile_names) |name| {
+        const resolved = try rules.resolve(name);
+        for (sequences) |sequence| try expectSitePrefixes(resolved, sequence);
+    }
+}
+
+test "[unit] - [trypsin rules]: positive branches and exception precedence are distinct" {
+    const plain = try rules.resolve("trypsin");
+    const exceptions = try rules.resolve("trypsin-with-exceptions");
+    const cases = [_]struct {
+        sequence: []const u8,
+        plain_sites: []const usize,
+        exception_sites: []const usize,
+    }{
+        .{ .sequence = "WKP", .plain_sites = &.{2}, .exception_sites = &.{2} },
+        .{ .sequence = "MRP", .plain_sites = &.{2}, .exception_sites = &.{2} },
+        .{ .sequence = "CKD", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "DKD", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "CKH", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "CKY", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "CRK", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "RRH", .plain_sites = &.{ 1, 2 }, .exception_sites = &.{1} },
+        .{ .sequence = "RRR", .plain_sites = &.{ 1, 2 }, .exception_sites = &.{1} },
+        .{ .sequence = "AAKR", .plain_sites = &.{3}, .exception_sites = &.{3} },
+    };
+    for (cases) |case| {
+        var plain_sites: [8]usize = undefined;
+        var exception_sites: [8]usize = undefined;
+        const plain_count = cleavage.findSites(plain.rule, case.sequence, &plain_sites);
+        const exception_count = cleavage.findSites(exceptions.rule, case.sequence, &exception_sites);
+        try std.testing.expectEqualSlices(usize, case.plain_sites, plain_sites[0..plain_count]);
+        try std.testing.expectEqualSlices(usize, case.exception_sites, exception_sites[0..exception_count]);
+    }
+}
+
+test "[integration] - [custom rule]: compiles after and before residue programs" {
+    const after = try rules.compileCustom("KR", "", "P");
+    var after_sites: [16]usize = undefined;
+    const after_count = cleavage.findSites(after.rule, "AKPRAKR", &after_sites);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 6 }, after_sites[0..after_count]);
+
+    const before = try rules.compileCustom("", "DP", "P");
+    var before_sites: [16]usize = undefined;
+    const before_count = cleavage.findSites(before.rule, "ADPA", &before_sites);
+    try std.testing.expectEqualSlices(usize, &.{1}, before_sites[0..before_count]);
+    try std.testing.expectEqualStrings("custom", before.canonical_id);
 }

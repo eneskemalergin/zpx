@@ -1,6 +1,6 @@
 # Local tools
 
-Status: **Active** (last updated: 2026-09-09)
+Status: **Active** (last updated: 2026-09-10)
 
 This directory holds local development tools, peer source snapshots, and narrow adapters. It is not the old Zig digest experiment; that remains under `experiments/digest/`.
 
@@ -16,7 +16,7 @@ ZIG=/path/to/zig-0.16.0/zig tools/check.sh
 
 `check.sh` checks formatting, runs Debug and ReleaseFast tests, rejects ReleaseSmall, builds the ReleaseFast executable, and checks its CLI behavior. It accepts no arguments and does not install or compare peers. Both `check.sh` and `install.sh` resolve paths from their own location, so you can invoke them by absolute path from another directory.
 
-Checks build from the existing checkout. Do not add source copies, package archives, or extracted-tree builds to routine verification. CLI checks use small temporary fixtures that are removed on exit; they include exact digest help and closed-pipe failures in count and TSV modes.
+Checks build from the existing checkout. Do not add source copies, package archives, or extracted-tree builds to routine verification. CLI checks use small temporary fixtures that are removed on exit; they include exact digest help, canonical profile listing and inspection, supported-profile validation, and closed-pipe failures in count, TSV, and FASTA modes.
 
 ## Path-selected tools
 
@@ -93,12 +93,12 @@ tools/bin/sage-digest data/digest/ecoli.fasta sage:trypsin_p 2 6 40 count
 tools/bin/Digestor -in data/digest/ecoli.fasta -out /tmp/ecoli-peptides.fasta \
     -enzyme Trypsin/P -missed_cleavages 2 -min_length 6 -max_length 40 -threads 1
 tools/venv/bin/python experiments/digest-tools-bench/compare_root.py verify \
-    --fasta data/digest/ecoli.fasta --profile openms:Trypsin
+    --fasta data/digest/ecoli.fasta --profile trypsin-with-x
 tools/venv/bin/python experiments/digest-tools-bench/compare_root.py verify-tools \
-    --fasta data/digest/ecoli.fasta --profile openms:Trypsin
+    --fasta data/digest/ecoli.fasta --profile trypsin-with-x
 ```
 
-`verify` compares ordered root and experiment occurrences with the Python oracle, including the known Pyteomics terminal duplicates. `verify-tools` compares root identifier/peptide multiplicities with native `Digestor` for the four OpenMS profiles. For `expasy:trypsin_p` and `expasy:lysc`, it compares with Sage after per-record sequence deduplication. This projection is explicit; it does not establish coordinate or occurrence-count parity with Sage. There is no equivalent Sage profile for the Expasy trypsin context exceptions. Restricted Sage profiles are named separately (`sage:trypsin`, `sage:lysc`) and are not aliases for the root's OpenMS profiles with their `X` cuts.
+`verify` compares ordered root and experiment occurrences with the Python oracle, including the known Pyteomics terminal duplicates. `verify-tools` compares root identifier/peptide multiplicities with native `Digestor` for the four OpenMS-derived canonical profiles. For `trypsin-no-proline` and `lys-c`, it compares with Sage after per-record sequence deduplication. This projection is explicit; it does not establish coordinate or occurrence-count parity with Sage. There is no equivalent Sage profile for the trypsin exception context. Restricted Sage profiles are named separately (`sage:trypsin`, `sage:lysc`) and are not root aliases for the OpenMS-derived profiles with their `X` cuts.
 
 These verification jobs are not timing jobs. Native `Digestor` writes FASTA, the Sage adapter builds peptide strings, and root count mode does neither. Any future zebrac comparison must name those different jobs and check their results first. The [validation record](../experiments/digest-tools-bench/results/root-tools-20260909/README.md) records the checks made after this installation; the older timing report remains unchanged.
 

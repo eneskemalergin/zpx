@@ -11,6 +11,7 @@ const cleavage = @import("cleavage");
 
 pub const Format = enum {
     tsv,
+    fasta,
     count,
 };
 
@@ -32,7 +33,9 @@ pub const Counts = struct {
 };
 
 const HELP_TEXT =
-    "Usage: zpx digest INPUT --digest DIALECT:NAME [--missed N] [--length MIN:MAX] [--format tsv|count]\n" ++
+    "Usage: zpx digest INPUT --digest NAME [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]\n" ++
+    "       zpx digest --list-profiles\n" ++
+    "       zpx digest --explain NAME\n" ++
     "\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
     "Defaults: --missed 0 --length 1: --format tsv\n" ++
@@ -41,17 +44,16 @@ const HELP_TEXT =
     "Peptides start and end at cleavage sites or protein ends. No empty peptides are emitted.\n" ++
     "Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.\n" ++
     "TSV preserves duplicate occurrences in input, start, then end order.\n" ++
+    "FASTA emits one record per accepted occurrence using the input identifier token as its header.\n" ++
+    "FASTA preserves duplicate occurrences in input, start, then end order.\n" ++
     "Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.\n" ++
     "Count output reports records, residues, internal sites, and accepted occurrences.\n" ++
     "\n" ++
-    "Profiles are case-sensitive. All cuts are after the listed residues:\n" ++
-    "  expasy:trypsin    K,R; not before P, except in WKP and MRP.\n" ++
-    "  expasy:trypsin_p  K,R; no restriction. Project rule, not an Expasy catalog entry.\n" ++
-    "  expasy:lysc       K; no restriction.\n" ++
-    "  openms:Trypsin    K,R,X; not before P.\n" ++
-    "  openms:Trypsin/P  K,R,X; no restriction.\n" ++
-    "  openms:Lys-C      K,X; not before P.\n" ++
-    "  openms:Lys-C/P    K,X; no restriction.\n";
+    "Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.\n" ++
+    "Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.\n" ++
+    "Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.\n" ++
+    "For --cut-after, --restrict excludes the next residue; for --cut-before, it excludes the cut residue.\n" ++
+    "Custom rules are bounded residue sets or fixed-width contexts; arbitrary regular expressions are not accepted.\n";
 
 // --- Command and record processing ---
 
@@ -68,9 +70,24 @@ pub fn run(
             try writer.writeAll(HELP_TEXT);
             return .{};
         }
+        if (std.mem.eql(u8, first, "--list-profiles")) {
+            _ = args.next();
+            try args.requireEnd();
+            try rules.writeCatalog(writer);
+            return .{};
+        }
+        if (std.mem.eql(u8, first, "--explain")) {
+            _ = args.next();
+            const name = try args.requireValue();
+            try args.requireEnd();
+            try rules.writeExplanation(writer, name);
+            return .{};
+        }
     }
 
-    const options = try parseOptions(args);
+    var owned_rule: ?rules.OwnedRule = null;
+    defer if (owned_rule) |*rule| rule.deinit();
+    const options = try parseOptions(allocator, io, args, &owned_rule);
     var reader = try fasta.Reader.open(allocator, io, options.input);
     defer reader.deinit();
     return runReader(allocator, &reader, options, writer);
@@ -99,7 +116,7 @@ pub fn runReader(
         if (record.sequence.len == 0) continue;
 
         try sites.resize(allocator, record.sequence.len);
-        const site_count = cleavage.findSites(options.profile, record.sequence, sites.items);
+        const site_count = cleavage.findSites(options.profile.rule, record.sequence, sites.items);
         try addCounter(&counts.sites, site_count);
 
         if (options.format == .count) {
@@ -122,15 +139,21 @@ pub fn runReader(
             options.max_len,
         );
         while (windows.next()) |window| {
-            if (!wrote_header) {
-                try writeHeader(&tsv);
-                wrote_header = true;
-            }
             const record_span = occurrence.RecordSpan{
                 .record = record,
                 .span = .{ .start = window.start, .end = window.end },
             };
-            try writeOccurrence(&tsv, record_span, window.missed);
+            switch (options.format) {
+                .tsv => {
+                    if (!wrote_header) {
+                        try writeHeader(&tsv);
+                        wrote_header = true;
+                    }
+                    try writeOccurrence(&tsv, record_span, window.missed);
+                },
+                .fasta => try writeFasta(writer, record_span),
+                .count => unreachable,
+            }
             try addCounter(&counts.peptides, 1);
         }
     }
@@ -141,21 +164,40 @@ pub fn runReader(
 
 // --- Option parsing ---
 
-fn parseOptions(args: *cli.Args) !Options {
+const MAX_RULE_FILE_BYTES: usize = 1 << 20;
+
+fn parseOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: *cli.Args,
+    owned_rule: *?rules.OwnedRule,
+) !Options {
     var input: ?[]const u8 = null;
     var profile_name: ?[]const u8 = null;
+    var rule_file: ?[]const u8 = null;
     var missed: usize = 0;
     var min_len: usize = 1;
     var max_len: usize = std.math.maxInt(usize);
     var format: Format = .tsv;
+    var cut_after: ?[]const u8 = null;
+    var cut_before: ?[]const u8 = null;
+    var restrict: ?[]const u8 = null;
     var missed_seen = false;
     var length_seen = false;
     var format_seen = false;
+    var cut_after_seen = false;
+    var cut_before_seen = false;
+    var restrict_seen = false;
+    var rule_file_seen = false;
 
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--digest")) {
             if (profile_name != null) return error.RepeatedOption;
             profile_name = try args.requireValue();
+        } else if (std.mem.eql(u8, arg, "--rule-file")) {
+            if (rule_file_seen) return error.RepeatedOption;
+            rule_file_seen = true;
+            rule_file = try args.requireValue();
         } else if (std.mem.eql(u8, arg, "--missed")) {
             if (missed_seen) return error.RepeatedOption;
             missed_seen = true;
@@ -172,11 +214,25 @@ fn parseOptions(args: *cli.Args) !Options {
             const name = try args.requireValue();
             if (std.mem.eql(u8, name, "tsv")) {
                 format = .tsv;
+            } else if (std.mem.eql(u8, name, "fasta")) {
+                format = .fasta;
             } else if (std.mem.eql(u8, name, "count")) {
                 format = .count;
             } else {
                 return error.InvalidFormat;
             }
+        } else if (std.mem.eql(u8, arg, "--cut-after")) {
+            if (cut_after_seen) return error.RepeatedOption;
+            cut_after_seen = true;
+            cut_after = try args.requireValue();
+        } else if (std.mem.eql(u8, arg, "--cut-before")) {
+            if (cut_before_seen) return error.RepeatedOption;
+            cut_before_seen = true;
+            cut_before = try args.requireValue();
+        } else if (std.mem.eql(u8, arg, "--restrict")) {
+            if (restrict_seen) return error.RepeatedOption;
+            restrict_seen = true;
+            restrict = try args.requireValue();
         } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
             return error.UnknownOption;
         } else {
@@ -186,14 +242,52 @@ fn parseOptions(args: *cli.Args) !Options {
     }
 
     const input_value = input orelse return error.MissingInput;
-    const profile_value = profile_name orelse return error.MissingDigest;
+    const has_custom = cut_after != null or cut_before != null or restrict != null;
+    const profile = if (rule_file != null) blk: {
+        if (profile_name != null or has_custom) return error.ConflictingProfileRule;
+        const bytes = try readRuleFile(allocator, io, rule_file.?);
+        defer allocator.free(bytes);
+        owned_rule.* = try rules.compileRuleFile(allocator, bytes);
+        break :blk owned_rule.*.?.profile();
+    } else if (has_custom) blk: {
+        if (profile_name != null) return error.ConflictingProfileRule;
+        break :blk try rules.compileCustom(
+            cut_after orelse "",
+            cut_before orelse "",
+            restrict orelse "",
+        );
+    } else blk: {
+        const profile_value = profile_name orelse return error.MissingDigest;
+        break :blk try rules.resolve(profile_value);
+    };
     return .{
         .input = input_value,
-        .profile = try rules.resolve(profile_value),
+        .profile = profile,
         .missed = missed,
         .min_len = min_len,
         .max_len = max_len,
         .format = format,
+    };
+}
+
+fn readRuleFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) (error{ RuleFileOpenFailed, RuleFileReadFailed, RuleFileTooLarge } || std.mem.Allocator.Error)![]u8 {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch
+        return error.RuleFileOpenFailed;
+    defer file.close(io);
+
+    const stat = file.stat(io) catch return error.RuleFileReadFailed;
+    const length = std.math.cast(usize, stat.size) orelse return error.RuleFileTooLarge;
+    if (length > MAX_RULE_FILE_BYTES) return error.RuleFileTooLarge;
+
+    var read_buffer: [8192]u8 = undefined;
+    var file_reader = std.Io.File.readerStreaming(file, io, &read_buffer);
+    return file_reader.interface.readAlloc(allocator, length) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.RuleFileReadFailed,
     };
 }
 
@@ -257,6 +351,15 @@ fn writeOccurrence(tsv: *output.Tsv, record_span: occurrence.RecordSpan, missed:
     try tsv.delimiter();
     try tsv.field(peptide);
     try tsv.endRow();
+}
+
+fn writeFasta(writer: *std.Io.Writer, record_span: occurrence.RecordSpan) !void {
+    const peptide = try record_span.span.slice(record_span.record.sequence);
+    try writer.writeByte('>');
+    try writer.writeAll(record_span.record.identifier);
+    try writer.writeByte('\n');
+    try writer.writeAll(peptide);
+    try writer.writeByte('\n');
 }
 
 fn writeCount(writer: *std.Io.Writer, counts: Counts) !void {

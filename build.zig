@@ -108,6 +108,10 @@ pub fn build(b: *std.Build) void {
     const run_rules_tests = b.addRunArtifact(rules_tests);
     test_step.dependOn(&run_rules_tests.step);
 
+    const cleavage_tests = b.addTest(.{ .root_module = cleavage_module });
+    const run_cleavage_tests = b.addRunArtifact(cleavage_tests);
+    test_step.dependOn(&run_cleavage_tests.step);
+
     const digest_test_module = b.createModule(.{
         .root_source_file = b.path("tests/test_digest.zig"),
         .target = target,

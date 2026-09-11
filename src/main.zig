@@ -96,6 +96,14 @@ fn isUsageError(err: anyerror) bool {
         error.UnexpectedArgument,
         error.UnknownOption,
         error.UnknownProfile,
+        error.ProfileDeferred,
+        error.ConflictingProfileRule,
+        error.InvalidRuleFile,
+        error.RuleFileTooLarge,
+        error.EmptyCustomRule,
+        error.ConflictingRuleDirections,
+        error.InvalidRuleResidue,
+        error.RuleTooLong,
         error.InvalidFormat,
         error.InvalidLength,
         error.InvalidValue,
@@ -113,10 +121,20 @@ fn errorText(err: anyerror) []const u8 {
         error.UnexpectedArgument => "unexpected argument",
         error.UnknownOption => "unknown option",
         error.UnknownProfile => "unknown digest profile",
+        error.ProfileDeferred => "profile is catalogued but deferred",
+        error.ConflictingProfileRule => "profile and custom rule are both specified",
+        error.EmptyCustomRule => "empty custom rule",
+        error.ConflictingRuleDirections => "custom rule has conflicting directions",
+        error.InvalidRuleResidue => "custom rule has invalid residue set",
+        error.RuleTooLong => "custom rule residue set is too long",
         error.InvalidFormat => "invalid output format",
         error.InvalidLength => "invalid length range",
         error.InvalidValue => "invalid numeric value",
         error.InputOpenFailed => "cannot open FASTA input",
+        error.RuleFileOpenFailed => "cannot open rule file",
+        error.RuleFileReadFailed => "rule file read failed",
+        error.RuleFileTooLarge => "rule file is too large",
+        error.InvalidRuleFile => "invalid rule file",
         error.ReadFailed => "FASTA read failed",
         error.SequenceBeforeHeader => "sequence before FASTA header",
         error.EmptyIdentifier => "empty FASTA identifier",
@@ -243,7 +261,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
                 "digest",
                 "tests/data/digest.fa",
                 "--digest",
-                "expasy:trypsin",
+                "trypsin",
                 "--length",
                 "0:4",
             },
@@ -254,7 +272,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
                 "digest",
                 "tests/data/digest.fa",
                 "--digest",
-                "expasy:trypsin",
+                "trypsin",
                 "--missed",
                 "1",
                 "--missed",
@@ -268,7 +286,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
                 "tests/data/digest.fa",
                 "tests/data/digest.fa",
                 "--digest",
-                "expasy:trypsin",
+                "trypsin",
             },
             .message = "error: unexpected argument\n",
         },
@@ -282,4 +300,206 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
         try std.testing.expectEqualStrings("", result.stdout);
         try std.testing.expectEqualStrings(case.message, result.stderr);
     }
+}
+
+test "[cli] - [profile listing]: writes canonical semantic and source metadata" {
+    var stdout_buffer: [32768]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const args = [_][]const u8{ "digest", "--list-profiles" };
+
+    const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
+
+    try std.testing.expectEqual(cli.Status.success, result.exit_code);
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        result.stdout,
+        "name\tstatus\tshape\tsummary\tevidence\n" ++
+            "trypsin\tsupported\tfixed_context\tafter KR; block P; allow WKP and MRP\t",
+    ));
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        result.stdout,
+        "Pyteomics expasy_rules:pyteomics:trypsin@5.0.1",
+    ) != null);
+}
+
+test "[cli] - [profile inspection]: writes the resolved rule, policy, and evidence" {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const args = [_][]const u8{ "digest", "--explain", "trypsin-no-proline" };
+
+    const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
+
+    try std.testing.expectEqual(cli.Status.success, result.exit_code);
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expectEqualStrings(
+        "profile: trypsin-no-proline\n" ++
+            "status: supported\n" ++
+            "shape: residue_set\n" ++
+            "summary: after KR; no next-residue restriction\n" ++
+            "rule:\n" ++
+            "  kind: residue_set\n" ++
+            "  direction: after\n" ++
+            "  cut: [KR]\n" ++
+            "  restrict: []\n" ++
+            "policy:\n" ++
+            "  specificity: full\n" ++
+            "  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n" ++
+            "  missed: maximum N; emits windows with 0 through N internal sites\n" ++
+            "  length: inclusive bounds supplied to the digest command\n" ++
+            "  normalization: ASCII lowercase is uppercased\n" ++
+            "  alphabet: literal A-Z residues; ambiguity is not expanded\n" ++
+            "  coordinates: zero-based half-open [start,end)\n" ++
+            "  order: input record, start boundary, then increasing window width\n" ++
+            "evidence:\n" ++
+            "  [0]\n" ++
+            "    class: project_owned\n" ++
+            "    relation: exact\n" ++
+            "    source: project\n" ++
+            "    selector: project:trypsin_p\n" ++
+            "    revision: private\n" ++
+            "    expression: cut after KR\n" ++
+            "    fixture: validated\n" ++
+            "    note: \n" ++
+            "  [1]\n" ++
+            "    class: implementation_exact\n" ++
+            "    relation: equivalent\n" ++
+            "    source: Pyteomics expasy_rules\n" ++
+            "    selector: pyteomics:trypsin_p\n" ++
+            "    revision: 5.0.1\n" ++
+            "    expression: [KR]\n" ++
+            "    fixture: validated\n" ++
+            "    note: root terminal policy is explicit\n" ++
+            "  [2]\n" ++
+            "    class: peer_comparator\n" ++
+            "    relation: equivalent\n" ++
+            "    source: Sage adapter\n" ++
+            "    selector: sage:trypsin_p\n" ++
+            "    revision: v0.14.7@99407db6\n" ++
+            "    expression: cut after KR; no suffix restriction\n" ++
+            "    fixture: validated\n" ++
+            "    note: Sage additionally deduplicates peptide strings per protein\n",
+        result.stdout,
+    );
+}
+
+test "[cli] - [profile inspection]: rejects unknown names without output" {
+    var stdout_buffer: [256]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const args = [_][]const u8{ "digest", "--explain", "unknown" };
+
+    const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
+
+    try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+    try std.testing.expectEqualStrings("", result.stdout);
+    try std.testing.expectEqualStrings("error: unknown digest profile\n", result.stderr);
+}
+
+test "[cli] - [profile inspection]: renders context and no-cleavage shapes" {
+    var stdout_buffer: [8192]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+
+    const context_args = [_][]const u8{ "digest", "--explain", "trypsin" };
+    const context_result = try runForTest(context_args[0..], &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, context_result.exit_code);
+    try std.testing.expectEqualStrings("", context_result.stderr);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        context_result.stdout,
+        "shape: fixed_context\nsummary: after KR; block P; allow WKP and MRP\nrule:\n" ++
+            "  kind: fixed_context\n" ++
+            "  accept[0]: before=[[KR]] after=[] anchor=none\n" ++
+            "  accept[0].reject[0]: before=[[KR]] after=[[P]] anchor=none\n",
+    ) != null);
+
+    const no_cleavage_args = [_][]const u8{ "digest", "--explain", "no-cleavage" };
+    const no_cleavage_result = try runForTest(no_cleavage_args[0..], &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, no_cleavage_result.exit_code);
+    try std.testing.expectEqualStrings("", no_cleavage_result.stderr);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        no_cleavage_result.stdout,
+        "shape: no_cleavage\nsummary: no internal cleavage sites\nrule:\n  kind: no_cleavage\n",
+    ) != null);
+}
+
+test "[cli] - [digest]: executes and rejects bounded custom rules" {
+    var stdout_buffer: [1024]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const custom_args = [_][]const u8{
+        "digest",
+        "tests/data/digest.fa",
+        "--cut-after",
+        "K",
+        "--format",
+        "count",
+    };
+    const custom_result = try runForTest(custom_args[0..], &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, custom_result.exit_code);
+    try std.testing.expectEqualStrings("records=4\tresidues=19\tsites=4\tpeptides=7\n", custom_result.stdout);
+    try std.testing.expectEqualStrings("", custom_result.stderr);
+
+    const conflict_args = [_][]const u8{
+        "digest",
+        "tests/data/digest.fa",
+        "--digest",
+        "trypsin",
+        "--cut-after",
+        "K",
+    };
+    const conflict_result = try runForTest(conflict_args[0..], &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.usage, conflict_result.exit_code);
+    try std.testing.expectEqualStrings(
+        "error: profile and custom rule are both specified\n",
+        conflict_result.stderr,
+    );
+
+    const invalid_args = [_][]const u8{
+        "digest",
+        "tests/data/digest.fa",
+        "--cut-after",
+        "k",
+    };
+    const invalid_result = try runForTest(invalid_args[0..], &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.usage, invalid_result.exit_code);
+    try std.testing.expectEqualStrings("error: custom rule has invalid residue set\n", invalid_result.stderr);
+}
+
+test "[cli] - [digest]: loads a bounded versioned rule file" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{
+        .sub_path = "input.fa",
+        .data = ">protein\nAAKRR\n",
+    });
+    try directory.dir.writeFile(std.testing.io, .{
+        .sub_path = "rule.json",
+        .data =
+        \\{"schema":"zpx.rule.v1","name":"fixture","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"KR"}
+        ,
+    });
+    const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
+    defer std.testing.allocator.free(input_path);
+    const rule_path = try directory.dir.realPathFileAlloc(std.testing.io, "rule.json", std.testing.allocator);
+    defer std.testing.allocator.free(rule_path);
+
+    const args = [_][]const u8{
+        "digest",
+        input_path,
+        "--rule-file",
+        rule_path,
+        "--format",
+        "count",
+    };
+    var stdout_buffer: [256]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
+
+    try std.testing.expectEqual(cli.Status.success, result.exit_code);
+    try std.testing.expectEqualStrings(
+        "records=1\tresidues=5\tsites=2\tpeptides=3\n",
+        result.stdout,
+    );
+    try std.testing.expectEqualStrings("", result.stderr);
 }
