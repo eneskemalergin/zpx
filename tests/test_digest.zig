@@ -1252,6 +1252,96 @@ test "[failure] - [custom rule file]: rejects nested exclusion fields" {
     }
 }
 
+test "[failure] - [custom rule file]: identifies nested fields and array elements" {
+    const prefix =
+        \\{"schema":"zpx.rule.v1","name":"paths","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
+    ;
+    const cases = [_]struct { body: []const u8, field: []const u8, message: []const u8, truncated: bool = false }{
+        .{
+            .body = "\"accept\":[{},null]}",
+            .field = "accept[1]",
+            .message = "expected an object",
+        },
+        .{
+            .body = "\"accept\":[{},{\"before\":[\"A\",{\"include\":\"k\"}]}]}",
+            .field = "accept[1].before[1].include",
+            .message = "expected at most 26 uppercase A-Z bytes",
+        },
+        .{
+            .body = "\"accept\":[{\"before\":[{\"exclude\":\"K\"}]}]}",
+            .field = "accept[0].before[0].include",
+            .message = "required field",
+        },
+        .{
+            .body = "\"accept\":[{\"before\":[null]}]}",
+            .field = "accept[0].before[0]",
+            .message = "expected a residue string or an include/exclude object",
+        },
+        .{
+            .body = "\"accept\":[{\"after\":[\"\"]}]}",
+            .field = "accept[0].after[0]",
+            .message = "expected a nonempty residue set",
+        },
+        .{
+            .body = "\"accept\":[{\"reject\":null}]}",
+            .field = "accept[0].reject",
+            .message = "expected an array",
+        },
+        .{
+            .body = "\"accept\":[{\"reject\":[{},false]}]}",
+            .field = "accept[0].reject[1]",
+            .message = "expected an object",
+        },
+        .{
+            .body = "\"accept\":[{\"reject\":[{},{\"after\":[{\"include\":\"A\",\"exclude\":true}]}]}]}",
+            .field = "accept[0].reject[1].after[0].exclude",
+            .message = "expected a string",
+        },
+        .{
+            .body = "\"accept\":[{}],\"reject\":[{},{\"after\":[\"A\",{\"include\":\"\"}]}]}",
+            .field = "reject[1].after[1].include",
+            .message = "expected a nonempty residue set",
+        },
+        .{
+            .body = "\"accept\":[{\"reject\":[{\"before\":null}]}]}",
+            .field = "accept[0].reject[0].before",
+            .message = "expected an array",
+        },
+        .{
+            .body = "\"accept\":[{\"\":true}]}",
+            .field = "accept[0][\"\"]",
+            .message = "unknown field",
+        },
+        .{
+            .body = "\"accept\":[{\"bad.key[0]\\n\":true}]}",
+            .field = "accept[0][\"bad.key[0]\\n\"]",
+            .message = "unknown field",
+        },
+        .{
+            .body = "\"accept\":[{\"" ++ "x" ** 118 ++ "\":true}]}",
+            .field = "accept[0]." ++ "x" ** 118,
+            .message = "unknown field",
+        },
+        .{
+            .body = "\"accept\":[{\"" ++ "x" ** 129 ++ "\":true}]}",
+            .field = "accept[0]." ++ "x" ** 118,
+            .message = "unknown field",
+            .truncated = true,
+        },
+    };
+    for (cases) |case| {
+        const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body });
+        defer std.testing.allocator.free(document);
+        var diagnostic: rules.RuleFileDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.compileRuleFile(std.testing.allocator, document, &diagnostic));
+        try std.testing.expectEqualStrings(case.field, diagnostic.field().?);
+        try std.testing.expectEqualStrings(case.message, diagnostic.message.?);
+        try std.testing.expectEqual(case.truncated, diagnostic.field_truncated);
+        try std.testing.expect(diagnostic.cause == null);
+        try std.testing.expectError(error.InvalidRuleFile, rules.compileRuleFile(std.testing.allocator, document, null));
+    }
+}
+
 test "[edge] - [custom rule file]: enforces alternative, pattern, width, and name limits" {
     const cases = [_]struct {
         alternatives: usize = 1,

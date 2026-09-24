@@ -472,11 +472,11 @@ test "[failure] - [digest diagnostics]: identifies invalid rule fields and JSON 
         .{ .document = "[]", .detail = "\n  field: \"$\"\n  detail: expected an object\n" },
         .{ .document = "{}", .detail = "\n  field: \"schema\"\n  detail: required field\n" },
         .{ .document = prefix ++ "\"kind\":\"regex\"}", .detail = "\n  field: \"kind\"\n  detail: expected pockets, context, or no_cleavage\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":true}]}", .detail = "\n  field: \"before\"\n  detail: expected an array\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[\"k\"]}]}", .detail = "\n  field: \"before\"\n  detail: expected at most 26 uppercase A-Z bytes\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"anchor\":\"start\"}]}", .detail = "\n  field: \"anchor\"\n  detail: start requires a nonempty before array\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{}],\"reject\":[{\"reject\":[]}]}", .detail = "\n  field: \"reject\"\n  detail: unknown field\n" },
-        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"bad\\nfield\":true}", .detail = "\n  field: \"bad\\nfield\"\n  detail: unknown field\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":true}]}", .detail = "\n  field: \"accept[0].before\"\n  detail: expected an array\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[\"k\"]}]}", .detail = "\n  field: \"accept[0].before[0]\"\n  detail: expected at most 26 uppercase A-Z bytes\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"anchor\":\"start\"}]}", .detail = "\n  field: \"accept[0].anchor\"\n  detail: start requires a nonempty before array\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{}],\"reject\":[{\"reject\":[]}]}", .detail = "\n  field: \"reject[0].reject\"\n  detail: unknown field\n" },
+        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"bad\\nfield\":true}", .detail = "\n  field: \"[\\\"bad\\\\nfield\\\"]\"\n  detail: unknown field\n" },
         .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"" ++ "x" ** 129 ++ "\":true}", .detail = "\n  field: \"" ++ "x" ** 128 ++ "\" (truncated)\n  detail: unknown field\n" },
     };
     for (cases) |case| {
