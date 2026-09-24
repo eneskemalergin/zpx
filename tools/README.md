@@ -15,13 +15,40 @@ tools/install.sh --check all
 tools/venv/bin/python -I tools/check-rule-sources.py
 ```
 
-- `check.sh` checks formatting, runs Debug and ReleaseFast tests, rejects ReleaseSmall, builds the ReleaseFast executable, and checks its CLI behavior. The September 24 run passes 79 tests in each mode and the installed CLI checks. Those checks cover profile inspection, custom rules, path/stdin input, diagnostics, and output failures in count, TSV, and FASTA modes. It does not install or compare peers.
+- `check.sh` checks formatting, runs Debug and ReleaseFast tests, rejects ReleaseSmall, builds the ReleaseFast executable, and checks its CLI behavior. The September 24 run passes 84 tests in each mode and the installed CLI checks. Those checks cover profile inspection, custom rules, path/stdin input, diagnostics, and output failures in count, TSV, and FASTA modes. It does not install or compare peers.
 - `install.sh --check all` checks installed Python distribution versions, Sage's reported version, and the native OpenMS version token. It checks small digestion fixtures, including Sage's per-protein sequence deduplication and decoy-tagged records, four Sage profiles, four pyOpenMS profiles, and native OpenMS Trypsin/P peptide multiplicities. These checks pass on September 24. They do not invoke `zpx` or compare full datasets.
-- The ignored local `check-rule-sources.py` checks the catalog against installed Pyteomics dictionaries and the local OpenMS enzyme XML. The September 24 run passes 39 source mappings and 713,154 internal-site comparisons: every A-Z sequence of length zero through three plus seven longer fixtures. It checks selectors, expressions, recorded revisions, fixture references, and internal cuts. It rejects Python's `-O` mode, which would disable its assertions. This optional file is separate from `check.sh` and is not required for a clean checkout.
+- The ignored local `check-rule-sources.py` checks 80 source mappings: 39 installed Pyteomics or local OpenMS table entries, 40 Cleaver entries, and one saved PeptideCutter result. The September 24 run passes 1,707,585 internal-site comparisons across 79 table entries and 21,615 inputs, plus 916 internal positions in the PeptideCutter result. The generated inputs include every A-Z sequence of length zero through three, longer contexts, and single-residue substitutions. The check validates selectors, expressions, recorded revisions, fixture references, and internal cuts. It rejects Python's `-O` mode, which would disable its assertions. This optional file is separate from `check.sh` and is not required for a clean checkout.
 
-Build `zpx` before running the source checker; it uses `zig-out/bin/zpx` without rebuilding it. The checker reads Pyteomics 5.0.1 and `src/openms-3.5.0/share/OpenMS/CHEMISTRY/Enzymes.xml` under this directory. It checks the catalog's recorded OpenMS revision against its expected pin, but does not authenticate the local XML against an upstream checkout. Internal-site agreement does not establish equality of peptide coordinates, occurrence counts, missed-cleavage behavior, or complete peer digestion output.
+Build `zpx` before running the source checker; it uses `zig-out/bin/zpx` without rebuilding it. The checker reads Pyteomics 5.0.1, local OpenMS XML, the downloaded Cleaver source archive, and the saved PeptideCutter response described below. It checks the catalog's recorded OpenMS revision against its expected pin, but does not authenticate the local XML against an upstream checkout. Internal-site agreement does not establish equality of peptide coordinates, occurrence counts, missed-cleavage behavior, or complete peer digestion output.
 
-The September 24 catalog contains 71 runnable profiles and 84 source mappings. Of those mappings, 43 are marked `validated` and 41 are marked `missing` (40 Cleaver and one PeptideCutter). Thirty-five profiles have only mappings marked `missing`. The fixture labels are recorded metadata; listing profiles or running the root tests does not rerun external checks.
+The September 24 catalog contains 71 runnable profiles and 84 source mappings, all marked `validated`. Eighty mappings name the optional source checker, three name `tools/install.sh --check sage`, and one names a root test. These labels describe the recorded checks. Listing profiles or running root tests does not rerun external checks.
+
+### Cleaver and PeptideCutter checks
+
+The source checker runs `/usr/bin/Rscript` 4.6.1 with `--vanilla`. That executable is installed on this host; its acquisition procedure is not retained here. The checker does not install the Cleaver package or its Biostrings dependencies. It reads three original R files (`rules.R`, `helper-functions.R`, and `cleavageSites-functions.R`) from the [Cleaver 1.50.0 release archive](https://bioconductor.org/packages/release/bioc/src/contrib/cleaver_1.50.0.tar.gz), validates the archive's `DESCRIPTION` version and `cdc76db` revision, and calls `.cleavageSites` on character sequences. The September 24 archive is saved at `build/downloads/cleaver_1.50.0.tar.gz`. Its acquisition command is:
+
+```bash
+curl --fail --location --max-time 30 --max-filesize 2097152 \
+    https://bioconductor.org/packages/release/bioc/src/contrib/cleaver_1.50.0.tar.gz \
+    --output tools/build/downloads/cleaver_1.50.0.tar.gz
+```
+
+The [PeptideCutter trypsin description](https://web.expasy.org/peptide_cutter/peptidecutter_enzymes.html#Tryps) is checked against a saved result from September 24. `src/peptidecutter-20260924/` retains the 5,602-residue synthetic sequence, URL-encoded request, and HTML response. The request covers all 800 standard-residue triples around K and R, with `AAAA` separators and a terminal `KR`. The checker verifies the request fields, echoed sequence, enzyme, reported count, and positions. It removes the terminal position before comparing the remaining 916 internal sites with the root. This does not test ambiguity letters or every possible longer sequence. Routine runs read the saved response without contacting the site. The acquisition command is:
+
+```bash
+curl --fail --location --max-time 30 --max-filesize 2097152 \
+    --data-binary @tools/src/peptidecutter-20260924/request.txt \
+    https://web.expasy.org/cgi-bin/peptide_cutter/peptidecutter.pl \
+    --output tools/src/peptidecutter-20260924/response.html
+```
+
+The Cleaver comparison caught a missing `PEDQKR` exclusion in `caspase-8`, now fixed. For that rule, an optional full TSV comparison uses Cleaver's cut positions and independent Python window enumeration with `--missed 2 --length 6:40`:
+
+```bash
+tools/venv/bin/python -I tools/check-rule-sources.py --caspase-datasets
+```
+
+The September 24 run passes all ordered columns and peptide bytes for 20,431 human records (72 occurrences) and 4,403 E. coli records (131 occurrences). It requires `data/digest/human.fasta` and `data/digest/ecoli.fasta`; their acquisition procedures remain unrecorded. The retained output is [`build/digest-work-20260924/source-check.txt`](build/digest-work-20260924/source-check.txt). This check covers one profile on two datasets, not complete Cleaver digestion or the absent multi-peer comparison driver.
 
 Both shell scripts resolve paths from their own location. `check.sh` accepts no arguments. `install.sh --check` creates temporary fixtures but does not download, compile, or change installed tools.
 
@@ -39,6 +66,12 @@ ZEBRAC=/path/to/zebrac
 The September 24 checks use `/home/eke/bin/zig`, reporting `0.16.0`, and `/home/eke/bin/zebrac`, reporting `0.6.2`. Neither executable is stored here, and their acquisition procedures are not retained in this repository. Do not silently substitute a system compiler or another benchmark runner.
 
 Use ReleaseFast builds for timing. This zebrac version measures wall time, peak RSS, page faults, and hardware counters. Its JSON contains summaries rather than individual samples and has no CPU-time field. No accepted product performance threshold exists.
+
+### September 24 digest measurements
+
+The retained [window comparison](build/digest-work-20260924/windows.md) checks 28 complete outputs and measures the change that counts accepted endpoint ranges and skips too-short windows. Dense synthetic jobs improve by more than 96%; representative count jobs range from 3.9% faster to 2.2% slower. Representative TSV jobs are 3.3% to 6.3% slower, within the declared 10% acceptance limit. The report records this tradeoff, exact commands, inputs, builds, and sample summaries. It does not restore the missing September 9 reports.
+
+The [scratch investigation](build/digest-work-20260924/scratch.md) separates allocator requests from peak resident memory. An 8 MiB protein requests about 96 MiB of site capacity after ArrayList growth, but measured extra peak RSS is zero without cuts, at most 256 KiB with sparse cuts, and 64 MiB with dense cuts. Human and E. coli cumulative scratch requests are 457,736 and 49,640 bytes. The investigation keeps the current allocation strategy; strict allocator budgets, address-space limits, and other platforms remain untested. The report includes the instrumented caller, repeat commands, all 18 count comparisons, and runner summaries. Both reports and their inputs are local ignored files.
 
 ## Install the peers
 
@@ -67,7 +100,7 @@ tools/
   adapters/sage/        digest-only caller of the local sage-core snapshot
   bin/                  sage, sage-digest, and Digestor links
   venv/                 Pyteomics and pyOpenMS environment
-  src/                  unpacked Sage and OpenMS source snapshots
+  src/                  Sage/OpenMS sources and saved PeptideCutter response
   build/                native builds, downloads, local dependencies, and Cargo cache
 ```
 
@@ -108,7 +141,7 @@ The previously documented `experiments/digest-tools-bench/compare_root.py` and `
 
 The old `tools/peers/digest/bin/python` environment and `experiments/digest-tools-bench/.deps/openms/` bundle are absent too. Claims that the removed Python environment is byte-identical to the current one or that the removed OpenMS bundle still fails to load Qt5 cannot be checked here.
 
-Restoring a repeatable root-versus-peer comparison requires an available driver, exact input records, peer settings, and a stated comparison for each peer. Retain the resulting commands and reports. The working checks above do not replace the missing dataset comparisons.
+Restoring a repeatable root-versus-peer comparison requires an available driver, exact input records, peer settings, and a stated comparison for each peer. Retain the resulting commands and reports. The caspase-8 check above covers its stated profile and inputs. The missing broader comparisons remain unavailable.
 
 ## Tool records
 

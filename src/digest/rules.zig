@@ -685,7 +685,7 @@ const CASPASE_8_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ ByteSet.init("D"), ByteSet.init("T"), ByteSet.init("E"), ByteSet.init("IL") },
-            .after = &.{},
+            .after = &.{NOT_PEDQKR},
         } },
     },
     &.{},
@@ -748,12 +748,12 @@ const RULE_CATALOG = [_]RuleDefinition{
             ),
             cleaverEvidence(
                 "cleaver:trypsin",
-                "([KR](?=[^P]))|((?<=W)K(?=P))|((?<=M)R(?=P)); exception vector",
+                "([KR](?=[^P]))|((?<=W)K(?=P))|((?<=M)R(?=P)); exceptions=((?<=[CD])K(?=D))|((?<=C)K(?=[HY]))|((?<=C)R(?=K))|((?<=R)R(?=[HR]))",
                 "terminal matches are filtered by Cleaver's wrapper",
             ),
             cleaverEvidence(
                 "cleaver:trypsin-high",
-                "same exception-aware trypsin rule",
+                "([KR](?=[^P]))|((?<=W)K(?=P))|((?<=M)R(?=P)); exceptions=((?<=[CD])K(?=D))|((?<=C)K(?=[HY]))|((?<=C)R(?=K))|((?<=R)R(?=[HR]))",
                 "source row is an exact semantic alias",
             ),
         },
@@ -1027,7 +1027,7 @@ const RULE_CATALOG = [_]RuleDefinition{
         "Caspase 1",
         "after D with FWYL-HAT context; block PEDQKR",
         CASPASE_1_SEMANTIC,
-        &.{cleaverEvidence("cleaver:caspase1", "(?<=[FWYL][A-Z][HAT])D(?=[^PEDQKR])", "fixed-width context normalization")},
+        &.{cleaverEvidence("cleaver:caspase1", "(?<=[FWYL]\\w[HAT])D(?=[^PEDQKR])", "root internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "caspase-2",
@@ -1074,9 +1074,9 @@ const RULE_CATALOG = [_]RuleDefinition{
     define(
         "caspase-8",
         "Caspase 8",
-        "after D with [IL]ET context",
+        "after D with [IL]ET context; block PEDQKR",
         CASPASE_8_SEMANTIC,
-        &.{cleaverEvidence("cleaver:caspase8", "(?<=[IL]ET)D(?=\\w)", "fixed-width context normalization")},
+        &.{cleaverEvidence("cleaver:caspase8", "(?<=[IL]ET)D(?=[^PEDQKR])", "fixed-width context normalization")},
     ),
     define(
         "caspase-9",
@@ -1415,11 +1415,11 @@ fn peptideCutterEvidence(selector: []const u8, expression: []const u8) Evidence 
         .equivalent,
         "ExPASy PeptideCutter",
         selector,
-        "live:2026-09-10",
+        "live:2026-09-24",
         expression,
-        "live semantic page; root terminal policy is explicit",
-        .missing,
-        "",
+        "cached live result on standard residues; terminal cuts filtered for root comparison",
+        .validated,
+        "tools/check-rule-sources.py",
     );
 }
 
@@ -1436,8 +1436,8 @@ fn cleaverEvidence(
         "1.50.0@cdc76db",
         expression,
         note,
-        .missing,
-        "",
+        .validated,
+        "tools/check-rule-sources.py",
     );
 }
 
@@ -1622,7 +1622,8 @@ const RULE_FILE_NO_CLEAVAGE_KEYS = [_][]const u8{
 };
 
 /// Rule-file failure details that do not borrow the JSON input.
-/// Syntax positions are one-based; zero means unavailable. Field names may be truncated.
+/// Syntax positions are one-based; zero means unavailable. Field paths may be truncated.
+/// Paths use dotted keys and zero-based array indices; unusual keys use JSON string brackets.
 pub const RuleFileDiagnostic = struct {
     line: u64 = 0,
     column: u64 = 0,
@@ -1702,18 +1703,50 @@ pub fn compileRuleFile(
     };
 }
 
-fn invalidRuleField(diagnostic: ?*RuleFileDiagnostic, key: []const u8, message: []const u8) error{InvalidRuleFile} {
+fn invalidRuleField(diagnostic: ?*RuleFileDiagnostic, key: ?[]const u8, message: []const u8) error{InvalidRuleFile} {
     if (diagnostic) |detail| {
-        const length = @min(key.len, detail.field_bytes.len);
-        @memcpy(detail.field_bytes[0..length], key[0..length]);
-        detail.field_len = length;
-        detail.field_truncated = length < key.len;
         detail.message = message;
+        detail.field_len = null;
+        detail.field_truncated = false;
+        if (key) |name| {
+            var writer = std.Io.Writer.fixed(&detail.field_bytes);
+            writeRuleField(&writer, name) catch {
+                detail.field_truncated = true;
+            };
+            detail.field_len = writer.end;
+        }
     }
     return error.InvalidRuleFile;
 }
 
-fn ruleFileObject(value: *const std.json.Value, key: []const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!std.json.ObjectMap {
+fn writeRuleField(writer: *std.Io.Writer, key: []const u8) std.Io.Writer.Error!void {
+    const plain = blk: {
+        if (std.mem.eql(u8, key, "$")) break :blk true;
+        if (key.len == 0 or !(std.ascii.isAlphabetic(key[0]) or key[0] == '_')) break :blk false;
+        for (key[1..]) |byte| {
+            if (!(std.ascii.isAlphanumeric(byte) or byte == '_')) break :blk false;
+        }
+        break :blk true;
+    };
+    if (plain) return writer.writeAll(key);
+    try writer.writeByte('[');
+    try std.json.Stringify.value(key, .{}, writer);
+    try writer.writeByte(']');
+}
+
+fn prependRuleField(diagnostic: ?*RuleFileDiagnostic, key: []const u8, index: usize) void {
+    const detail = diagnostic orelse return;
+    const previous = detail.*;
+    const suffix = previous.field() orelse "";
+    const separator = if (suffix.len != 0 and suffix[0] != '[') "." else "";
+    var writer = std.Io.Writer.fixed(&detail.field_bytes);
+    writer.print("{s}[{d}]{s}{s}", .{ key, index, separator, suffix }) catch {
+        detail.field_truncated = true;
+    };
+    detail.field_len = writer.end;
+}
+
+fn ruleFileObject(value: *const std.json.Value, key: ?[]const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!std.json.ObjectMap {
     return switch (value.*) {
         .object => |object| object,
         else => invalidRuleField(diagnostic, key, "expected an object"),
@@ -1829,9 +1862,10 @@ fn parseContextRule(
 
     var parsed_alternatives: std.ArrayList(ContextAlternative) = .empty;
     var pattern_count: usize = 0;
-    for (alternatives) |*alternative_value| {
+    for (alternatives, 0..) |*alternative_value, index| {
+        errdefer |err| if (err == error.InvalidRuleFile) prependRuleField(diagnostic, "accept", index);
         const match = try parseRulePattern(allocator, alternative_value, true, diagnostic);
-        const alternative_object = try ruleFileObject(alternative_value, "accept", diagnostic);
+        const alternative_object = try ruleFileObject(alternative_value, null, diagnostic);
         const local_reject = try parseRulePatterns(
             allocator,
             &alternative_object,
@@ -1839,7 +1873,7 @@ fn parseContextRule(
             &pattern_count,
             diagnostic,
         );
-        try addRulePatternCount(&pattern_count, 1, "accept", diagnostic);
+        try addRulePatternCount(&pattern_count, 1, null, diagnostic);
         try parsed_alternatives.append(allocator, .{
             .match = match,
             .reject = local_reject,
@@ -1865,9 +1899,10 @@ fn parseRulePatterns(
     if (values.len > MAX_RULE_FILE_PATTERNS) return invalidRuleField(diagnostic, key, "expected at most 128 patterns in the whole rule");
 
     var patterns: std.ArrayList(Pattern) = .empty;
-    for (values) |*value| {
+    for (values, 0..) |*value, index| {
+        errdefer |err| if (err == error.InvalidRuleFile) prependRuleField(diagnostic, key, index);
         const pattern = try parseRulePattern(allocator, value, false, diagnostic);
-        try addRulePatternCount(pattern_count, 1, key, diagnostic);
+        try addRulePatternCount(pattern_count, 1, null, diagnostic);
         try patterns.append(allocator, pattern);
     }
     return patterns.toOwnedSlice(allocator);
@@ -1879,7 +1914,7 @@ fn parseRulePattern(
     allow_reject: bool,
     diagnostic: ?*RuleFileDiagnostic,
 ) (ResolveError || std.mem.Allocator.Error)!Pattern {
-    const object = try ruleFileObject(value, if (allow_reject) "accept" else "reject", diagnostic);
+    const object = try ruleFileObject(value, null, diagnostic);
     const allowed: []const []const u8 = if (allow_reject)
         &.{ "before", "after", "anchor", "reject" }
     else
@@ -1908,17 +1943,18 @@ fn parseRuleSets(
     if (values.len > MAX_RULE_FILE_WIDTH) return invalidRuleField(diagnostic, key, "expected at most 8 positions");
 
     var sets: std.ArrayList(ByteSet) = .empty;
-    for (values) |*value| {
-        try sets.append(allocator, try parseRuleSet(value, key, diagnostic));
+    for (values, 0..) |*value, index| {
+        errdefer |err| if (err == error.InvalidRuleFile) prependRuleField(diagnostic, key, index);
+        try sets.append(allocator, try parseRuleSet(value, diagnostic));
     }
     return sets.toOwnedSlice(allocator);
 }
 
-fn parseRuleSet(value: *const std.json.Value, key: []const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!ByteSet {
+fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*RuleFileDiagnostic) ResolveError!ByteSet {
     return switch (value.*) {
         .string => |include| blk: {
-            if (include.len == 0) return invalidRuleField(diagnostic, key, "expected a nonempty residue set");
-            try validateRuleResidues(include, key, diagnostic);
+            if (include.len == 0) return invalidRuleField(diagnostic, null, "expected a nonempty residue set");
+            try validateRuleResidues(include, null, diagnostic);
             break :blk ByteSet.init(include);
         },
         .object => |object| blk: {
@@ -1930,17 +1966,17 @@ fn parseRuleSet(value: *const std.json.Value, key: []const u8, diagnostic: ?*Rul
             try validateRuleResidues(exclude, "exclude", diagnostic);
             break :blk ByteSet.init(include).without(ByteSet.init(exclude));
         },
-        else => invalidRuleField(diagnostic, key, "expected a residue string or an include/exclude object"),
+        else => invalidRuleField(diagnostic, null, "expected a residue string or an include/exclude object"),
     };
 }
 
-fn addRulePatternCount(pattern_count: *usize, amount: usize, key: []const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!void {
+fn addRulePatternCount(pattern_count: *usize, amount: usize, key: ?[]const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!void {
     pattern_count.* = std.math.add(usize, pattern_count.*, amount) catch
         return invalidRuleField(diagnostic, key, "expected at most 128 patterns in the whole rule");
     if (pattern_count.* > MAX_RULE_FILE_PATTERNS) return invalidRuleField(diagnostic, key, "expected at most 128 patterns in the whole rule");
 }
 
-fn validateRuleResidues(bytes: []const u8, key: []const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!void {
+fn validateRuleResidues(bytes: []const u8, key: ?[]const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!void {
     if (bytes.len > 26) return invalidRuleField(diagnostic, key, "expected at most 26 uppercase A-Z bytes");
     for (bytes) |byte| {
         if (byte < 'A' or byte > 'Z') return invalidRuleField(diagnostic, key, "expected at most 26 uppercase A-Z bytes");
@@ -2307,7 +2343,7 @@ test "[unit] - [profile catalog]: records equivalences and intentional differenc
     try std.testing.expect(!representationEql(trypsin, trypsin_exceptions));
     try std.testing.expect(!representationEql(trypsin_x, trypsin_x_permissive));
     try std.testing.expectEqual(
-        FixtureStatus.missing,
+        FixtureStatus.validated,
         RULE_CATALOG[findDefinition("trypsin-with-exceptions")].evidence[0].fixture,
     );
 }
@@ -2438,7 +2474,7 @@ test "[failure] - [custom rule file]: owns diagnostic fields and resets reused d
         @memset(&buffer, 0xdd);
         const copied = diagnostic;
         diagnostic = .{};
-        try std.testing.expectEqualStrings(long_key[0..@min(length, 128)], copied.field().?);
+        try std.testing.expectEqualStrings(if (length == 0) "[\"\"]" else long_key[0..@min(length, 128)], copied.field().?);
         try std.testing.expectEqual(length > 128, copied.field_truncated);
         try std.testing.expectEqualStrings("unknown field", copied.message.?);
     }
