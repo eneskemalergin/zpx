@@ -361,15 +361,17 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    revision: private\n" ++
             "    expression: cut after KR\n" ++
             "    fixture: validated\n" ++
+            "    fixture_reference: tests/test_digest.zig: canonical rules match scalar boundaries\n" ++
             "    note: \n" ++
             "  [1]\n" ++
             "    class: implementation_exact\n" ++
             "    relation: equivalent\n" ++
-            "    source: Pyteomics expasy_rules\n" ++
-            "    selector: pyteomics:trypsin_p\n" ++
+            "    source: Pyteomics psims_rules\n" ++
+            "    selector: Trypsin/P\n" ++
             "    revision: 5.0.1\n" ++
-            "    expression: [KR]\n" ++
+            "    expression: (?<=[KR])\n" ++
             "    fixture: validated\n" ++
+            "    fixture_reference: tools/check-rule-sources.py\n" ++
             "    note: root terminal policy is explicit\n" ++
             "  [2]\n" ++
             "    class: peer_comparator\n" ++
@@ -379,6 +381,7 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    revision: v0.14.7@99407db6\n" ++
             "    expression: cut after KR; no suffix restriction\n" ++
             "    fixture: validated\n" ++
+            "    fixture_reference: tools/install.sh --check sage\n" ++
             "    note: Sage additionally deduplicates peptide strings per protein\n",
         result.stdout,
     );
@@ -394,6 +397,60 @@ test "[cli] - [profile inspection]: rejects unknown names without output" {
     try std.testing.expectEqual(cli.Status.usage, result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout);
     try std.testing.expectEqualStrings("error: unknown digest profile\n", result.stderr);
+}
+
+test "[cli] - [profile inspection]: explains each custom rule kind without FASTA input" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = "" });
+    const rule_path = try directory.dir.realPathFileAlloc(std.testing.io, "rule.json", std.testing.allocator);
+    defer std.testing.allocator.free(rule_path);
+    const prefix =
+        \\{"schema":"zpx.rule.v1","name":"inspection","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
+    ;
+    const cases = [_]struct { fields: []const u8, shape: []const u8, rule: []const u8 }{
+        .{ .fields = "\"kind\":\"pockets\",\"direction\":\"before\",\"cut\":\"DP\",\"restrict\":\"P\"}", .shape = "residue_set", .rule = "  direction: before\n  cut: [DP]\n  restrict: [P]\n" },
+        .{ .fields = "\"kind\":\"context\",\"accept\":[{\"before\":[\"K\"],\"reject\":[{\"after\":[\"P\"]}]}],\"reject\":[{\"before\":[\"K\",\"D\"]}]}", .shape = "fixed_context", .rule = "  accept[0]: before=[[K]] after=[] anchor=none\n  accept[0].reject[0]: before=[] after=[[P]] anchor=none\n  reject[0]: before=[[K],[D]] after=[] anchor=none\n" },
+        .{ .fields = "\"kind\":\"no_cleavage\"}", .shape = "no_cleavage", .rule = "" },
+    };
+    const policy_and_evidence =
+        "policy:\n" ++
+        "  specificity: full\n" ++
+        "  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n" ++
+        "  missed: maximum N; emits windows with 0 through N internal sites\n" ++
+        "  length: inclusive bounds supplied to the digest command\n" ++
+        "  normalization: ASCII lowercase is uppercased\n" ++
+        "  alphabet: literal A-Z residues; ambiguity is not expanded\n" ++
+        "  coordinates: zero-based half-open [start,end)\n" ++
+        "  order: input record, start boundary, then increasing window width\n" ++
+        "evidence:\n" ++
+        "  [0]\n" ++
+        "    class: project_owned\n" ++
+        "    relation: exact\n" ++
+        "    source: project\n" ++
+        "    selector: custom\n" ++
+        "    revision: private\n" ++
+        "    expression: bounded residue sets, fixed contexts, or no cleavage\n" ++
+        "    fixture: unverified\n" ++
+        "    fixture_reference: \n" ++
+        "    note: executable custom input; no comparator is implied\n";
+    for (cases) |case| {
+        const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.fields });
+        defer std.testing.allocator.free(document);
+        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = document });
+        var stdout_buffer: [4096]u8 = undefined;
+        var stderr_buffer: [256]u8 = undefined;
+        const result = try runForTest(&.{ "digest", "--explain", "--rule-file", rule_path }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.success, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stderr);
+        var expected_buffer: [4096]u8 = undefined;
+        const expected = try std.fmt.bufPrint(
+            &expected_buffer,
+            "profile: inspection\nstatus: supported\nshape: {s}\nsummary: user-supplied bounded rule\nrule:\n  kind: {s}\n{s}{s}",
+            .{ case.shape, case.shape, case.rule, policy_and_evidence },
+        );
+        try std.testing.expectEqualStrings(expected, result.stdout);
+    }
 }
 
 test "[cli] - [profile inspection]: renders context and no-cleavage shapes" {
@@ -422,6 +479,36 @@ test "[cli] - [profile inspection]: renders context and no-cleavage shapes" {
         no_cleavage_result.stdout,
         "shape: no_cleavage\nsummary: no internal cleavage sites\nrule:\n  kind: no_cleavage\n",
     ) != null);
+}
+
+test "[cli] - [profile inspection]: accepts residue flags and rejects digestion options" {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const valid = try runForTest(
+        &.{ "digest", "--explain", "--cut-after", "KR", "--restrict", "P" },
+        &stdout_buffer,
+        &stderr_buffer,
+    );
+    try std.testing.expectEqual(cli.Status.success, valid.exit_code);
+    try std.testing.expectEqualStrings("", valid.stderr);
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        valid.stdout,
+        "profile: custom\nstatus: supported\nshape: residue_set\n" ++
+            "summary: user-supplied bounded rule\nrule:\n" ++
+            "  kind: residue_set\n  direction: after\n  cut: [KR]\n  restrict: [P]\n",
+    ));
+    for ([_][]const []const u8{
+        &.{ "digest", "--explain", "--cut-before", "D", "input.fa" },
+        &.{ "digest", "--explain", "--cut-before", "D", "--missed", "1" },
+        &.{ "digest", "--explain", "--cut-before", "D", "--length", "1:10" },
+        &.{ "digest", "--explain", "--cut-before", "D", "--format", "count" },
+    }) |args| {
+        const invalid = try runForTest(args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, invalid.exit_code);
+        try std.testing.expectEqualStrings("", invalid.stdout);
+        try std.testing.expectEqualStrings("error: unexpected argument\n", invalid.stderr);
+    }
 }
 
 test "[cli] - [digest]: executes and rejects bounded custom rules" {

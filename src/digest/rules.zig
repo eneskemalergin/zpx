@@ -191,10 +191,11 @@ pub const Evidence = struct {
     revision: []const u8,
     expression: []const u8,
     fixture: FixtureStatus,
+    fixture_reference: []const u8 = "",
     note: []const u8 = "",
 };
 
-/// Immutable definition for one distinct semantic rule.
+/// One catalogued source rule; different definitions may produce the same internal sites.
 pub const RuleDefinition = struct {
     canonical_id: []const u8,
     display_name: []const u8,
@@ -249,9 +250,9 @@ pub const ResolveError = error{
 
 const CUSTOM_DEFINITION = RuleDefinition{
     .canonical_id = "custom",
-    .display_name = "Custom bounded residue rule",
+    .display_name = "Custom bounded rule",
     .status = .supported,
-    .summary = "bounded after/before residue sets with an optional restriction",
+    .summary = "user-supplied bounded rule",
     .semantic = null,
     .evidence = &.{.{
         .class = .project_owned,
@@ -259,7 +260,7 @@ const CUSTOM_DEFINITION = RuleDefinition{
         .source = "project",
         .selector = "custom",
         .revision = "private",
-        .expression = "bounded residue-set rule",
+        .expression = "bounded residue sets, fixed contexts, or no cleavage",
         .fixture = .unverified,
         .note = "executable custom input; no comparator is implied",
     }},
@@ -764,11 +765,16 @@ const RULE_CATALOG = [_]RuleDefinition{
         residueSemantic(.after, "KR", ""),
         &.{
             projectEvidence("project:trypsin_p", "cut after KR"),
-            pyteomicsEvidence(
-                "pyteomics:trypsin_p",
-                "[KR]",
+            makeEvidence(
+                .implementation_exact,
                 .equivalent,
+                "Pyteomics psims_rules",
+                "Trypsin/P",
+                "5.0.1",
+                "(?<=[KR])",
                 "root terminal policy is explicit",
+                .validated,
+                "tools/check-rule-sources.py",
             ),
             sageEvidence(
                 "sage:trypsin_p",
@@ -781,12 +787,12 @@ const RULE_CATALOG = [_]RuleDefinition{
     define(
         "trypsin-simple",
         "Trypsin simple",
-        "after KR; Cleaver source expression with wrapper terminal filtering",
+        "after KR; same internal sites as trypsin-no-proline; Cleaver source expression",
         TRYPSIN_SIMPLE_SEMANTIC,
         &.{cleaverEvidence(
             "cleaver:trypsin-simple",
             "[KR]",
-            "source rule is kept separate from Pyteomics trypsin_p; Cleaver filters terminal matches in its wrapper",
+            "source rule is kept separate from Pyteomics Trypsin/P; Cleaver filters terminal matches in its wrapper",
         )},
     ),
     define(
@@ -821,7 +827,7 @@ const RULE_CATALOG = [_]RuleDefinition{
     define(
         "lys-c-followed-by-residue",
         "Lys-C followed by residue",
-        "after K; require a following A-Z residue",
+        "after K; require a following A-Z residue; same internal sites as lys-c",
         LYS_C_FOLLOWED_SEMANTIC,
         &.{cleaverEvidence(
             "cleaver:lysc",
@@ -853,7 +859,7 @@ const RULE_CATALOG = [_]RuleDefinition{
         CHYMOTRYPSIN_HIGH_SEMANTIC,
         &.{
             cleaverEvidence("cleaver:chymotrypsin-high", "([FY](?=[^P]))|(W(?=[^MP]))", "fixed-width context normalization"),
-            pyteomicsEvidence("pyteomics:chymotrypsin_high", "chymotrypsin high specificity", .equivalent, "source rule is represented as fixed-width predicates"),
+            pyteomicsEvidence("pyteomics:chymotrypsin high specificity", "([FY](?=[^P]))|(W(?=[^MP]))", .equivalent, "source rule is represented as fixed-width predicates"),
         },
     ),
     define(
@@ -946,7 +952,7 @@ const RULE_CATALOG = [_]RuleDefinition{
         "pepsin pH 2 fixed-width context rule",
         PEPSIN_PH2_SEMANTIC,
         &.{
-            pyteomicsEvidence("pyteomics:pepsin_ph2", "pepsin ph2.0", .equivalent, "source rule is represented as fixed-width predicates"),
+            pyteomicsEvidence("pyteomics:pepsin ph2.0", "((?<=[^HKR][^P])[^R](?=[FLWY][^P]))|((?<=[^HKR][^P])[FLWY](?=\\w[^P]))", .equivalent, "source rule is represented as fixed-width predicates"),
         },
     ),
     define(
@@ -1013,7 +1019,7 @@ const RULE_CATALOG = [_]RuleDefinition{
         THROMBIN_SEMANTIC,
         &.{
             cleaverEvidence("cleaver:thrombin", "((?<=G)R(?=G))|((?<=[AFGILTVM][AFGILTVW]P)R(?=[^DE][^DE]))", "fixed-width context normalization"),
-            pyteomicsEvidence("pyteomics:thrombin", "thrombin", .equivalent, "source rule is represented as fixed-width predicates"),
+            pyteomicsEvidence("pyteomics:thrombin", "((?<=G)R(?=G))|((?<=[AFGILTVM][AFGILTVWA]P)R(?=[^DE][^DE]))", .equivalent, "source rule is represented as fixed-width predicates"),
         },
     ),
     define(
@@ -1272,7 +1278,7 @@ const RULE_CATALOG = [_]RuleDefinition{
     define(
         "iodosobenzoate-followed-by-residue",
         "Iodosobenzoate followed by residue",
-        "after W; require a following A-Z residue",
+        "after W; require a following A-Z residue; same internal sites as iodosobenzoate",
         IODOSOBENZOATE_FOLLOWED_SEMANTIC,
         &.{
             cleaverEvidence(
@@ -1310,7 +1316,7 @@ const RULE_CATALOG = [_]RuleDefinition{
             "unspecific cleavage",
             "(?<=[A-Z])",
             .exact,
-            "distinct from no-cleavage: every internal bond is a site",
+            "cutting sites match the enzyme table; root honors --missed, while OpenMS unspecific digestion allows all internal positions to be skipped",
         )},
     ),
     define(
@@ -1327,10 +1333,10 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "proline-endopeptidase-with-hkr",
-        "Proline endopeptidase with HKR",
-        "after PX; no next-residue restriction",
+        "Proline endopeptidase /HKR source rule",
+        "after PX; no preceding HKR requirement or next-residue restriction",
         residueSemantic(.after, "PX", ""),
-        &.{openmsEvidence("proline-endopeptidase/HKR", "(?<=[PX])", .exact, "")},
+        &.{openmsEvidence("proline-endopeptidase/HKR", "(?<=[PX])", .exact, "HKR is part of the source name, not a preceding-residue condition")},
     ),
     define(
         "staphylococcal-protease-with-x",
@@ -1369,6 +1375,7 @@ fn makeEvidence(
     expression: []const u8,
     note: []const u8,
     fixture_status: FixtureStatus,
+    fixture_reference: []const u8,
 ) Evidence {
     return .{
         .class = class,
@@ -1378,6 +1385,7 @@ fn makeEvidence(
         .revision = revision,
         .expression = expression,
         .fixture = fixture_status,
+        .fixture_reference = fixture_reference,
         .note = note,
     };
 }
@@ -1397,6 +1405,7 @@ fn pyteomicsEvidence(
         expression,
         note,
         .validated,
+        "tools/check-rule-sources.py",
     );
 }
 
@@ -1410,6 +1419,7 @@ fn peptideCutterEvidence(selector: []const u8, expression: []const u8) Evidence 
         expression,
         "live semantic page; root terminal policy is explicit",
         .missing,
+        "",
     );
 }
 
@@ -1427,6 +1437,7 @@ fn cleaverEvidence(
         expression,
         note,
         .missing,
+        "",
     );
 }
 
@@ -1445,6 +1456,7 @@ fn openmsEvidence(
         expression,
         note,
         .validated,
+        "tools/check-rule-sources.py",
     );
 }
 
@@ -1458,6 +1470,7 @@ fn projectEvidence(selector: []const u8, expression: []const u8) Evidence {
         expression,
         "",
         .validated,
+        "tests/test_digest.zig: canonical rules match scalar boundaries",
     );
 }
 
@@ -1476,6 +1489,7 @@ fn sageEvidence(
         expression,
         note,
         .validated,
+        "tools/install.sh --check sage",
     );
 }
 
@@ -1901,18 +1915,16 @@ pub fn writeCatalog(writer: *std.Io.Writer) !void {
     }
 }
 
-/// Writes one canonical rule's semantic definition, shared digest policy, and evidence.
-pub fn writeExplanation(writer: *std.Io.Writer, name: []const u8) !void {
-    const profile = try resolve(name);
+/// Writes the resolved rule, shared digest policy, and source evidence.
+pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile) !void {
     const definition = profile.definition;
-    const semantic = definition.semantic orelse return error.ProfileDeferred;
 
-    try writer.print("profile: {s}\n", .{definition.canonical_id});
+    try writer.print("profile: {s}\n", .{profile.canonical_id});
     try writer.print("status: {s}\n", .{@tagName(definition.status)});
-    try writer.print("shape: {s}\n", .{@tagName(semantic.shape())});
+    try writer.print("shape: {s}\n", .{@tagName(profile.rule.shape())});
     try writer.print("summary: {s}\n", .{definition.summary});
     try writer.writeAll("rule:\n");
-    try writeSemanticExplanation(writer, semantic);
+    try writeRuleExplanation(writer, profile.rule);
     try writer.writeAll("policy:\n");
     try writer.writeAll("  specificity: full\n");
     try writer.writeAll("  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n");
@@ -1932,6 +1944,7 @@ pub fn writeExplanation(writer: *std.Io.Writer, name: []const u8) !void {
         try writer.print("    revision: {s}\n", .{evidence.revision});
         try writer.print("    expression: {s}\n", .{evidence.expression});
         try writer.print("    fixture: {s}\n", .{@tagName(evidence.fixture)});
+        try writer.print("    fixture_reference: {s}\n", .{evidence.fixture_reference});
         try writer.print("    note: {s}\n", .{evidence.note});
     }
 }
@@ -1974,8 +1987,8 @@ fn writeDefinition(writer: *std.Io.Writer, definition: RuleDefinition) !void {
     try writer.writeAll("\n");
 }
 
-fn writeSemanticExplanation(writer: *std.Io.Writer, semantic: SemanticRule) !void {
-    switch (semantic) {
+fn writeRuleExplanation(writer: *std.Io.Writer, compiled: CompiledRule) !void {
+    switch (compiled) {
         .residue => |rule| {
             try writer.writeAll("  kind: residue_set\n");
             try writer.print("  direction: {s}\n", .{@tagName(rule.direction)});
@@ -2077,7 +2090,7 @@ fn alternativesEql(left: []const ContextAlternative, right: []const ContextAlter
     return true;
 }
 
-fn semanticEql(left: SemanticRule, right: SemanticRule) bool {
+fn representationEql(left: SemanticRule, right: SemanticRule) bool {
     return switch (left) {
         .no_cleavage => right == .no_cleavage,
         .residue => |left_rule| switch (right) {
@@ -2164,12 +2177,12 @@ test "[unit] - [rule compiler]: separates semantic shape from compiled kernel" {
     }
 }
 
-test "[property] - [rule catalog]: canonical definitions do not duplicate semantic rules" {
+test "[property] - [rule catalog]: canonical definitions do not duplicate rule representations" {
     for (RULE_CATALOG, 0..) |left, left_index| {
         const left_semantic = left.semantic orelse unreachable;
         for (RULE_CATALOG[left_index + 1 ..]) |right| {
             const right_semantic = right.semantic orelse unreachable;
-            try std.testing.expect(!semanticEql(left_semantic, right_semantic));
+            try std.testing.expect(!representationEql(left_semantic, right_semantic));
         }
     }
 }
@@ -2213,6 +2226,9 @@ test "[property] - [profile catalog]: every source mapping has explicit fixture 
             try std.testing.expect(evidence.revision.len > 0);
             try std.testing.expect(evidence.expression.len > 0);
             try std.testing.expect(evidence.fixture != .not_applicable);
+            if (evidence.fixture == .validated) {
+                try std.testing.expect(evidence.fixture_reference.len > 0);
+            }
         }
     }
 }
@@ -2232,15 +2248,15 @@ test "[unit] - [profile catalog]: records equivalences and intentional differenc
     const trypsin_x = RULE_CATALOG[findDefinition("trypsin-with-x")].semantic orelse unreachable;
     const trypsin_x_permissive =
         RULE_CATALOG[findDefinition("trypsin-with-x-no-proline")].semantic orelse unreachable;
-    try std.testing.expect(!semanticEql(trypsin, trypsin_exceptions));
-    try std.testing.expect(!semanticEql(trypsin_x, trypsin_x_permissive));
+    try std.testing.expect(!representationEql(trypsin, trypsin_exceptions));
+    try std.testing.expect(!representationEql(trypsin_x, trypsin_x_permissive));
     try std.testing.expectEqual(
         FixtureStatus.missing,
         RULE_CATALOG[findDefinition("trypsin-with-exceptions")].evidence[0].fixture,
     );
 }
 
-test "[unit] - [profile catalog]: keeps strict source boundary variants separate" {
+test "[unit] - [profile catalog]: keeps source rule representations separate" {
     const pyteomics_lysc = RULE_CATALOG[findDefinition("lys-c")].semantic orelse unreachable;
     const cleaver_lysc =
         RULE_CATALOG[findDefinition("lys-c-followed-by-residue")].semantic orelse unreachable;
@@ -2251,9 +2267,9 @@ test "[unit] - [profile catalog]: keeps strict source boundary variants separate
     const cleaver_pepsin =
         RULE_CATALOG[findDefinition("pepsin-ph2-start-anchored")].semantic orelse unreachable;
 
-    try std.testing.expect(!semanticEql(pyteomics_lysc, cleaver_lysc));
-    try std.testing.expect(!semanticEql(openms_iodo, cleaver_iodo));
-    try std.testing.expect(!semanticEql(pyteomics_pepsin, cleaver_pepsin));
+    try std.testing.expect(!representationEql(pyteomics_lysc, cleaver_lysc));
+    try std.testing.expect(!representationEql(openms_iodo, cleaver_iodo));
+    try std.testing.expect(!representationEql(pyteomics_pepsin, cleaver_pepsin));
     try std.testing.expectEqual(@as(usize, 2), RULE_CATALOG[findDefinition("lys-c")].evidence.len);
     try std.testing.expectEqual(
         @as(usize, 1),
@@ -2278,7 +2294,7 @@ test "[unit] - [custom rule file]: compiles pockets into the canonical semantic 
     defer owned.deinit();
 
     try std.testing.expectEqualStrings("openms-trypsin", owned.profile().canonical_id);
-    try std.testing.expect(semanticEql(
+    try std.testing.expect(representationEql(
         owned.semantic,
         residueSemantic(.after, "KRX", "P"),
     ));

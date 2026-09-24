@@ -18,6 +18,8 @@ ZIG=/path/to/zig-0.16.0/zig tools/check.sh
 
 Checks build from the existing checkout. Do not add source copies, package archives, or extracted-tree builds to routine verification. CLI checks use small temporary fixtures that are removed on exit; they include exact digest help, canonical profile listing and inspection, supported-profile validation, and closed-pipe failures in count, TSV, and FASTA modes.
 
+The ignored local checker `tools/check-rule-sources.py` records the audit's source-mapping checks. After building ReleaseFast, run it with `tools/venv/bin/python tools/check-rule-sources.py`. It reads Pyteomics 5.0.1 dictionaries and the pinned local OpenMS enzyme XML, checks exact selectors and expressions, and compares internal cuts on every A-Z sequence of length zero through three plus longer context fixtures. It does not compare complete peer digestion policies. This optional local check is separate from `check.sh` and is not a clean-checkout dependency.
+
 ## Path-selected tools
 
 The local workflow uses two path-selected tools:

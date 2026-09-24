@@ -478,11 +478,15 @@ fn runCustomFileWithAllocator(
     format: []const u8,
     sites: usize,
 ) !void {
-    var args = cli.Args.init(&.{ input_path, "--rule-file", rule_path, "--format", format });
+    const inspection = std.mem.eql(u8, format, "explain");
+    var args = cli.Args.init(if (inspection)
+        &.{ "--explain", "--rule-file", rule_path }
+    else
+        &.{ input_path, "--rule-file", rule_path, "--format", format });
     var output_buffer: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
     const counts = try digest.run(allocator, std.testing.io, &args, &writer);
-    try std.testing.expectEqual(digest.Counts{
+    try std.testing.expectEqual(if (inspection) digest.Counts{} else digest.Counts{
         .records = 3,
         .residues = 11,
         .sites = sites,
@@ -517,7 +521,7 @@ test "[integration] - [custom rule file]: preserves allocation errors and frees 
     };
     for (cases) |case| {
         try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = case.document });
-        for ([_][]const u8{ "count", "tsv", "fasta" }) |format| {
+        for ([_][]const u8{ "count", "tsv", "fasta", "explain" }) |format| {
             try std.testing.checkAllAllocationFailures(
                 std.testing.allocator,
                 runCustomFileWithAllocator,
@@ -835,7 +839,7 @@ test "[integration] - [digest profiles]: preserves canonical profile differences
     }
 }
 
-test "[integration] - [digest profiles]: executes promoted distinct source semantics" {
+test "[integration] - [digest profiles]: executes promoted source rules" {
     const cases = [_]struct {
         name: []const u8,
         sequence: []const u8,
@@ -865,6 +869,10 @@ test "[integration] - [digest profiles]: executes promoted distinct source seman
         .{ .name = "pepsin-ph2-start-anchored", .sequence = "AALQ", .sites = &.{2} },
         .{ .name = "pepsin-1-3", .sequence = "AAAFLA", .sites = &.{ 3, 4 } },
         .{ .name = "proline-endopeptidase-classic", .sequence = "AKPA", .sites = &.{3} },
+        .{ .name = "proline-endopeptidase", .sequence = "APAA", .sites = &.{} },
+        .{ .name = "proline-endopeptidase-with-hkr", .sequence = "APAA", .sites = &.{2} },
+        .{ .name = "proline-endopeptidase", .sequence = "KPPA", .sites = &.{} },
+        .{ .name = "proline-endopeptidase-with-hkr", .sequence = "KPPA", .sites = &.{ 2, 3 } },
         .{ .name = "staphylococcal-peptidase-after-non-e", .sequence = "AEEA", .sites = &.{2} },
         .{ .name = "thermolysin", .sequence = "AAFA", .sites = &.{ 1, 2, 3 } },
         .{ .name = "thrombin", .sequence = "GRG", .sites = &.{2} },
@@ -908,6 +916,23 @@ test "[integration] - [custom rule file]: fixed contexts execute through the dig
     var sites: [16]usize = undefined;
     const count = cleavage.findSites(profile.rule, "DMQDA", &sites);
     try std.testing.expectEqualSlices(usize, &.{4}, sites[0..count]);
+}
+
+test "[integration] - [custom rule file]: owns its label and contexts after input is overwritten" {
+    var document =
+        \\{"schema":"zpx.rule.v1","name":"owned","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]}],"reject":[{"before":["K","D"]}]}
+    .*;
+    var owned = try rules.compileRuleFile(std.testing.allocator, &document);
+    defer owned.deinit();
+    @memset(&document, 0xdd);
+
+    var sites: [8]usize = undefined;
+    const count = cleavage.findSites(owned.rule, "AKADKA", &sites);
+    try std.testing.expectEqualSlices(usize, &.{2}, sites[0..count]);
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try rules.writeExplanation(&writer, owned.profile());
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "profile: owned\n"));
 }
 
 test "[failure] - [custom rule file]: rejects nested exclusion fields" {
@@ -976,6 +1001,35 @@ test "[integration] - [custom rule file]: bounds bytes read through EOF" {
 }
 
 // --- Catalog rule oracles ---
+
+test "[property] - [rule catalog]: source variants share internal cuts on literal residues" {
+    const pairs = [_][2][]const u8{
+        .{ "trypsin-no-proline", "trypsin-simple" },
+        .{ "lys-c", "lys-c-followed-by-residue" },
+        .{ "iodosobenzoate", "iodosobenzoate-followed-by-residue" },
+    };
+    for (pairs) |pair| {
+        const left = try rules.resolve(pair[0]);
+        const right = try rules.resolve(pair[1]);
+        var sequence: [3]u8 = undefined;
+        var left_sites: [3]usize = undefined;
+        var right_sites: [3]usize = undefined;
+        for (0..sequence.len + 1) |length| {
+            var combinations: usize = 1;
+            for (0..length) |_| combinations *= 26;
+            for (0..combinations) |combination| {
+                var value = combination;
+                for (sequence[0..length]) |*residue| {
+                    residue.* = 'A' + @as(u8, @intCast(value % 26));
+                    value /= 26;
+                }
+                const left_count = cleavage.findSites(left.rule, sequence[0..length], &left_sites);
+                const right_count = cleavage.findSites(right.rule, sequence[0..length], &right_sites);
+                try std.testing.expectEqualSlices(usize, left_sites[0..left_count], right_sites[0..right_count]);
+            }
+        }
+    }
+}
 
 test "[property] - [rule catalog]: canonical residue shapes match an independent oracle" {
     const cases = [_]struct {
@@ -1051,6 +1105,36 @@ test "[integration] - [rule catalog]: fixed context and no-cleavage rules preser
 
     count = cleavage.findSites(no_cleavage.rule, "AKRPA", &sites);
     try std.testing.expectEqual(@as(usize, 0), count);
+}
+
+test "[integration] - [unspecific-cleavage]: retains the command missed-cleavage limit" {
+    const cases = [_]struct { missed: usize, peptides: usize }{
+        .{ .missed = 0, .peptides = 0 },
+        .{ .missed = 1, .peptides = 3 },
+        .{ .missed = 2, .peptides = 5 },
+        .{ .missed = std.math.maxInt(usize), .peptides = 5 },
+    };
+    for (cases) |case| {
+        var input = std.Io.Reader.fixed(">protein\nACDE\n");
+        var reader = fasta.Reader.init(std.testing.allocator, &input, "fixture");
+        defer reader.deinit();
+        var buffer: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        const counts = try digest.runReader(std.testing.allocator, &reader, .{
+            .input = "fixture",
+            .profile = try rules.resolve("unspecific-cleavage"),
+            .missed = case.missed,
+            .min_len = 2,
+            .max_len = 3,
+            .format = .count,
+        }, &writer);
+        try std.testing.expectEqual(digest.Counts{
+            .records = 1,
+            .residues = 4,
+            .sites = 3,
+            .peptides = case.peptides,
+        }, counts);
+    }
 }
 
 test "[property] - [digest profiles]: canonical rules match scalar boundaries" {

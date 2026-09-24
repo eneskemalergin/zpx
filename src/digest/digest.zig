@@ -36,6 +36,8 @@ const HELP_TEXT =
     "Usage: zpx digest INPUT --digest NAME [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]\n" ++
     "       zpx digest --list-profiles\n" ++
     "       zpx digest --explain NAME\n" ++
+    "       zpx digest --explain --rule-file PATH\n" ++
+    "       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]\n" ++
     "\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
     "Defaults: --missed 0 --length 1: --format tsv\n" ++
@@ -64,6 +66,9 @@ pub fn run(
     args: *cli.Args,
     writer: *std.Io.Writer,
 ) !Counts {
+    var owned_rule: ?rules.OwnedRule = null;
+    defer if (owned_rule) |*rule| rule.deinit();
+
     if (args.peek()) |first| {
         if (std.mem.eql(u8, first, "--help")) {
             _ = args.next();
@@ -79,16 +84,21 @@ pub fn run(
         }
         if (std.mem.eql(u8, first, "--explain")) {
             _ = args.next();
-            const name = try args.requireValue();
-            try args.requireEnd();
-            try rules.writeExplanation(writer, name);
+            const next = args.peek() orelse return error.MissingOptionValue;
+            const profile = if (std.mem.startsWith(u8, next, "--")) blk: {
+                const options = try parseOptions(allocator, io, args, &owned_rule, true);
+                break :blk options.profile;
+            } else blk: {
+                const name = try args.requireValue();
+                try args.requireEnd();
+                break :blk try rules.resolve(name);
+            };
+            try rules.writeExplanation(writer, profile);
             return .{};
         }
     }
 
-    var owned_rule: ?rules.OwnedRule = null;
-    defer if (owned_rule) |*rule| rule.deinit();
-    const options = try parseOptions(allocator, io, args, &owned_rule);
+    const options = try parseOptions(allocator, io, args, &owned_rule, false);
     var reader = try fasta.Reader.open(allocator, io, options.input);
     defer reader.deinit();
     return runReader(allocator, &reader, options, writer);
@@ -174,6 +184,7 @@ fn parseOptions(
     io: std.Io,
     args: *cli.Args,
     owned_rule: *?rules.OwnedRule,
+    inspection: bool,
 ) !Options {
     var input: ?[]const u8 = null;
     var profile_name: ?[]const u8 = null;
@@ -244,7 +255,10 @@ fn parseOptions(
         }
     }
 
-    const input_value = input orelse return error.MissingInput;
+    if (inspection and (input != null or missed_seen or length_seen or format_seen)) {
+        return error.UnexpectedArgument;
+    }
+    const input_value = if (inspection) "" else input orelse return error.MissingInput;
     const has_custom = cut_after != null or cut_before != null or restrict != null;
     const profile = if (rule_file != null) blk: {
         if (profile_name != null or has_custom) return error.ConflictingProfileRule;

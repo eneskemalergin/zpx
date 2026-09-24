@@ -19,7 +19,7 @@ pub const Error = error{
 ///
 /// The caller supplies `out.len >= sequence.len`; capacity is not checked here.
 /// A no-cleavage rule needs no output capacity.
-/// The last residue never produces a site.
+/// Every site is a bond strictly inside the protein: `0 < site < sequence.len`.
 pub fn findSites(compiled: rules.CompiledRule, sequence: []const u8, out: []usize) usize {
     return switch (compiled) {
         .residue => |residue_rule| findSitesResidue(residue_rule, sequence, out),

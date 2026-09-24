@@ -70,6 +70,7 @@ pub const Reader = struct {
     }
 
     /// Creates a reader over caller-owned input and source identity. Both remain borrowed.
+    /// Buffered and unbuffered input are accepted; unbuffered input is read one byte at a time.
     pub fn init(
         allocator: std.mem.Allocator,
         reader: *std.Io.Reader,
@@ -181,6 +182,17 @@ pub const Reader = struct {
                 continue;
             }
 
+            if (self.reader.buffer.len == 0) {
+                var byte: [1]u8 = undefined;
+                if (try self.reader.readSliceShort(&byte) == 0) {
+                    if (self.line.items.len == 0) return null;
+                    return stripTrailingCr(self.line.items);
+                }
+                if (byte[0] == '\n') return stripTrailingCr(self.line.items);
+                try appendChecked(self.allocator, &self.line, &byte);
+                continue;
+            }
+
             self.reader.fillMore() catch |err| switch (err) {
                 error.EndOfStream => {
                     if (self.line.items.len == 0) return null;
@@ -284,27 +296,31 @@ fn appendChecked(
 
 // --- Tests ---
 
-test "[property] - [protein reader]: preserves records across one-byte short reads" {
+test "[property] - [protein reader]: preserves records across buffered and unbuffered short reads" {
     const input = ">first description\r\n aaK \r\n\n>second\nRRk";
-    var backing: [64]u8 = undefined;
-    const calls = [_]std.testing.Reader.Call{.{ .buffer = input }};
-    var chunked = std.testing.Reader.init(&backing, &calls);
-    chunked.artificial_limit = .limited(1);
+    for ([_]usize{ 0, 1, 2, 64 }) |capacity| {
+        for ([_]usize{ 1, 17 }) |chunk_size| {
+            var backing: [64]u8 = undefined;
+            const calls = [_]std.testing.Reader.Call{.{ .buffer = input }};
+            var chunked = std.testing.Reader.init(backing[0..capacity], &calls);
+            chunked.artificial_limit = .limited(chunk_size);
 
-    var reader = Reader.init(std.testing.allocator, &chunked.interface, "test");
-    defer reader.deinit();
+            var reader = Reader.init(std.testing.allocator, &chunked.interface, "test");
+            defer reader.deinit();
 
-    const first = (try reader.next()).?;
-    try std.testing.expectEqual(@as(usize, 0), first.ordinal);
-    try std.testing.expectEqualStrings("first", first.identifier);
-    try std.testing.expectEqualStrings("description", first.description);
-    try std.testing.expectEqualStrings("AAK", first.sequence);
+            const first = (try reader.next()).?;
+            try std.testing.expectEqual(@as(usize, 0), first.ordinal);
+            try std.testing.expectEqualStrings("first", first.identifier);
+            try std.testing.expectEqualStrings("description", first.description);
+            try std.testing.expectEqualStrings("AAK", first.sequence);
 
-    const second = (try reader.next()).?;
-    try std.testing.expectEqual(@as(usize, 1), second.ordinal);
-    try std.testing.expectEqualStrings("second", second.identifier);
-    try std.testing.expectEqualStrings("RRK", second.sequence);
-    try std.testing.expect((try reader.next()) == null);
+            const second = (try reader.next()).?;
+            try std.testing.expectEqual(@as(usize, 1), second.ordinal);
+            try std.testing.expectEqualStrings("second", second.identifier);
+            try std.testing.expectEqualStrings("RRK", second.sequence);
+            try std.testing.expect((try reader.next()) == null);
+        }
+    }
 }
 
 test "[failure] - [protein reader]: rejects sequence before the first header" {

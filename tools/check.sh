@@ -79,6 +79,8 @@ printf '%s\n' \
     'Usage: zpx digest INPUT --digest NAME [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]' \
     '       zpx digest --list-profiles' \
     '       zpx digest --explain NAME' \
+    '       zpx digest --explain --rule-file PATH' \
+    '       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]' \
     '' \
     'INPUT is a FASTA path or - for standard input.' \
     'Defaults: --missed 0 --length 1: --format tsv' \
