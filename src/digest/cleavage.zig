@@ -46,6 +46,7 @@ pub const WindowCursor = struct {
     max_len: usize,
     segment: usize = 0,
     width: usize = 1,
+    first_end: usize = 1,
 
     /// Borrows `sites` for the cursor's lifetime.
     ///
@@ -72,6 +73,7 @@ pub const WindowCursor = struct {
             .max_width = max_width,
             .min_len = min_len,
             .max_len = max_len,
+            .segment = if (sequence_len < min_len) segment_count else 0,
         };
     }
 
@@ -85,14 +87,24 @@ pub const WindowCursor = struct {
                 continue;
             }
 
-            const width = self.width;
             const segment = self.segment;
-            const end_segment = segment + width;
             const start = if (segment == 0) 0 else self.sites[segment - 1];
-            const end = if (end_segment == self.segment_count)
-                self.sequence_len
-            else
-                self.sites[end_segment - 1];
+            if (self.width == 1) {
+                if (self.sequence_len - start < self.min_len) {
+                    self.segment = self.segment_count;
+                    return null;
+                }
+                self.first_end = @max(self.first_end, segment + 1);
+                const end_limit = segment + width_limit;
+                while (self.first_end < end_limit and
+                    segmentEnd(self.sites, self.sequence_len, self.first_end) - start < self.min_len)
+                {
+                    self.first_end += 1;
+                }
+                self.width = self.first_end - segment;
+            }
+            const width = self.width;
+            const end = segmentEnd(self.sites, self.sequence_len, segment + width);
             const length = end - start;
             if (width == width_limit or length >= self.max_len) {
                 self.segment += 1;
@@ -108,7 +120,7 @@ pub const WindowCursor = struct {
     }
 };
 
-/// Counts accepted windows without formatting or retaining peptide bytes.
+/// Counts accepted windows in linear time over the cleavage sites.
 ///
 /// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
 /// Site order and bounds are not validated.
@@ -120,7 +132,7 @@ pub fn countAcceptedWindows(
     max_len: usize,
 ) Error!usize {
     if (min_len == 0 or min_len > max_len) return error.InvalidLength;
-    if (sequence_len == 0) return 0;
+    if (sequence_len < min_len) return 0;
     const segment_count = std.math.add(usize, sites.len, 1) catch
         return error.InputTooLarge;
     const max_width = if (missed == std.math.maxInt(usize))
@@ -130,25 +142,35 @@ pub fn countAcceptedWindows(
 
     var count: usize = 0;
     var segment: usize = 0;
+    var first_end: usize = 1;
+    var last_end: usize = 1;
     while (segment < segment_count) : (segment += 1) {
         const start = if (segment == 0) 0 else sites[segment - 1];
-        var width: usize = 1;
-        const remaining = segment_count - segment;
-        while (width <= max_width and width <= remaining) {
-            const end_segment = segment + width;
-            const end = if (end_segment == segment_count)
-                sequence_len
-            else
-                sites[end_segment - 1];
-            const length = end - start;
-            if (length >= min_len and length <= max_len) {
-                count = std.math.add(usize, count, 1) catch return error.CountOverflow;
-            }
-            if (length >= max_len or width == max_width or width == remaining) break;
-            width += 1;
+        if (sequence_len - start < min_len) break;
+        const end_limit = segment + @min(max_width, segment_count - segment);
+
+        // Both length thresholds move forward as the start advances.
+        first_end = @max(first_end, segment + 1);
+        while (first_end <= end_limit and
+            segmentEnd(sites, sequence_len, first_end) - start < min_len)
+        {
+            first_end += 1;
         }
+        if (first_end > end_limit or segmentEnd(sites, sequence_len, first_end) - start > max_len) continue;
+
+        last_end = @max(last_end, first_end);
+        while (last_end < end_limit and
+            segmentEnd(sites, sequence_len, last_end + 1) - start <= max_len)
+        {
+            last_end += 1;
+        }
+        count = std.math.add(usize, count, last_end - first_end + 1) catch return error.CountOverflow;
     }
     return count;
+}
+
+fn segmentEnd(sites: []const usize, sequence_len: usize, segment: usize) usize {
+    return if (segment > sites.len) sequence_len else sites[segment - 1];
 }
 
 // --- Site scans ---

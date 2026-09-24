@@ -357,6 +357,29 @@ test "[failure] - [windows]: rejects zero and inverted length filters" {
     }
 }
 
+test "[edge] - [windows]: preserves spans near the coordinate limit" {
+    const limit = std.math.maxInt(usize);
+    const sites = [_]usize{ limit - 3, limit - 1 };
+    const cases = [_]struct {
+        min: usize,
+        max: usize,
+        expected: []const cleavage.Window,
+    }{
+        .{ .min = 2, .max = 2, .expected = &.{.{ .start = limit - 3, .end = limit - 1, .missed = 0 }} },
+        .{ .min = limit, .max = limit, .expected = &.{.{ .start = 0, .end = limit, .missed = 2 }} },
+        .{ .min = limit - 2, .max = limit - 1, .expected = &.{.{ .start = 0, .end = limit - 1, .missed = 1 }} },
+    };
+    for (cases) |case| {
+        var cursor = try cleavage.WindowCursor.init(&sites, limit, limit, case.min, case.max);
+        for (case.expected) |expected| {
+            try std.testing.expectEqual(expected, cursor.next() orelse return error.MissingWindow);
+        }
+        try std.testing.expect(cursor.next() == null);
+        try std.testing.expect(cursor.next() == null);
+        try std.testing.expectEqual(case.expected.len, try cleavage.countAcceptedWindows(&sites, limit, limit, case.min, case.max));
+    }
+}
+
 // --- FASTA and output failure paths ---
 
 test "[integration] - [digest]: preserves duplicate records and normalizes sequence lines" {
