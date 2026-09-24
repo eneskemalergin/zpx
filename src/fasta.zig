@@ -36,18 +36,23 @@ pub const Reader = struct {
     returned_record: bool = false,
     has_pending_header: bool = false,
     finished: bool = false,
+    failure: ?anyerror = null,
+    /// Physical line and byte column, both one-based, when `next` fails.
+    line_number: usize = 0,
+    failure_column: usize = 1,
+    failure_byte: ?u8 = null,
 
     /// Opens one path or standard input when `path` is `-`. The reader borrows `path`.
     pub fn open(
         allocator: std.mem.Allocator,
         io: std.Io,
         path: []const u8,
-    ) (error{InputOpenFailed} || std.mem.Allocator.Error)!Reader {
+    ) (std.Io.File.OpenError || std.mem.Allocator.Error)!Reader {
         const is_stdin = std.mem.eql(u8, path, "-");
         const file = if (is_stdin)
             std.Io.File.stdin()
         else
-            std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.InputOpenFailed;
+            try std.Io.Dir.cwd().openFile(io, path, .{});
         errdefer if (!is_stdin) file.close(io);
 
         const read_buffer = try allocator.alloc(u8, READ_BUFFER_BYTES);
@@ -69,6 +74,7 @@ pub const Reader = struct {
     }
 
     /// Creates a reader over caller-owned input and source identity. Both remain borrowed.
+    /// Buffered and unbuffered input are accepted; unbuffered input is read one byte at a time.
     pub fn init(
         allocator: std.mem.Allocator,
         reader: *std.Io.Reader,
@@ -93,7 +99,12 @@ pub const Reader = struct {
     }
 
     /// Returns the next record. The record borrows `self` until the next call.
+    /// Validating the next header can fail before the current record is returned.
+    /// After any error, later calls return that error without reading or returning records.
     pub fn next(self: *Reader) !?ProteinRecord {
+        if (self.failure) |err| return err;
+        errdefer |err| self.failure = err;
+
         if (self.returned_record) {
             self.returned_record = false;
             self.sequence.clearRetainingCapacity();
@@ -127,7 +138,9 @@ pub const Reader = struct {
             }
 
             if (!self.have_record) {
-                if (std.mem.trim(u8, line, " \t").len == 0) continue;
+                const content = std.mem.trimStart(u8, line, " \t");
+                if (content.len == 0) continue;
+                self.failure_column = line.len - content.len + 1;
                 return error.SequenceBeforeHeader;
             }
             try self.appendSequenceLine(line);
@@ -141,7 +154,7 @@ pub const Reader = struct {
 
     fn currentRecord(self: *Reader) !ProteinRecord {
         if (self.ordinal == std.math.maxInt(usize)) return error.CounterOverflow;
-        const parts = try headerParts(self.header.items);
+        const parts = try headerParts(self.header.items, null);
         const record = ProteinRecord{
             .source_id = self.source_id,
             .ordinal = self.ordinal,
@@ -154,6 +167,9 @@ pub const Reader = struct {
     }
 
     fn readLine(self: *Reader) !?[]const u8 {
+        self.line_number = std.math.add(usize, self.line_number, 1) catch return error.CounterOverflow;
+        self.failure_column = 1;
+        self.failure_byte = null;
         self.line.clearRetainingCapacity();
 
         while (true) {
@@ -175,12 +191,30 @@ pub const Reader = struct {
                 continue;
             }
 
+            if (self.reader.buffer.len == 0) {
+                var byte: [1]u8 = undefined;
+                const read_count = self.reader.readSliceShort(&byte) catch |err| {
+                    self.failure_column = self.line.items.len + 1;
+                    return err;
+                };
+                if (read_count == 0) {
+                    if (self.line.items.len == 0) return null;
+                    return stripTrailingCr(self.line.items);
+                }
+                if (byte[0] == '\n') return stripTrailingCr(self.line.items);
+                try appendChecked(self.allocator, &self.line, &byte);
+                continue;
+            }
+
             self.reader.fillMore() catch |err| switch (err) {
                 error.EndOfStream => {
                     if (self.line.items.len == 0) return null;
                     return stripTrailingCr(self.line.items);
                 },
-                error.ReadFailed => return error.ReadFailed,
+                error.ReadFailed => {
+                    self.failure_column = self.line.items.len + 1;
+                    return error.ReadFailed;
+                },
             };
         }
     }
@@ -188,7 +222,12 @@ pub const Reader = struct {
     fn storeHeader(self: *Reader, destination: *std.ArrayList(u8), bytes: []const u8) !void {
         destination.clearRetainingCapacity();
         try appendChecked(self.allocator, destination, bytes);
-        _ = try headerParts(destination.items);
+        var invalid_offset: usize = 0;
+        _ = headerParts(destination.items, &invalid_offset) catch |err| {
+            self.failure_column = invalid_offset + 2; // Include the leading `>`.
+            if (err == error.InvalidIdentifierByte) self.failure_byte = bytes[invalid_offset];
+            return err;
+        };
     }
 
     fn appendSequenceLine(self: *Reader, line: []const u8) !void {
@@ -224,9 +263,13 @@ pub const Reader = struct {
         const new_len = std.math.add(usize, self.sequence.items.len, trimmed.len) catch
             return error.InputTooLarge;
         try self.sequence.ensureTotalCapacity(self.allocator, new_len);
-        for (trimmed) |byte| {
+        for (trimmed, 0..) |byte, index| {
             const normalized = if (byte >= 'a' and byte <= 'z') byte - ('a' - 'A') else byte;
-            if (normalized < 'A' or normalized > 'Z') return error.InvalidSequenceByte;
+            if (normalized < 'A' or normalized > 'Z') {
+                self.failure_column = @intFromPtr(trimmed.ptr) - @intFromPtr(line.ptr) + index + 1;
+                self.failure_byte = byte;
+                return error.InvalidSequenceByte;
+            }
             self.sequence.appendAssumeCapacity(normalized);
         }
     }
@@ -242,9 +285,10 @@ const HeaderParts = struct {
     description: []const u8,
 };
 
-fn headerParts(bytes: []const u8) error{ EmptyIdentifier, InvalidIdentifierByte }!HeaderParts {
+fn headerParts(bytes: []const u8, invalid_offset: ?*usize) error{ EmptyIdentifier, InvalidIdentifierByte }!HeaderParts {
     var begin: usize = 0;
     while (begin < bytes.len and (bytes[begin] == ' ' or bytes[begin] == '\t')) : (begin += 1) {}
+    if (invalid_offset) |offset| offset.* = begin;
 
     var end = bytes.len;
     while (end > begin and (bytes[end - 1] == ' ' or bytes[end - 1] == '\t')) : (end -= 1) {}
@@ -255,8 +299,11 @@ fn headerParts(bytes: []const u8) error{ EmptyIdentifier, InvalidIdentifierByte 
     if (token_end == 0) return error.EmptyIdentifier;
 
     const identifier = content[0..token_end];
-    for (identifier) |byte| {
-        if (byte < 0x20 or byte == 0x7f) return error.InvalidIdentifierByte;
+    for (identifier, 0..) |byte, index| {
+        if (byte < 0x20 or byte == 0x7f) {
+            if (invalid_offset) |offset| offset.* = begin + index;
+            return error.InvalidIdentifierByte;
+        }
     }
 
     return .{
@@ -278,27 +325,31 @@ fn appendChecked(
 
 // --- Tests ---
 
-test "[property] - [protein reader]: preserves records across one-byte short reads" {
+test "[property] - [protein reader]: preserves records across buffered and unbuffered short reads" {
     const input = ">first description\r\n aaK \r\n\n>second\nRRk";
-    var backing: [64]u8 = undefined;
-    const calls = [_]std.testing.Reader.Call{.{ .buffer = input }};
-    var chunked = std.testing.Reader.init(&backing, &calls);
-    chunked.artificial_limit = .limited(1);
+    for ([_]usize{ 0, 1, 2, 64 }) |capacity| {
+        for ([_]usize{ 1, 17 }) |chunk_size| {
+            var backing: [64]u8 = undefined;
+            const calls = [_]std.testing.Reader.Call{.{ .buffer = input }};
+            var chunked = std.testing.Reader.init(backing[0..capacity], &calls);
+            chunked.artificial_limit = .limited(chunk_size);
 
-    var reader = Reader.init(std.testing.allocator, &chunked.interface, "test");
-    defer reader.deinit();
+            var reader = Reader.init(std.testing.allocator, &chunked.interface, "test");
+            defer reader.deinit();
 
-    const first = (try reader.next()).?;
-    try std.testing.expectEqual(@as(usize, 0), first.ordinal);
-    try std.testing.expectEqualStrings("first", first.identifier);
-    try std.testing.expectEqualStrings("description", first.description);
-    try std.testing.expectEqualStrings("AAK", first.sequence);
+            const first = (try reader.next()).?;
+            try std.testing.expectEqual(@as(usize, 0), first.ordinal);
+            try std.testing.expectEqualStrings("first", first.identifier);
+            try std.testing.expectEqualStrings("description", first.description);
+            try std.testing.expectEqualStrings("AAK", first.sequence);
 
-    const second = (try reader.next()).?;
-    try std.testing.expectEqual(@as(usize, 1), second.ordinal);
-    try std.testing.expectEqualStrings("second", second.identifier);
-    try std.testing.expectEqualStrings("RRK", second.sequence);
-    try std.testing.expect((try reader.next()) == null);
+            const second = (try reader.next()).?;
+            try std.testing.expectEqual(@as(usize, 1), second.ordinal);
+            try std.testing.expectEqualStrings("second", second.identifier);
+            try std.testing.expectEqualStrings("RRK", second.sequence);
+            try std.testing.expect((try reader.next()) == null);
+        }
+    }
 }
 
 test "[failure] - [protein reader]: rejects sequence before the first header" {
@@ -307,6 +358,25 @@ test "[failure] - [protein reader]: rejects sequence before the first header" {
     defer fasta_reader.deinit();
 
     try std.testing.expectError(error.SequenceBeforeHeader, fasta_reader.next());
+}
+
+test "[failure] - [protein reader]: keeps byte locations across short reads and retries" {
+    const input = ">first\r\nAK\r\n>next\r\n  " ++ "A" ** 40 ++ "*\r\n>last\nR\n";
+    for ([_]usize{ 0, 1, 2, 64 }) |capacity| {
+        var backing: [64]u8 = undefined;
+        const calls = [_]std.testing.Reader.Call{.{ .buffer = input }};
+        var chunked = std.testing.Reader.init(backing[0..capacity], &calls);
+        chunked.artificial_limit = .limited(17);
+        var reader = Reader.init(std.testing.allocator, &chunked.interface, "test");
+        defer reader.deinit();
+        try std.testing.expectEqualStrings("first", (try reader.next()).?.identifier);
+        for (0..3) |_| {
+            try std.testing.expectError(error.InvalidSequenceByte, reader.next());
+            try std.testing.expectEqual(@as(usize, 4), reader.line_number);
+            try std.testing.expectEqual(@as(usize, 43), reader.failure_column);
+            try std.testing.expectEqual(@as(?u8, '*'), reader.failure_byte);
+        }
+    }
 }
 
 test "[failure] - [protein reader]: rejects invalid sequence bytes and empty headers" {

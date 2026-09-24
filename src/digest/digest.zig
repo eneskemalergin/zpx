@@ -32,10 +32,23 @@ pub const Counts = struct {
     peptides: usize = 0,
 };
 
+/// Failure details from `run`. Paths and option values borrow the argument slices.
+pub const Diagnostic = struct {
+    source: ?[]const u8 = null,
+    value: ?[]const u8 = null,
+    line: u64 = 0,
+    column: u64 = 0,
+    byte: ?u8 = null,
+    cause: ?anyerror = null,
+    rule: rules.RuleFileDiagnostic = .{},
+};
+
 const HELP_TEXT =
     "Usage: zpx digest INPUT --digest NAME [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]\n" ++
     "       zpx digest --list-profiles\n" ++
     "       zpx digest --explain NAME\n" ++
+    "       zpx digest --explain --rule-file PATH\n" ++
+    "       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]\n" ++
     "\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
     "Defaults: --missed 0 --length 1: --format tsv\n" ++
@@ -48,6 +61,7 @@ const HELP_TEXT =
     "FASTA preserves duplicate occurrences in input, start, then end order.\n" ++
     "Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.\n" ++
     "Count output reports records, residues, internal sites, and accepted occurrences.\n" ++
+    "Output from a failed command may be partial and must be discarded.\n" ++
     "\n" ++
     "Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.\n" ++
     "Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.\n" ++
@@ -62,7 +76,12 @@ pub fn run(
     io: std.Io,
     args: *cli.Args,
     writer: *std.Io.Writer,
+    diagnostic: ?*Diagnostic,
 ) !Counts {
+    if (diagnostic) |detail| detail.* = .{};
+    var owned_rule: ?rules.OwnedRule = null;
+    defer if (owned_rule) |*rule| rule.deinit();
+
     if (args.peek()) |first| {
         if (std.mem.eql(u8, first, "--help")) {
             _ = args.next();
@@ -78,22 +97,48 @@ pub fn run(
         }
         if (std.mem.eql(u8, first, "--explain")) {
             _ = args.next();
-            const name = try args.requireValue();
-            try args.requireEnd();
-            try rules.writeExplanation(writer, name);
+            const next = args.peek() orelse return error.MissingOptionValue;
+            const profile = if (std.mem.startsWith(u8, next, "--")) blk: {
+                const options = try parseOptions(allocator, io, args, &owned_rule, true, diagnostic);
+                break :blk options.profile;
+            } else blk: {
+                const name = try args.requireValue();
+                try args.requireEnd();
+                break :blk rules.resolve(name) catch |err| {
+                    if (diagnostic) |detail| detail.value = name;
+                    return err;
+                };
+            };
+            try rules.writeExplanation(writer, profile);
             return .{};
         }
     }
 
-    var owned_rule: ?rules.OwnedRule = null;
-    defer if (owned_rule) |*rule| rule.deinit();
-    const options = try parseOptions(allocator, io, args, &owned_rule);
-    var reader = try fasta.Reader.open(allocator, io, options.input);
+    const options = try parseOptions(allocator, io, args, &owned_rule, false, diagnostic);
+    var reader = fasta.Reader.open(allocator, io, options.input) catch |err| {
+        if (diagnostic) |detail| {
+            detail.source = options.input;
+            detail.cause = err;
+        }
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InputOpenFailed;
+    };
     defer reader.deinit();
-    return runReader(allocator, &reader, options, writer);
+    return runReader(allocator, &reader, options, writer) catch |err| {
+        if (reader.failure != null) {
+            if (diagnostic) |detail| {
+                detail.source = options.input;
+                detail.line = reader.line_number;
+                detail.column = reader.failure_column;
+                detail.byte = reader.failure_byte;
+                if (reader.owned_file_reader) |file_reader| detail.cause = file_reader.err;
+            }
+        }
+        return err;
+    };
 }
 
 /// Processes records from a caller-owned FASTA reader.
+/// On failure, `writer` may contain partial output, which the caller must discard.
 pub fn runReader(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
@@ -115,7 +160,8 @@ pub fn runReader(
 
         if (record.sequence.len == 0) continue;
 
-        try sites.resize(allocator, record.sequence.len);
+        const site_capacity = if (options.profile.rule == .no_cleavage) 0 else record.sequence.len;
+        try sites.resize(allocator, site_capacity);
         const site_count = cleavage.findSites(options.profile.rule, record.sequence, sites.items);
         try addCounter(&counts.sites, site_count);
 
@@ -171,6 +217,8 @@ fn parseOptions(
     io: std.Io,
     args: *cli.Args,
     owned_rule: *?rules.OwnedRule,
+    inspection: bool,
+    diagnostic: ?*Diagnostic,
 ) !Options {
     var input: ?[]const u8 = null;
     var profile_name: ?[]const u8 = null;
@@ -241,13 +289,26 @@ fn parseOptions(
         }
     }
 
-    const input_value = input orelse return error.MissingInput;
+    if (inspection and (input != null or missed_seen or length_seen or format_seen)) {
+        return error.UnexpectedArgument;
+    }
+    const input_value = if (inspection) "" else input orelse return error.MissingInput;
     const has_custom = cut_after != null or cut_before != null or restrict != null;
     const profile = if (rule_file != null) blk: {
         if (profile_name != null or has_custom) return error.ConflictingProfileRule;
-        const bytes = try readRuleFile(allocator, io, rule_file.?);
+        errdefer if (diagnostic) |detail| {
+            detail.source = rule_file.?;
+        };
+        const bytes = try readRuleFile(allocator, io, rule_file.?, diagnostic);
         defer allocator.free(bytes);
-        owned_rule.* = try rules.compileRuleFile(allocator, bytes);
+        owned_rule.* = rules.compileRuleFile(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
+            if (diagnostic) |detail| {
+                detail.line = detail.rule.line;
+                detail.column = detail.rule.column;
+                detail.cause = detail.rule.cause;
+            }
+            return err;
+        };
         break :blk owned_rule.*.?.profile();
     } else if (has_custom) blk: {
         if (profile_name != null) return error.ConflictingProfileRule;
@@ -258,7 +319,10 @@ fn parseOptions(
         );
     } else blk: {
         const profile_value = profile_name orelse return error.MissingDigest;
-        break :blk try rules.resolve(profile_value);
+        break :blk rules.resolve(profile_value) catch |err| {
+            if (diagnostic) |detail| detail.value = profile_value;
+            return err;
+        };
     };
     return .{
         .input = input_value,
@@ -274,21 +338,28 @@ fn readRuleFile(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
+    diagnostic: ?*Diagnostic,
 ) (error{ RuleFileOpenFailed, RuleFileReadFailed, RuleFileTooLarge } || std.mem.Allocator.Error)![]u8 {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        if (diagnostic) |detail| detail.cause = err;
         return error.RuleFileOpenFailed;
+    };
     defer file.close(io);
-
-    const stat = file.stat(io) catch return error.RuleFileReadFailed;
-    const length = std.math.cast(usize, stat.size) orelse return error.RuleFileTooLarge;
-    if (length > MAX_RULE_FILE_BYTES) return error.RuleFileTooLarge;
 
     var read_buffer: [8192]u8 = undefined;
     var file_reader = std.Io.File.readerStreaming(file, io, &read_buffer);
-    return file_reader.interface.readAlloc(allocator, length) catch |err| switch (err) {
+    // Allow an EOF check after exactly the maximum document size.
+    const bytes = file_reader.interface.allocRemaining(allocator, .limited(MAX_RULE_FILE_BYTES + 1)) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => error.RuleFileReadFailed,
+        error.StreamTooLong => error.RuleFileTooLarge,
+        else => blk: {
+            if (diagnostic) |detail| detail.cause = file_reader.err;
+            break :blk error.RuleFileReadFailed;
+        },
     };
+    errdefer allocator.free(bytes);
+    if (bytes.len > MAX_RULE_FILE_BYTES) return error.RuleFileTooLarge;
+    return bytes;
 }
 
 const LengthBounds = struct {
