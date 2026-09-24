@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+const cli = @import("cli");
 const fasta = @import("fasta");
 const digest = @import("digest");
 const cleavage = @import("cleavage");
@@ -448,6 +449,62 @@ test "[integration] - [digest]: releases reader and growing scratch on allocatio
     }
 }
 
+fn runCustomFileWithAllocator(
+    allocator: std.mem.Allocator,
+    input_path: []const u8,
+    rule_path: []const u8,
+    format: []const u8,
+    sites: usize,
+) !void {
+    var args = cli.Args.init(&.{ input_path, "--rule-file", rule_path, "--format", format });
+    var output_buffer: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&output_buffer);
+    const counts = try digest.run(allocator, std.testing.io, &args, &writer);
+    try std.testing.expectEqual(digest.Counts{
+        .records = 3,
+        .residues = 11,
+        .sites = sites,
+        .peptides = sites + 2,
+    }, counts);
+    try std.testing.expect(writer.buffered().len != 0);
+}
+
+test "[integration] - [custom rule file]: preserves allocation errors and frees command state" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{
+        .sub_path = "input.fa",
+        .data = ">protein\nAKPAKAA\n>empty\n>second\nMRKP\n",
+    });
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = "" });
+    const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
+    defer std.testing.allocator.free(input_path);
+    const rule_path = try directory.dir.realPathFileAlloc(std.testing.io, "rule.json", std.testing.allocator);
+    defer std.testing.allocator.free(rule_path);
+
+    const cases = [_]struct { document: []const u8, sites: usize }{
+        .{ .document =
+        \\{"schema":"zpx.rule.v1","name":"allocation","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"KR","restrict":"P"}
+        , .sites = 2 },
+        .{ .document =
+        \\{"schema":"zpx.rule.v1","name":"allocation","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]}],"reject":[{"before":["K","D"]}]}
+        , .sites = 1 },
+        .{ .document =
+        \\{"schema":"zpx.rule.v1","name":"allocation","kind":"no_cleavage","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal"}
+        , .sites = 0 },
+    };
+    for (cases) |case| {
+        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = case.document });
+        for ([_][]const u8{ "count", "tsv", "fasta" }) |format| {
+            try std.testing.checkAllAllocationFailures(
+                std.testing.allocator,
+                runCustomFileWithAllocator,
+                .{ input_path, rule_path, format, case.sites },
+            );
+        }
+    }
+}
+
 fn readPathWithAllocator(allocator: std.mem.Allocator, path: []const u8) !void {
     var reader = try fasta.Reader.open(allocator, std.testing.io, path);
     defer reader.deinit();
@@ -807,6 +864,36 @@ test "[integration] - [custom rule file]: fixed contexts execute through the dig
     var sites: [16]usize = undefined;
     const count = cleavage.findSites(profile.rule, "DMQDA", &sites);
     try std.testing.expectEqualSlices(usize, &.{4}, sites[0..count]);
+}
+
+test "[failure] - [custom rule file]: rejects nested exclusion fields" {
+    const prefix =
+        \\{"schema":"zpx.rule.v1","name":"nested","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
+    ;
+    const bodies = [_][]const u8{
+        \\"accept":[{"before":["K"]}],"reject":[{"before":["K"],"reject":123}]}
+        ,
+        \\"accept":[{"before":["K"]}],"reject":[{"before":["K"],"reject":[]}]}
+        ,
+        \\"accept":[{"before":["K"]}],"reject":[{"before":["K"],"reject":[{"after":["P"]}]}]}
+        ,
+        \\"accept":[{"before":["K"],"reject":[{"after":["P"],"reject":123}]}]}
+        ,
+        \\"accept":[{"before":["K"],"reject":[{"after":["P"],"reject":[]}]}]}
+        ,
+        \\"accept":[{"before":["K"],"reject":[{"after":["P"],"reject":[{"before":["W"]}]}]}]}
+        ,
+    };
+    for (bodies) |body| {
+        const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, body });
+        defer std.testing.allocator.free(document);
+        var owned = rules.compileRuleFile(std.testing.allocator, document) catch |err| {
+            try std.testing.expectEqual(error.InvalidRuleFile, err);
+            continue;
+        };
+        owned.deinit();
+        return error.TestExpectedError;
+    }
 }
 
 // --- Catalog rule oracles ---

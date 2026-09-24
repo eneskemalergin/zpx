@@ -118,6 +118,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     digest_test_module.addImport("fasta", fasta_module);
+    digest_test_module.addImport("cli", cli_module);
     digest_test_module.addImport("digest", digest_module);
     digest_test_module.addImport("cleavage", cleavage_module);
     digest_test_module.addImport("rules", rules_module);

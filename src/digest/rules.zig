@@ -1621,7 +1621,10 @@ pub fn compileRuleFile(
         rule_allocator,
         bytes,
         .{},
-    ) catch return error.InvalidRuleFile;
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRuleFile,
+    };
     const object = try ruleFileObject(&value);
 
     const schema = try ruleFileString(&object, "schema", true);
@@ -1765,7 +1768,7 @@ fn parseContextRule(
     var parsed_alternatives: std.ArrayList(ContextAlternative) = .empty;
     var pattern_count: usize = 0;
     for (alternatives) |*alternative_value| {
-        const match = try parseRulePattern(allocator, alternative_value);
+        const match = try parseRulePattern(allocator, alternative_value, true);
         const alternative_object = try ruleFileObject(alternative_value);
         const local_reject = try parseRulePatterns(
             allocator,
@@ -1799,7 +1802,7 @@ fn parseRulePatterns(
 
     var patterns: std.ArrayList(Pattern) = .empty;
     for (values) |*value| {
-        const pattern = try parseRulePattern(allocator, value);
+        const pattern = try parseRulePattern(allocator, value, false);
         try addRulePatternCount(pattern_count, 1);
         try patterns.append(allocator, pattern);
     }
@@ -1809,9 +1812,14 @@ fn parseRulePatterns(
 fn parseRulePattern(
     allocator: std.mem.Allocator,
     value: *const std.json.Value,
+    allow_reject: bool,
 ) (ResolveError || std.mem.Allocator.Error)!Pattern {
     const object = try ruleFileObject(value);
-    try validateRuleFileKeys(&object, &.{ "before", "after", "anchor", "reject" });
+    const allowed: []const []const u8 = if (allow_reject)
+        &.{ "before", "after", "anchor", "reject" }
+    else
+        &.{ "before", "after", "anchor" };
+    try validateRuleFileKeys(&object, allowed);
     const before = try parseRuleSets(allocator, &object, "before");
     const after = try parseRuleSets(allocator, &object, "after");
     if (before.len > MAX_RULE_FILE_WIDTH or after.len > MAX_RULE_FILE_WIDTH) {
