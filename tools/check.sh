@@ -181,10 +181,12 @@ expect_error() {
 
 # --- Digest validation and profile checks ---
 
-expect_error 1 'sequence before FASTA header' digest tests/data/digest-invalid.fa --digest trypsin-no-proline
+expect_error 1 $'sequence before FASTA header\n  source: "tests/data/digest-invalid.fa":1:1' digest tests/data/digest-invalid.fa --digest trypsin-no-proline
 expect_error 2 'missing FASTA input' digest
-expect_error 2 'unknown digest profile' digest "$check_dir/missing.fa" --digest 'openms:Trypsin'
-expect_error 1 'cannot open FASTA input' digest "$check_dir/missing.fa" --digest trypsin
+expect_error 2 'unknown digest profile: "openms:Trypsin"' digest "$check_dir/missing.fa" --digest 'openms:Trypsin'
+expect_error 1 "cannot open FASTA input
+  source: \"$check_dir/missing.fa\"
+  cause: FileNotFound" digest "$check_dir/missing.fa" --digest trypsin
 expect_error 2 'unexpected argument' digest --help extra
 expect_error 2 'unknown option' digest tests/data/digest.fa --digest=trypsin
 for option in --digest --missed --length --format --cut-after --cut-before --restrict; do
@@ -214,8 +216,9 @@ core_profiles=(
     lys-c lys-c-with-x lys-c-with-x-no-proline
 )
 for profile in "${core_profiles[@]}"; do
-    expect_error 1 'empty FASTA identifier' digest "$check_dir/empty-id.fa" --digest "$profile" --format count
-    expect_error 1 'empty FASTA identifier' digest - --digest "$profile" --format tsv < "$check_dir/empty-id.fa"
+    expect_error 1 "empty FASTA identifier
+  source: \"$check_dir/empty-id.fa\":3:4" digest "$check_dir/empty-id.fa" --digest "$profile" --format count
+    expect_error 1 $'empty FASTA identifier\n  source: "-":3:4' digest - --digest "$profile" --format tsv < "$check_dir/empty-id.fa"
     "$binary" digest "$check_dir/dense.fa" --digest "$profile" --missed 18446744073709551615 --length 2: --format count \
         > "$check_dir/max-missed.out" 2> "$check_dir/max-missed.err"
     cmp -- "$check_dir/max-missed.expected" "$check_dir/max-missed.out"
@@ -229,7 +232,8 @@ while IFS=$'\t' read -r profile status _; do
         exit 1
     }
     [[ $status == supported ]] || continue
-    expect_error 1 'empty FASTA identifier' digest "$check_dir/empty-id.fa" --digest "$profile" --format count
+    expect_error 1 "empty FASTA identifier
+  source: \"$check_dir/empty-id.fa\":3:4" digest "$check_dir/empty-id.fa" --digest "$profile" --format count
 done < "$check_dir/profiles.out"
 
 # --- Output failure checks ---

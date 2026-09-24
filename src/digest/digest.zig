@@ -32,6 +32,17 @@ pub const Counts = struct {
     peptides: usize = 0,
 };
 
+/// Failure details from `run`. Paths and option values borrow the argument slices.
+pub const Diagnostic = struct {
+    source: ?[]const u8 = null,
+    value: ?[]const u8 = null,
+    line: u64 = 0,
+    column: u64 = 0,
+    byte: ?u8 = null,
+    cause: ?anyerror = null,
+    rule: rules.RuleFileDiagnostic = .{},
+};
+
 const HELP_TEXT =
     "Usage: zpx digest INPUT --digest NAME [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]\n" ++
     "       zpx digest --list-profiles\n" ++
@@ -65,7 +76,9 @@ pub fn run(
     io: std.Io,
     args: *cli.Args,
     writer: *std.Io.Writer,
+    diagnostic: ?*Diagnostic,
 ) !Counts {
+    if (diagnostic) |detail| detail.* = .{};
     var owned_rule: ?rules.OwnedRule = null;
     defer if (owned_rule) |*rule| rule.deinit();
 
@@ -86,22 +99,42 @@ pub fn run(
             _ = args.next();
             const next = args.peek() orelse return error.MissingOptionValue;
             const profile = if (std.mem.startsWith(u8, next, "--")) blk: {
-                const options = try parseOptions(allocator, io, args, &owned_rule, true);
+                const options = try parseOptions(allocator, io, args, &owned_rule, true, diagnostic);
                 break :blk options.profile;
             } else blk: {
                 const name = try args.requireValue();
                 try args.requireEnd();
-                break :blk try rules.resolve(name);
+                break :blk rules.resolve(name) catch |err| {
+                    if (diagnostic) |detail| detail.value = name;
+                    return err;
+                };
             };
             try rules.writeExplanation(writer, profile);
             return .{};
         }
     }
 
-    const options = try parseOptions(allocator, io, args, &owned_rule, false);
-    var reader = try fasta.Reader.open(allocator, io, options.input);
+    const options = try parseOptions(allocator, io, args, &owned_rule, false, diagnostic);
+    var reader = fasta.Reader.open(allocator, io, options.input) catch |err| {
+        if (diagnostic) |detail| {
+            detail.source = options.input;
+            detail.cause = err;
+        }
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InputOpenFailed;
+    };
     defer reader.deinit();
-    return runReader(allocator, &reader, options, writer);
+    return runReader(allocator, &reader, options, writer) catch |err| {
+        if (reader.failure != null) {
+            if (diagnostic) |detail| {
+                detail.source = options.input;
+                detail.line = reader.line_number;
+                detail.column = reader.failure_column;
+                detail.byte = reader.failure_byte;
+                if (reader.owned_file_reader) |file_reader| detail.cause = file_reader.err;
+            }
+        }
+        return err;
+    };
 }
 
 /// Processes records from a caller-owned FASTA reader.
@@ -185,6 +218,7 @@ fn parseOptions(
     args: *cli.Args,
     owned_rule: *?rules.OwnedRule,
     inspection: bool,
+    diagnostic: ?*Diagnostic,
 ) !Options {
     var input: ?[]const u8 = null;
     var profile_name: ?[]const u8 = null;
@@ -262,9 +296,19 @@ fn parseOptions(
     const has_custom = cut_after != null or cut_before != null or restrict != null;
     const profile = if (rule_file != null) blk: {
         if (profile_name != null or has_custom) return error.ConflictingProfileRule;
-        const bytes = try readRuleFile(allocator, io, rule_file.?);
+        errdefer if (diagnostic) |detail| {
+            detail.source = rule_file.?;
+        };
+        const bytes = try readRuleFile(allocator, io, rule_file.?, diagnostic);
         defer allocator.free(bytes);
-        owned_rule.* = try rules.compileRuleFile(allocator, bytes);
+        owned_rule.* = rules.compileRuleFile(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
+            if (diagnostic) |detail| {
+                detail.line = detail.rule.line;
+                detail.column = detail.rule.column;
+                detail.cause = detail.rule.cause;
+            }
+            return err;
+        };
         break :blk owned_rule.*.?.profile();
     } else if (has_custom) blk: {
         if (profile_name != null) return error.ConflictingProfileRule;
@@ -275,7 +319,10 @@ fn parseOptions(
         );
     } else blk: {
         const profile_value = profile_name orelse return error.MissingDigest;
-        break :blk try rules.resolve(profile_value);
+        break :blk rules.resolve(profile_value) catch |err| {
+            if (diagnostic) |detail| detail.value = profile_value;
+            return err;
+        };
     };
     return .{
         .input = input_value,
@@ -291,9 +338,12 @@ fn readRuleFile(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
+    diagnostic: ?*Diagnostic,
 ) (error{ RuleFileOpenFailed, RuleFileReadFailed, RuleFileTooLarge } || std.mem.Allocator.Error)![]u8 {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        if (diagnostic) |detail| detail.cause = err;
         return error.RuleFileOpenFailed;
+    };
     defer file.close(io);
 
     var read_buffer: [8192]u8 = undefined;
@@ -302,7 +352,10 @@ fn readRuleFile(
     const bytes = file_reader.interface.allocRemaining(allocator, .limited(MAX_RULE_FILE_BYTES + 1)) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.RuleFileTooLarge,
-        else => error.RuleFileReadFailed,
+        else => blk: {
+            if (diagnostic) |detail| detail.cause = file_reader.err;
+            break :blk error.RuleFileReadFailed;
+        },
     };
     errdefer allocator.free(bytes);
     if (bytes.len > MAX_RULE_FILE_BYTES) return error.RuleFileTooLarge;

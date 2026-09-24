@@ -74,8 +74,9 @@ fn run(
     }
 
     if (std.mem.eql(u8, first, "digest")) {
-        _ = digest.run(allocator, io, args, stdout) catch |err| {
-            try stderr.print("error: {s}\n", .{errorText(err)});
+        var diagnostic: digest.Diagnostic = .{};
+        _ = digest.run(allocator, io, args, stdout, &diagnostic) catch |err| {
+            try writeDiagnostic(stderr, err, diagnostic);
             return if (isUsageError(err)) .usage else .failure;
         };
         return .success;
@@ -86,6 +87,23 @@ fn run(
 }
 
 // --- Diagnostics ---
+
+fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: digest.Diagnostic) !void {
+    try writer.print("error: {s}", .{errorText(err)});
+    if (detail.value) |value| try writer.print(": \"{f}\"", .{std.zig.fmtString(value)});
+    try writer.writeByte('\n');
+    if (detail.source) |source| {
+        try writer.print("  source: \"{f}\"", .{std.zig.fmtString(source)});
+        if (detail.line != 0) try writer.print(":{d}:{d}", .{ detail.line, detail.column });
+        try writer.writeByte('\n');
+    }
+    if (detail.byte) |byte| try writer.print("  byte: 0x{x:0>2}\n", .{byte});
+    if (detail.rule.field()) |field| {
+        try writer.print("  field: \"{f}\"{s}\n", .{ std.zig.fmtString(field), if (detail.rule.field_truncated) " (truncated)" else "" });
+    }
+    if (detail.rule.message) |message| try writer.print("  detail: {s}\n", .{message});
+    if (detail.cause) |cause| try writer.print("  cause: {s}\n", .{@errorName(cause)});
+}
 
 fn isUsageError(err: anyerror) bool {
     return switch (err) {
@@ -254,7 +272,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "unknown" },
-            .message = "error: unknown digest profile\n",
+            .message = "error: unknown digest profile: \"unknown\"\n",
         },
         .{
             .args = &[_][]const u8{
@@ -396,7 +414,82 @@ test "[cli] - [profile inspection]: rejects unknown names without output" {
 
     try std.testing.expectEqual(cli.Status.usage, result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout);
-    try std.testing.expectEqualStrings("error: unknown digest profile\n", result.stderr);
+    try std.testing.expectEqualStrings("error: unknown digest profile: \"unknown\"\n", result.stderr);
+}
+
+test "[failure] - [digest diagnostics]: reports FASTA positions and file errors" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = "" });
+    const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
+    defer std.testing.allocator.free(input_path);
+
+    const cases = [_]struct { input: []const u8, message: []const u8, location: []const u8 }{
+        .{ .input = "\n \tAC\n", .message = "sequence before FASTA header", .location = ":2:3\n" },
+        .{ .input = ">id\r\n \tAc* \r\n", .message = "invalid FASTA sequence byte", .location = ":2:5\n  byte: 0x2a\n" },
+        .{ .input = ">bad\x7f\nA\n", .message = "invalid FASTA identifier byte", .location = ":1:5\n  byte: 0x7f\n" },
+        .{ .input = "\n> \t\n", .message = "empty FASTA identifier", .location = ":2:4\n" },
+        .{ .input = ">first\r\nAK\r\n>next\r\nAT\x00\r\n", .message = "invalid FASTA sequence byte", .location = ":4:3\n  byte: 0x00\n" },
+        .{ .input = ">id\nA\xc3", .message = "invalid FASTA sequence byte", .location = ":2:2\n  byte: 0xc3\n" },
+    };
+    var stdout_buffer: [256]u8 = undefined;
+    var stderr_buffer: [1024]u8 = undefined;
+    var expected_buffer: [1024]u8 = undefined;
+    for (cases) |case| {
+        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = case.input });
+        const result = try runForTest(&.{ "digest", input_path, "--digest", "trypsin", "--format", "count" }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        const expected = try std.fmt.bufPrint(&expected_buffer, "error: {s}\n  source: \"{f}\"{s}", .{ case.message, std.zig.fmtString(input_path), case.location });
+        try std.testing.expectEqualStrings(expected, result.stderr);
+    }
+
+    try directory.dir.deleteFile(std.testing.io, "input.fa");
+    const file_cases = [_]struct { args: []const []const u8, message: []const u8 }{
+        .{ .args = &.{ "digest", input_path, "--digest", "trypsin" }, .message = "cannot open FASTA input" },
+        .{ .args = &.{ "digest", "--explain", "--rule-file", input_path }, .message = "cannot open rule file" },
+    };
+    for (file_cases) |case| {
+        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        const expected = try std.fmt.bufPrint(&expected_buffer, "error: {s}\n  source: \"{f}\"\n  cause: FileNotFound\n", .{ case.message, std.zig.fmtString(input_path) });
+        try std.testing.expectEqualStrings(expected, result.stderr);
+    }
+}
+
+test "[failure] - [digest diagnostics]: identifies invalid rule fields and JSON positions" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = "" });
+    const rule_path = try directory.dir.realPathFileAlloc(std.testing.io, "rule.json", std.testing.allocator);
+    defer std.testing.allocator.free(rule_path);
+    const prefix =
+        \\{"schema":"zpx.rule.v1","name":"diagnostic","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
+    ;
+    const cases = [_]struct { document: []const u8, detail: []const u8 }{
+        .{ .document = "{\n]", .detail = ":2:1\n  cause: SyntaxError\n" },
+        .{ .document = "[]", .detail = "\n  field: \"$\"\n  detail: expected an object\n" },
+        .{ .document = "{}", .detail = "\n  field: \"schema\"\n  detail: required field\n" },
+        .{ .document = prefix ++ "\"kind\":\"regex\"}", .detail = "\n  field: \"kind\"\n  detail: expected pockets, context, or no_cleavage\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":true}]}", .detail = "\n  field: \"before\"\n  detail: expected an array\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[\"k\"]}]}", .detail = "\n  field: \"before\"\n  detail: expected at most 26 uppercase A-Z bytes\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"anchor\":\"start\"}]}", .detail = "\n  field: \"anchor\"\n  detail: start requires a nonempty before array\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{}],\"reject\":[{\"reject\":[]}]}", .detail = "\n  field: \"reject\"\n  detail: unknown field\n" },
+        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"bad\\nfield\":true}", .detail = "\n  field: \"bad\\nfield\"\n  detail: unknown field\n" },
+        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"" ++ "x" ** 129 ++ "\":true}", .detail = "\n  field: \"" ++ "x" ** 128 ++ "\" (truncated)\n  detail: unknown field\n" },
+    };
+    for (cases) |case| {
+        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = case.document });
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [1024]u8 = undefined;
+        const result = try runForTest(&.{ "digest", "--explain", "--rule-file", rule_path }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        var expected_buffer: [1024]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&expected_buffer, "error: invalid rule file\n  source: \"{f}\"{s}", .{ std.zig.fmtString(rule_path), case.detail });
+        try std.testing.expectEqualStrings(expected, result.stderr);
+    }
 }
 
 test "[cli] - [profile inspection]: explains each custom rule kind without FASTA input" {
@@ -446,8 +539,21 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
         var expected_buffer: [4096]u8 = undefined;
         const expected = try std.fmt.bufPrint(
             &expected_buffer,
-            "profile: inspection\nstatus: supported\nshape: {s}\nsummary: user-supplied bounded rule\nrule:\n  kind: {s}\n{s}{s}",
-            .{ case.shape, case.shape, case.rule, policy_and_evidence },
+            "profile: inspection\nstatus: supported\nshape: {s}\nsummary: user-supplied bounded rule\nrule:\n  kind: {s}\n{s}{s}{s}",
+            .{
+                case.shape,
+                case.shape,
+                case.rule,
+                if (std.mem.eql(u8, case.shape, "fixed_context"))
+                    "  context order: nearest to the bond first on each side\n" ++
+                        "  example: MQD|A uses before=[[D],[Q],[M]] after=[[A]]\n" ++
+                        "  anchor=start requires before to reach the protein start\n" ++
+                        "  rejection: local reject blocks its accept alternative; global reject blocks every alternative\n" ++
+                        "  example: a second accept for WK|P permits that cut despite a local reject for K|P, but a global reject for K|P blocks it\n"
+                else
+                    "",
+                policy_and_evidence,
+            },
         );
         try std.testing.expectEqualStrings(expected, result.stdout);
     }

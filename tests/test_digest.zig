@@ -485,7 +485,8 @@ fn runCustomFileWithAllocator(
         &.{ input_path, "--rule-file", rule_path, "--format", format });
     var output_buffer: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
-    const counts = try digest.run(allocator, std.testing.io, &args, &writer);
+    var diagnostic: digest.Diagnostic = .{};
+    const counts = try digest.run(allocator, std.testing.io, &args, &writer, &diagnostic);
     try std.testing.expectEqual(if (inspection) digest.Counts{} else digest.Counts{
         .records = 3,
         .residues = 11,
@@ -674,6 +675,9 @@ test "[integration] - [digest]: propagates a read failure after a complete recor
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
         };
         try std.testing.expectEqualStrings(expected, writer.buffered());
+        try std.testing.expectEqual(@as(usize, 4), fasta_reader.line_number);
+        try std.testing.expectEqual(@as(usize, 3), fasta_reader.failure_column);
+        try std.testing.expectEqual(@as(?u8, null), fasta_reader.failure_byte);
     }
 }
 
@@ -851,8 +855,12 @@ test "[integration] - [digest profiles]: executes promoted source rules" {
         .{ .name = "lys-c-followed-by-residue", .sequence = "AKA", .sites = &.{2} },
         .{ .name = "iodosobenzoate-followed-by-residue", .sequence = "AWA", .sites = &.{2} },
         .{ .name = "chymotrypsin-high", .sequence = "AFWAG", .sites = &.{ 2, 3 } },
+        .{ .name = "chymotrypsin-low", .sequence = "ALMAHA", .sites = &.{ 2, 3, 5 } },
+        .{ .name = "chymotrypsin-low", .sequence = "AFYAWA", .sites = &.{ 2, 3, 5 } },
         .{ .name = "enterokinase", .sequence = "DEDEKAA", .sites = &.{5} },
         .{ .name = "factor-xa", .sequence = "AADGRA", .sites = &.{5} },
+        .{ .name = "glutamyl-after-e", .sequence = "AEDEA", .sites = &.{ 2, 4 } },
+        .{ .name = "granzyme-b", .sequence = "IEPDA", .sites = &.{4} },
         .{ .name = "caspase-1", .sequence = "FAHDAA", .sites = &.{4} },
         .{ .name = "caspase-2", .sequence = "DVADAA", .sites = &.{4} },
         .{ .name = "caspase-3", .sequence = "DMQDAA", .sites = &.{4} },
@@ -865,6 +873,8 @@ test "[integration] - [digest profiles]: executes promoted source rules" {
         .{ .name = "caspase-10", .sequence = "IEADA", .sites = &.{4} },
         .{ .name = "hydroxylamine", .sequence = "ANGAA", .sites = &.{2} },
         .{ .name = "lysarginase", .sequence = "AKAA", .sites = &.{1} },
+        .{ .name = "lys-n-before-k", .sequence = "AKA", .sites = &.{1} },
+        .{ .name = "neutrophil-elastase-after-av", .sequence = "AVAA", .sites = &.{ 1, 2, 3 } },
         .{ .name = "ntcb-before-c", .sequence = "AACA", .sites = &.{2} },
         .{ .name = "pepsin-ph2-start-anchored", .sequence = "AALQ", .sites = &.{2} },
         .{ .name = "pepsin-1-3", .sequence = "AAAFLA", .sites = &.{ 3, 4 } },
@@ -873,9 +883,12 @@ test "[integration] - [digest profiles]: executes promoted source rules" {
         .{ .name = "proline-endopeptidase-with-hkr", .sequence = "APAA", .sites = &.{2} },
         .{ .name = "proline-endopeptidase", .sequence = "KPPA", .sites = &.{} },
         .{ .name = "proline-endopeptidase-with-hkr", .sequence = "KPPA", .sites = &.{ 2, 3 } },
+        .{ .name = "proteinase-k-after-aefiltvwy", .sequence = "AKFQ", .sites = &.{ 1, 3 } },
         .{ .name = "staphylococcal-peptidase-after-non-e", .sequence = "AEEA", .sites = &.{2} },
         .{ .name = "thermolysin", .sequence = "AAFA", .sites = &.{ 1, 2, 3 } },
         .{ .name = "thrombin", .sequence = "GRG", .sites = &.{2} },
+        .{ .name = "trypsin-low", .sequence = "AKRA", .sites = &.{ 2, 3 } },
+        .{ .name = "trypsin-low", .sequence = "WKP", .sites = &.{} },
         .{ .name = "unspecific-cleavage", .sequence = "ABCD", .sites = &.{ 1, 2, 3 } },
         .{ .name = "no-cleavage", .sequence = "AKRPA", .sites = &.{} },
     };
@@ -885,6 +898,67 @@ test "[integration] - [digest profiles]: executes promoted source rules" {
         var sites: [32]usize = undefined;
         const count = cleavage.findSites(profile.rule, case.sequence, &sites);
         try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
+    }
+}
+
+test "[edge] - [digest profiles]: rejects excluded residues and incomplete contexts" {
+    const cases = [_]struct {
+        name: []const u8,
+        positive: []const u8,
+        site: usize,
+        negative: []const []const u8,
+    }{
+        .{ .name = "chymotrypsin-high", .positive = "FA", .site = 1, .negative = &.{ "FP", "YP" } },
+        .{ .name = "chymotrypsin-high", .positive = "WA", .site = 1, .negative = &.{ "WM", "WP" } },
+        .{ .name = "chymotrypsin-low", .positive = "LA", .site = 1, .negative = &.{ "FP", "LP", "YP" } },
+        .{ .name = "chymotrypsin-low", .positive = "WA", .site = 1, .negative = &.{ "WM", "WP" } },
+        .{ .name = "chymotrypsin-low", .positive = "MA", .site = 1, .negative = &.{ "MP", "MY" } },
+        .{ .name = "chymotrypsin-low", .positive = "HA", .site = 1, .negative = &.{ "HD", "HM", "HP", "HW" } },
+        .{ .name = "enterokinase", .positive = "DDEKA", .site = 4, .negative = &.{"DAEKA"} },
+        .{ .name = "factor-xa", .positive = "ADGRA", .site = 4, .negative = &.{"APGRA"} },
+        .{ .name = "granzyme-b", .positive = "IEPDA", .site = 4, .negative = &.{"IEADA"} },
+        .{ .name = "caspase-1", .positive = "FAHDA", .site = 4, .negative = &.{ "FAQDA", "FAHDP" } },
+        .{ .name = "caspase-2", .positive = "DVADA", .site = 4, .negative = &.{"DVADP"} },
+        .{ .name = "caspase-3", .positive = "DMQDA", .site = 4, .negative = &.{"DMQDP"} },
+        .{ .name = "caspase-4", .positive = "LEVDA", .site = 4, .negative = &.{"LEVDP"} },
+        .{ .name = "caspase-5", .positive = "LEHDA", .site = 4, .negative = &.{"LEADA"} },
+        .{ .name = "caspase-6", .positive = "VEHDA", .site = 4, .negative = &.{"VEHDP"} },
+        .{ .name = "caspase-7", .positive = "DEVDA", .site = 4, .negative = &.{"DEVDP"} },
+        .{ .name = "caspase-8", .positive = "IETDA", .site = 4, .negative = &.{"IETEA"} },
+        .{ .name = "caspase-9", .positive = "LEHDA", .site = 4, .negative = &.{"PEHDA"} },
+        .{ .name = "caspase-10", .positive = "IEADA", .site = 4, .negative = &.{"AEADA"} },
+        .{ .name = "hydroxylamine", .positive = "NG", .site = 1, .negative = &.{"NA"} },
+        .{ .name = "lysarginase", .positive = "AK", .site = 1, .negative = &.{"AA"} },
+        .{ .name = "ntcb-before-c", .positive = "AC", .site = 1, .negative = &.{"AA"} },
+        .{ .name = "pepsin-ph2", .positive = "AAAFQ", .site = 3, .negative = &.{"HAAFQ"} },
+        .{ .name = "pepsin-ph2", .positive = "AAFQQ", .site = 3, .negative = &.{"HAFQQ"} },
+        .{ .name = "pepsin-ph2-start-anchored", .positive = "AAFQ", .site = 2, .negative = &.{ "PAFQ", "HAAFQ" } },
+        .{ .name = "pepsin-ph2-start-anchored", .positive = "AFQQ", .site = 2, .negative = &.{"PFQQ"} },
+        .{ .name = "pepsin-1-3", .positive = "AAFQ", .site = 2, .negative = &.{ "AAWQ", "HAAFQ" } },
+        .{ .name = "pepsin-1-3", .positive = "AFQQ", .site = 2, .negative = &.{"PFQQ"} },
+        .{ .name = "proline-endopeptidase-classic", .positive = "KPA", .site = 2, .negative = &.{ "APA", "KPP", "XPA" } },
+        .{ .name = "proline-endopeptidase", .positive = "KPA", .site = 2, .negative = &.{ "APA", "KPP" } },
+        .{ .name = "staphylococcal-peptidase-after-non-e", .positive = "AEA", .site = 2, .negative = &.{"EEA"} },
+        .{ .name = "thermolysin", .positive = "QA", .site = 1, .negative = &.{ "DA", "EA", "QP" } },
+        .{ .name = "thrombin", .positive = "GRG", .site = 2, .negative = &.{ "ARG", "GRA" } },
+        .{ .name = "thrombin", .positive = "AFPRQA", .site = 4, .negative = &.{ "AFPRDA", "AFPRQD", "APPRQA" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("profile={s}, positive={s}\n", .{ case.name, case.positive });
+        const profile = try rules.resolve(case.name);
+        var sites: [8]usize = undefined;
+        const count = cleavage.findSites(profile.rule, case.positive, &sites);
+        try std.testing.expectEqualSlices(usize, &.{case.site}, sites[0..count]);
+        for (case.negative) |sequence| {
+            try std.testing.expectEqual(@as(usize, 0), cleavage.findSites(profile.rule, sequence, &sites));
+        }
+        // Each positive fixture is the shortest context needed for its one cut.
+        for (0..case.positive.len) |length| {
+            try std.testing.expectEqual(@as(usize, 0), cleavage.findSites(profile.rule, case.positive[0..length], &sites));
+        }
+        for (1..case.positive.len) |start| {
+            try std.testing.expectEqual(@as(usize, 0), cleavage.findSites(profile.rule, case.positive[start..], &sites));
+        }
     }
 }
 
@@ -909,7 +983,7 @@ test "[integration] - [custom rule file]: fixed contexts execute through the dig
         \\  ]
         \\}
     ;
-    var owned = try rules.compileRuleFile(std.testing.allocator, document);
+    var owned = try rules.compileRuleFile(std.testing.allocator, document, null);
     defer owned.deinit();
 
     const profile = owned.profile();
@@ -918,11 +992,33 @@ test "[integration] - [custom rule file]: fixed contexts execute through the dig
     try std.testing.expectEqualSlices(usize, &.{4}, sites[0..count]);
 }
 
+test "[integration] - [custom rule file]: distinguishes local and global rejection" {
+    const prefix =
+        \\{"schema":"zpx.rule.v1","name":"rejection","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]},{"before":["K","W"],"after":["P"]}]
+    ;
+    const cases = [_]struct { suffix: []const u8, wkp_sites: []const usize }{
+        .{ .suffix = "}", .wkp_sites = &.{2} },
+        .{ .suffix = ",\"reject\":[{\"before\":[\"K\"],\"after\":[\"P\"]}]}", .wkp_sites = &.{} },
+    };
+    for (cases) |case| {
+        const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.suffix });
+        defer std.testing.allocator.free(document);
+        var owned = try rules.compileRuleFile(std.testing.allocator, document, null);
+        defer owned.deinit();
+        var sites: [3]usize = undefined;
+        const count = cleavage.findSites(owned.rule, "WKP", &sites);
+        try std.testing.expectEqualSlices(usize, case.wkp_sites, sites[0..count]);
+        try std.testing.expectEqual(@as(usize, 0), cleavage.findSites(owned.rule, "AKP", &sites));
+        const ordinary_count = cleavage.findSites(owned.rule, "AKA", &sites);
+        try std.testing.expectEqualSlices(usize, &.{2}, sites[0..ordinary_count]);
+    }
+}
+
 test "[integration] - [custom rule file]: owns its label and contexts after input is overwritten" {
     var document =
         \\{"schema":"zpx.rule.v1","name":"owned","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]}],"reject":[{"before":["K","D"]}]}
     .*;
-    var owned = try rules.compileRuleFile(std.testing.allocator, &document);
+    var owned = try rules.compileRuleFile(std.testing.allocator, &document, null);
     defer owned.deinit();
     @memset(&document, 0xdd);
 
@@ -956,12 +1052,89 @@ test "[failure] - [custom rule file]: rejects nested exclusion fields" {
     for (bodies) |body| {
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, body });
         defer std.testing.allocator.free(document);
-        var owned = rules.compileRuleFile(std.testing.allocator, document) catch |err| {
+        var owned = rules.compileRuleFile(std.testing.allocator, document, null) catch |err| {
             try std.testing.expectEqual(error.InvalidRuleFile, err);
             continue;
         };
         owned.deinit();
         return error.TestExpectedError;
+    }
+}
+
+test "[edge] - [custom rule file]: enforces alternative, pattern, width, and name limits" {
+    const cases = [_]struct {
+        alternatives: usize = 1,
+        local_reject: usize = 0,
+        global_reject: usize = 0,
+        before: usize = 1,
+        after: usize = 0,
+        name_bytes: usize = 1,
+        valid: bool = true,
+    }{
+        .{},
+        .{ .alternatives = 0, .valid = false },
+        .{ .alternatives = 64 },
+        .{ .alternatives = 65, .valid = false },
+        .{ .alternatives = 64, .global_reject = 64 },
+        .{ .alternatives = 64, .global_reject = 65, .valid = false },
+        .{ .local_reject = 127 },
+        .{ .local_reject = 128, .valid = false },
+        .{ .alternatives = 2, .local_reject = 63 },
+        .{ .alternatives = 2, .local_reject = 64, .valid = false },
+        .{ .before = 8 },
+        .{ .before = 9, .valid = false },
+        .{ .before = 0, .after = 8 },
+        .{ .before = 0, .after = 9, .valid = false },
+        .{ .name_bytes = 0, .valid = false },
+        .{ .name_bytes = 128 },
+        .{ .name_bytes = 129, .valid = false },
+    };
+    const name = "n" ** 129;
+    for (cases) |case| {
+        var buffer: [16384]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try writer.print(
+            "{{\"schema\":\"zpx.rule.v1\",\"name\":\"{s}\",\"kind\":\"context\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"accept\":[",
+            .{name[0..case.name_bytes]},
+        );
+        for (0..case.alternatives) |index| {
+            if (index != 0) try writer.writeByte(',');
+            try writer.writeAll("{\"before\":[");
+            for (0..case.before) |position| {
+                if (position != 0) try writer.writeByte(',');
+                try writer.writeAll("\"K\"");
+            }
+            try writer.writeAll("],\"after\":[");
+            for (0..case.after) |position| {
+                if (position != 0) try writer.writeByte(',');
+                try writer.writeAll("\"A\"");
+            }
+            try writer.writeAll("],\"reject\":[");
+            for (0..case.local_reject) |reject| {
+                if (reject != 0) try writer.writeByte(',');
+                try writer.writeAll("{\"after\":[\"P\"]}");
+            }
+            try writer.writeAll("]}");
+        }
+        try writer.writeAll("],\"reject\":[");
+        for (0..case.global_reject) |reject| {
+            if (reject != 0) try writer.writeByte(',');
+            try writer.writeAll("{\"after\":[\"P\"]}");
+        }
+        try writer.writeAll("]}");
+
+        var diagnostic: rules.RuleFileDiagnostic = .{};
+        var owned = rules.compileRuleFile(std.testing.allocator, writer.buffered(), &diagnostic) catch |err| {
+            if (case.valid) return err;
+            try std.testing.expectEqual(error.InvalidRuleFile, err);
+            try std.testing.expect(diagnostic.field() != null);
+            try std.testing.expect(diagnostic.message != null);
+            continue;
+        };
+        defer owned.deinit();
+        try std.testing.expect(case.valid);
+        try std.testing.expectEqual(case.alternatives, owned.semantic.context.alternatives.len);
+        try std.testing.expectEqualStrings(name[0..case.name_bytes], owned.label);
     }
 }
 
@@ -991,10 +1164,10 @@ test "[integration] - [custom rule file]: bounds bytes read through EOF" {
         var writer = std.Io.Writer.fixed(&buffer);
         if (length == 0 or length > limit) {
             const expected = if (length == 0) error.InvalidRuleFile else error.RuleFileTooLarge;
-            try std.testing.expectError(expected, digest.run(std.testing.allocator, std.testing.io, &args, &writer));
+            try std.testing.expectError(expected, digest.run(std.testing.allocator, std.testing.io, &args, &writer, null));
             try std.testing.expectEqualStrings("", writer.buffered());
         } else {
-            _ = try digest.run(std.testing.allocator, std.testing.io, &args, &writer);
+            _ = try digest.run(std.testing.allocator, std.testing.io, &args, &writer, null);
             try std.testing.expectEqualStrings("records=1\tresidues=2\tsites=0\tpeptides=1\n", writer.buffered());
         }
     }
