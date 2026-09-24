@@ -985,6 +985,174 @@ test "[edge] - [digest profiles]: rejects excluded residues and incomplete conte
     }
 }
 
+test "[integration] - [caspase-8]: blocks the source rule excluded following residues" {
+    const profile = try rules.resolve("caspase-8");
+    for ("IL") |first| {
+        var sequence = "IETDA".*;
+        sequence[0] = first;
+        for ('A'..'Z' + 1) |residue| {
+            sequence[4] = @intCast(residue);
+            var sites: [5]usize = undefined;
+            const found = cleavage.findSites(profile.rule, &sequence, &sites);
+            const expected: []const usize = if (std.mem.indexOfScalar(u8, "PEDQKR", sequence[4]) == null) &.{4} else &.{};
+            try std.testing.expectEqualSlices(usize, expected, sites[0..found]);
+        }
+    }
+}
+
+const ContextSet = struct {
+    include: []const u8,
+    exclude: []const u8,
+
+    fn contains(self: ContextSet, residue: u8) bool {
+        return std.mem.indexOfScalar(u8, self.include, residue) != null and
+            std.mem.indexOfScalar(u8, self.exclude, residue) == null;
+    }
+};
+
+const ContextPattern = struct {
+    before: []const ContextSet,
+    after: []const ContextSet,
+    anchor: []const u8,
+    reject: ?[]const ContextPattern = null,
+
+    fn matches(self: ContextPattern, sequence: []const u8, bond: usize) bool {
+        if (bond < self.before.len or sequence.len - bond < self.after.len) return false;
+        const start = bond - self.before.len;
+        if (std.mem.eql(u8, self.anchor, "start") and start != 0) return false;
+        for (sequence[start..bond], 0..) |residue, index| {
+            if (!self.before[self.before.len - 1 - index].contains(residue)) return false;
+        }
+        for (sequence[bond..][0..self.after.len], self.after) |residue, set| {
+            if (!set.contains(residue)) return false;
+        }
+        return true;
+    }
+};
+
+fn generateContextPattern(random: std.Random, sets: *[16]ContextSet) ContextPattern {
+    const includes = [_][]const u8{ "A", "KR", "DP", "WY", "AKRPDWY", "ABCDEFGHIJKLMNOPQRSTUVWXYZ" };
+    const excludes = [_][]const u8{ "", "P", "K", "AD", "W", "AKRPDWY" };
+    for (sets) |*set| {
+        set.* = .{
+            .include = includes[random.uintLessThan(usize, includes.len)],
+            .exclude = excludes[random.uintLessThan(usize, excludes.len)],
+        };
+    }
+    const before = sets[0..random.intRangeAtMost(usize, 0, 8)];
+    return .{
+        .before = before,
+        .after = sets[8..][0..random.intRangeAtMost(usize, 0, 8)],
+        .anchor = if (before.len > 0 and random.boolean()) "start" else "none",
+    };
+}
+
+fn expectGeneratedContext(
+    compiled: rules.CompiledRule,
+    alternatives: []const ContextPattern,
+    rejected: []const ContextPattern,
+    sequence: []const u8,
+) !void {
+    errdefer std.debug.print("sequence={s}\n", .{sequence});
+    var expected: [64]usize = undefined;
+    var count: usize = 0;
+    for (1..@max(1, sequence.len)) |bond| {
+        var accepts: usize = 0;
+        for (alternatives) |alternative| {
+            var matches = alternative.matches(sequence, bond);
+            for (alternative.reject orelse &.{}) |reject| {
+                matches = matches and !reject.matches(sequence, bond);
+            }
+            accepts += @intFromBool(matches);
+        }
+        for (rejected) |reject| {
+            if (reject.matches(sequence, bond)) accepts = 0;
+        }
+        if (accepts == 0) continue;
+        expected[count] = bond;
+        count += 1;
+    }
+    var actual: [64]usize = undefined;
+    const found = cleavage.findSites(compiled, sequence, &actual);
+    try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..found]);
+}
+
+test "[integration] - [custom rule file]: generated contexts match independent predicates" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    for (0..128) |iteration| {
+        var sets: [14][16]ContextSet = undefined;
+        var patterns: [14]ContextPattern = undefined;
+        for (&patterns, &sets) |*pattern, *storage| {
+            pattern.* = generateContextPattern(random, storage);
+        }
+        const specialized = iteration % 2 == 0;
+        const alternative_count: usize = if (specialized) 3 else 4;
+        for (patterns[0..alternative_count], 0..) |*alternative, index| {
+            if (specialized) {
+                alternative.before = sets[index][0..if (index == 0) @as(usize, 1) else 2];
+                alternative.after = sets[index][8..][0..if (index == 0) @as(usize, 0) else 1];
+                alternative.anchor = "none";
+            }
+            if (!specialized or index == 0) {
+                alternative.reject = patterns[4 + index * 2 ..][0..random.intRangeAtMost(usize, 0, 2)];
+            }
+        }
+        const alternatives = patterns[0..alternative_count];
+        const rejected = patterns[12..][0..random.intRangeAtMost(usize, 0, 2)];
+        const document = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+            .schema = "zpx.rule.v1",
+            .name = "generated",
+            .kind = "context",
+            .alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            .boundary = "internal",
+            .accept = alternatives,
+            .reject = rejected,
+        }, .{ .emit_null_optional_fields = false });
+        defer std.testing.allocator.free(document);
+        errdefer std.debug.print("seed={d}, iteration={d}, rule={s}\n", .{ std.testing.random_seed, iteration, document });
+        var owned = try rules.compileRuleFile(std.testing.allocator, document, null);
+        defer owned.deinit();
+        try std.testing.expectEqual(
+            if (specialized) rules.ContextKernel.single_and_pair_alternatives else .generic,
+            owned.rule.context.kernel,
+        );
+
+        var sequence: [64]u8 = undefined;
+        for (0..24) |_| {
+            for (&sequence) |*residue| residue.* = 'A' + random.uintLessThan(u8, 26);
+            try expectGeneratedContext(owned.rule, alternatives, rejected, sequence[0..random.intRangeAtMost(usize, 0, sequence.len)]);
+        }
+        for (patterns) |pattern| {
+            const bond = @max(1, pattern.before.len);
+            const length = bond + @max(1, pattern.after.len);
+            @memset(&sequence, 'A');
+            for (pattern.before, 0..) |set, index| {
+                for (set.include) |residue| {
+                    if (set.contains(residue)) {
+                        sequence[bond - 1 - index] = residue;
+                        break;
+                    }
+                }
+            }
+            for (pattern.after, 0..) |set, index| {
+                for (set.include) |residue| {
+                    if (set.contains(residue)) {
+                        sequence[bond + index] = residue;
+                        break;
+                    }
+                }
+            }
+            for (0..length + 1) |end| {
+                try expectGeneratedContext(owned.rule, alternatives, rejected, sequence[0..end]);
+            }
+            for (0..length) |start| {
+                try expectGeneratedContext(owned.rule, alternatives, rejected, sequence[start..length]);
+            }
+        }
+    }
+}
+
 test "[integration] - [custom rule file]: fixed contexts execute through the digest kernel" {
     const document =
         \\{

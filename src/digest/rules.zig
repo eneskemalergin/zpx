@@ -685,7 +685,7 @@ const CASPASE_8_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ ByteSet.init("D"), ByteSet.init("T"), ByteSet.init("E"), ByteSet.init("IL") },
-            .after = &.{},
+            .after = &.{NOT_PEDQKR},
         } },
     },
     &.{},
@@ -748,12 +748,12 @@ const RULE_CATALOG = [_]RuleDefinition{
             ),
             cleaverEvidence(
                 "cleaver:trypsin",
-                "([KR](?=[^P]))|((?<=W)K(?=P))|((?<=M)R(?=P)); exception vector",
+                "([KR](?=[^P]))|((?<=W)K(?=P))|((?<=M)R(?=P)); exceptions=((?<=[CD])K(?=D))|((?<=C)K(?=[HY]))|((?<=C)R(?=K))|((?<=R)R(?=[HR]))",
                 "terminal matches are filtered by Cleaver's wrapper",
             ),
             cleaverEvidence(
                 "cleaver:trypsin-high",
-                "same exception-aware trypsin rule",
+                "([KR](?=[^P]))|((?<=W)K(?=P))|((?<=M)R(?=P)); exceptions=((?<=[CD])K(?=D))|((?<=C)K(?=[HY]))|((?<=C)R(?=K))|((?<=R)R(?=[HR]))",
                 "source row is an exact semantic alias",
             ),
         },
@@ -1027,7 +1027,7 @@ const RULE_CATALOG = [_]RuleDefinition{
         "Caspase 1",
         "after D with FWYL-HAT context; block PEDQKR",
         CASPASE_1_SEMANTIC,
-        &.{cleaverEvidence("cleaver:caspase1", "(?<=[FWYL][A-Z][HAT])D(?=[^PEDQKR])", "fixed-width context normalization")},
+        &.{cleaverEvidence("cleaver:caspase1", "(?<=[FWYL]\\w[HAT])D(?=[^PEDQKR])", "root internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "caspase-2",
@@ -1074,9 +1074,9 @@ const RULE_CATALOG = [_]RuleDefinition{
     define(
         "caspase-8",
         "Caspase 8",
-        "after D with [IL]ET context",
+        "after D with [IL]ET context; block PEDQKR",
         CASPASE_8_SEMANTIC,
-        &.{cleaverEvidence("cleaver:caspase8", "(?<=[IL]ET)D(?=\\w)", "fixed-width context normalization")},
+        &.{cleaverEvidence("cleaver:caspase8", "(?<=[IL]ET)D(?=[^PEDQKR])", "fixed-width context normalization")},
     ),
     define(
         "caspase-9",
@@ -1415,11 +1415,11 @@ fn peptideCutterEvidence(selector: []const u8, expression: []const u8) Evidence 
         .equivalent,
         "ExPASy PeptideCutter",
         selector,
-        "live:2026-09-10",
+        "live:2026-09-24",
         expression,
-        "live semantic page; root terminal policy is explicit",
-        .missing,
-        "",
+        "cached live result on standard residues; terminal cuts filtered for root comparison",
+        .validated,
+        "tools/check-rule-sources.py",
     );
 }
 
@@ -1436,8 +1436,8 @@ fn cleaverEvidence(
         "1.50.0@cdc76db",
         expression,
         note,
-        .missing,
-        "",
+        .validated,
+        "tools/check-rule-sources.py",
     );
 }
 
@@ -2307,7 +2307,7 @@ test "[unit] - [profile catalog]: records equivalences and intentional differenc
     try std.testing.expect(!representationEql(trypsin, trypsin_exceptions));
     try std.testing.expect(!representationEql(trypsin_x, trypsin_x_permissive));
     try std.testing.expectEqual(
-        FixtureStatus.missing,
+        FixtureStatus.validated,
         RULE_CATALOG[findDefinition("trypsin-with-exceptions")].evidence[0].fixture,
     );
 }
