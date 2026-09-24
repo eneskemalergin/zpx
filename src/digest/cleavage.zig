@@ -18,6 +18,7 @@ pub const Error = error{
 /// Writes sorted internal cleavage sites for normalized uppercase `sequence`.
 ///
 /// The caller supplies `out.len >= sequence.len`; capacity is not checked here.
+/// A no-cleavage rule needs no output capacity.
 /// The last residue never produces a site.
 pub fn findSites(compiled: rules.CompiledRule, sequence: []const u8, out: []usize) usize {
     return switch (compiled) {
@@ -86,13 +87,6 @@ pub const WindowCursor = struct {
 
             const width = self.width;
             const segment = self.segment;
-            if (width == width_limit) {
-                self.segment += 1;
-                self.width = 1;
-            } else {
-                self.width += 1;
-            }
-
             const end_segment = segment + width;
             const start = if (segment == 0) 0 else self.sites[segment - 1];
             const end = if (end_segment == self.segment_count)
@@ -100,6 +94,12 @@ pub const WindowCursor = struct {
             else
                 self.sites[end_segment - 1];
             const length = end - start;
+            if (width == width_limit or length >= self.max_len) {
+                self.segment += 1;
+                self.width = 1;
+            } else {
+                self.width += 1;
+            }
             if (length < self.min_len or length > self.max_len) continue;
 
             return .{ .start = start, .end = end, .missed = width - 1 };
@@ -144,7 +144,7 @@ pub fn countAcceptedWindows(
             if (length >= min_len and length <= max_len) {
                 count = std.math.add(usize, count, 1) catch return error.CountOverflow;
             }
-            if (width == max_width or width == remaining) break;
+            if (length >= max_len or width == max_width or width == remaining) break;
             width += 1;
         }
     }

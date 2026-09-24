@@ -91,6 +91,7 @@ printf '%s\n' \
     'FASTA preserves duplicate occurrences in input, start, then end order.' \
     'Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.' \
     'Count output reports records, residues, internal sites, and accepted occurrences.' \
+    'Output from a failed command may be partial and must be discarded.' \
     '' \
     'Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.' \
     'Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.' \
@@ -127,6 +128,12 @@ cmp -- "$check_dir/count.expected" "$check_dir/count-path.out"
 printf '%s\n' 'records=4	residues=19	sites=4	peptides=7' >"$check_dir/custom-count.expected"
 cmp -- "$check_dir/custom-count.expected" "$check_dir/custom-count.out"
 [[ ! -s $check_dir/custom-count.err ]]
+
+printf '%s' '{"schema":"zpx.rule.v1","name":"pipe","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}' > "$check_dir/rule.json"
+"$binary" digest tests/data/digest.fa --rule-file <(cat "$check_dir/rule.json") --format count \
+    > "$check_dir/rule-pipe.out" 2> "$check_dir/rule-pipe.err"
+cmp -- "$check_dir/custom-count.expected" "$check_dir/rule-pipe.out"
+[[ ! -s $check_dir/rule-pipe.err ]]
 
 "$binary" digest - --digest trypsin-no-proline --missed 1 --format count \
     < tests/data/digest.fa >"$check_dir/count-stdin.out" 2>"$check_dir/count-stdin.err"

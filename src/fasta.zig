@@ -36,6 +36,7 @@ pub const Reader = struct {
     returned_record: bool = false,
     has_pending_header: bool = false,
     finished: bool = false,
+    failure: ?anyerror = null,
 
     /// Opens one path or standard input when `path` is `-`. The reader borrows `path`.
     pub fn open(
@@ -93,7 +94,12 @@ pub const Reader = struct {
     }
 
     /// Returns the next record. The record borrows `self` until the next call.
+    /// Validating the next header can fail before the current record is returned.
+    /// After any error, later calls return that error without reading or returning records.
     pub fn next(self: *Reader) !?ProteinRecord {
+        if (self.failure) |err| return err;
+        errdefer |err| self.failure = err;
+
         if (self.returned_record) {
             self.returned_record = false;
             self.sequence.clearRetainingCapacity();

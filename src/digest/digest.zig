@@ -48,6 +48,7 @@ const HELP_TEXT =
     "FASTA preserves duplicate occurrences in input, start, then end order.\n" ++
     "Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.\n" ++
     "Count output reports records, residues, internal sites, and accepted occurrences.\n" ++
+    "Output from a failed command may be partial and must be discarded.\n" ++
     "\n" ++
     "Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.\n" ++
     "Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.\n" ++
@@ -94,6 +95,7 @@ pub fn run(
 }
 
 /// Processes records from a caller-owned FASTA reader.
+/// On failure, `writer` may contain partial output, which the caller must discard.
 pub fn runReader(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
@@ -115,7 +117,8 @@ pub fn runReader(
 
         if (record.sequence.len == 0) continue;
 
-        try sites.resize(allocator, record.sequence.len);
+        const site_capacity = if (options.profile.rule == .no_cleavage) 0 else record.sequence.len;
+        try sites.resize(allocator, site_capacity);
         const site_count = cleavage.findSites(options.profile.rule, record.sequence, sites.items);
         try addCounter(&counts.sites, site_count);
 
@@ -279,16 +282,17 @@ fn readRuleFile(
         return error.RuleFileOpenFailed;
     defer file.close(io);
 
-    const stat = file.stat(io) catch return error.RuleFileReadFailed;
-    const length = std.math.cast(usize, stat.size) orelse return error.RuleFileTooLarge;
-    if (length > MAX_RULE_FILE_BYTES) return error.RuleFileTooLarge;
-
     var read_buffer: [8192]u8 = undefined;
     var file_reader = std.Io.File.readerStreaming(file, io, &read_buffer);
-    return file_reader.interface.readAlloc(allocator, length) catch |err| switch (err) {
+    // Allow an EOF check after exactly the maximum document size.
+    const bytes = file_reader.interface.allocRemaining(allocator, .limited(MAX_RULE_FILE_BYTES + 1)) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.RuleFileTooLarge,
         else => error.RuleFileReadFailed,
     };
+    errdefer allocator.free(bytes);
+    if (bytes.len > MAX_RULE_FILE_BYTES) return error.RuleFileTooLarge;
+    return bytes;
 }
 
 const LengthBounds = struct {

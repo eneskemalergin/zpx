@@ -265,6 +265,28 @@ test "[integration] - [digest]: count mode matches occurrence totals without row
     );
 }
 
+test "[integration] - [no-cleavage]: emits records without allocating site scratch" {
+    for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
+        var input = std.Io.Reader.fixed(">protein\nAKRP\n");
+        var reader = fasta.Reader.init(std.testing.allocator, &input, "fixture");
+        defer reader.deinit();
+        var buffer: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        const counts = try digest.runReader(std.testing.failing_allocator, &reader, .{
+            .input = "fixture",
+            .profile = try rules.resolve("no-cleavage"),
+            .format = format,
+        }, &writer);
+        try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 4, .peptides = 1 }, counts);
+        const expected = switch (format) {
+            .count => "records=1\tresidues=4\tsites=0\tpeptides=1\n",
+            .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tprotein\t0\t4\t0\tAKRP\n",
+            .fasta => ">protein\nAKRP\n",
+        };
+        try std.testing.expectEqualStrings(expected, writer.buffered());
+    }
+}
+
 test "[property] - [windows]: every short site layout matches independent spans" {
     var sites: [8]usize = undefined;
     var expected: [36]cleavage.Window = undefined;
@@ -523,6 +545,26 @@ test "[integration] - [protein reader]: releases owned file buffers on allocatio
     try std.testing.checkAllAllocationFailures(std.testing.allocator, readPathWithAllocator, .{path});
 }
 
+test "[failure] - [protein reader]: repeats the first error without consuming more input" {
+    const cases = [_]struct { input: []const u8, err: anyerror }{
+        .{ .input = ">first\nAK\n>\nAA\n>third\nR\n", .err = error.EmptyIdentifier },
+        .{ .input = ">first\nAK*\nAA\n>third\nR\n", .err = error.InvalidSequenceByte },
+        .{ .input = "AK\n>next\nAA\n", .err = error.SequenceBeforeHeader },
+        .{ .input = ">bad\x01\nAA\n>next\nR\n", .err = error.InvalidIdentifierByte },
+    };
+    for (cases) |case| {
+        var input = std.Io.Reader.fixed(case.input);
+        var reader = fasta.Reader.init(std.testing.allocator, &input, "fixture");
+        defer reader.deinit();
+        try std.testing.expectError(case.err, reader.next());
+        const consumed = input.seek;
+        for (0..3) |_| {
+            try std.testing.expectError(case.err, reader.next());
+            try std.testing.expectEqual(consumed, input.seek);
+        }
+    }
+}
+
 test "[edge] - [protein reader]: preserves sequence bytes across line and buffer boundaries" {
     const pattern = "ACDEFGHIKLMNPQRSTVWYBXZ";
     const expected = pattern ** ((64 * 1024 + 1) / pattern.len + 1);
@@ -632,36 +674,38 @@ test "[integration] - [digest]: propagates a read failure after a complete recor
 }
 
 test "[integration] - [digest]: rejects malformed later records without a success count" {
-    const cases = [_]struct { tail: []const u8, err: anyerror }{
+    const cases = [_]struct { tail: []const u8, err: anyerror, valid_header: bool = false }{
         .{ .tail = ">\r\nKKKK\r\n", .err = error.EmptyIdentifier },
         .{ .tail = "> \t\r\nKKKK", .err = error.EmptyIdentifier },
         .{ .tail = ">bad\x00id\nAK\n", .err = error.InvalidIdentifierByte },
         .{ .tail = ">bad\x7fid\nAK\n", .err = error.InvalidIdentifierByte },
-        .{ .tail = ">bad\nAC*\n", .err = error.InvalidSequenceByte },
-        .{ .tail = ">bad\nAC D\n", .err = error.InvalidSequenceByte },
-        .{ .tail = ">bad\nAC1\n", .err = error.InvalidSequenceByte },
+        .{ .tail = ">bad\nAC*\n", .err = error.InvalidSequenceByte, .valid_header = true },
+        .{ .tail = ">bad\nAC D\n", .err = error.InvalidSequenceByte, .valid_header = true },
+        .{ .tail = ">bad\nAC1\n", .err = error.InvalidSequenceByte, .valid_header = true },
     };
     for (cases) |case| {
-        for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
-            var input: [128]u8 = undefined;
-            const bytes = try std.fmt.bufPrint(&input, ">first\nAK\n>empty\n{s}", .{case.tail});
-            var reader = std.Io.Reader.fixed(bytes);
-            var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
-            defer fasta_reader.deinit();
+        for ([_][]const u8{ "", ">empty\n" }) |separator| {
+            for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
+                var input: [128]u8 = undefined;
+                const bytes = try std.fmt.bufPrint(&input, ">first\nAK\n{s}{s}", .{ separator, case.tail });
+                var reader = std.Io.Reader.fixed(bytes);
+                var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+                defer fasta_reader.deinit();
 
-            var output_buffer: [128]u8 = undefined;
-            var writer = std.Io.Writer.fixed(&output_buffer);
-            try std.testing.expectError(case.err, digest.runReader(std.testing.allocator, &fasta_reader, .{
-                .input = "fixture",
-                .profile = try rules.resolve("trypsin-no-proline"),
-                .format = format,
-            }, &writer));
-            const expected = switch (format) {
-                .count => "",
-                .fasta => ">first\nAK\n",
-                .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
-            };
-            try std.testing.expectEqualStrings(expected, writer.buffered());
+                var output_buffer: [128]u8 = undefined;
+                var writer = std.Io.Writer.fixed(&output_buffer);
+                try std.testing.expectError(case.err, digest.runReader(std.testing.allocator, &fasta_reader, .{
+                    .input = "fixture",
+                    .profile = try rules.resolve("trypsin-no-proline"),
+                    .format = format,
+                }, &writer));
+                const expected = if (separator.len == 0 and !case.valid_header) "" else switch (format) {
+                    .count => "",
+                    .fasta => ">first\nAK\n",
+                    .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
+                };
+                try std.testing.expectEqualStrings(expected, writer.buffered());
+            }
         }
     }
 }
@@ -893,6 +937,41 @@ test "[failure] - [custom rule file]: rejects nested exclusion fields" {
         };
         owned.deinit();
         return error.TestExpectedError;
+    }
+}
+
+test "[integration] - [custom rule file]: bounds bytes read through EOF" {
+    const document =
+        \\{"schema":"zpx.rule.v1","name":"bounded","kind":"no_cleavage","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal"}
+    ;
+    const limit = 1 << 20;
+    const bytes = try std.testing.allocator.alloc(u8, limit + 1);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes, ' ');
+    @memcpy(bytes[0..document.len], document);
+
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = "" });
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">id\nAA\n" });
+    const rule_path = try directory.dir.realPathFileAlloc(std.testing.io, "rule.json", std.testing.allocator);
+    defer std.testing.allocator.free(rule_path);
+    const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
+    defer std.testing.allocator.free(input_path);
+
+    for ([_]usize{ 0, document.len, limit - 1, limit, limit + 1 }) |length| {
+        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = bytes[0..length] });
+        var args = cli.Args.init(&.{ input_path, "--rule-file", rule_path, "--format", "count" });
+        var buffer: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        if (length == 0 or length > limit) {
+            const expected = if (length == 0) error.InvalidRuleFile else error.RuleFileTooLarge;
+            try std.testing.expectError(expected, digest.run(std.testing.allocator, std.testing.io, &args, &writer));
+            try std.testing.expectEqualStrings("", writer.buffered());
+        } else {
+            _ = try digest.run(std.testing.allocator, std.testing.io, &args, &writer);
+            try std.testing.expectEqualStrings("records=1\tresidues=2\tsites=0\tpeptides=1\n", writer.buffered());
+        }
     }
 }
 
