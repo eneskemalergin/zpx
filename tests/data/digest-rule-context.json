@@ -1,0 +1,18 @@
+{
+  "schema": "zpx.rule.v1",
+  "name": "example-context",
+  "kind": "context",
+  "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+  "boundary": "internal",
+  "accept": [
+    {
+      "before": ["KR"],
+      "reject": [{"after": ["P"]}]
+    },
+    {
+      "before": ["K", "W"],
+      "after": ["P"]
+    }
+  ],
+  "reject": [{"before": ["K", "C"], "after": ["D"]}]
+}

@@ -15,13 +15,13 @@ tools/install.sh --check all
 tools/venv/bin/python -I tools/check-rule-sources.py
 ```
 
-- `check.sh` checks formatting, runs Debug and ReleaseFast tests, rejects ReleaseSmall, builds the ReleaseFast executable, and checks its CLI behavior. The September 24 run passes 82 tests in each mode and the installed CLI checks. Those checks cover profile inspection, custom rules, path/stdin input, diagnostics, and output failures in count, TSV, and FASTA modes. It does not install or compare peers.
+- `check.sh` checks formatting, runs Debug and ReleaseFast tests, rejects ReleaseSmall, builds the ReleaseFast executable, and checks its CLI behavior. The September 24 run passes 84 tests in each mode and the installed CLI checks. Those checks cover profile inspection, custom rules, path/stdin input, diagnostics, and output failures in count, TSV, and FASTA modes. It does not install or compare peers.
 - `install.sh --check all` checks installed Python distribution versions, Sage's reported version, and the native OpenMS version token. It checks small digestion fixtures, including Sage's per-protein sequence deduplication and decoy-tagged records, four Sage profiles, four pyOpenMS profiles, and native OpenMS Trypsin/P peptide multiplicities. These checks pass on September 24. They do not invoke `zpx` or compare full datasets.
-- The ignored local `check-rule-sources.py` checks 80 source mappings: 39 installed Pyteomics or local OpenMS table entries, 40 Cleaver entries, and one saved PeptideCutter result. The September 24 run passes 1,707,348 internal-site comparisons across 79 table entries and 21,612 inputs, plus 916 internal positions in the PeptideCutter result. The generated inputs include every A-Z sequence of length zero through three, longer contexts, and single-residue substitutions. The check validates selectors, expressions, recorded revisions, fixture references, and internal cuts. It rejects Python's `-O` mode, which would disable its assertions. This optional file is separate from `check.sh` and is not required for a clean checkout.
+- The ignored local `check-rule-sources.py` checks 80 source mappings: 39 installed Pyteomics or local OpenMS table entries, 40 Cleaver entries, and one saved PeptideCutter result. The September 24 run passes 1,707,585 internal-site comparisons across 79 table entries and 21,615 inputs, plus 916 internal positions in the PeptideCutter result. The generated inputs include every A-Z sequence of length zero through three, longer contexts, and single-residue substitutions. The check validates selectors, expressions, recorded revisions, fixture references, and internal cuts. It rejects Python's `-O` mode, which would disable its assertions. This optional file is separate from `check.sh` and is not required for a clean checkout.
 
 Build `zpx` before running the source checker; it uses `zig-out/bin/zpx` without rebuilding it. The checker reads Pyteomics 5.0.1, local OpenMS XML, the downloaded Cleaver source archive, and the saved PeptideCutter response described below. It checks the catalog's recorded OpenMS revision against its expected pin, but does not authenticate the local XML against an upstream checkout. Internal-site agreement does not establish equality of peptide coordinates, occurrence counts, missed-cleavage behavior, or complete peer digestion output.
 
-The September 24 catalog contains 71 runnable profiles and 84 source mappings, all marked `validated`. Eighty mappings name the optional source checker; the other four name root fixtures. These labels describe the recorded checks. Listing profiles or running root tests does not rerun external checks.
+The September 24 catalog contains 71 runnable profiles and 84 source mappings, all marked `validated`. Eighty mappings name the optional source checker, three name `tools/install.sh --check sage`, and one names a root test. These labels describe the recorded checks. Listing profiles or running root tests does not rerun external checks.
 
 ### Cleaver and PeptideCutter checks
 
@@ -66,6 +66,12 @@ ZEBRAC=/path/to/zebrac
 The September 24 checks use `/home/eke/bin/zig`, reporting `0.16.0`, and `/home/eke/bin/zebrac`, reporting `0.6.2`. Neither executable is stored here, and their acquisition procedures are not retained in this repository. Do not silently substitute a system compiler or another benchmark runner.
 
 Use ReleaseFast builds for timing. This zebrac version measures wall time, peak RSS, page faults, and hardware counters. Its JSON contains summaries rather than individual samples and has no CPU-time field. No accepted product performance threshold exists.
+
+### September 24 digest measurements
+
+The retained [window comparison](build/digest-work-20260924/windows.md) checks 28 complete outputs and measures the change that counts accepted endpoint ranges and skips too-short windows. Dense synthetic jobs improve by more than 96%; representative count jobs range from 3.9% faster to 2.2% slower. Representative TSV jobs are 3.3% to 6.3% slower, within the declared 10% acceptance limit. The report records this tradeoff, exact commands, inputs, builds, and sample summaries. It does not restore the missing September 9 reports.
+
+The [scratch investigation](build/digest-work-20260924/scratch.md) separates allocator requests from peak resident memory. An 8 MiB protein requests about 96 MiB of site capacity after ArrayList growth, but measured extra peak RSS is zero without cuts, at most 256 KiB with sparse cuts, and 64 MiB with dense cuts. Human and E. coli cumulative scratch requests are 457,736 and 49,640 bytes. The investigation keeps the current allocation strategy; strict allocator budgets, address-space limits, and other platforms remain untested. The report includes the instrumented caller, repeat commands, all 18 count comparisons, and runner summaries. Both reports and their inputs are local ignored files.
 
 ## Install the peers
 

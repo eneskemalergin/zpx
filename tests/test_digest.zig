@@ -1153,6 +1153,21 @@ test "[integration] - [custom rule file]: generated contexts match independent p
     }
 }
 
+test "[integration] - [custom rule file]: documented examples produce the stated cuts" {
+    const cases = [_]struct { document: []const u8, sequence: []const u8, sites: []const usize }{
+        .{ .document = @embedFile("data/digest-rule-pockets.json"), .sequence = "AKPAKAR", .sites = &.{5} },
+        .{ .document = @embedFile("data/digest-rule-context.json"), .sequence = "CKDAKPAWKP", .sites = &.{9} },
+        .{ .document = @embedFile("data/digest-rule-no-cleavage.json"), .sequence = "CKDAKPAWKP", .sites = &.{} },
+    };
+    for (cases) |case| {
+        var owned = try rules.compileRuleFile(std.testing.allocator, case.document, null);
+        defer owned.deinit();
+        var sites: [16]usize = undefined;
+        const count = cleavage.findSites(owned.rule, case.sequence, &sites);
+        try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
+    }
+}
+
 test "[integration] - [custom rule file]: fixed contexts execute through the digest kernel" {
     const document =
         \\{

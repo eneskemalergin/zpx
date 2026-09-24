@@ -1,0 +1,115 @@
+# Custom digest rules
+
+Status: **Active** (last updated: 2026-09-24)
+
+The private `digest` command reads bounded JSON rules with `--rule-file PATH`. Run these examples from the repository root after building `zig-out/bin/zpx` with Zig 0.16.0. The command and `zpx.rule.v1` format remain private and may change.
+
+Inspect a rule without opening a FASTA input:
+
+```bash
+./zig-out/bin/zpx digest --explain --rule-file tests/data/digest-rule-context.json
+```
+
+Use it to digest a file:
+
+```bash
+./zig-out/bin/zpx digest tests/data/digest.fa \
+    --rule-file tests/data/digest-rule-context.json \
+    --missed 1 --length 2:40 --format tsv
+```
+
+Choose one of `--digest NAME`, `--rule-file PATH`, `--cut-after RESIDUES`, or `--cut-before RESIDUES`. `--restrict` belongs to the last two forms. `--missed`, `--length`, and `--format` control digestion and output independently of the selected rule. The examples below are also [test fixtures](../../tests/data/).
+
+## Shared fields and behavior
+
+Every rule requires `schema`, `name`, `kind`, `alphabet`, and `boundary`. Use the exact schema, alphabet, and boundary values shown below. `name` is a label of 1 through 128 bytes, without ASCII whitespace or control bytes.
+
+FASTA input is normalized to uppercase ASCII A-Z. Residue letters in JSON must already be uppercase. Each letter represents itself: `X` matches a literal X and does not match every residue. A residue string contains at most 26 bytes; repeated letters are allowed. Unknown fields, duplicate JSON keys, and arbitrary regular expressions are rejected.
+
+Rules select internal cut positions. Protein ends are implicit peptide boundaries, and empty peptides are never emitted. The command defaults to zero missed cleavages and a minimum length of one. Length bounds are inclusive. TSV coordinates are zero-based, half-open `[start, end)` offsets into normalized proteins.
+
+## Residue sets
+
+[Copy the pockets example](../../tests/data/digest-rule-pockets.json). It cuts after K or R except when the next residue is P:
+
+```json
+{
+  "schema": "zpx.rule.v1",
+  "name": "example-pockets",
+  "kind": "pockets",
+  "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+  "boundary": "internal",
+  "direction": "after",
+  "cut": "KR",
+  "restrict": "P"
+}
+```
+
+`cut` is required and nonempty. `restrict` is optional and defaults to the empty set. For `direction: "after"`, restriction checks the next residue. For `direction: "before"`, restriction checks the residue at which the cut is requested, so `cut: "DP", restrict: "P"` cuts only before D.
+
+For `AKPAKAR`, this example produces the internal cut at position 5. The K followed by P is blocked; the terminal R adds no internal cut.
+
+## Fixed contexts and exclusions
+
+[Copy the context example](../../tests/data/digest-rule-context.json). This teaching rule cuts after K or R, blocks a following P, allows the K in WKP, and blocks the K in CKD:
+
+```json
+{
+  "schema": "zpx.rule.v1",
+  "name": "example-context",
+  "kind": "context",
+  "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+  "boundary": "internal",
+  "accept": [
+    {
+      "before": ["KR"],
+      "reject": [{"after": ["P"]}]
+    },
+    {
+      "before": ["K", "W"],
+      "after": ["P"]
+    }
+  ],
+  "reject": [{"before": ["K", "C"], "after": ["D"]}]
+}
+```
+
+`before` and `after` both list positions nearest to the cut first. For `WK|P`, use `before: ["K", "W"]` and `after: ["P"]`. Every listed position must exist and match. An omitted or empty array places no condition on that side.
+
+An alternative's `reject` array vetoes only that alternative. Another matching alternative can still accept the cut, as WKP does here. The top-level `reject` array vetoes a cut accepted by any alternative. Rejection patterns cannot contain another `reject` field. An empty pattern `{}` matches every internal position, including when used as a rejection pattern.
+
+Any position can use an include/exclude object instead of a residue string. For example, this value matches any A-Z residue except P:
+
+```json
+{"include": "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "exclude": "P"}
+```
+
+`include` is required and nonempty. `exclude` is optional. The resulting set may be empty, in which case that pattern cannot match.
+
+Patterns may also set `anchor: "start"` to require their left context to begin at the protein start. This requires a nonempty `before` array. For example, `before: ["K", "M"], anchor: "start"` accepts the cut in `MK|A` but not `AMK|A`. The default anchor is `"none"`.
+
+`CKDAKPAWKP` has one internal cut at position 9 under the complete example above.
+
+## No cleavage
+
+[Copy the no-cleavage example](../../tests/data/digest-rule-no-cleavage.json):
+
+```json
+{
+  "schema": "zpx.rule.v1",
+  "name": "example-no-cleavage",
+  "kind": "no_cleavage",
+  "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+  "boundary": "internal"
+}
+```
+
+This emits each nonempty protein as one peptide if its length passes the requested bounds. It has no internal cut sites, regardless of `--missed`.
+
+## Limits and errors
+
+The command reads at most 1 MiB of JSON, including whitespace. Context rules require 1 through 64 accepted alternatives and at most 128 patterns in total, counting accepted alternatives and every local and global rejection. Each pattern has at most eight positions on each side of the cut.
+
+Syntax errors report one-based line and column numbers. Invalid fields report a path such as `accept[1].before[0].include`; array indices start at zero. Unknown keys containing punctuation or whitespace use JSON string brackets. The CLI quotes and escapes the complete path. Paths longer than 128 bytes are truncated and marked `(truncated)`. Semantic field errors do not report JSON source positions.
+
+`--explain` prints the compiled rule and shared digestion settings; it does not establish biological validity for a custom rule. For the limits of built-in source checks, see [local tool verification](../../tools/README.md#current-verification).

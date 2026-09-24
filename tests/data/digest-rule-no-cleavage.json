@@ -1,0 +1,7 @@
+{
+  "schema": "zpx.rule.v1",
+  "name": "example-no-cleavage",
+  "kind": "no_cleavage",
+  "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+  "boundary": "internal"
+}
