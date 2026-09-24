@@ -113,7 +113,7 @@ check_sage() {
 check_openms() {
     local digestor=$1
     OPENMS_HOME_PATH=$check_dir "$digestor" --help > "$check_dir/openms-help" 2>&1
-    grep -F "Version: $OPENMS_VERSION" "$check_dir/openms-help" > /dev/null ||
+    [[ $(awk '$1 == "Version:" { print $2; exit }' "$check_dir/openms-help") == "$OPENMS_VERSION" ]] ||
         fail 'unexpected OpenMS version'
     OPENMS_HOME_PATH=$check_dir "$digestor" -in "$check_dir/input.fa" -out "$check_dir/openms.fasta" \
         -enzyme Trypsin/P -missed_cleavages 1 -min_length 1 -max_length 100 \
