@@ -117,7 +117,8 @@ grep -Fqx 'profile: trypsin-no-proline' "$check_dir/explain.out"
 grep -Fqx 'shape: residue_set' "$check_dir/explain.out"
 grep -Fqx '  cut: [KR]' "$check_dir/explain.out"
 grep -Fqx '  coordinates: zero-based half-open [start,end)' "$check_dir/explain.out"
-grep -Fqx '    fixture: validated' "$check_dir/explain.out"
+grep -Fqx '    source: Pyteomics psims_rules' "$check_dir/explain.out"
+grep -Fqx '    expression: (?<=[KR])' "$check_dir/explain.out"
 
 "$binary" digest tests/data/digest.fa --digest trypsin-no-proline --missed 1 --format count \
     >"$check_dir/count-path.out" 2>"$check_dir/count-path.err"

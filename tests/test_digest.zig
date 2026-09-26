@@ -1220,6 +1220,44 @@ test "[integration] - [custom rule file]: distinguishes local and global rejecti
     }
 }
 
+test "[integration] - [profile inspection]: emits only rule source fields" {
+    var catalog_buffer: [32768]u8 = undefined;
+    var catalog = std.Io.Writer.fixed(&catalog_buffer);
+    try rules.writeCatalog(&catalog);
+    var profiles = std.mem.splitScalar(u8, catalog.buffered(), '\n');
+    _ = profiles.next();
+
+    while (profiles.next()) |row| {
+        if (row.len == 0) continue;
+        const name = row[0 .. std.mem.indexOfScalar(u8, row, '\t') orelse return error.TestUnexpectedResult];
+        var buffer: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try rules.writeExplanation(&writer, try rules.resolve(name));
+        const text = writer.buffered();
+        const start = std.mem.indexOf(u8, text, "evidence:\n") orelse return error.TestUnexpectedResult;
+        var lines = std.mem.splitScalar(u8, text[start + "evidence:\n".len ..], '\n');
+        var field_count: usize = 0;
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            if (std.mem.startsWith(u8, line, "  [")) {
+                try std.testing.expectEqual(@as(usize, 0), field_count % 7);
+                continue;
+            }
+            try std.testing.expect(std.mem.startsWith(u8, line, "    "));
+            const end = std.mem.indexOf(u8, line, ": ") orelse return error.TestUnexpectedResult;
+            const key = line[4..end];
+            var allowed = false;
+            for ([_][]const u8{ "class", "relation", "source", "selector", "revision", "expression", "note" }) |field| {
+                if (std.mem.eql(u8, key, field)) allowed = true;
+            }
+            try std.testing.expect(allowed);
+            field_count += 1;
+        }
+        try std.testing.expect(field_count >= 7);
+        try std.testing.expectEqual(@as(usize, 0), field_count % 7);
+    }
+}
+
 test "[integration] - [custom rule file]: owns its label and contexts after input is overwritten" {
     var document =
         \\{"schema":"zpx.rule.v1","name":"owned","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]}],"reject":[{"before":["K","D"]}]}

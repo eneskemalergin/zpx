@@ -112,4 +112,4 @@ The command reads at most 1 MiB of JSON, including whitespace. Context rules req
 
 Syntax errors report one-based line and column numbers. Invalid fields report a path such as `accept[1].before[0].include`; array indices start at zero. Unknown keys containing punctuation or whitespace use JSON string brackets. The CLI quotes and escapes the complete path. Paths longer than 128 bytes are truncated and marked `(truncated)`. Semantic field errors do not report JSON source positions.
 
-`--explain` prints the compiled rule and shared digestion settings; it does not establish biological validity for a custom rule. For the limits of built-in source checks, see [local tool verification](../../tools/README.md#current-verification).
+`--explain` prints the compiled rule, shared digestion settings, and source descriptions. Source descriptions identify the rule being used; they do not establish biological validity for a custom rule.

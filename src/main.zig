@@ -378,8 +378,6 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    selector: project:trypsin_p\n" ++
             "    revision: private\n" ++
             "    expression: cut after KR\n" ++
-            "    fixture: validated\n" ++
-            "    fixture_reference: tests/test_digest.zig: canonical rules match scalar boundaries\n" ++
             "    note: \n" ++
             "  [1]\n" ++
             "    class: implementation_exact\n" ++
@@ -388,8 +386,6 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    selector: Trypsin/P\n" ++
             "    revision: 5.0.1\n" ++
             "    expression: (?<=[KR])\n" ++
-            "    fixture: validated\n" ++
-            "    fixture_reference: tools/check-rule-sources.py\n" ++
             "    note: root terminal policy is explicit\n" ++
             "  [2]\n" ++
             "    class: peer_comparator\n" ++
@@ -398,8 +394,6 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    selector: sage:trypsin_p\n" ++
             "    revision: v0.14.7@99407db6\n" ++
             "    expression: cut after KR; no suffix restriction\n" ++
-            "    fixture: validated\n" ++
-            "    fixture_reference: tools/install.sh --check sage\n" ++
             "    note: Sage additionally deduplicates peptide strings per protein\n",
         result.stdout,
     );
@@ -524,8 +518,6 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
         "    selector: custom\n" ++
         "    revision: private\n" ++
         "    expression: bounded residue sets, fixed contexts, or no cleavage\n" ++
-        "    fixture: unverified\n" ++
-        "    fixture_reference: \n" ++
         "    note: executable custom input; no comparator is implied\n";
     for (cases) |case| {
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.fields });

@@ -174,14 +174,6 @@ pub const EvidenceRelation = enum {
     variant,
 };
 
-/// Reports whether a source mapping has an independently checked fixture.
-pub const FixtureStatus = enum {
-    validated,
-    missing,
-    unverified,
-    not_applicable,
-};
-
 /// A source or peer mapping attached to one canonical semantic rule.
 pub const Evidence = struct {
     class: EvidenceClass,
@@ -190,8 +182,6 @@ pub const Evidence = struct {
     selector: []const u8,
     revision: []const u8,
     expression: []const u8,
-    fixture: FixtureStatus,
-    fixture_reference: []const u8 = "",
     note: []const u8 = "",
 };
 
@@ -261,7 +251,6 @@ const CUSTOM_DEFINITION = RuleDefinition{
         .selector = "custom",
         .revision = "private",
         .expression = "bounded residue sets, fixed contexts, or no cleavage",
-        .fixture = .unverified,
         .note = "executable custom input; no comparator is implied",
     }},
 };
@@ -773,8 +762,6 @@ const RULE_CATALOG = [_]RuleDefinition{
                 "5.0.1",
                 "(?<=[KR])",
                 "root terminal policy is explicit",
-                .validated,
-                "tools/check-rule-sources.py",
             ),
             sageEvidence(
                 "sage:trypsin_p",
@@ -1374,8 +1361,6 @@ fn makeEvidence(
     revision: []const u8,
     expression: []const u8,
     note: []const u8,
-    fixture_status: FixtureStatus,
-    fixture_reference: []const u8,
 ) Evidence {
     return .{
         .class = class,
@@ -1384,8 +1369,6 @@ fn makeEvidence(
         .selector = selector,
         .revision = revision,
         .expression = expression,
-        .fixture = fixture_status,
-        .fixture_reference = fixture_reference,
         .note = note,
     };
 }
@@ -1404,8 +1387,6 @@ fn pyteomicsEvidence(
         "5.0.1",
         expression,
         note,
-        .validated,
-        "tools/check-rule-sources.py",
     );
 }
 
@@ -1415,11 +1396,9 @@ fn peptideCutterEvidence(selector: []const u8, expression: []const u8) Evidence 
         .equivalent,
         "ExPASy PeptideCutter",
         selector,
-        "live:2026-09-24",
+        "unversioned",
         expression,
-        "cached live result on standard residues; terminal cuts filtered for root comparison",
-        .validated,
-        "tools/check-rule-sources.py",
+        "terminal cuts are excluded by the internal-boundary policy",
     );
 }
 
@@ -1436,8 +1415,6 @@ fn cleaverEvidence(
         "1.50.0@cdc76db",
         expression,
         note,
-        .validated,
-        "tools/check-rule-sources.py",
     );
 }
 
@@ -1455,8 +1432,6 @@ fn openmsEvidence(
         OPENMS_REVISION,
         expression,
         note,
-        .validated,
-        "tools/check-rule-sources.py",
     );
 }
 
@@ -1469,8 +1444,6 @@ fn projectEvidence(selector: []const u8, expression: []const u8) Evidence {
         "private",
         expression,
         "",
-        .validated,
-        "tests/test_digest.zig: canonical rules match scalar boundaries",
     );
 }
 
@@ -1488,8 +1461,6 @@ fn sageEvidence(
         "v0.14.7@99407db6",
         expression,
         note,
-        .validated,
-        "tools/install.sh --check sage",
     );
 }
 
@@ -2028,8 +1999,6 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile) !void {
         try writer.print("    selector: {s}\n", .{evidence.selector});
         try writer.print("    revision: {s}\n", .{evidence.revision});
         try writer.print("    expression: {s}\n", .{evidence.expression});
-        try writer.print("    fixture: {s}\n", .{@tagName(evidence.fixture)});
-        try writer.print("    fixture_reference: {s}\n", .{evidence.fixture_reference});
         try writer.print("    note: {s}\n", .{evidence.note});
     }
 }
@@ -2058,14 +2027,13 @@ fn writeDefinition(writer: *std.Io.Writer, definition: RuleDefinition) !void {
     try writer.writeAll("\t");
     for (definition.evidence, 0..) |evidence, index| {
         if (index > 0) try writer.writeAll(";");
-        try writer.print("{s}:{s}:{s}@{s}={s}[{s},{s},{s}]", .{
+        try writer.print("{s}:{s}:{s}@{s}={s}[{s},{s}]", .{
             @tagName(evidence.class),
             evidence.source,
             evidence.selector,
             evidence.revision,
             evidence.expression,
             @tagName(evidence.relation),
-            @tagName(evidence.fixture),
             evidence.note,
         });
     }
@@ -2304,7 +2272,7 @@ test "[unit] - [profile catalog]: writes canonical metadata and source evidence"
     try std.testing.expectEqual(@as(usize, 71), supportedCount());
 }
 
-test "[property] - [profile catalog]: every source mapping has explicit fixture state" {
+test "[property] - [profile catalog]: every source mapping identifies its rule" {
     for (RULE_CATALOG, 0..) |definition, index| {
         try std.testing.expect(std.mem.indexOfScalar(u8, definition.canonical_id, ':') == null);
         try std.testing.expect(definition.semantic != null);
@@ -2317,10 +2285,6 @@ test "[property] - [profile catalog]: every source mapping has explicit fixture 
             try std.testing.expect(evidence.selector.len > 0);
             try std.testing.expect(evidence.revision.len > 0);
             try std.testing.expect(evidence.expression.len > 0);
-            try std.testing.expect(evidence.fixture != .not_applicable);
-            if (evidence.fixture == .validated) {
-                try std.testing.expect(evidence.fixture_reference.len > 0);
-            }
         }
     }
 }
@@ -2342,10 +2306,6 @@ test "[unit] - [profile catalog]: records equivalences and intentional differenc
         RULE_CATALOG[findDefinition("trypsin-with-x-no-proline")].semantic orelse unreachable;
     try std.testing.expect(!representationEql(trypsin, trypsin_exceptions));
     try std.testing.expect(!representationEql(trypsin_x, trypsin_x_permissive));
-    try std.testing.expectEqual(
-        FixtureStatus.validated,
-        RULE_CATALOG[findDefinition("trypsin-with-exceptions")].evidence[0].fixture,
-    );
 }
 
 test "[unit] - [profile catalog]: keeps source rule representations separate" {
