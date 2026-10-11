@@ -185,7 +185,22 @@ fn expectContextPrefixes(
     }
 }
 
+const Specificity = enum { full, semi, none };
+
 fn scalarWindows(
+    sites: []const usize,
+    sequence_len: usize,
+    missed: usize,
+    min_len: usize,
+    max_len: usize,
+    out: []cleavage.Window,
+) usize {
+    return scalarSpans(.full, sites, sequence_len, missed, min_len, max_len, out);
+}
+
+// Non-specific spans ignore the missed-cleavage limit; `missed` still reports their internal sites.
+fn scalarSpans(
+    specificity: Specificity,
     sites: []const usize,
     sequence_len: usize,
     missed: usize,
@@ -197,19 +212,37 @@ fn scalarWindows(
 
     var count: usize = 0;
     for (0..sequence_len) |start| {
-        if (start != 0 and std.mem.indexOfScalar(usize, sites, start) == null) continue;
+        const start_bounded = start == 0 or std.mem.indexOfScalar(usize, sites, start) != null;
         for (start + 1..sequence_len + 1) |end| {
-            if (end != sequence_len and std.mem.indexOfScalar(usize, sites, end) == null) continue;
+            const end_bounded = end == sequence_len or std.mem.indexOfScalar(usize, sites, end) != null;
+            const accepted = switch (specificity) {
+                .full => start_bounded and end_bounded,
+                .semi => start_bounded or end_bounded,
+                .none => true,
+            };
+            if (!accepted) continue;
             var internal: usize = 0;
             for (sites) |site| {
                 if (site > start and site < end) internal += 1;
             }
-            if (internal > missed or end - start < min_len or end - start > max_len) continue;
+            if (specificity != .none and internal > missed) continue;
+            if (end - start < min_len or end - start > max_len) continue;
             out[count] = .{ .start = start, .end = end, .missed = internal };
             count += 1;
         }
     }
     return count;
+}
+
+fn containsSpan(spans: []const cleavage.Window, start: usize, end: usize) bool {
+    for (spans) |span| {
+        if (span.start == start and span.end == end) return true;
+    }
+    return false;
+}
+
+fn spanLessThan(_: void, left: cleavage.Window, right: cleavage.Window) bool {
+    return left.start < right.start or (left.start == right.start and left.end < right.end);
 }
 
 // --- Digest output and window enumeration ---
@@ -318,6 +351,72 @@ test "[property] - [windows]: every short site layout matches independent spans"
                             min_len,
                             max_len,
                         ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "[property] - [windows]: semi and non-specific oracles match independent constructions" {
+    var sites: [8]usize = undefined;
+    var full: [36]cleavage.Window = undefined;
+    var semi: [36]cleavage.Window = undefined;
+    var none: [36]cleavage.Window = undefined;
+    var constructed: [36]cleavage.Window = undefined;
+    var filtered: [36]cleavage.Window = undefined;
+    for (0..9) |length| {
+        const layouts = @as(usize, 1) << @intCast(length -| 1);
+        for (0..layouts) |layout| {
+            var site_count: usize = 0;
+            for (1..@max(length, 1)) |site| {
+                if (layout & (@as(usize, 1) << @intCast(site - 1)) != 0) {
+                    sites[site_count] = site;
+                    site_count += 1;
+                }
+            }
+            const internal_sites = sites[0..site_count];
+            for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |missed| {
+                // Sage builds semi spans as every prefix and suffix of the full spans, then filters
+                // by length; this independent construction must equal the one-bounded-end definition.
+                const unfiltered = scalarSpans(.full, internal_sites, length, missed, 1, std.math.maxInt(usize), &full);
+                var constructed_count: usize = 0;
+                for (full[0..unfiltered]) |window| {
+                    for (window.start..window.end) |cut| {
+                        for ([_][2]usize{ .{ window.start, cut + 1 }, .{ cut, window.end } }) |bounds| {
+                            if (containsSpan(constructed[0..constructed_count], bounds[0], bounds[1])) continue;
+                            constructed[constructed_count] = .{ .start = bounds[0], .end = bounds[1], .missed = 0 };
+                            constructed_count += 1;
+                        }
+                    }
+                }
+                std.mem.sort(cleavage.Window, constructed[0..constructed_count], {}, spanLessThan);
+
+                for (1..10) |min_len| {
+                    for (min_len..10) |max_len| {
+                        var filtered_count: usize = 0;
+                        for (constructed[0..constructed_count]) |span| {
+                            if (span.end - span.start < min_len or span.end - span.start > max_len) continue;
+                            filtered[filtered_count] = span;
+                            filtered_count += 1;
+                        }
+                        const semi_count = scalarSpans(.semi, internal_sites, length, missed, min_len, max_len, &semi);
+                        try std.testing.expectEqual(filtered_count, semi_count);
+                        for (filtered[0..filtered_count], semi[0..semi_count]) |expected, actual| {
+                            try std.testing.expectEqual(expected.start, actual.start);
+                            try std.testing.expectEqual(expected.end, actual.end);
+                        }
+
+                        const none_count = scalarSpans(.none, internal_sites, length, missed, min_len, max_len, &none);
+                        var closed_form: usize = 0;
+                        if (min_len <= length) {
+                            for (min_len..@min(max_len, length) + 1) |span_len| closed_form += length - span_len + 1;
+                        }
+                        try std.testing.expectEqual(closed_form, none_count);
+
+                        const full_count = scalarSpans(.full, internal_sites, length, missed, min_len, max_len, &full);
+                        for (full[0..full_count]) |span| try std.testing.expect(containsSpan(semi[0..semi_count], span.start, span.end));
+                        for (semi[0..semi_count]) |span| try std.testing.expect(containsSpan(none[0..none_count], span.start, span.end));
                     }
                 }
             }

@@ -1,4 +1,4 @@
-//! Runs the pinned Sage FASTA parser and full-specific digest without a search index.
+//! Runs the pinned Sage FASTA parser and full- or semi-specific digest without a search index.
 
 use sage_core::enzyme::{Enzyme, EnzymeParameters};
 use sage_core::fasta::Fasta;
@@ -7,13 +7,18 @@ use std::io::{self, BufWriter, Write};
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 1 && args[0] == "--help" {
-        println!("Usage: sage-digest INPUT PROFILE MISSED MIN MAX count|tsv");
+        println!("Usage: sage-digest INPUT PROFILE MISSED MIN MAX count|tsv [semi]");
         println!("Profiles: sage:trypsin, sage:trypsin_p, sage:lysc, sage:lysc_p");
         return Ok(());
     }
-    if args.len() != 6 {
-        return Err("expected INPUT PROFILE MISSED MIN MAX count|tsv (see --help)".into());
+    if args.len() != 6 && args.len() != 7 {
+        return Err("expected INPUT PROFILE MISSED MIN MAX count|tsv [semi] (see --help)".into());
     }
+    let semi = match args.get(6).map(String::as_str) {
+        None => false,
+        Some("semi") => true,
+        Some(_) => return Err("expected semi as the optional seventh argument".into()),
+    };
     let (cleave, restrict) = match args[1].as_str() {
         "sage:trypsin" => ("KR", Some('P')),
         "sage:trypsin_p" => ("KR", None),
@@ -39,7 +44,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         missed_cleavages: missed,
         min_len,
         max_len,
-        enyzme: Enzyme::new(cleave, restrict, true, false),
+        enyzme: Enzyme::new(cleave, restrict, true, semi),
     });
     let mut out = BufWriter::new(io::stdout().lock());
     if args[5] == "count" {
