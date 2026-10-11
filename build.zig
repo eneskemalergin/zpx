@@ -67,12 +67,23 @@ pub fn build(b: *std.Build) void {
     package_module.addImport("cleavage", cleavage_module);
     package_module.addImport("digest", digest_module);
 
+    const definition_module = b.createModule(.{
+        .root_source_file = b.path("src/digest/definition.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    definition_module.addImport("cleavage", cleavage_module);
+    definition_module.addImport("rules", rules_module);
+    package_module.addImport("definition", definition_module);
+
     const command_module = b.createModule(.{
         .root_source_file = b.path("src/digest/command.zig"),
         .target = target,
         .optimize = optimize,
     });
     command_module.addImport("cli", cli_module);
+    command_module.addImport("cleavage", cleavage_module);
+    command_module.addImport("definition", definition_module);
     command_module.addImport("digest", digest_module);
     command_module.addImport("fasta", fasta_module);
     command_module.addImport("rules", rules_module);
@@ -136,6 +147,7 @@ pub fn build(b: *std.Build) void {
     digest_test_module.addImport("cli", cli_module);
     digest_test_module.addImport("digest", digest_module);
     digest_test_module.addImport("command", command_module);
+    digest_test_module.addImport("definition", definition_module);
     digest_test_module.addImport("cleavage", cleavage_module);
     digest_test_module.addImport("rules", rules_module);
 

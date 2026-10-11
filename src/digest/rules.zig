@@ -1641,7 +1641,64 @@ pub fn compileRuleFile(
             return error.InvalidRuleFile;
         },
     };
-    const object = try ruleFileObject(&value, "$", diagnostic);
+    const document = try compileRuleDocument(rule_allocator, &value, diagnostic);
+    return .{
+        .arena = arena,
+        .label = document.label,
+        .semantic = document.semantic,
+        .rule = compileRule(document.semantic),
+    };
+}
+
+/// Compiles one `zpx.rule.v1` rule from an already parsed JSON value, such as a rule
+/// embedded in another document. The result owns copies of everything it keeps; `value`
+/// stays borrowed only for the call. Resets `diagnostic` and fills it on invalid input.
+pub fn compileRuleValue(
+    allocator: std.mem.Allocator,
+    value: *const std.json.Value,
+    diagnostic: ?*RuleFileDiagnostic,
+) (ResolveError || std.mem.Allocator.Error)!OwnedRule {
+    if (diagnostic) |detail| detail.* = .{};
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const rule_allocator = arena.allocator();
+    const document = try compileRuleDocument(rule_allocator, value, diagnostic);
+    const label = try rule_allocator.dupe(u8, document.label);
+    return .{
+        .arena = arena,
+        .label = label,
+        .semantic = document.semantic,
+        .rule = compileRule(document.semantic),
+    };
+}
+
+/// Prefixes the recorded field path with `key`, for a rule embedded under that key.
+pub fn prependRuleKey(diagnostic: ?*RuleFileDiagnostic, key: []const u8) void {
+    const detail = diagnostic orelse return;
+    const previous = detail.*;
+    const recorded = previous.field() orelse "";
+    const suffix = if (std.mem.eql(u8, recorded, "$")) "" else recorded;
+    const separator = if (suffix.len != 0 and suffix[0] != '[') "." else "";
+    var writer = std.Io.Writer.fixed(&detail.field_bytes);
+    writer.print("{s}{s}{s}", .{ key, separator, suffix }) catch {
+        detail.field_truncated = true;
+    };
+    detail.field_len = writer.end;
+}
+
+const RuleDocument = struct {
+    label: []const u8,
+    semantic: SemanticRule,
+};
+
+// Validates one rule object. Context patterns are allocated with `rule_allocator`;
+// the returned label borrows `value`.
+fn compileRuleDocument(
+    rule_allocator: std.mem.Allocator,
+    value: *const std.json.Value,
+    diagnostic: ?*RuleFileDiagnostic,
+) (ResolveError || std.mem.Allocator.Error)!RuleDocument {
+    const object = try ruleFileObject(value, "$", diagnostic);
 
     const schema = try ruleFileString(&object, "schema", true, diagnostic);
     if (!std.mem.eql(u8, schema, RULE_FILE_SCHEMA)) return invalidRuleField(diagnostic, "schema", "expected zpx.rule.v1");
@@ -1666,15 +1723,16 @@ pub fn compileRuleFile(
     else
         return invalidRuleField(diagnostic, "kind", "expected pockets, context, or no_cleavage");
 
-    return .{
-        .arena = arena,
-        .label = label,
-        .semantic = semantic,
-        .rule = compileRule(semantic),
-    };
+    return .{ .label = label, .semantic = semantic };
 }
 
 fn invalidRuleField(diagnostic: ?*RuleFileDiagnostic, key: ?[]const u8, message: []const u8) error{InvalidRuleFile} {
+    recordRuleField(diagnostic, key, message);
+    return error.InvalidRuleFile;
+}
+
+/// Records `message` for field `key`, or for no field when `key` is null.
+pub fn recordRuleField(diagnostic: ?*RuleFileDiagnostic, key: ?[]const u8, message: []const u8) void {
     if (diagnostic) |detail| {
         detail.message = message;
         detail.field_len = null;
@@ -1687,7 +1745,6 @@ fn invalidRuleField(diagnostic: ?*RuleFileDiagnostic, key: ?[]const u8, message:
             detail.field_len = writer.end;
         }
     }
-    return error.InvalidRuleFile;
 }
 
 fn writeRuleField(writer: *std.Io.Writer, key: []const u8) std.Io.Writer.Error!void {
@@ -1982,14 +2039,14 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile) !void {
     try writer.writeAll("rule:\n");
     try writeRuleExplanation(writer, profile.rule);
     try writer.writeAll("policy:\n");
-    try writer.writeAll("  specificity: full\n");
+    try writer.writeAll("  specificity: selected per run: full (default), semi, or none\n");
     try writer.writeAll("  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n");
-    try writer.writeAll("  missed: maximum N; emits windows with 0 through N internal sites\n");
+    try writer.writeAll("  missed: maximum N; emits spans with 0 through N internal sites; not applied to non-specific spans\n");
     try writer.writeAll("  length: inclusive bounds supplied to the digest command\n");
     try writer.writeAll("  normalization: ASCII lowercase is uppercased\n");
     try writer.writeAll("  alphabet: literal A-Z residues; ambiguity is not expanded\n");
     try writer.writeAll("  coordinates: zero-based half-open [start,end)\n");
-    try writer.writeAll("  order: input record, start boundary, then increasing window width\n");
+    try writer.writeAll("  order: input record, then increasing start, then increasing end\n");
     try writer.writeAll("evidence:\n");
     for (definition.evidence, 0..) |evidence, index| {
         try writer.print("  [{d}]\n", .{index});

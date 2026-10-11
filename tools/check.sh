@@ -76,17 +76,21 @@ cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 "$binary" digest --help >"$check_dir/digest-help.out" 2>"$check_dir/digest-help.err"
 printf '%s\n' \
-    'Usage: zpx digest INPUT --digest NAME [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]' \
+    'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--format tsv|fasta|count]' \
+    '       zpx digest INPUT --definition PATH [--format tsv|fasta|count]' \
     '       zpx digest --list-profiles' \
     '       zpx digest --explain NAME' \
     '       zpx digest --explain --rule-file PATH' \
     '       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]' \
+    '       zpx digest --explain --definition PATH' \
     '' \
     'INPUT is a FASTA path or - for standard input.' \
-    'Defaults: --missed 0 --length 1: --format tsv' \
-    '--missed N includes peptides with 0 through N internal cleavage sites.' \
+    'Defaults: --specificity full --missed 0 --length 1: --format tsv' \
+    '--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring.' \
+    '--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.' \
     '--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.' \
-    'Peptides start and end at cleavage sites or protein ends. No empty peptides are emitted.' \
+    '--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.' \
+    'No empty peptides are emitted.' \
     'Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.' \
     'TSV preserves duplicate occurrences in input, start, then end order.' \
     'FASTA emits one record per accepted occurrence using the input identifier token as its header.' \
@@ -98,6 +102,7 @@ printf '%s\n' \
     'Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.' \
     'Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.' \
     'Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.' \
+    '--definition PATH reads the rule and every digestion setting from one zpx.definition.v1 JSON file; only --format may accompany it.' \
     'For --cut-after, --restrict excludes the next residue; for --cut-before, it excludes the cut residue.' \
     'Custom rules are bounded residue sets or fixed-width contexts; arbitrary regular expressions are not accepted.' \
     >"$check_dir/digest-help.expected"
@@ -131,6 +136,31 @@ cmp -- "$check_dir/count.expected" "$check_dir/count-path.out"
 printf '%s\n' 'records=4	residues=19	sites=4	peptides=7' >"$check_dir/custom-count.expected"
 cmp -- "$check_dir/custom-count.expected" "$check_dir/custom-count.out"
 [[ ! -s $check_dir/custom-count.err ]]
+
+"$binary" digest tests/data/digest.fa --cut-after K --specificity semi --missed 1 --length 2:5 \
+    >"$check_dir/semi.out" 2>"$check_dir/semi.err"
+cmp -- tests/golden/digest/semi.tsv "$check_dir/semi.out"
+[[ ! -s $check_dir/semi.err ]]
+"$binary" digest tests/data/digest.fa --cut-after K --specificity none --length 3:4 \
+    >"$check_dir/none.out" 2>"$check_dir/none.err"
+cmp -- tests/golden/digest/none.tsv "$check_dir/none.out"
+[[ ! -s $check_dir/none.err ]]
+"$binary" digest tests/data/digest.fa --cut-after K --missed 1 --initiator-met \
+    >"$check_dir/initiator.out" 2>"$check_dir/initiator.err"
+cmp -- tests/golden/digest/initiator.tsv "$check_dir/initiator.out"
+[[ ! -s $check_dir/initiator.err ]]
+
+"$binary" digest --explain --definition tests/data/digest-definition.json >"$check_dir/definition-explain.out" 2>"$check_dir/definition-explain.err"
+[[ ! -s $check_dir/definition-explain.err ]]
+grep -Fqx 'profile: trypsin' "$check_dir/definition-explain.out"
+grep -Fqx '  specificity: semi' "$check_dir/definition-explain.out"
+grep -Fqx '  initiator_met: true' "$check_dir/definition-explain.out"
+"$binary" digest tests/data/digest.fa --definition tests/data/digest-definition.json --format count \
+    >"$check_dir/definition-count.out" 2>"$check_dir/definition-count.err"
+"$binary" digest tests/data/digest.fa --digest trypsin --specificity semi --missed 2 --length 7:50 --initiator-met --format count \
+    >"$check_dir/flags-count.out" 2>"$check_dir/flags-count.err"
+cmp -- "$check_dir/flags-count.out" "$check_dir/definition-count.out"
+[[ ! -s $check_dir/definition-count.err && ! -s $check_dir/flags-count.err ]]
 
 printf '%s' '{"schema":"zpx.rule.v1","name":"pipe","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}' > "$check_dir/rule.json"
 "$binary" digest tests/data/digest.fa --rule-file <(cat "$check_dir/rule.json") --format count \
@@ -190,7 +220,7 @@ expect_error 1 "cannot open FASTA input
   cause: FileNotFound" digest "$check_dir/missing.fa" --digest trypsin
 expect_error 2 'unexpected argument' digest --help extra
 expect_error 2 'unknown option' digest tests/data/digest.fa --digest=trypsin
-for option in --digest --missed --length --format --cut-after --cut-before --restrict; do
+for option in --digest --specificity --missed --length --format --cut-after --cut-before --restrict; do
     expect_error 2 'missing option value' digest tests/data/digest.fa "$option"
 done
 expect_error 2 'missing option value' digest --explain
@@ -203,10 +233,17 @@ done
 expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --digest lys-c
 expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --length 1: --length 2:
 expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --format count --format tsv
+expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --initiator-met --initiator-met
+expect_error 2 'definition file and digest options are both specified' digest tests/data/digest.fa --definition tests/data/digest-definition.json --digest trypsin
+expect_error 1 "cannot open definition file
+  source: \"$check_dir/missing.json\"
+  cause: FileNotFound" digest tests/data/digest.fa --definition "$check_dir/missing.json"
 expect_error 2 'profile and custom rule are both specified' digest tests/data/digest.fa --digest trypsin --cut-after K
 expect_error 2 'custom rule has invalid residue set' digest tests/data/digest.fa --cut-after k
 expect_error 2 'empty custom rule' digest tests/data/digest.fa --restrict P
 expect_error 2 'invalid output format' digest "$check_dir/missing.fa" --digest trypsin --format invalid
+expect_error 2 'invalid specificity' digest "$check_dir/missing.fa" --digest trypsin --specificity partial
+expect_error 2 'missed cleavages do not apply to non-specific digestion' digest "$check_dir/missing.fa" --digest trypsin --specificity none --missed 1
 
 printf '>dense\r\nKKKK\r\n> \t\r\nKKKK\r\n' > "$check_dir/empty-id.fa"
 printf '>dense\nKKKK\n' > "$check_dir/dense.fa"

@@ -1,6 +1,6 @@
 # Custom digest rules
 
-Status: **Active** (last updated: 2026-09-24)
+Status: **Active** (last updated: 2026-10-11)
 
 The private `digest` command reads bounded JSON rules with `--rule-file PATH`. Run these examples from the repository root after building `zig-out/bin/zpx` with Zig 0.16.0. The command and `zpx.rule.v1` format remain private and may change.
 
@@ -106,9 +106,31 @@ Patterns may also set `anchor: "start"` to require their left context to begin a
 
 This emits each nonempty protein as one peptide if its length passes the requested bounds. It has no internal cut sites, regardless of `--missed`.
 
+## Definition files
+
+A `zpx.definition.v1` file holds the rule and every digestion setting, so one file reproduces a run. [Copy the definition example](../../tests/data/digest-definition.json):
+
+```json
+{
+  "schema": "zpx.definition.v1",
+  "rule": "trypsin",
+  "specificity": "semi",
+  "missed": 2,
+  "length": {"min": 7, "max": 50},
+  "initiator_met": true
+}
+```
+
+```bash
+./zig-out/bin/zpx digest tests/data/digest.fa --definition tests/data/digest-definition.json
+./zig-out/bin/zpx digest --explain --definition tests/data/digest-definition.json
+```
+
+`schema` and `rule` are required. `rule` is a profile name or an inline rule object in the `zpx.rule.v1` format above; there are no file references. The other fields are optional and default like the options: `specificity` is `full`, `semi`, or `none` (default `full`); `missed` defaults to 0 and is rejected with `none`; `length` has `min` (default 1) and `max` (default `null`, unbounded); `initiator_met` defaults to `false`. `--definition` excludes every rule and digestion option; only `--format` may accompany it. Errors inside an inline rule report paths such as `rule.accept[0].before`.
+
 ## Limits and errors
 
-The command reads at most 1 MiB of JSON, including whitespace. Context rules require 1 through 64 accepted alternatives and at most 128 patterns in total, counting accepted alternatives and every local and global rejection. Each pattern has at most eight positions on each side of the cut.
+The command reads at most 1 MiB of JSON per rule or definition file, including whitespace. Context rules require 1 through 64 accepted alternatives and at most 128 patterns in total, counting accepted alternatives and every local and global rejection. Each pattern has at most eight positions on each side of the cut.
 
 Syntax errors report one-based line and column numbers. Invalid fields report a path such as `accept[1].before[0].include`; array indices start at zero. Unknown keys containing punctuation or whitespace use JSON string brackets. The CLI quotes and escapes the complete path. Paths longer than 128 bytes are truncated and marked `(truncated)`. Semantic field errors do not report JSON source positions.
 

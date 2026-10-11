@@ -117,12 +117,17 @@ fn isUsageError(err: anyerror) bool {
         error.ProfileDeferred,
         error.ConflictingProfileRule,
         error.InvalidRuleFile,
+        error.InvalidDefinitionFile,
+        error.DefinitionFileTooLarge,
+        error.ConflictingDefinition,
         error.RuleFileTooLarge,
         error.EmptyCustomRule,
         error.ConflictingRuleDirections,
         error.InvalidRuleResidue,
         error.RuleTooLong,
         error.InvalidFormat,
+        error.InvalidSpecificity,
+        error.MissedWithNonSpecific,
         error.InvalidLength,
         error.InvalidValue,
         => true,
@@ -146,6 +151,8 @@ fn errorText(err: anyerror) []const u8 {
         error.InvalidRuleResidue => "custom rule has invalid residue set",
         error.RuleTooLong => "custom rule residue set is too long",
         error.InvalidFormat => "invalid output format",
+        error.InvalidSpecificity => "invalid specificity",
+        error.MissedWithNonSpecific => "missed cleavages do not apply to non-specific digestion",
         error.InvalidLength => "invalid length range",
         error.InvalidValue => "invalid numeric value",
         error.InputOpenFailed => "cannot open FASTA input",
@@ -153,6 +160,11 @@ fn errorText(err: anyerror) []const u8 {
         error.RuleFileReadFailed => "rule file read failed",
         error.RuleFileTooLarge => "rule file is too large",
         error.InvalidRuleFile => "invalid rule file",
+        error.InvalidDefinitionFile => "invalid definition file",
+        error.DefinitionFileOpenFailed => "cannot open definition file",
+        error.DefinitionFileReadFailed => "definition file read failed",
+        error.DefinitionFileTooLarge => "definition file is too large",
+        error.ConflictingDefinition => "definition file and digest options are both specified",
         error.ReadFailed => "FASTA read failed",
         error.SequenceBeforeHeader => "sequence before FASTA header",
         error.EmptyIdentifier => "empty FASTA identifier",
@@ -299,6 +311,18 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
             .message = "error: repeated option\n",
         },
         .{
+            .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--missed", "1" },
+            .message = "error: definition file and digest options are both specified\n",
+        },
+        .{
+            .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "partial" },
+            .message = "error: invalid specificity\n",
+        },
+        .{
+            .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "none", "--missed", "1" },
+            .message = "error: missed cleavages do not apply to non-specific digestion\n",
+        },
+        .{
             .args = &[_][]const u8{
                 "digest",
                 "tests/data/digest.fa",
@@ -362,14 +386,14 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "  cut: [KR]\n" ++
             "  restrict: []\n" ++
             "policy:\n" ++
-            "  specificity: full\n" ++
+            "  specificity: selected per run: full (default), semi, or none\n" ++
             "  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n" ++
-            "  missed: maximum N; emits windows with 0 through N internal sites\n" ++
+            "  missed: maximum N; emits spans with 0 through N internal sites; not applied to non-specific spans\n" ++
             "  length: inclusive bounds supplied to the digest command\n" ++
             "  normalization: ASCII lowercase is uppercased\n" ++
             "  alphabet: literal A-Z residues; ambiguity is not expanded\n" ++
             "  coordinates: zero-based half-open [start,end)\n" ++
-            "  order: input record, start boundary, then increasing window width\n" ++
+            "  order: input record, then increasing start, then increasing end\n" ++
             "evidence:\n" ++
             "  [0]\n" ++
             "    class: project_owned\n" ++
@@ -397,6 +421,23 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    note: Sage additionally deduplicates peptide strings per protein\n",
         result.stdout,
     );
+}
+
+test "[cli] - [profile inspection]: explains a definition file with every setting explicit" {
+    var stdout_buffer: [8192]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const args = [_][]const u8{ "digest", "--explain", "--definition", "tests/data/digest-definition.json" };
+
+    const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
+
+    try std.testing.expectEqual(cli.Status.success, result.exit_code);
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expect(std.mem.startsWith(u8, result.stdout, "profile: trypsin\n"));
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        result.stdout,
+        "settings:\n  specificity: semi\n  missed: 2\n  length: 7:50\n  initiator_met: true\n",
+    ));
 }
 
 test "[cli] - [profile inspection]: rejects unknown names without output" {
@@ -502,14 +543,14 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
     };
     const policy_and_evidence =
         "policy:\n" ++
-        "  specificity: full\n" ++
+        "  specificity: selected per run: full (default), semi, or none\n" ++
         "  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n" ++
-        "  missed: maximum N; emits windows with 0 through N internal sites\n" ++
+        "  missed: maximum N; emits spans with 0 through N internal sites; not applied to non-specific spans\n" ++
         "  length: inclusive bounds supplied to the digest command\n" ++
         "  normalization: ASCII lowercase is uppercased\n" ++
         "  alphabet: literal A-Z residues; ambiguity is not expanded\n" ++
         "  coordinates: zero-based half-open [start,end)\n" ++
-        "  order: input record, start boundary, then increasing window width\n" ++
+        "  order: input record, then increasing start, then increasing end\n" ++
         "evidence:\n" ++
         "  [0]\n" ++
         "    class: project_owned\n" ++
@@ -601,6 +642,8 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
         &.{ "digest", "--explain", "--cut-before", "D", "--missed", "1" },
         &.{ "digest", "--explain", "--cut-before", "D", "--length", "1:10" },
         &.{ "digest", "--explain", "--cut-before", "D", "--format", "count" },
+        &.{ "digest", "--explain", "--cut-before", "D", "--specificity", "semi" },
+        &.{ "digest", "--explain", "--cut-before", "D", "--initiator-met" },
     }) |args| {
         const invalid = try runForTest(args, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.usage, invalid.exit_code);
