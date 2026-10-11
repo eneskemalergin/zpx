@@ -76,7 +76,7 @@ cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 "$binary" digest --help >"$check_dir/digest-help.out" 2>"$check_dir/digest-help.err"
 printf '%s\n' \
-    'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]' \
+    'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--format tsv|fasta|count]' \
     '       zpx digest --list-profiles' \
     '       zpx digest --explain NAME' \
     '       zpx digest --explain --rule-file PATH' \
@@ -87,6 +87,7 @@ printf '%s\n' \
     '--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring.' \
     '--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.' \
     '--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.' \
+    '--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.' \
     'No empty peptides are emitted.' \
     'Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.' \
     'TSV preserves duplicate occurrences in input, start, then end order.' \
@@ -141,6 +142,10 @@ cmp -- tests/golden/digest/semi.tsv "$check_dir/semi.out"
     >"$check_dir/none.out" 2>"$check_dir/none.err"
 cmp -- tests/golden/digest/none.tsv "$check_dir/none.out"
 [[ ! -s $check_dir/none.err ]]
+"$binary" digest tests/data/digest.fa --cut-after K --missed 1 --initiator-met \
+    >"$check_dir/initiator.out" 2>"$check_dir/initiator.err"
+cmp -- tests/golden/digest/initiator.tsv "$check_dir/initiator.out"
+[[ ! -s $check_dir/initiator.err ]]
 
 printf '%s' '{"schema":"zpx.rule.v1","name":"pipe","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}' > "$check_dir/rule.json"
 "$binary" digest tests/data/digest.fa --rule-file <(cat "$check_dir/rule.json") --format count \
@@ -213,6 +218,7 @@ done
 expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --digest lys-c
 expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --length 1: --length 2:
 expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --format count --format tsv
+expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --initiator-met --initiator-met
 expect_error 2 'profile and custom rule are both specified' digest tests/data/digest.fa --digest trypsin --cut-after K
 expect_error 2 'custom rule has invalid residue set' digest tests/data/digest.fa --cut-after k
 expect_error 2 'empty custom rule' digest tests/data/digest.fa --restrict P

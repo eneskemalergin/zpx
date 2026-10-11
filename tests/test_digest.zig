@@ -469,7 +469,7 @@ test "[property] - [spans]: span cursor and count match the reference for every 
     }
 }
 
-test "[integration] - [digest]: semi and non-specific rows match the reviewed goldens" {
+test "[integration] - [digest]: specificity and initiator rows match the reviewed goldens" {
     const cases = [_]struct { args: []const []const u8, golden: []const u8 }{
         .{
             .args = &.{ "tests/data/digest.fa", "--cut-after", "K", "--specificity", "semi", "--missed", "1", "--length", "2:5" },
@@ -478,6 +478,10 @@ test "[integration] - [digest]: semi and non-specific rows match the reviewed go
         .{
             .args = &.{ "tests/data/digest.fa", "--cut-after", "K", "--specificity", "none", "--length", "3:4" },
             .golden = @embedFile("golden/digest/none.tsv"),
+        },
+        .{
+            .args = &.{ "tests/data/digest.fa", "--cut-after", "K", "--missed", "1", "--initiator-met" },
+            .golden = @embedFile("golden/digest/initiator.tsv"),
         },
     };
     for (cases) |case| {

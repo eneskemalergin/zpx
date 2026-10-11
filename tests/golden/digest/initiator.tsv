@@ -1,0 +1,14 @@
+record	identifier	start	end	missed	peptide
+0	alpha	0	2	0	MK
+0	alpha	0	4	1	MKWK
+0	alpha	1	2	0	K
+0	alpha	1	4	1	KWK
+0	alpha	2	4	0	WK
+0	alpha	2	9	1	WKRPAAK
+0	alpha	4	9	0	RPAAK
+2	lowercase	0	3	0	AAK
+2	lowercase	0	5	1	AAKRP
+2	lowercase	3	5	0	RP
+3	lowercase	0	3	0	AAK
+3	lowercase	0	5	1	AAKRP
+3	lowercase	3	5	0	RP

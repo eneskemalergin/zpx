@@ -20,7 +20,7 @@ pub const Diagnostic = struct {
 };
 
 const HELP_TEXT =
-    "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]\n" ++
+    "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--format tsv|fasta|count]\n" ++
     "       zpx digest --list-profiles\n" ++
     "       zpx digest --explain NAME\n" ++
     "       zpx digest --explain --rule-file PATH\n" ++
@@ -31,6 +31,7 @@ const HELP_TEXT =
     "--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring.\n" ++
     "--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.\n" ++
     "--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.\n" ++
+    "--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.\n" ++
     "No empty peptides are emitted.\n" ++
     "Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.\n" ++
     "TSV preserves duplicate occurrences in input, start, then end order.\n" ++
@@ -135,6 +136,7 @@ fn parseOptions(
     var format: digest.Format = .tsv;
     var specificity: cleavage.Specificity = .full;
     var specificity_seen = false;
+    var initiator_met = false;
     var cut_after: ?[]const u8 = null;
     var cut_before: ?[]const u8 = null;
     var restrict: ?[]const u8 = null;
@@ -182,6 +184,9 @@ fn parseOptions(
             specificity_seen = true;
             const name = try args.requireValue();
             specificity = std.meta.stringToEnum(cleavage.Specificity, name) orelse return error.InvalidSpecificity;
+        } else if (std.mem.eql(u8, arg, "--initiator-met")) {
+            if (initiator_met) return error.RepeatedOption;
+            initiator_met = true;
         } else if (std.mem.eql(u8, arg, "--cut-after")) {
             if (cut_after_seen) return error.RepeatedOption;
             cut_after_seen = true;
@@ -202,7 +207,7 @@ fn parseOptions(
         }
     }
 
-    if (inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen)) {
+    if (inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met)) {
         return error.UnexpectedArgument;
     }
     if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
@@ -242,6 +247,7 @@ fn parseOptions(
         .input = input_value,
         .profile = profile,
         .specificity = specificity,
+        .initiator_met = initiator_met,
         .missed = missed,
         .min_len = min_len,
         .max_len = max_len,

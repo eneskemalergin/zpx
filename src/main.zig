@@ -614,6 +614,7 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
         &.{ "digest", "--explain", "--cut-before", "D", "--length", "1:10" },
         &.{ "digest", "--explain", "--cut-before", "D", "--format", "count" },
         &.{ "digest", "--explain", "--cut-before", "D", "--specificity", "semi" },
+        &.{ "digest", "--explain", "--cut-before", "D", "--initiator-met" },
     }) |args| {
         const invalid = try runForTest(args, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.usage, invalid.exit_code);
