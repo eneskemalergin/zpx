@@ -4,6 +4,7 @@ const std = @import("std");
 
 const cli = @import("cli");
 const cleavage = @import("cleavage");
+const definition = @import("definition");
 const digest = @import("digest");
 const fasta = @import("fasta");
 const rules = @import("rules");
@@ -21,10 +22,12 @@ pub const Diagnostic = struct {
 
 const HELP_TEXT =
     "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--format tsv|fasta|count]\n" ++
+    "       zpx digest INPUT --definition PATH [--format tsv|fasta|count]\n" ++
     "       zpx digest --list-profiles\n" ++
     "       zpx digest --explain NAME\n" ++
     "       zpx digest --explain --rule-file PATH\n" ++
     "       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]\n" ++
+    "       zpx digest --explain --definition PATH\n" ++
     "\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
     "Defaults: --specificity full --missed 0 --length 1: --format tsv\n" ++
@@ -44,6 +47,7 @@ const HELP_TEXT =
     "Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.\n" ++
     "Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.\n" ++
     "Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.\n" ++
+    "--definition PATH reads the rule and every digestion setting from one zpx.definition.v1 JSON file; only --format may accompany it.\n" ++
     "For --cut-after, --restrict excludes the next residue; for --cut-before, it excludes the cut residue.\n" ++
     "Custom rules are bounded residue sets or fixed-width contexts; arbitrary regular expressions are not accepted.\n";
 
@@ -59,6 +63,8 @@ pub fn run(
     if (diagnostic) |detail| detail.* = .{};
     var owned_rule: ?rules.OwnedRule = null;
     defer if (owned_rule) |*rule| rule.deinit();
+    var owned_definition: ?definition.Definition = null;
+    defer if (owned_definition) |*parsed| parsed.deinit();
 
     if (args.peek()) |first| {
         if (std.mem.eql(u8, first, "--help")) {
@@ -76,23 +82,24 @@ pub fn run(
         if (std.mem.eql(u8, first, "--explain")) {
             _ = args.next();
             const next = args.peek() orelse return error.MissingOptionValue;
-            const profile = if (std.mem.startsWith(u8, next, "--")) blk: {
-                const options = try parseOptions(allocator, io, args, &owned_rule, true, diagnostic);
-                break :blk options.profile;
-            } else blk: {
-                const name = try args.requireValue();
-                try args.requireEnd();
-                break :blk rules.resolve(name) catch |err| {
-                    if (diagnostic) |detail| detail.value = name;
-                    return err;
-                };
+            if (std.mem.startsWith(u8, next, "--")) {
+                const options = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, true, diagnostic);
+                try rules.writeExplanation(writer, options.profile);
+                if (owned_definition != null) try writeSettings(writer, options);
+                return .{};
+            }
+            const name = try args.requireValue();
+            try args.requireEnd();
+            const profile = rules.resolve(name) catch |err| {
+                if (diagnostic) |detail| detail.value = name;
+                return err;
             };
             try rules.writeExplanation(writer, profile);
             return .{};
         }
     }
 
-    const options = try parseOptions(allocator, io, args, &owned_rule, false, diagnostic);
+    const options = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, false, diagnostic);
     var reader = fasta.Reader.open(allocator, io, options.input) catch |err| {
         if (diagnostic) |detail| {
             detail.source = options.input;
@@ -124,6 +131,7 @@ fn parseOptions(
     io: std.Io,
     args: *cli.Args,
     owned_rule: *?rules.OwnedRule,
+    owned_definition: *?definition.Definition,
     inspection: bool,
     diagnostic: ?*Diagnostic,
 ) !digest.Options {
@@ -147,6 +155,7 @@ fn parseOptions(
     var cut_before_seen = false;
     var restrict_seen = false;
     var rule_file_seen = false;
+    var definition_path: ?[]const u8 = null;
 
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--digest")) {
@@ -184,6 +193,9 @@ fn parseOptions(
             specificity_seen = true;
             const name = try args.requireValue();
             specificity = std.meta.stringToEnum(cleavage.Specificity, name) orelse return error.InvalidSpecificity;
+        } else if (std.mem.eql(u8, arg, "--definition")) {
+            if (definition_path != null) return error.RepeatedOption;
+            definition_path = try args.requireValue();
         } else if (std.mem.eql(u8, arg, "--initiator-met")) {
             if (initiator_met) return error.RepeatedOption;
             initiator_met = true;
@@ -213,12 +225,51 @@ fn parseOptions(
     if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
     const input_value = if (inspection) "" else input orelse return error.MissingInput;
     const has_custom = cut_after != null or cut_before != null or restrict != null;
+    if (definition_path) |path| {
+        if (profile_name != null or rule_file != null or has_custom or missed_seen or length_seen or specificity_seen or initiator_met) {
+            return error.ConflictingDefinition;
+        }
+        errdefer if (diagnostic) |detail| {
+            detail.source = path;
+        };
+        const bytes = readBoundedFile(allocator, io, path, definition.MAX_BYTES, diagnostic) catch |err| return switch (err) {
+            error.FileOpenFailed => error.DefinitionFileOpenFailed,
+            error.FileReadFailed => error.DefinitionFileReadFailed,
+            error.FileTooLarge => error.DefinitionFileTooLarge,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+        defer allocator.free(bytes);
+        owned_definition.* = definition.parse(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
+            if (diagnostic) |detail| {
+                detail.line = detail.rule.line;
+                detail.column = detail.rule.column;
+                detail.cause = detail.rule.cause;
+            }
+            return err;
+        };
+        const parsed = &owned_definition.*.?;
+        return .{
+            .input = input_value,
+            .profile = parsed.profile,
+            .specificity = parsed.specificity,
+            .initiator_met = parsed.initiator_met,
+            .missed = parsed.missed,
+            .min_len = parsed.min_len,
+            .max_len = parsed.max_len,
+            .format = format,
+        };
+    }
     const profile = if (rule_file != null) blk: {
         if (profile_name != null or has_custom) return error.ConflictingProfileRule;
         errdefer if (diagnostic) |detail| {
             detail.source = rule_file.?;
         };
-        const bytes = try readRuleFile(allocator, io, rule_file.?, diagnostic);
+        const bytes = readBoundedFile(allocator, io, rule_file.?, MAX_RULE_FILE_BYTES, diagnostic) catch |err| return switch (err) {
+            error.FileOpenFailed => error.RuleFileOpenFailed,
+            error.FileReadFailed => error.RuleFileReadFailed,
+            error.FileTooLarge => error.RuleFileTooLarge,
+            error.OutOfMemory => error.OutOfMemory,
+        };
         defer allocator.free(bytes);
         owned_rule.* = rules.compileRuleFile(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
             if (diagnostic) |detail| {
@@ -255,32 +306,49 @@ fn parseOptions(
     };
 }
 
-fn readRuleFile(
+fn readBoundedFile(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
+    limit: usize,
     diagnostic: ?*Diagnostic,
-) (error{ RuleFileOpenFailed, RuleFileReadFailed, RuleFileTooLarge } || std.mem.Allocator.Error)![]u8 {
+) (error{ FileOpenFailed, FileReadFailed, FileTooLarge } || std.mem.Allocator.Error)![]u8 {
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
         if (diagnostic) |detail| detail.cause = err;
-        return error.RuleFileOpenFailed;
+        return error.FileOpenFailed;
     };
     defer file.close(io);
 
     var read_buffer: [8192]u8 = undefined;
     var file_reader = std.Io.File.readerStreaming(file, io, &read_buffer);
     // Allow an EOF check after exactly the maximum document size.
-    const bytes = file_reader.interface.allocRemaining(allocator, .limited(MAX_RULE_FILE_BYTES + 1)) catch |err| return switch (err) {
+    const bytes = file_reader.interface.allocRemaining(allocator, .limited(limit + 1)) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.StreamTooLong => error.RuleFileTooLarge,
+        error.StreamTooLong => error.FileTooLarge,
         else => blk: {
             if (diagnostic) |detail| detail.cause = file_reader.err;
-            break :blk error.RuleFileReadFailed;
+            break :blk error.FileReadFailed;
         },
     };
     errdefer allocator.free(bytes);
-    if (bytes.len > MAX_RULE_FILE_BYTES) return error.RuleFileTooLarge;
+    if (bytes.len > limit) return error.FileTooLarge;
     return bytes;
+}
+
+fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
+    try writer.writeAll("settings:\n");
+    try writer.print("  specificity: {s}\n", .{@tagName(options.specificity)});
+    if (options.specificity == .none) {
+        try writer.writeAll("  missed: not applied\n");
+    } else {
+        try writer.print("  missed: {d}\n", .{options.missed});
+    }
+    if (options.max_len == std.math.maxInt(usize)) {
+        try writer.print("  length: {d}:\n", .{options.min_len});
+    } else {
+        try writer.print("  length: {d}:{d}\n", .{ options.min_len, options.max_len });
+    }
+    try writer.print("  initiator_met: {}\n", .{options.initiator_met});
 }
 
 const LengthBounds = struct {

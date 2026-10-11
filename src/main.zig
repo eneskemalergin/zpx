@@ -117,6 +117,9 @@ fn isUsageError(err: anyerror) bool {
         error.ProfileDeferred,
         error.ConflictingProfileRule,
         error.InvalidRuleFile,
+        error.InvalidDefinitionFile,
+        error.DefinitionFileTooLarge,
+        error.ConflictingDefinition,
         error.RuleFileTooLarge,
         error.EmptyCustomRule,
         error.ConflictingRuleDirections,
@@ -157,6 +160,11 @@ fn errorText(err: anyerror) []const u8 {
         error.RuleFileReadFailed => "rule file read failed",
         error.RuleFileTooLarge => "rule file is too large",
         error.InvalidRuleFile => "invalid rule file",
+        error.InvalidDefinitionFile => "invalid definition file",
+        error.DefinitionFileOpenFailed => "cannot open definition file",
+        error.DefinitionFileReadFailed => "definition file read failed",
+        error.DefinitionFileTooLarge => "definition file is too large",
+        error.ConflictingDefinition => "definition file and digest options are both specified",
         error.ReadFailed => "FASTA read failed",
         error.SequenceBeforeHeader => "sequence before FASTA header",
         error.EmptyIdentifier => "empty FASTA identifier",
@@ -303,6 +311,10 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
             .message = "error: repeated option\n",
         },
         .{
+            .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--missed", "1" },
+            .message = "error: definition file and digest options are both specified\n",
+        },
+        .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "partial" },
             .message = "error: invalid specificity\n",
         },
@@ -409,6 +421,23 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    note: Sage additionally deduplicates peptide strings per protein\n",
         result.stdout,
     );
+}
+
+test "[cli] - [profile inspection]: explains a definition file with every setting explicit" {
+    var stdout_buffer: [8192]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const args = [_][]const u8{ "digest", "--explain", "--definition", "tests/data/digest-definition.json" };
+
+    const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
+
+    try std.testing.expectEqual(cli.Status.success, result.exit_code);
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expect(std.mem.startsWith(u8, result.stdout, "profile: trypsin\n"));
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        result.stdout,
+        "settings:\n  specificity: semi\n  missed: 2\n  length: 7:50\n  initiator_met: true\n",
+    ));
 }
 
 test "[cli] - [profile inspection]: rejects unknown names without output" {

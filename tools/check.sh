@@ -77,10 +77,12 @@ cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 "$binary" digest --help >"$check_dir/digest-help.out" 2>"$check_dir/digest-help.err"
 printf '%s\n' \
     'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--format tsv|fasta|count]' \
+    '       zpx digest INPUT --definition PATH [--format tsv|fasta|count]' \
     '       zpx digest --list-profiles' \
     '       zpx digest --explain NAME' \
     '       zpx digest --explain --rule-file PATH' \
     '       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]' \
+    '       zpx digest --explain --definition PATH' \
     '' \
     'INPUT is a FASTA path or - for standard input.' \
     'Defaults: --specificity full --missed 0 --length 1: --format tsv' \
@@ -100,6 +102,7 @@ printf '%s\n' \
     'Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.' \
     'Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.' \
     'Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.' \
+    '--definition PATH reads the rule and every digestion setting from one zpx.definition.v1 JSON file; only --format may accompany it.' \
     'For --cut-after, --restrict excludes the next residue; for --cut-before, it excludes the cut residue.' \
     'Custom rules are bounded residue sets or fixed-width contexts; arbitrary regular expressions are not accepted.' \
     >"$check_dir/digest-help.expected"
@@ -146,6 +149,18 @@ cmp -- tests/golden/digest/none.tsv "$check_dir/none.out"
     >"$check_dir/initiator.out" 2>"$check_dir/initiator.err"
 cmp -- tests/golden/digest/initiator.tsv "$check_dir/initiator.out"
 [[ ! -s $check_dir/initiator.err ]]
+
+"$binary" digest --explain --definition tests/data/digest-definition.json >"$check_dir/definition-explain.out" 2>"$check_dir/definition-explain.err"
+[[ ! -s $check_dir/definition-explain.err ]]
+grep -Fqx 'profile: trypsin' "$check_dir/definition-explain.out"
+grep -Fqx '  specificity: semi' "$check_dir/definition-explain.out"
+grep -Fqx '  initiator_met: true' "$check_dir/definition-explain.out"
+"$binary" digest tests/data/digest.fa --definition tests/data/digest-definition.json --format count \
+    >"$check_dir/definition-count.out" 2>"$check_dir/definition-count.err"
+"$binary" digest tests/data/digest.fa --digest trypsin --specificity semi --missed 2 --length 7:50 --initiator-met --format count \
+    >"$check_dir/flags-count.out" 2>"$check_dir/flags-count.err"
+cmp -- "$check_dir/flags-count.out" "$check_dir/definition-count.out"
+[[ ! -s $check_dir/definition-count.err && ! -s $check_dir/flags-count.err ]]
 
 printf '%s' '{"schema":"zpx.rule.v1","name":"pipe","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}' > "$check_dir/rule.json"
 "$binary" digest tests/data/digest.fa --rule-file <(cat "$check_dir/rule.json") --format count \
@@ -219,6 +234,10 @@ expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --
 expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --length 1: --length 2:
 expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --format count --format tsv
 expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --initiator-met --initiator-met
+expect_error 2 'definition file and digest options are both specified' digest tests/data/digest.fa --definition tests/data/digest-definition.json --digest trypsin
+expect_error 1 "cannot open definition file
+  source: \"$check_dir/missing.json\"
+  cause: FileNotFound" digest tests/data/digest.fa --definition "$check_dir/missing.json"
 expect_error 2 'profile and custom rule are both specified' digest tests/data/digest.fa --digest trypsin --cut-after K
 expect_error 2 'custom rule has invalid residue set' digest tests/data/digest.fa --cut-after k
 expect_error 2 'empty custom rule' digest tests/data/digest.fa --restrict P
