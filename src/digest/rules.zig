@@ -1982,14 +1982,14 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile) !void {
     try writer.writeAll("rule:\n");
     try writeRuleExplanation(writer, profile.rule);
     try writer.writeAll("policy:\n");
-    try writer.writeAll("  specificity: full\n");
+    try writer.writeAll("  specificity: selected per run: full (default), semi, or none\n");
     try writer.writeAll("  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n");
-    try writer.writeAll("  missed: maximum N; emits windows with 0 through N internal sites\n");
+    try writer.writeAll("  missed: maximum N; emits spans with 0 through N internal sites; not applied to non-specific spans\n");
     try writer.writeAll("  length: inclusive bounds supplied to the digest command\n");
     try writer.writeAll("  normalization: ASCII lowercase is uppercased\n");
     try writer.writeAll("  alphabet: literal A-Z residues; ambiguity is not expanded\n");
     try writer.writeAll("  coordinates: zero-based half-open [start,end)\n");
-    try writer.writeAll("  order: input record, start boundary, then increasing window width\n");
+    try writer.writeAll("  order: input record, then increasing start, then increasing end\n");
     try writer.writeAll("evidence:\n");
     for (definition.evidence, 0..) |evidence, index| {
         try writer.print("  [{d}]\n", .{index});

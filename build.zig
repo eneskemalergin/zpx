@@ -73,6 +73,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     command_module.addImport("cli", cli_module);
+    command_module.addImport("cleavage", cleavage_module);
     command_module.addImport("digest", digest_module);
     command_module.addImport("fasta", fasta_module);
     command_module.addImport("rules", rules_module);

@@ -76,17 +76,18 @@ cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 "$binary" digest --help >"$check_dir/digest-help.out" 2>"$check_dir/digest-help.err"
 printf '%s\n' \
-    'Usage: zpx digest INPUT --digest NAME [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]' \
+    'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]' \
     '       zpx digest --list-profiles' \
     '       zpx digest --explain NAME' \
     '       zpx digest --explain --rule-file PATH' \
     '       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]' \
     '' \
     'INPUT is a FASTA path or - for standard input.' \
-    'Defaults: --missed 0 --length 1: --format tsv' \
-    '--missed N includes peptides with 0 through N internal cleavage sites.' \
+    'Defaults: --specificity full --missed 0 --length 1: --format tsv' \
+    '--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring.' \
+    '--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.' \
     '--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.' \
-    'Peptides start and end at cleavage sites or protein ends. No empty peptides are emitted.' \
+    'No empty peptides are emitted.' \
     'Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.' \
     'TSV preserves duplicate occurrences in input, start, then end order.' \
     'FASTA emits one record per accepted occurrence using the input identifier token as its header.' \
@@ -131,6 +132,15 @@ cmp -- "$check_dir/count.expected" "$check_dir/count-path.out"
 printf '%s\n' 'records=4	residues=19	sites=4	peptides=7' >"$check_dir/custom-count.expected"
 cmp -- "$check_dir/custom-count.expected" "$check_dir/custom-count.out"
 [[ ! -s $check_dir/custom-count.err ]]
+
+"$binary" digest tests/data/digest.fa --cut-after K --specificity semi --missed 1 --length 2:5 \
+    >"$check_dir/semi.out" 2>"$check_dir/semi.err"
+cmp -- tests/golden/digest/semi.tsv "$check_dir/semi.out"
+[[ ! -s $check_dir/semi.err ]]
+"$binary" digest tests/data/digest.fa --cut-after K --specificity none --length 3:4 \
+    >"$check_dir/none.out" 2>"$check_dir/none.err"
+cmp -- tests/golden/digest/none.tsv "$check_dir/none.out"
+[[ ! -s $check_dir/none.err ]]
 
 printf '%s' '{"schema":"zpx.rule.v1","name":"pipe","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}' > "$check_dir/rule.json"
 "$binary" digest tests/data/digest.fa --rule-file <(cat "$check_dir/rule.json") --format count \
@@ -190,7 +200,7 @@ expect_error 1 "cannot open FASTA input
   cause: FileNotFound" digest "$check_dir/missing.fa" --digest trypsin
 expect_error 2 'unexpected argument' digest --help extra
 expect_error 2 'unknown option' digest tests/data/digest.fa --digest=trypsin
-for option in --digest --missed --length --format --cut-after --cut-before --restrict; do
+for option in --digest --specificity --missed --length --format --cut-after --cut-before --restrict; do
     expect_error 2 'missing option value' digest tests/data/digest.fa "$option"
 done
 expect_error 2 'missing option value' digest --explain
@@ -207,6 +217,8 @@ expect_error 2 'profile and custom rule are both specified' digest tests/data/di
 expect_error 2 'custom rule has invalid residue set' digest tests/data/digest.fa --cut-after k
 expect_error 2 'empty custom rule' digest tests/data/digest.fa --restrict P
 expect_error 2 'invalid output format' digest "$check_dir/missing.fa" --digest trypsin --format invalid
+expect_error 2 'invalid specificity' digest "$check_dir/missing.fa" --digest trypsin --specificity partial
+expect_error 2 'missed cleavages do not apply to non-specific digestion' digest "$check_dir/missing.fa" --digest trypsin --specificity none --missed 1
 
 printf '>dense\r\nKKKK\r\n> \t\r\nKKKK\r\n' > "$check_dir/empty-id.fa"
 printf '>dense\nKKKK\n' > "$check_dir/dense.fa"

@@ -1,4 +1,4 @@
-//! Runs full-specific digestion over records from a FASTA reader.
+//! Runs digestion over records from a FASTA reader: full, semi-specific, or non-specific spans.
 
 const std = @import("std");
 
@@ -17,9 +17,12 @@ pub const Format = enum {
 pub const Options = struct {
     input: []const u8,
     profile: rules.Profile,
+    specificity: cleavage.Specificity = .full,
+    /// Ignored when `specificity` is `.none`.
     missed: usize = 0,
     min_len: usize = 1,
     max_len: usize = std.math.maxInt(usize),
+    initiator_met: bool = false,
     format: Format = .tsv,
 };
 
@@ -47,8 +50,7 @@ pub fn runReader(
     defer sites.deinit(allocator);
 
     var counts: Counts = .{};
-    var tsv = output.Tsv.init(writer);
-    var wrote_header = false;
+    var emitter = Emitter{ .format = options.format, .writer = writer, .tsv = output.Tsv.init(writer), .counts = &counts };
 
     while (try reader.next()) |record| {
         try addCounter(&counts.records, 1);
@@ -61,42 +63,32 @@ pub fn runReader(
         const site_count = cleavage.findSites(options.profile.rule, record.sequence, sites.items);
         try addCounter(&counts.sites, site_count);
 
+        const record_sites = sites.items[0..site_count];
+        const span_options = cleavage.SpanOptions{
+            .specificity = options.specificity,
+            .missed = options.missed,
+            .min_len = options.min_len,
+            .max_len = options.max_len,
+            .initiator_start = cleavage.initiatorStart(options.initiator_met, record.sequence),
+        };
+        // Full spans without the initiator start keep the window kernels tuned for that case.
+        const full_windows = span_options.specificity == .full and !span_options.initiator_start;
+
         if (options.format == .count) {
-            const accepted = try cleavage.countAcceptedWindows(
-                sites.items[0..site_count],
-                record.sequence.len,
-                options.missed,
-                options.min_len,
-                options.max_len,
-            );
+            const accepted = if (full_windows)
+                try cleavage.countAcceptedWindows(record_sites, record.sequence.len, options.missed, options.min_len, options.max_len)
+            else
+                try cleavage.countSpans(record_sites, record.sequence.len, span_options);
             try addCounter(&counts.peptides, accepted);
             continue;
         }
 
-        var windows = try cleavage.WindowCursor.init(
-            sites.items[0..site_count],
-            record.sequence.len,
-            options.missed,
-            options.min_len,
-            options.max_len,
-        );
-        while (windows.next()) |window| {
-            const record_span = occurrence.RecordSpan{
-                .record = record,
-                .span = .{ .start = window.start, .end = window.end },
-            };
-            switch (options.format) {
-                .tsv => {
-                    if (!wrote_header) {
-                        try writeHeader(&tsv);
-                        wrote_header = true;
-                    }
-                    try writeOccurrence(&tsv, record_span, window.missed);
-                },
-                .fasta => try writeFasta(writer, record_span),
-                .count => unreachable,
-            }
-            try addCounter(&counts.peptides, 1);
+        if (full_windows) {
+            var windows = try cleavage.WindowCursor.init(record_sites, record.sequence.len, options.missed, options.min_len, options.max_len);
+            while (windows.next()) |window| try emit(&emitter, record, window);
+        } else {
+            var spans = try cleavage.SpanCursor.init(record_sites, record.sequence.len, span_options);
+            while (spans.next()) |span| try emit(&emitter, record, span);
         }
     }
 
@@ -105,6 +97,33 @@ pub fn runReader(
 }
 
 // --- Digest output ---
+
+const Emitter = struct {
+    format: Format,
+    writer: *std.Io.Writer,
+    tsv: output.Tsv,
+    counts: *Counts,
+    wrote_header: bool = false,
+};
+
+fn emit(emitter: *Emitter, record: fasta.ProteinRecord, window: cleavage.Window) !void {
+    const record_span = occurrence.RecordSpan{
+        .record = record,
+        .span = .{ .start = window.start, .end = window.end },
+    };
+    switch (emitter.format) {
+        .tsv => {
+            if (!emitter.wrote_header) {
+                try writeHeader(&emitter.tsv);
+                emitter.wrote_header = true;
+            }
+            try writeOccurrence(&emitter.tsv, record_span, window.missed);
+        },
+        .fasta => try writeFasta(emitter.writer, record_span),
+        .count => unreachable,
+    }
+    try addCounter(&emitter.counts.peptides, 1);
+}
 
 fn writeHeader(tsv: *output.Tsv) !void {
     try tsv.field("record");

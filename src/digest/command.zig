@@ -3,6 +3,7 @@
 const std = @import("std");
 
 const cli = @import("cli");
+const cleavage = @import("cleavage");
 const digest = @import("digest");
 const fasta = @import("fasta");
 const rules = @import("rules");
@@ -19,17 +20,18 @@ pub const Diagnostic = struct {
 };
 
 const HELP_TEXT =
-    "Usage: zpx digest INPUT --digest NAME [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]\n" ++
+    "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--format tsv|fasta|count]\n" ++
     "       zpx digest --list-profiles\n" ++
     "       zpx digest --explain NAME\n" ++
     "       zpx digest --explain --rule-file PATH\n" ++
     "       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]\n" ++
     "\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
-    "Defaults: --missed 0 --length 1: --format tsv\n" ++
-    "--missed N includes peptides with 0 through N internal cleavage sites.\n" ++
+    "Defaults: --specificity full --missed 0 --length 1: --format tsv\n" ++
+    "--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring.\n" ++
+    "--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.\n" ++
     "--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.\n" ++
-    "Peptides start and end at cleavage sites or protein ends. No empty peptides are emitted.\n" ++
+    "No empty peptides are emitted.\n" ++
     "Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.\n" ++
     "TSV preserves duplicate occurrences in input, start, then end order.\n" ++
     "FASTA emits one record per accepted occurrence using the input identifier token as its header.\n" ++
@@ -131,6 +133,8 @@ fn parseOptions(
     var min_len: usize = 1;
     var max_len: usize = std.math.maxInt(usize);
     var format: digest.Format = .tsv;
+    var specificity: cleavage.Specificity = .full;
+    var specificity_seen = false;
     var cut_after: ?[]const u8 = null;
     var cut_before: ?[]const u8 = null;
     var restrict: ?[]const u8 = null;
@@ -173,6 +177,11 @@ fn parseOptions(
             } else {
                 return error.InvalidFormat;
             }
+        } else if (std.mem.eql(u8, arg, "--specificity")) {
+            if (specificity_seen) return error.RepeatedOption;
+            specificity_seen = true;
+            const name = try args.requireValue();
+            specificity = std.meta.stringToEnum(cleavage.Specificity, name) orelse return error.InvalidSpecificity;
         } else if (std.mem.eql(u8, arg, "--cut-after")) {
             if (cut_after_seen) return error.RepeatedOption;
             cut_after_seen = true;
@@ -193,9 +202,10 @@ fn parseOptions(
         }
     }
 
-    if (inspection and (input != null or missed_seen or length_seen or format_seen)) {
+    if (inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen)) {
         return error.UnexpectedArgument;
     }
+    if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
     const input_value = if (inspection) "" else input orelse return error.MissingInput;
     const has_custom = cut_after != null or cut_before != null or restrict != null;
     const profile = if (rule_file != null) blk: {
@@ -231,6 +241,7 @@ fn parseOptions(
     return .{
         .input = input_value,
         .profile = profile,
+        .specificity = specificity,
         .missed = missed,
         .min_len = min_len,
         .max_len = max_len,

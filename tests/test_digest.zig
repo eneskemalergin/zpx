@@ -186,8 +186,6 @@ fn expectContextPrefixes(
     }
 }
 
-const Specificity = enum { full, semi, none };
-
 fn scalarWindows(
     sites: []const usize,
     sequence_len: usize,
@@ -196,12 +194,14 @@ fn scalarWindows(
     max_len: usize,
     out: []cleavage.Window,
 ) usize {
-    return scalarSpans(.full, sites, sequence_len, missed, min_len, max_len, out);
+    return scalarSpans(.full, false, sites, sequence_len, missed, min_len, max_len, out);
 }
 
 // Non-specific spans ignore the missed-cleavage limit; `missed` still reports their internal sites.
+// The initiator start adds bond 1 as a start boundary only, as `docs/digest.md` defines it.
 fn scalarSpans(
-    specificity: Specificity,
+    specificity: cleavage.Specificity,
+    initiator: bool,
     sites: []const usize,
     sequence_len: usize,
     missed: usize,
@@ -213,7 +213,7 @@ fn scalarSpans(
 
     var count: usize = 0;
     for (0..sequence_len) |start| {
-        const start_bounded = start == 0 or std.mem.indexOfScalar(usize, sites, start) != null;
+        const start_bounded = start == 0 or std.mem.indexOfScalar(usize, sites, start) != null or (initiator and start == 1);
         for (start + 1..sequence_len + 1) |end| {
             const end_bounded = end == sequence_len or std.mem.indexOfScalar(usize, sites, end) != null;
             const accepted = switch (specificity) {
@@ -380,7 +380,7 @@ test "[property] - [windows]: semi and non-specific oracles match independent co
             for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |missed| {
                 // Sage builds semi spans as every prefix and suffix of the full spans, then filters
                 // by length; this independent construction must equal the one-bounded-end definition.
-                const unfiltered = scalarSpans(.full, internal_sites, length, missed, 1, std.math.maxInt(usize), &full);
+                const unfiltered = scalarSpans(.full, false, internal_sites, length, missed, 1, std.math.maxInt(usize), &full);
                 var constructed_count: usize = 0;
                 for (full[0..unfiltered]) |window| {
                     for (window.start..window.end) |cut| {
@@ -401,27 +401,102 @@ test "[property] - [windows]: semi and non-specific oracles match independent co
                             filtered[filtered_count] = span;
                             filtered_count += 1;
                         }
-                        const semi_count = scalarSpans(.semi, internal_sites, length, missed, min_len, max_len, &semi);
+                        const semi_count = scalarSpans(.semi, false, internal_sites, length, missed, min_len, max_len, &semi);
                         try std.testing.expectEqual(filtered_count, semi_count);
                         for (filtered[0..filtered_count], semi[0..semi_count]) |expected, actual| {
                             try std.testing.expectEqual(expected.start, actual.start);
                             try std.testing.expectEqual(expected.end, actual.end);
                         }
 
-                        const none_count = scalarSpans(.none, internal_sites, length, missed, min_len, max_len, &none);
+                        const none_count = scalarSpans(.none, false, internal_sites, length, missed, min_len, max_len, &none);
                         var closed_form: usize = 0;
                         if (min_len <= length) {
                             for (min_len..@min(max_len, length) + 1) |span_len| closed_form += length - span_len + 1;
                         }
                         try std.testing.expectEqual(closed_form, none_count);
 
-                        const full_count = scalarSpans(.full, internal_sites, length, missed, min_len, max_len, &full);
+                        const full_count = scalarSpans(.full, false, internal_sites, length, missed, min_len, max_len, &full);
                         for (full[0..full_count]) |span| try std.testing.expect(containsSpan(semi[0..semi_count], span.start, span.end));
                         for (semi[0..semi_count]) |span| try std.testing.expect(containsSpan(none[0..none_count], span.start, span.end));
                     }
                 }
             }
         }
+    }
+}
+
+test "[property] - [spans]: span cursor and count match the reference for every specificity" {
+    var sites: [8]usize = undefined;
+    var expected: [36]cleavage.Window = undefined;
+    for (0..9) |length| {
+        const layouts = @as(usize, 1) << @intCast(length -| 1);
+        for (0..layouts) |layout| {
+            var site_count: usize = 0;
+            for (1..@max(length, 1)) |site| {
+                if (layout & (@as(usize, 1) << @intCast(site - 1)) != 0) {
+                    sites[site_count] = site;
+                    site_count += 1;
+                }
+            }
+            const internal_sites = sites[0..site_count];
+            for ([_]cleavage.Specificity{ .full, .semi, .none }) |specificity| {
+                for ([_]bool{ false, true }) |initiator| {
+                    for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |missed| {
+                        for (1..10) |min_len| {
+                            for ([_]usize{ min_len, min_len + 1, min_len + 3, 9, std.math.maxInt(usize) }) |max_len| {
+                                if (max_len < min_len) continue;
+                                const count = scalarSpans(specificity, initiator, internal_sites, length, missed, min_len, max_len, &expected);
+                                const options = cleavage.SpanOptions{
+                                    .specificity = specificity,
+                                    .missed = missed,
+                                    .min_len = min_len,
+                                    .max_len = max_len,
+                                    .initiator_start = initiator,
+                                };
+                                var cursor = try cleavage.SpanCursor.init(internal_sites, length, options);
+                                for (expected[0..count]) |span| {
+                                    try std.testing.expectEqual(span, cursor.next() orelse return error.MissingSpan);
+                                }
+                                try std.testing.expect(cursor.next() == null);
+                                try std.testing.expect(cursor.next() == null);
+                                try std.testing.expectEqual(count, try cleavage.countSpans(internal_sites, length, options));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "[integration] - [digest]: semi and non-specific rows match the reviewed goldens" {
+    const cases = [_]struct { args: []const []const u8, golden: []const u8 }{
+        .{
+            .args = &.{ "tests/data/digest.fa", "--cut-after", "K", "--specificity", "semi", "--missed", "1", "--length", "2:5" },
+            .golden = @embedFile("golden/digest/semi.tsv"),
+        },
+        .{
+            .args = &.{ "tests/data/digest.fa", "--cut-after", "K", "--specificity", "none", "--length", "3:4" },
+            .golden = @embedFile("golden/digest/none.tsv"),
+        },
+    };
+    for (cases) |case| {
+        var row_args = cli.Args.init(case.args);
+        var row_buffer: [4096]u8 = undefined;
+        var row_writer = std.Io.Writer.fixed(&row_buffer);
+        const rows = try command.run(std.testing.allocator, std.testing.io, &row_args, &row_writer, null);
+        try std.testing.expectEqualStrings(case.golden, row_writer.buffered());
+
+        var count_arg_values: [16][]const u8 = undefined;
+        @memcpy(count_arg_values[0..case.args.len], case.args);
+        count_arg_values[case.args.len] = "--format";
+        count_arg_values[case.args.len + 1] = "count";
+        var count_args = cli.Args.init(count_arg_values[0 .. case.args.len + 2]);
+        var count_buffer: [128]u8 = undefined;
+        var count_writer = std.Io.Writer.fixed(&count_buffer);
+        const counts = try command.run(std.testing.allocator, std.testing.io, &count_args, &count_writer, null);
+        try std.testing.expectEqual(rows.peptides, counts.peptides);
+        try std.testing.expectEqual(std.mem.count(u8, case.golden, "\n") - 1, counts.peptides);
     }
 }
 

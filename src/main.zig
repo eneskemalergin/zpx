@@ -123,6 +123,8 @@ fn isUsageError(err: anyerror) bool {
         error.InvalidRuleResidue,
         error.RuleTooLong,
         error.InvalidFormat,
+        error.InvalidSpecificity,
+        error.MissedWithNonSpecific,
         error.InvalidLength,
         error.InvalidValue,
         => true,
@@ -146,6 +148,8 @@ fn errorText(err: anyerror) []const u8 {
         error.InvalidRuleResidue => "custom rule has invalid residue set",
         error.RuleTooLong => "custom rule residue set is too long",
         error.InvalidFormat => "invalid output format",
+        error.InvalidSpecificity => "invalid specificity",
+        error.MissedWithNonSpecific => "missed cleavages do not apply to non-specific digestion",
         error.InvalidLength => "invalid length range",
         error.InvalidValue => "invalid numeric value",
         error.InputOpenFailed => "cannot open FASTA input",
@@ -299,6 +303,14 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
             .message = "error: repeated option\n",
         },
         .{
+            .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "partial" },
+            .message = "error: invalid specificity\n",
+        },
+        .{
+            .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "none", "--missed", "1" },
+            .message = "error: missed cleavages do not apply to non-specific digestion\n",
+        },
+        .{
             .args = &[_][]const u8{
                 "digest",
                 "tests/data/digest.fa",
@@ -362,14 +374,14 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "  cut: [KR]\n" ++
             "  restrict: []\n" ++
             "policy:\n" ++
-            "  specificity: full\n" ++
+            "  specificity: selected per run: full (default), semi, or none\n" ++
             "  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n" ++
-            "  missed: maximum N; emits windows with 0 through N internal sites\n" ++
+            "  missed: maximum N; emits spans with 0 through N internal sites; not applied to non-specific spans\n" ++
             "  length: inclusive bounds supplied to the digest command\n" ++
             "  normalization: ASCII lowercase is uppercased\n" ++
             "  alphabet: literal A-Z residues; ambiguity is not expanded\n" ++
             "  coordinates: zero-based half-open [start,end)\n" ++
-            "  order: input record, start boundary, then increasing window width\n" ++
+            "  order: input record, then increasing start, then increasing end\n" ++
             "evidence:\n" ++
             "  [0]\n" ++
             "    class: project_owned\n" ++
@@ -502,14 +514,14 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
     };
     const policy_and_evidence =
         "policy:\n" ++
-        "  specificity: full\n" ++
+        "  specificity: selected per run: full (default), semi, or none\n" ++
         "  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n" ++
-        "  missed: maximum N; emits windows with 0 through N internal sites\n" ++
+        "  missed: maximum N; emits spans with 0 through N internal sites; not applied to non-specific spans\n" ++
         "  length: inclusive bounds supplied to the digest command\n" ++
         "  normalization: ASCII lowercase is uppercased\n" ++
         "  alphabet: literal A-Z residues; ambiguity is not expanded\n" ++
         "  coordinates: zero-based half-open [start,end)\n" ++
-        "  order: input record, start boundary, then increasing window width\n" ++
+        "  order: input record, then increasing start, then increasing end\n" ++
         "evidence:\n" ++
         "  [0]\n" ++
         "    class: project_owned\n" ++
@@ -601,6 +613,7 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
         &.{ "digest", "--explain", "--cut-before", "D", "--missed", "1" },
         &.{ "digest", "--explain", "--cut-before", "D", "--length", "1:10" },
         &.{ "digest", "--explain", "--cut-before", "D", "--format", "count" },
+        &.{ "digest", "--explain", "--cut-before", "D", "--specificity", "semi" },
     }) |args| {
         const invalid = try runForTest(args, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.usage, invalid.exit_code);

@@ -173,6 +173,175 @@ fn segmentEnd(sites: []const usize, sequence_len: usize, segment: usize) usize {
     return if (segment > sites.len) sequence_len else sites[segment - 1];
 }
 
+// --- Spans by specificity ---
+
+/// How a span's ends must relate to the cleavage boundaries.
+pub const Specificity = enum {
+    /// Both ends at boundaries.
+    full,
+    /// At least one end at a boundary.
+    semi,
+    /// No condition on the ends; the missed-cleavage limit does not apply.
+    none,
+};
+
+/// Selects the spans of one protein. Length bounds are inclusive.
+pub const SpanOptions = struct {
+    specificity: Specificity,
+    missed: usize,
+    min_len: usize,
+    max_len: usize,
+    /// Adds bond 1 as a start boundary only: it is not a site, ends no span, and is never a missed cleavage.
+    initiator_start: bool = false,
+};
+
+/// Reports whether the initiator-methionine variant adds a start boundary to `sequence`.
+pub fn initiatorStart(enabled: bool, sequence: []const u8) bool {
+    return enabled and sequence.len >= 2 and sequence[0] == 'M';
+}
+
+/// Iterates the spans of one protein by increasing start, then increasing end, without allocating.
+pub const SpanCursor = struct {
+    sites: []const usize,
+    sequence_len: usize,
+    options: SpanOptions,
+    start: usize = 0,
+    sites_at_or_before_start: usize = 0,
+    end: usize = 0,
+    end_limit: usize = 0,
+    // Index of the next candidate end site; one past `sites.len` once the protein end is used.
+    next_site: usize = 0,
+    every_end: bool = false,
+    active: bool = false,
+
+    /// Borrows `sites` for the cursor's lifetime.
+    ///
+    /// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
+    /// Site order and bounds are not validated.
+    pub fn init(sites: []const usize, sequence_len: usize, options: SpanOptions) Error!SpanCursor {
+        if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
+        return .{ .sites = sites, .sequence_len = sequence_len, .options = options };
+    }
+
+    /// Returns the next span, or `null` when the protein has no more.
+    pub fn next(self: *SpanCursor) ?Window {
+        while (true) {
+            if (!self.active and !self.beginStart()) return null;
+            if (self.every_end) {
+                if (self.end > self.end_limit) {
+                    self.nextStart();
+                    continue;
+                }
+                const end = self.end;
+                self.end += 1;
+                while (self.next_site < self.sites.len and self.sites[self.next_site] < end) self.next_site += 1;
+                return .{ .start = self.start, .end = end, .missed = self.next_site - self.sites_at_or_before_start };
+            }
+            if (self.next_site > self.sites.len) {
+                self.nextStart();
+                continue;
+            }
+            const end = if (self.next_site < self.sites.len) self.sites[self.next_site] else self.sequence_len;
+            if (end > self.end_limit) {
+                self.nextStart();
+                continue;
+            }
+            const missed = self.next_site - self.sites_at_or_before_start;
+            self.next_site += 1;
+            return .{ .start = self.start, .end = end, .missed = missed };
+        }
+    }
+
+    fn nextStart(self: *SpanCursor) void {
+        self.active = false;
+        self.start += 1;
+    }
+
+    fn beginStart(self: *SpanCursor) bool {
+        while (self.start < self.sequence_len and self.sequence_len - self.start >= self.options.min_len) : (self.start += 1) {
+            while (self.sites_at_or_before_start < self.sites.len and
+                self.sites[self.sites_at_or_before_start] <= self.start)
+            {
+                self.sites_at_or_before_start += 1;
+            }
+            const range = spanEnds(self.sites, self.sequence_len, self.options, self.start, self.sites_at_or_before_start) orelse continue;
+            self.end = range.first;
+            self.end_limit = range.last;
+            self.every_end = range.every_end;
+            self.next_site = firstSiteAtOrAfter(self.sites, self.sites_at_or_before_start, range.first);
+            self.active = true;
+            return true;
+        }
+        return false;
+    }
+};
+
+/// Counts the spans `SpanCursor` would return, without building them.
+///
+/// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
+pub fn countSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) Error!usize {
+    if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
+    var count: usize = 0;
+    var at_or_before: usize = 0;
+    var start: usize = 0;
+    while (start < sequence_len and sequence_len - start >= options.min_len) : (start += 1) {
+        while (at_or_before < sites.len and sites[at_or_before] <= start) at_or_before += 1;
+        const range = spanEnds(sites, sequence_len, options, start, at_or_before) orelse continue;
+        const ends = if (range.every_end)
+            range.last - range.first + 1
+        else blk: {
+            const first_site = firstSiteAtOrAfter(sites, at_or_before, range.first);
+            const past_last = firstSiteAtOrAfter(sites, first_site, range.last + 1);
+            const protein_end: usize = if (range.last == sequence_len) 1 else 0;
+            break :blk past_last - first_site + protein_end;
+        };
+        count = std.math.add(usize, count, ends) catch return error.CountOverflow;
+    }
+    return count;
+}
+
+const EndRange = struct {
+    first: usize,
+    last: usize,
+    every_end: bool,
+};
+
+// Inclusive end bounds for spans starting at `start`, or null when none qualify.
+// `every_end` means any position may end the span; otherwise only sites and the protein end may.
+fn spanEnds(
+    sites: []const usize,
+    sequence_len: usize,
+    options: SpanOptions,
+    start: usize,
+    sites_at_or_before_start: usize,
+) ?EndRange {
+    const at_site = sites_at_or_before_start > 0 and sites[sites_at_or_before_start - 1] == start;
+    const bounded = start == 0 or at_site or (options.initiator_start and start == 1);
+    const every_end = switch (options.specificity) {
+        .none => true,
+        .semi => bounded,
+        .full => if (bounded) false else return null,
+    };
+    var last = sequence_len;
+    if (options.specificity != .none) {
+        // The (missed + 1)-th site after `start` is the farthest end with at most `missed` internal sites.
+        const limit_index = std.math.add(usize, sites_at_or_before_start, options.missed) catch sites.len;
+        if (limit_index < sites.len) last = sites[limit_index];
+    }
+    last = @min(last, start +| options.max_len);
+    const first = start +| options.min_len;
+    if (first > last) return null;
+    return .{ .first = first, .last = last, .every_end = every_end };
+}
+
+fn firstSiteAtOrAfter(sites: []const usize, from: usize, position: usize) usize {
+    return from + std.sort.lowerBound(usize, sites[from..], position, orderPosition);
+}
+
+fn orderPosition(position: usize, site: usize) std.math.Order {
+    return std.math.order(position, site);
+}
+
 // --- Site scans ---
 
 fn findSitesSimdResidue(sequence: []const u8, needle: u8, out: []usize) usize {
