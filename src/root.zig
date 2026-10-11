@@ -1,3 +1,10 @@
-//! Private package root for z-peptide.
+//! Package root for zpx: protein FASTA in, exactly defined peptide sets out.
+//!
+//! The API is private and may change without notice until a release promises it.
 
 pub const PRIVATE_VERSION = "0.0.1-dev";
+
+pub const fasta = @import("fasta");
+pub const rules = @import("rules");
+pub const cleavage = @import("cleavage");
+pub const digest = @import("digest");

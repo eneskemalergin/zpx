@@ -4,7 +4,7 @@ const std = @import("std");
 
 const cli = @import("cli");
 const command = @import("command");
-const zpeptide = @import("zpeptide");
+const zpx = @import("zpx");
 
 const HELP_TEXT = "Usage: zpx [--help|--version|digest]\n";
 
@@ -69,7 +69,7 @@ fn run(
             return .usage;
         }
 
-        try stdout.print("{s}\n", .{zpeptide.PRIVATE_VERSION});
+        try stdout.print("{s}\n", .{zpx.PRIVATE_VERSION});
         return .success;
     }
 
@@ -225,7 +225,7 @@ test "[unit] - [zpx]: writes private version to stdout" {
     try std.testing.expect(result.stdout.len > 0);
     try std.testing.expectEqual(@as(u8, '\n'), result.stdout[result.stdout.len - 1]);
     try std.testing.expectEqualStrings(
-        zpeptide.PRIVATE_VERSION,
+        zpx.PRIVATE_VERSION,
         result.stdout[0 .. result.stdout.len - 1],
     );
     try std.testing.expectEqualStrings("", result.stderr);

@@ -1,4 +1,4 @@
-//! Builds the private `zpx` executable and its tests.
+//! Builds the private `zpx` executable, the `zpx` package module, its tests, and the examples.
 
 const std = @import("std");
 
@@ -10,7 +10,8 @@ pub fn build(b: *std.Build) void {
         @panic("ReleaseSmall is not supported; use Debug or ReleaseFast");
     }
 
-    const package_module = b.createModule(.{
+    // The package's module: other Zig packages import it as `zpx`.
+    const package_module = b.addModule("zpx", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -61,6 +62,11 @@ pub fn build(b: *std.Build) void {
     digest_module.addImport("rules", rules_module);
     digest_module.addImport("cleavage", cleavage_module);
 
+    package_module.addImport("fasta", fasta_module);
+    package_module.addImport("rules", rules_module);
+    package_module.addImport("cleavage", cleavage_module);
+    package_module.addImport("digest", digest_module);
+
     const command_module = b.createModule(.{
         .root_source_file = b.path("src/digest/command.zig"),
         .target = target,
@@ -77,7 +83,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .strip = optimize == .ReleaseFast,
     });
-    executable_module.addImport("zpeptide", package_module);
+    executable_module.addImport("zpx", package_module);
     executable_module.addImport("cli", cli_module);
     executable_module.addImport("command", command_module);
 
@@ -92,7 +98,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    test_module.addImport("zpeptide", package_module);
+    test_module.addImport("zpx", package_module);
     test_module.addImport("cli", cli_module);
     test_module.addImport("command", command_module);
 
@@ -136,4 +142,19 @@ pub fn build(b: *std.Build) void {
     const digest_tests = b.addTest(.{ .root_module = digest_test_module });
     const run_digest_tests = b.addRunArtifact(digest_tests);
     test_step.dependOn(&run_digest_tests.step);
+
+    const example = b.addExecutable(.{
+        .name = "digest_count",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/digest_count.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zpx", .module = package_module }},
+        }),
+    });
+    const run_example = b.addRunArtifact(example);
+    run_example.addFileArg(b.path("tests/data/digest.fa"));
+    run_example.addArg("trypsin");
+    run_example.expectStdOutEqual("records=4\tresidues=19\tsites=4\tpeptides=7\n");
+    test_step.dependOn(&run_example.step);
 }
