@@ -55,12 +55,21 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    digest_module.addImport("cli", cli_module);
     digest_module.addImport("fasta", fasta_module);
     digest_module.addImport("occurrence", occurrence_module);
     digest_module.addImport("output", output_module);
     digest_module.addImport("rules", rules_module);
     digest_module.addImport("cleavage", cleavage_module);
+
+    const command_module = b.createModule(.{
+        .root_source_file = b.path("src/digest/command.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    command_module.addImport("cli", cli_module);
+    command_module.addImport("digest", digest_module);
+    command_module.addImport("fasta", fasta_module);
+    command_module.addImport("rules", rules_module);
 
     const executable_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -70,7 +79,7 @@ pub fn build(b: *std.Build) void {
     });
     executable_module.addImport("zpeptide", package_module);
     executable_module.addImport("cli", cli_module);
-    executable_module.addImport("digest", digest_module);
+    executable_module.addImport("command", command_module);
 
     const executable = b.addExecutable(.{
         .name = "zpx",
@@ -85,7 +94,7 @@ pub fn build(b: *std.Build) void {
     });
     test_module.addImport("zpeptide", package_module);
     test_module.addImport("cli", cli_module);
-    test_module.addImport("digest", digest_module);
+    test_module.addImport("command", command_module);
 
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
@@ -120,6 +129,7 @@ pub fn build(b: *std.Build) void {
     digest_test_module.addImport("fasta", fasta_module);
     digest_test_module.addImport("cli", cli_module);
     digest_test_module.addImport("digest", digest_module);
+    digest_test_module.addImport("command", command_module);
     digest_test_module.addImport("cleavage", cleavage_module);
     digest_test_module.addImport("rules", rules_module);
 

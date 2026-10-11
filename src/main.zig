@@ -3,7 +3,7 @@
 const std = @import("std");
 
 const cli = @import("cli");
-const digest = @import("digest");
+const command = @import("command");
 const zpeptide = @import("zpeptide");
 
 const HELP_TEXT = "Usage: zpx [--help|--version|digest]\n";
@@ -74,8 +74,8 @@ fn run(
     }
 
     if (std.mem.eql(u8, first, "digest")) {
-        var diagnostic: digest.Diagnostic = .{};
-        _ = digest.run(allocator, io, args, stdout, &diagnostic) catch |err| {
+        var diagnostic: command.Diagnostic = .{};
+        _ = command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
             try writeDiagnostic(stderr, err, diagnostic);
             return if (isUsageError(err)) .usage else .failure;
         };
@@ -88,7 +88,7 @@ fn run(
 
 // --- Diagnostics ---
 
-fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: digest.Diagnostic) !void {
+fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: command.Diagnostic) !void {
     try writer.print("error: {s}", .{errorText(err)});
     if (detail.value) |value| try writer.print(": \"{f}\"", .{std.zig.fmtString(value)});
     try writer.writeByte('\n');

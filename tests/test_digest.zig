@@ -5,6 +5,7 @@ const std = @import("std");
 const cli = @import("cli");
 const fasta = @import("fasta");
 const digest = @import("digest");
+const command = @import("command");
 const cleavage = @import("cleavage");
 const rules = @import("rules");
 
@@ -607,8 +608,8 @@ fn runCustomFileWithAllocator(
         &.{ input_path, "--rule-file", rule_path, "--format", format });
     var output_buffer: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
-    var diagnostic: digest.Diagnostic = .{};
-    const counts = try digest.run(allocator, std.testing.io, &args, &writer, &diagnostic);
+    var diagnostic: command.Diagnostic = .{};
+    const counts = try command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
     try std.testing.expectEqual(if (inspection) digest.Counts{} else digest.Counts{
         .records = 3,
         .residues = 11,
@@ -1597,10 +1598,10 @@ test "[integration] - [custom rule file]: bounds bytes read through EOF" {
         var writer = std.Io.Writer.fixed(&buffer);
         if (length == 0 or length > limit) {
             const expected = if (length == 0) error.InvalidRuleFile else error.RuleFileTooLarge;
-            try std.testing.expectError(expected, digest.run(std.testing.allocator, std.testing.io, &args, &writer, null));
+            try std.testing.expectError(expected, command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
             try std.testing.expectEqualStrings("", writer.buffered());
         } else {
-            _ = try digest.run(std.testing.allocator, std.testing.io, &args, &writer, null);
+            _ = try command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
             try std.testing.expectEqualStrings("records=1\tresidues=2\tsites=0\tpeptides=1\n", writer.buffered());
         }
     }
