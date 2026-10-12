@@ -2004,3 +2004,125 @@ test "[integration] - [custom rule]: compiles after and before residue programs"
     try std.testing.expectEqualSlices(usize, &.{1}, before_sites[0..before_count]);
     try std.testing.expectEqualStrings("custom", before.canonical_id);
 }
+
+/// Sites by the rule's definition, one bond at a time, sharing no code with the kernels.
+fn oracleSites(rule: rules.CompiledRule, sequence: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    var bond: usize = 1;
+    while (bond < sequence.len) : (bond += 1) {
+        const site = switch (rule) {
+            .no_cleavage => false,
+            .residue => |residue| switch (residue.direction) {
+                .after => setHas(residue.cut, sequence[bond - 1]) and !setHas(residue.restrict, sequence[bond]),
+                .before => setHas(residue.cut, sequence[bond]) and !setHas(residue.restrict, sequence[bond]),
+            },
+            .context => |context| oracleContext(context, sequence, bond),
+        };
+        if (site) {
+            out[count] = bond;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn oracleContext(rule: rules.ContextRule, sequence: []const u8, bond: usize) bool {
+    for (rule.reject) |pattern| {
+        if (oraclePattern(pattern, sequence, bond)) return false;
+    }
+    alternatives: for (rule.alternatives) |alternative| {
+        if (!oraclePattern(alternative.match, sequence, bond)) continue;
+        for (alternative.reject) |pattern| {
+            if (oraclePattern(pattern, sequence, bond)) continue :alternatives;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn oraclePattern(pattern: rules.Pattern, sequence: []const u8, bond: usize) bool {
+    if (pattern.before.len > bond or pattern.after.len > sequence.len - bond) return false;
+    if (pattern.anchor == .start and pattern.before.len != bond) return false;
+    for (pattern.before, 0..) |set, distance| {
+        if (!setHas(set, sequence[bond - 1 - distance])) return false;
+    }
+    for (pattern.after, 0..) |set, distance| {
+        if (!setHas(set, sequence[bond + distance])) return false;
+    }
+    return true;
+}
+
+fn setHas(set: rules.ByteSet, byte: u8) bool {
+    return (set.words[byte / 64] >> @intCast(byte % 64)) & 1 == 1;
+}
+
+/// The letters a rule mentions, so random sequences can be dense in them.
+fn ruleLetters(rule: rules.CompiledRule, letters: *[26]u8) []const u8 {
+    var seen = rules.ByteSet{};
+    const Collect = struct {
+        fn set(into: *rules.ByteSet, from: rules.ByteSet) void {
+            for (&into.words, from.words) |*word, other| word.* |= other;
+        }
+        fn pattern(into: *rules.ByteSet, from: rules.Pattern) void {
+            for (from.before) |item| set(into, item);
+            for (from.after) |item| set(into, item);
+        }
+    };
+    switch (rule) {
+        .no_cleavage => {},
+        .residue => |residue| {
+            Collect.set(&seen, residue.cut);
+            Collect.set(&seen, residue.restrict);
+        },
+        .context => |context| {
+            for (context.reject) |pattern| Collect.pattern(&seen, pattern);
+            for (context.alternatives) |alternative| {
+                Collect.pattern(&seen, alternative.match);
+                for (alternative.reject) |pattern| Collect.pattern(&seen, pattern);
+            }
+        },
+    }
+    var len: usize = 0;
+    for ('A'..'Z' + 1) |letter| {
+        if (setHas(seen, @intCast(letter))) {
+            letters[len] = @intCast(letter);
+            len += 1;
+        }
+    }
+    return letters[0..len];
+}
+
+test "[property] - [every profile]: sites match the definition on random sequences" {
+    var prng = std.Random.DefaultPrng.init(0xe2e2);
+    const random = prng.random();
+    var checked: usize = 0;
+    for (rules.catalogIds()) |name| {
+        const profile = rules.resolve(name) catch |err| switch (err) {
+            error.ProfileDeferred => continue,
+            else => return err,
+        };
+        var letter_buffer: [26]u8 = undefined;
+        const mentioned = ruleLetters(profile.rule, &letter_buffer);
+        var sequence: [140]u8 = undefined;
+        var expected: [sequence.len]usize = undefined;
+        var actual: [sequence.len]usize = undefined;
+        for (0..300) |round| {
+            const len = random.uintLessThan(usize, sequence.len + 1);
+            for (sequence[0..len]) |*byte| {
+                // Mostly the letters the rule mentions, sometimes any letter.
+                byte.* = if (round % 3 != 0 and mentioned.len > 0 and random.uintLessThan(usize, 8) != 0)
+                    mentioned[random.uintLessThan(usize, mentioned.len)]
+                else
+                    'A' + random.uintLessThan(u8, 26);
+            }
+            const want = oracleSites(profile.rule, sequence[0..len], &expected);
+            const got = cleavage.findSites(profile.rule, sequence[0..len], &actual);
+            std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]) catch |err| {
+                std.debug.print("profile {s}, sequence {s}\n", .{ name, sequence[0..len] });
+                return err;
+            };
+        }
+        checked += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 71), checked);
+}

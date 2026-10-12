@@ -420,8 +420,9 @@ fn findSitesSimdKr(sequence: []const u8, out: []usize) usize {
 }
 
 fn findSitesContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
+    if (ContextAnchor.of(rule)) |anchor| return findSitesAnchoredContext(rule, anchor, sequence, out);
     return switch (rule.kernel) {
-        .generic => findSitesGenericContext(rule, sequence, out),
+        .generic => findSitesGenericContext(rule, sequence, out, 1, 0),
         .single_and_pair_alternatives => findSitesSingleAndPairContext(rule, sequence, out),
     };
 }
@@ -469,9 +470,75 @@ fn findSitesSingleAndPairContext(rule: rules.ContextRule, sequence: []const u8, 
     return count;
 }
 
-fn findSitesGenericContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) usize {
+/// Residues that every site must show next to its bond: each alternative of a context rule
+/// requires its nearest residue before the bond to be in one set, or its nearest residue after
+/// the bond to be in another. The union of the smaller of each alternative's two sets, kept per
+/// side, holds every site: a bond with neither neighbor in its side's union cannot be one.
+const ContextAnchor = struct {
+    /// Residues just before the bond.
+    before: ResidueList,
+    /// Residues just after the bond.
+    after: ResidueList,
+
+    fn of(rule: rules.ContextRule) ?ContextAnchor {
+        var before = rules.ByteSet{};
+        var after = rules.ByteSet{};
+        for (rule.alternatives) |alternative| {
+            const match = &alternative.match;
+            if (match.before.len == 0 and match.after.len == 0) return null;
+            const use_before = match.after.len == 0 or
+                (match.before.len != 0 and members(&match.before[0]) <= members(&match.after[0]));
+            if (use_before) addSet(&before, &match.before[0]) else addSet(&after, &match.after[0]);
+        }
+        return .{
+            .before = ResidueList.of(before) orelse return null,
+            .after = ResidueList.of(after) orelse return null,
+        };
+    }
+
+    /// Lane `i` is set when bond `pos + i + 1` has a neighbor in its side's union.
+    /// Reads residues `pos` to `pos + 32`.
+    inline fn candidates(self: *const ContextAnchor, sequence: []const u8, pos: usize) u32 {
+        var mask: u32 = 0;
+        if (self.before.len != 0) mask |= self.before.matches(sequence[pos..][0..SIMD_CHUNK].*);
+        if (self.after.len != 0) mask |= self.after.matches(sequence[pos + 1 ..][0..SIMD_CHUNK].*);
+        return mask;
+    }
+
+    fn members(set: *const rules.ByteSet) u32 {
+        var total: u32 = 0;
+        for (set.words) |word| total += @popCount(word);
+        return total;
+    }
+
+    fn addSet(into: *rules.ByteSet, from: *const rules.ByteSet) void {
+        for (&into.words, from.words) |*word, other| word.* |= other;
+    }
+};
+
+/// Finds candidate bonds a chunk at a time from the anchor residues, then checks the full
+/// context only at candidates; the tail is checked bond by bond.
+fn findSitesAnchoredContext(rule: rules.ContextRule, anchor: ContextAnchor, sequence: []const u8, out: []usize) usize {
     var count: usize = 0;
-    var bond: usize = 1;
+    var pos: usize = 0;
+    // A chunk at `pos` covers bonds `pos + 1` to `pos + 32` and reads one residue past them,
+    // so full chunks stop one byte short of the end.
+    while (sequence.len - pos > SIMD_CHUNK) : (pos += SIMD_CHUNK) {
+        var mask = anchor.candidates(sequence, pos);
+        while (mask != 0) : (mask &= mask - 1) {
+            const bond = pos + @ctz(mask) + 1;
+            if (!contextAccepts(rule, sequence, bond)) continue;
+            out[count] = bond;
+            count += 1;
+        }
+    }
+    return findSitesGenericContext(rule, sequence, out, pos + 1, count);
+}
+
+/// Checks every bond from `from`, with `already` sites in `out`.
+fn findSitesGenericContext(rule: rules.ContextRule, sequence: []const u8, out: []usize, from: usize, already: usize) usize {
+    var count = already;
+    var bond = @max(from, 1);
     while (bond < sequence.len) : (bond += 1) {
         if (!contextAccepts(rule, sequence, bond)) continue;
         out[count] = bond;
@@ -480,7 +547,7 @@ fn findSitesGenericContext(rule: rules.ContextRule, sequence: []const u8, out: [
     return count;
 }
 
-fn contextAccepts(rule: rules.ContextRule, sequence: []const u8, bond: usize) bool {
+inline fn contextAccepts(rule: rules.ContextRule, sequence: []const u8, bond: usize) bool {
     var accepted = false;
     for (rule.alternatives) |alternative| {
         if (!patternMatches(alternative.match, sequence, bond)) continue;
@@ -524,16 +591,94 @@ fn findSitesResidue(rule: rules.ResidueRule, sequence: []const u8, out: []usize)
             return findSitesSimdKr(sequence, out);
         }
     }
-    return findSitesResidueGeneric(rule, sequence, out);
-}
-
-fn findSitesResidueGeneric(rule: rules.ResidueRule, sequence: []const u8, out: []usize) usize {
-    if (LetterMask.of(rule.cut)) |cut| {
-        if (LetterMask.of(rule.restrict)) |restrict| {
-            return scanResidueSets(rule.direction, cut, restrict, sequence, out);
+    if (ResidueList.of(rule.cut)) |cut| {
+        if (ResidueList.of(rule.restrict)) |restrict| {
+            return findSitesSimdSets(rule, cut, restrict, sequence, out);
         }
     }
-    return scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence, out);
+    return findSitesResidueGeneric(rule, sequence, out, 0, 0);
+}
+
+/// Scans from `from`, with `count` sites already in `out`.
+fn findSitesResidueGeneric(rule: rules.ResidueRule, sequence: []const u8, out: []usize, from: usize, count: usize) usize {
+    if (LetterMask.of(rule.cut)) |cut| {
+        if (LetterMask.of(rule.restrict)) |restrict| {
+            return scanResidueSets(rule.direction, cut, restrict, sequence, out, from, count);
+        }
+    }
+    return scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence, out, from, count);
+}
+
+/// The members of a set of at most `capacity` bytes, for comparing a whole chunk at once.
+const ResidueList = struct {
+    const capacity = 10;
+
+    bytes: [capacity]u8 = undefined,
+    len: usize = 0,
+
+    fn of(set: rules.ByteSet) ?ResidueList {
+        var list: ResidueList = .{};
+        for (set.words, 0..) |word, index| {
+            var rest = word;
+            while (rest != 0) : (rest &= rest - 1) {
+                if (list.len == capacity) return null;
+                list.bytes[list.len] = @intCast(index * 64 + @ctz(rest));
+                list.len += 1;
+            }
+        }
+        return list;
+    }
+
+    /// Lane `i` is set when `chunk[i]` is a member.
+    inline fn matches(self: *const ResidueList, chunk: SimdBytes) u32 {
+        var found: @Vector(SIMD_CHUNK, bool) = @splat(false);
+        for (self.bytes[0..self.len]) |byte| found = found | (chunk == @as(SimdBytes, @splat(byte)));
+        return laneMask(found);
+    }
+};
+
+inline fn laneMask(lanes: @Vector(SIMD_CHUNK, bool)) u32 {
+    const bits: @Vector(SIMD_CHUNK, u1) = @select(
+        u1,
+        lanes,
+        @as(@Vector(SIMD_CHUNK, u1), @splat(1)),
+        @as(@Vector(SIMD_CHUNK, u1), @splat(0)),
+    );
+    return @bitCast(bits);
+}
+
+/// Compares each chunk with every cut and restriction residue, then finishes the tail with the scalar scan.
+fn findSitesSimdSets(rule: rules.ResidueRule, cut: ResidueList, restrict: ResidueList, sequence: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    switch (rule.direction) {
+        .after => {
+            // A chunk at `pos` finds sites `pos + 1` to `pos + 32` and reads the residue after each,
+            // so full chunks stop one byte short of the end.
+            while (sequence.len - pos > SIMD_CHUNK) : (pos += SIMD_CHUNK) {
+                var mask = cut.matches(sequence[pos..][0..SIMD_CHUNK].*);
+                if (mask == 0) continue;
+                if (restrict.len != 0) mask &= ~restrict.matches(sequence[pos + 1 ..][0..SIMD_CHUNK].*);
+                while (mask != 0) : (mask &= mask - 1) {
+                    out[count] = pos + @ctz(mask) + 1;
+                    count += 1;
+                }
+            }
+        },
+        .before => {
+            // Bond 0 is the protein start, never a site.
+            pos = 1;
+            while (sequence.len >= pos and sequence.len - pos >= SIMD_CHUNK) : (pos += SIMD_CHUNK) {
+                const chunk: SimdBytes = sequence[pos..][0..SIMD_CHUNK].*;
+                var mask = cut.matches(chunk) & ~restrict.matches(chunk);
+                while (mask != 0) : (mask &= mask - 1) {
+                    out[count] = pos + @ctz(mask);
+                    count += 1;
+                }
+            }
+        },
+    }
+    return findSitesResidueGeneric(rule, sequence, out, pos, count);
 }
 
 /// Set membership for a set whose members all lie in bytes 64 to 127, which hold 'A' to 'Z'.
@@ -551,11 +696,11 @@ const LetterMask = struct {
     }
 };
 
-fn scanResidueSets(direction: rules.Direction, cut: anytype, restrict: @TypeOf(cut), sequence: []const u8, out: []usize) usize {
-    var count: usize = 0;
+fn scanResidueSets(direction: rules.Direction, cut: anytype, restrict: @TypeOf(cut), sequence: []const u8, out: []usize, from: usize, already: usize) usize {
+    var count = already;
     switch (direction) {
         .after => {
-            var index: usize = 0;
+            var index = from;
             while (index < sequence.len) : (index += 1) {
                 if (!cut.contains(sequence[index])) continue;
                 const site = index + 1;
@@ -565,7 +710,7 @@ fn scanResidueSets(direction: rules.Direction, cut: anytype, restrict: @TypeOf(c
             }
         },
         .before => {
-            var index: usize = 1;
+            var index = @max(from, 1);
             while (index < sequence.len) : (index += 1) {
                 if (!cut.contains(sequence[index]) or restrict.contains(sequence[index])) continue;
                 out[count] = index;
@@ -601,7 +746,7 @@ test "[unit] - [context kernel]: applies local rejection before alternatives" {
         .alternatives = alternatives[0..],
     };
     var sites: [16]usize = undefined;
-    const count = findSitesGenericContext(rule, "AKPAWKP", &sites);
+    const count = findSitesGenericContext(rule, "AKPAWKP", &sites, 1, 0);
     try std.testing.expectEqualSlices(usize, &.{6}, sites[0..count]);
 }
 
@@ -612,7 +757,7 @@ test "[property] - [context kernel]: shape-specialized evaluation matches generi
     var generic_sites: [256]usize = undefined;
     const specialized_count = findSites(resolved.rule, sequence, &specialized_sites);
     const generic_count = switch (resolved.rule) {
-        .context => |rule| findSitesGenericContext(rule, sequence, &generic_sites),
+        .context => |rule| findSitesGenericContext(rule, sequence, &generic_sites, 1, 0),
         else => unreachable,
     };
     try std.testing.expectEqual(generic_count, specialized_count);
@@ -634,4 +779,43 @@ test "[edge] - [context rules]: Cleaver pepsin preserves start-of-sequence alter
 
     try std.testing.expectEqualSlices(usize, &.{2}, anchored_sites[0..anchored_count]);
     try std.testing.expectEqual(@as(usize, 0), pyteomics_count);
+}
+
+test "[property] - [residue kernel]: chunked set scans match the scalar scan" {
+    var prng = std.Random.DefaultPrng.init(0x51d5);
+    const random = prng.random();
+    const letters = "ACDEFGHIKLMNPQRSTVWY";
+    var sequence: [3 * SIMD_CHUNK + 5]u8 = undefined;
+    var expected: [sequence.len]usize = undefined;
+    var actual: [sequence.len]usize = undefined;
+    for (0..4000) |round| {
+        // Small alphabets make dense cuts and restrictions likely.
+        const alphabet = letters[0 .. 2 + random.uintLessThan(usize, letters.len - 1)];
+        const len = random.uintLessThan(usize, sequence.len + 1);
+        for (sequence[0..len]) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+
+        var cut_bytes: [ResidueList.capacity + 1]u8 = undefined;
+        var cut_len: usize = undefined;
+        if (round % 8 == 0) {
+            // More distinct members than a list holds: the scalar path.
+            cut_len = ResidueList.capacity + 1;
+            const offset = random.uintLessThan(usize, letters.len - cut_len + 1);
+            @memcpy(cut_bytes[0..cut_len], letters[offset..][0..cut_len]);
+        } else {
+            cut_len = 1 + random.uintLessThan(usize, ResidueList.capacity);
+            for (cut_bytes[0..cut_len]) |*byte| byte.* = letters[random.uintLessThan(usize, letters.len)];
+        }
+        var restrict_bytes: [ResidueList.capacity]u8 = undefined;
+        const restrict_len = random.uintLessThan(usize, ResidueList.capacity + 1);
+        for (restrict_bytes[0..restrict_len]) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+
+        const rule = rules.ResidueRule{
+            .direction = if (random.boolean()) .after else .before,
+            .cut = rules.ByteSet.init(cut_bytes[0..cut_len]),
+            .restrict = rules.ByteSet.init(restrict_bytes[0..restrict_len]),
+        };
+        const want = scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence[0..len], &expected, 0, 0);
+        const got = findSites(.{ .residue = rule }, sequence[0..len], &actual);
+        try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]);
+    }
 }
