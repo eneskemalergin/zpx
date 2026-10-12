@@ -2141,3 +2141,73 @@ test "[property] - [every profile]: sites match the definition on random sequenc
     }
     try std.testing.expectEqual(@as(usize, 73), checked);
 }
+
+test "[property] - [span API]: prepare, sites, count, and cursor match the reference for every sequence" {
+    // After K on every sequence over A, K, and M up to length 6: every site layout, with and without a leading M.
+    const profile = try rules.compileCustom("K", "", "");
+    var sequence: [6]u8 = undefined;
+    var expected_sites: [6]usize = undefined;
+    var expected: [64]cleavage.Window = undefined;
+    for (0..7) |length| {
+        var code: usize = 0;
+        while (code < std.math.pow(usize, 3, length)) : (code += 1) {
+            var rest = code;
+            for (sequence[0..length]) |*residue| {
+                residue.* = "AKM"[rest % 3];
+                rest /= 3;
+            }
+            var site_count: usize = 0;
+            for (1..@max(length, 1)) |bond| {
+                if (sequence[bond - 1] == 'K') {
+                    expected_sites[site_count] = bond;
+                    site_count += 1;
+                }
+            }
+            for ([_]cleavage.Specificity{ .full, .semi, .none }) |specificity| {
+                for ([_]bool{ false, true }) |initiator_met| {
+                    for ([_]usize{ 0, 1, 2 }) |missed| {
+                        for ([_][2]usize{ .{ 1, std.math.maxInt(usize) }, .{ 1, 1 }, .{ 2, 3 }, .{ 3, 6 } }) |window| {
+                            var spans = try digest.Spans.init(std.testing.allocator, .{
+                                .profile = profile,
+                                .specificity = specificity,
+                                .missed = missed,
+                                .min_len = window[0],
+                                .max_len = window[1],
+                                .initiator_met = initiator_met,
+                            });
+                            defer spans.deinit();
+                            try spans.prepare(sequence[0..length]);
+                            try std.testing.expectEqualSlices(usize, expected_sites[0..site_count], spans.sites());
+                            const initiator = cleavage.initiatorStart(initiator_met, sequence[0..length]);
+                            const count = scalarSpans(specificity, initiator, expected_sites[0..site_count], length, missed, window[0], window[1], &expected);
+                            try std.testing.expectEqual(count, try spans.count());
+                            var cursor = try spans.cursor();
+                            for (expected[0..count]) |span| {
+                                try std.testing.expectEqual(span, cursor.next() orelse return error.MissingSpan);
+                            }
+                            try std.testing.expect(cursor.next() == null);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "[failure] - [span API]: rejects invalid lengths and reuses one buffer across proteins" {
+    const profile = try rules.resolve("trypsin");
+    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 0 }));
+    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 5, .max_len = 4 }));
+
+    var spans = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .missed = 1 });
+    defer spans.deinit();
+    try spans.prepare("AAKAAKAAR");
+    try std.testing.expectEqualSlices(usize, &.{ 3, 6 }, spans.sites());
+    try spans.prepare("");
+    try std.testing.expectEqual(@as(usize, 0), try spans.count());
+    var empty = try spans.cursor();
+    try std.testing.expect(empty.next() == null);
+    try spans.prepare("PEPK");
+    try std.testing.expectEqual(@as(usize, 0), spans.sites().len);
+    try std.testing.expectEqual(@as(usize, 1), try spans.count());
+}
