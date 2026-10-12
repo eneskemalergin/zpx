@@ -336,7 +336,11 @@ test "[property] - [windows]: every short site layout matches independent spans"
                 }
             }
             const internal_sites = sites[0..site_count];
-            for ([_]usize{ 0, 1, 2, 8, std.math.maxInt(usize) }) |missed| {
+            var boundaries: [10]usize = undefined;
+            boundaries[0] = 0;
+            @memcpy(boundaries[1..][0..site_count], internal_sites);
+            boundaries[site_count + 1] = length;
+            for ([_]usize{ 0, 1, 2, 6, 7, 8, std.math.maxInt(usize) }) |missed| {
                 for (1..10) |min_len| {
                     for (min_len..10) |max_len| {
                         const count = scalarWindows(internal_sites, length, missed, min_len, max_len, &expected);
@@ -349,6 +353,12 @@ test "[property] - [windows]: every short site layout matches independent spans"
                         try std.testing.expectEqual(count, try cleavage.countAcceptedWindows(
                             internal_sites,
                             length,
+                            missed,
+                            min_len,
+                            max_len,
+                        ));
+                        try std.testing.expectEqual(count, try cleavage.countBoundaryWindows(
+                            boundaries[0 .. site_count + 2],
                             missed,
                             min_len,
                             max_len,

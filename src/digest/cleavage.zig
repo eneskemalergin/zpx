@@ -173,6 +173,37 @@ pub noinline fn countAcceptedWindows(
     return count;
 }
 
+/// The widest windows `countBoundaryWindows` counts width by width; larger missed limits use `countAcceptedWindows`.
+const max_counted_widths = 8;
+
+/// Counts accepted windows from a protein's boundaries: 0, then its sites in increasing order,
+/// then its length. Gives the same count as `countAcceptedWindows` over the sites alone.
+pub fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize) Error!usize {
+    if (min_len == 0 or min_len > max_len) return error.InvalidLength;
+    std.debug.assert(boundaries.len >= 2);
+    if (missed >= max_counted_widths) {
+        return countAcceptedWindows(boundaries[1 .. boundaries.len - 1], boundaries[boundaries.len - 1], missed, min_len, max_len);
+    }
+    return countWindowsByWidth(boundaries, missed + 1, min_len, max_len);
+}
+
+/// One pass per window width: a window of `width` segments starting at boundary `s`
+/// spans `boundaries[s + width] - boundaries[s]` residues. No branches in the inner loop.
+noinline fn countWindowsByWidth(boundaries: []const usize, widths: usize, min_len: usize, max_len: usize) align(kernel_alignment) usize {
+    const segments = boundaries.len - 1;
+    // `len - min_len <= spread` holds exactly when `min_len <= len <= max_len`, by unsigned wraparound.
+    const spread = max_len - min_len;
+    var count: usize = 0;
+    var width: usize = 1;
+    while (width <= @min(widths, segments)) : (width += 1) {
+        const starts = boundaries[0 .. segments + 1 - width];
+        for (starts, boundaries[width..][0..starts.len]) |start, end| {
+            count += @intFromBool(end - start -% min_len <= spread);
+        }
+    }
+    return count;
+}
+
 fn segmentEnd(sites: []const usize, sequence_len: usize, segment: usize) usize {
     return if (segment > sites.len) sequence_len else sites[segment - 1];
 }
@@ -215,6 +246,8 @@ pub const SpanCursor = struct {
     end_limit: usize = 0,
     // Index of the next candidate end site; one past `sites.len` once the protein end is used.
     next_site: usize = 0,
+    // Index of the first site at or after the current start's first allowed end.
+    first_site: usize = 0,
     every_end: bool = false,
     active: bool = false,
 
@@ -272,7 +305,10 @@ pub const SpanCursor = struct {
             self.end = range.first;
             self.end_limit = range.last;
             self.every_end = range.every_end;
-            self.next_site = firstSiteAtOrAfter(self.sites, self.sites_at_or_before_start, range.first);
+            // `range.first` only grows with the start, so the search resumes where the last one ended.
+            self.first_site = @max(self.first_site, self.sites_at_or_before_start);
+            while (self.first_site < self.sites.len and self.sites[self.first_site] < range.first) self.first_site += 1;
+            self.next_site = self.first_site;
             self.active = true;
             return true;
         }
@@ -283,10 +319,22 @@ pub const SpanCursor = struct {
 /// Counts the spans `SpanCursor` would return, without building them.
 ///
 /// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
-pub noinline fn countSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) align(kernel_alignment) Error!usize {
+pub fn countSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) Error!usize {
+    if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
+    if (options.specificity == .none) return countEverySpan(sequence_len, options.min_len, options.max_len);
+    return countBoundedSpans(sites, sequence_len, options);
+}
+
+/// Full and semi spans, one start at a time. It checks the length bounds itself as well, which
+/// keeps its compiled loop the same however `countSpans` dispatches to it.
+noinline fn countBoundedSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) align(kernel_alignment) Error!usize {
     if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
     var count: usize = 0;
     var at_or_before: usize = 0;
+    // Both end bounds only grow with the start, so the sites inside them are tracked by two
+    // forward-moving indexes: the first site at or after `range.first`, and the first past `range.last`.
+    var first_site: usize = 0;
+    var past_last: usize = 0;
     var start: usize = 0;
     while (start < sequence_len and sequence_len - start >= options.min_len) : (start += 1) {
         while (at_or_before < sites.len and sites[at_or_before] <= start) at_or_before += 1;
@@ -294,14 +342,26 @@ pub noinline fn countSpans(sites: []const usize, sequence_len: usize, options: S
         const ends = if (range.every_end)
             range.last - range.first + 1
         else blk: {
-            const first_site = firstSiteAtOrAfter(sites, at_or_before, range.first);
-            const past_last = firstSiteAtOrAfter(sites, first_site, range.last + 1);
+            while (first_site < sites.len and sites[first_site] < range.first) first_site += 1;
+            past_last = @max(past_last, first_site);
+            while (past_last < sites.len and sites[past_last] <= range.last) past_last += 1;
             const protein_end: usize = if (range.last == sequence_len) 1 else 0;
             break :blk past_last - first_site + protein_end;
         };
         count = std.math.add(usize, count, ends) catch return error.CountOverflow;
     }
     return count;
+}
+
+/// Non-specific spans: every span of length `min_len` to `max_len`, with `sequence_len - len + 1` spans of each length.
+fn countEverySpan(sequence_len: usize, min_len: usize, max_len: usize) Error!usize {
+    const longest = @min(max_len, sequence_len);
+    if (min_len > longest) return 0;
+    const lengths: u128 = longest - min_len + 1;
+    // Lengths min_len..longest give sequence_len + 1 - len spans each: an arithmetic series.
+    const first: u128 = sequence_len + 1 - min_len;
+    const last: u128 = sequence_len + 1 - longest;
+    return std.math.cast(usize, lengths * (first + last) / 2) orelse error.CountOverflow;
 }
 
 const EndRange = struct {
@@ -336,14 +396,6 @@ fn spanEnds(
     const first = start +| options.min_len;
     if (first > last) return null;
     return .{ .first = first, .last = last, .every_end = every_end };
-}
-
-fn firstSiteAtOrAfter(sites: []const usize, from: usize, position: usize) usize {
-    return from + std.sort.lowerBound(usize, sites[from..], position, orderPosition);
-}
-
-fn orderPosition(position: usize, site: usize) std.math.Order {
-    return std.math.order(position, site);
 }
 
 // --- Site scans ---
@@ -818,4 +870,14 @@ test "[property] - [residue kernel]: chunked set scans match the scalar scan" {
         const got = findSites(.{ .residue = rule }, sequence[0..len], &actual);
         try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]);
     }
+}
+
+test "[edge] - [spans]: the non-specific count is exact near the limit and reports overflow" {
+    const every = SpanOptions{ .specificity = .none, .missed = 0, .min_len = 1, .max_len = std.math.maxInt(usize) };
+    // 2^32 residues: 2^32 * (2^32 + 1) / 2 spans, which fits in 64 bits.
+    try std.testing.expectEqual(@as(usize, (1 << 63) + (1 << 31)), try countSpans(&.{}, 1 << 32, every));
+    try std.testing.expectError(error.CountOverflow, countSpans(&.{}, std.math.maxInt(usize) - 1, every));
+    // A window shorter than the protein: lengths 3 to 5 in 10 residues give 8 + 7 + 6 spans.
+    try std.testing.expectEqual(@as(usize, 21), try countSpans(&.{}, 10, .{ .specificity = .none, .missed = 0, .min_len = 3, .max_len = 5 }));
+    try std.testing.expectEqual(@as(usize, 0), try countSpans(&.{}, 2, .{ .specificity = .none, .missed = 0, .min_len = 3, .max_len = 5 }));
 }

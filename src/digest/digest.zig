@@ -46,8 +46,11 @@ pub fn runReader(
 ) !Counts {
     if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
 
-    var sites: std.ArrayList(usize) = .empty;
-    defer sites.deinit(allocator);
+    // Per protein: 0, its sites, then its length. The sites need at most `length - 1` slots.
+    var boundaries_buffer: std.ArrayList(usize) = .empty;
+    defer boundaries_buffer.deinit(allocator);
+    // A rule without sites needs only the two ends, so it allocates nothing.
+    var end_boundaries: [2]usize = undefined;
 
     var counts: Counts = .{};
     var emitter = Emitter{ .format = options.format, .writer = writer, .counts = &counts };
@@ -58,12 +61,17 @@ pub fn runReader(
 
         if (record.sequence.len == 0) continue;
 
-        const site_capacity = if (options.profile.rule == .no_cleavage) 0 else record.sequence.len;
-        try sites.resize(allocator, site_capacity);
-        const site_count = cleavage.findSites(options.profile.rule, record.sequence, sites.items);
+        const boundaries: []usize = if (options.profile.rule == .no_cleavage) &end_boundaries else buffer: {
+            try boundaries_buffer.resize(allocator, std.math.add(usize, record.sequence.len, 1) catch return error.InputTooLarge);
+            break :buffer boundaries_buffer.items;
+        };
+        const site_count = cleavage.findSites(options.profile.rule, record.sequence, boundaries[1..]);
         try addCounter(&counts.sites, site_count);
+        boundaries[0] = 0;
+        boundaries[site_count + 1] = record.sequence.len;
 
-        const record_sites = sites.items[0..site_count];
+        const record_boundaries = boundaries[0 .. site_count + 2];
+        const record_sites = record_boundaries[1 .. site_count + 1];
         const span_options = cleavage.SpanOptions{
             .specificity = options.specificity,
             .missed = options.missed,
@@ -76,7 +84,7 @@ pub fn runReader(
 
         if (options.format == .count) {
             const accepted = if (full_windows)
-                try cleavage.countAcceptedWindows(record_sites, record.sequence.len, options.missed, options.min_len, options.max_len)
+                try cleavage.countBoundaryWindows(record_boundaries, options.missed, options.min_len, options.max_len)
             else
                 try cleavage.countSpans(record_sites, record.sequence.len, span_options);
             try addCounter(&counts.peptides, accepted);
