@@ -50,7 +50,7 @@ pub fn runReader(
     defer sites.deinit(allocator);
 
     var counts: Counts = .{};
-    var emitter = Emitter{ .format = options.format, .writer = writer, .tsv = output.Tsv.init(writer), .counts = &counts };
+    var emitter = Emitter{ .format = options.format, .writer = writer, .counts = &counts };
 
     while (try reader.next()) |record| {
         try addCounter(&counts.records, 1);
@@ -83,12 +83,13 @@ pub fn runReader(
             continue;
         }
 
+        try emitter.beginRecord(record);
         if (full_windows) {
             var windows = try cleavage.WindowCursor.init(record_sites, record.sequence.len, options.missed, options.min_len, options.max_len);
-            while (windows.next()) |window| try emit(&emitter, record, window);
+            try emitter.writeRecord(record, &windows);
         } else {
             var spans = try cleavage.SpanCursor.init(record_sites, record.sequence.len, span_options);
-            while (spans.next()) |span| try emit(&emitter, record, span);
+            try emitter.writeRecord(record, &spans);
         }
     }
 
@@ -98,72 +99,62 @@ pub fn runReader(
 
 // --- Digest output ---
 
+const tsv_header = "record\tidentifier\tstart\tend\tmissed\tpeptide\n";
+
 const Emitter = struct {
     format: Format,
     writer: *std.Io.Writer,
-    tsv: output.Tsv,
     counts: *Counts,
+    /// The current record's ordinal and a tab, formatted once for all of its TSV rows.
+    ordinal_field: [output.max_decimal_digits + 1]u8 = undefined,
+    ordinal_len: usize = 0,
     wrote_header: bool = false,
-};
 
-fn emit(emitter: *Emitter, record: fasta.ProteinRecord, window: cleavage.Window) !void {
-    const record_span = occurrence.RecordSpan{
-        .record = record,
-        .span = .{ .start = window.start, .end = window.end },
-    };
-    switch (emitter.format) {
-        .tsv => {
-            if (!emitter.wrote_header) {
-                try writeHeader(&emitter.tsv);
-                emitter.wrote_header = true;
-            }
-            try writeOccurrence(&emitter.tsv, record_span, window.missed);
-        },
-        .fasta => try writeFasta(emitter.writer, record_span),
-        .count => unreachable,
+    /// Checks and formats what every row of `record` shares, once per record.
+    fn beginRecord(self: *Emitter, record: fasta.ProteinRecord) !void {
+        if (self.format != .tsv) return;
+        try output.checkField(record.identifier);
+        const len = output.decimalLength(record.ordinal);
+        output.writeDecimal(self.ordinal_field[0..len], record.ordinal);
+        self.ordinal_field[len] = '\t';
+        self.ordinal_len = len + 1;
     }
-    try addCounter(&emitter.counts.peptides, 1);
-}
 
-fn writeHeader(tsv: *output.Tsv) !void {
-    try tsv.field("record");
-    try tsv.delimiter();
-    try tsv.field("identifier");
-    try tsv.delimiter();
-    try tsv.field("start");
-    try tsv.delimiter();
-    try tsv.field("end");
-    try tsv.delimiter();
-    try tsv.field("missed");
-    try tsv.delimiter();
-    try tsv.field("peptide");
-    try tsv.endRow();
-}
+    /// Writes every span `cursor` yields for the record passed to the last `beginRecord`.
+    fn writeRecord(self: *Emitter, record: fasta.ProteinRecord, cursor: anytype) !void {
+        switch (self.format) {
+            inline .tsv, .fasta => |format| try self.writeRows(format, record, cursor),
+            .count => unreachable,
+        }
+    }
 
-fn writeOccurrence(tsv: *output.Tsv, record_span: occurrence.RecordSpan, missed: usize) !void {
-    const peptide = try record_span.span.slice(record_span.record.sequence);
-    try tsv.number(record_span.record.ordinal);
-    try tsv.delimiter();
-    try tsv.field(record_span.record.identifier);
-    try tsv.delimiter();
-    try tsv.number(record_span.span.start);
-    try tsv.delimiter();
-    try tsv.number(record_span.span.end);
-    try tsv.delimiter();
-    try tsv.number(missed);
-    try tsv.delimiter();
-    try tsv.field(peptide);
-    try tsv.endRow();
-}
-
-fn writeFasta(writer: *std.Io.Writer, record_span: occurrence.RecordSpan) !void {
-    const peptide = try record_span.span.slice(record_span.record.sequence);
-    try writer.writeByte('>');
-    try writer.writeAll(record_span.record.identifier);
-    try writer.writeByte('\n');
-    try writer.writeAll(peptide);
-    try writer.writeByte('\n');
-}
+    /// One loop per format, with the row writer inlined: the format is decided once per record.
+    /// Sequences hold only letters (the reader guarantees it), so peptides need no field check.
+    fn writeRows(self: *Emitter, comptime format: Format, record: fasta.ProteinRecord, cursor: anytype) !void {
+        var rows: usize = 0;
+        // The cursor's step is inlined into each row loop: a call per row costs more than the step.
+        const Cursor = @TypeOf(cursor.*);
+        while (@call(.always_inline, Cursor.next, .{cursor})) |window| {
+            const span = occurrence.Span{ .start = window.start, .end = window.end };
+            const peptide = try span.slice(record.sequence);
+            switch (format) {
+                .tsv => {
+                    if (!self.wrote_header) {
+                        @branchHint(.unlikely);
+                        try self.writer.writeAll(tsv_header);
+                        self.wrote_header = true;
+                    }
+                    const head = .{ self.ordinal_field[0..self.ordinal_len], record.identifier, "\t" };
+                    try output.writeRow(self.writer, 3, head, 3, .{ window.start, window.end, window.missed }, peptide);
+                },
+                .fasta => try output.writeRow(self.writer, 3, .{ ">", record.identifier, "\n" }, 0, .{}, peptide),
+                .count => comptime unreachable,
+            }
+            rows += 1;
+        }
+        try addCounter(&self.counts.peptides, rows);
+    }
+};
 
 fn writeCount(writer: *std.Io.Writer, counts: Counts) !void {
     var buffer: [128]u8 = undefined;

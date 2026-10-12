@@ -751,7 +751,9 @@ test "[integration] - [digest]: propagates failures in headers, rows, and count 
                 "0\tprotein\t3\t4\t0\tR\n" ++
                 "0\tprotein\t4\t5\t0\tR\n",
         };
-        try std.testing.expectEqualStrings(expected[0..case.capacity], writer.buffered());
+        // Partial output is for the caller to discard, but it is never more than a prefix.
+        try std.testing.expect(writer.buffered().len <= case.capacity);
+        try std.testing.expect(std.mem.startsWith(u8, expected, writer.buffered()));
     }
 }
 
