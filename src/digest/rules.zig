@@ -16,7 +16,7 @@ pub const ByteSet = struct {
     }
 
     /// Reports whether `byte` belongs to the set.
-    pub inline fn contains(self: ByteSet, byte: u8) bool {
+    pub inline fn contains(self: *const ByteSet, byte: u8) bool {
         return self.words[byte >> 6] & (@as(u64, 1) << @intCast(byte & 63)) != 0;
     }
 
@@ -1519,6 +1519,17 @@ fn selectContextKernel(spec: ContextSpec) ContextKernel {
         if (alternative.reject.len != 0) return .generic;
     }
     return .single_and_pair_alternatives;
+}
+
+const catalog_ids = ids: {
+    var ids: [RULE_CATALOG.len][]const u8 = undefined;
+    for (RULE_CATALOG, 0..) |definition, index| ids[index] = definition.canonical_id;
+    break :ids ids;
+};
+
+/// Every built-in profile's canonical name, in catalog order, deferred ones included.
+pub fn catalogIds() []const []const u8 {
+    return &catalog_ids;
 }
 
 /// Resolves one canonical rule name exactly as listed by the catalog.

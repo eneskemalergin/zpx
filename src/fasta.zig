@@ -101,7 +101,9 @@ pub const Reader = struct {
     /// Returns the next record. The record borrows `self` until the next call.
     /// Validating the next header can fail before the current record is returned.
     /// After any error, later calls return that error without reading or returning records.
-    pub fn next(self: *Reader) !?ProteinRecord {
+    /// Compiled out of line on a cache-line boundary, so the read loop's code and placement
+    /// do not change with the loop that calls it.
+    pub noinline fn next(self: *Reader) align(64) !?ProteinRecord {
         if (self.failure) |err| return err;
         errdefer |err| self.failure = err;
 
@@ -175,7 +177,7 @@ pub const Reader = struct {
         while (true) {
             if (self.reader.seek < self.reader.end) {
                 const available = self.reader.buffer[self.reader.seek..self.reader.end];
-                if (std.mem.indexOfScalar(u8, available, '\n')) |newline| {
+                if (findNewline(available)) |newline| {
                     if (self.line.items.len == 0) {
                         const line = stripTrailingCr(available[0..newline]);
                         self.reader.seek += newline + 1;
@@ -246,11 +248,17 @@ pub const Reader = struct {
                 break;
             }
         }
-        if (all_upper) {
-            for (trimmed[pos..]) |byte| {
-                if (byte < 'A' or byte > 'Z') {
-                    all_upper = false;
-                    break;
+        if (all_upper and pos < trimmed.len) {
+            if (trimmed.len >= SIMD_CHUNK) {
+                // One more chunk, ending at the line's end, overlapping bytes already checked.
+                const chunk: SimdBytes = trimmed[trimmed.len - SIMD_CHUNK ..][0..SIMD_CHUNK].*;
+                all_upper = @reduce(.And, (chunk >= upper_lo) & (chunk <= upper_hi));
+            } else {
+                for (trimmed[pos..]) |byte| {
+                    if (byte < 'A' or byte > 'Z') {
+                        all_upper = false;
+                        break;
+                    }
                 }
             }
         }
@@ -274,6 +282,22 @@ pub const Reader = struct {
         }
     }
 };
+
+/// Index of the first newline in `bytes`, a chunk at a time.
+inline fn findNewline(bytes: []const u8) ?usize {
+    const newline: SimdBytes = @splat('\n');
+    var pos: usize = 0;
+    while (bytes.len - pos >= SIMD_CHUNK) : (pos += SIMD_CHUNK) {
+        const chunk: SimdBytes = bytes[pos..][0..SIMD_CHUNK].*;
+        const lanes: @Vector(SIMD_CHUNK, u1) = @bitCast(chunk == newline);
+        const mask: u32 = @bitCast(lanes);
+        if (mask != 0) return pos + @ctz(mask);
+    }
+    for (bytes[pos..], pos..) |byte, index| {
+        if (byte == '\n') return index;
+    }
+    return null;
+}
 
 fn stripTrailingCr(bytes: []const u8) []const u8 {
     if (bytes.len > 0 and bytes[bytes.len - 1] == '\r') return bytes[0 .. bytes.len - 1];
@@ -406,4 +430,65 @@ test "[edge] - [protein reader]: returns no records for empty input" {
 
     try std.testing.expect((try fasta_reader.next()) == null);
     try std.testing.expect((try fasta_reader.next()) == null);
+}
+
+test "[property] - [protein reader]: random line layouts read like a direct parse" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xfa57a);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(allocator);
+
+    for (0..300) |round| {
+        text.clearRetainingCapacity();
+        expected.clearRetainingCapacity();
+        const crlf = random.boolean();
+        const newline: []const u8 = if (crlf) "\r\n" else "\n";
+        try text.appendSlice(allocator, ">protein description");
+        try text.appendSlice(allocator, newline);
+        // One round in three puts a single invalid byte somewhere in one line.
+        const bad_line = if (round % 3 == 0) random.uintLessThan(usize, 6) else std.math.maxInt(usize);
+        var bad_column: usize = 0;
+        for (0..6) |line_index| {
+            const len = random.uintLessThan(usize, 100);
+            const pad_front = random.uintLessThan(usize, 3);
+            const bad_at = if (line_index == bad_line and len > 0) random.uintLessThan(usize, len) else std.math.maxInt(usize);
+            // Lowercase sends a line down the normalizing path; most lines stay uppercase to test the fast one.
+            const mixed_case = random.uintLessThan(usize, 10) < 3;
+            for (0..pad_front) |_| try text.append(allocator, if (random.boolean()) ' ' else '\t');
+            for (0..len) |index| {
+                const upper = 'A' + random.uintLessThan(u8, 26);
+                if (index == bad_at) {
+                    bad_column = pad_front + index + 1;
+                    try text.append(allocator, "1*-.@["[random.uintLessThan(usize, 6)]);
+                } else if (mixed_case and random.uintLessThan(usize, 10) == 0) {
+                    try text.append(allocator, upper + ('a' - 'A'));
+                } else {
+                    try text.append(allocator, upper);
+                }
+                try expected.append(allocator, upper);
+            }
+            if (random.boolean()) try text.append(allocator, ' ');
+            try text.appendSlice(allocator, newline);
+        }
+
+        for ([_]usize{ 64, 65, 100, 4096 }) |capacity| {
+            const buffer = try allocator.alloc(u8, capacity);
+            defer allocator.free(buffer);
+            var limited = std.testing.Reader.init(buffer, &.{.{ .buffer = text.items }});
+            var reader = Reader.init(allocator, &limited.interface, "random");
+            defer reader.deinit();
+            if (bad_line != std.math.maxInt(usize) and bad_column != 0) {
+                try std.testing.expectError(error.InvalidSequenceByte, reader.next());
+                try std.testing.expectEqual(bad_line + 2, reader.line_number);
+                try std.testing.expectEqual(bad_column, reader.failure_column);
+                continue;
+            }
+            const record = (try reader.next()).?;
+            try std.testing.expectEqualStrings(expected.items, record.sequence);
+            try std.testing.expect((try reader.next()) == null);
+        }
+    }
 }

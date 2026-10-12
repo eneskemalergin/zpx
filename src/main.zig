@@ -13,7 +13,8 @@ pub fn main(init: std.process.Init) !void {
     var cursor = cli.Args.init(args);
     _ = cursor.next() orelse return error.MissingExecutableArgument;
 
-    var stdout_buffer: [4096]u8 = undefined;
+    // Row output can be gigabytes; 64 KiB per write keeps the syscall count low on files and pipes.
+    var stdout_buffer: [64 * 1024]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(init.io, &stdout_buffer);
 
     var stderr_buffer: [4096]u8 = undefined;
