@@ -346,6 +346,18 @@ const PROLINE_ENDOPEPTIDASE_SEMANTIC = SemanticRule{ .context = .{
     .alternatives = PROLINE_ENDOPEPTIDASE_ALTERNATIVES[0..],
 } };
 
+/// A trypsin and Lys-C mix: Lys-C cuts after every K, trypsin after every R not followed by P.
+const TRYPSIN_LYS_C_SEMANTIC = contextSemantic(
+    &.{
+        .{ .match = .{ .before = &.{ByteSet.init("K")} } },
+        .{ .match = .{
+            .before = &.{ByteSet.init("R")},
+            .after = &.{NOT_P},
+        } },
+    },
+    &.{},
+);
+
 const ARG_C_AFTER_R_SEMANTIC = residueSemantic(.after, "R", "");
 
 const ASP_N_BEFORE_D_SEMANTIC = residueSemantic(.before, "D", "");
@@ -810,6 +822,39 @@ const RULE_CATALOG = [_]RuleDefinition{
                 "Sage additionally deduplicates peptide strings per protein",
             ),
         },
+    ),
+    define(
+        "lys-c-proline-blocked",
+        "Lys-C, proline blocked",
+        "after K; block P",
+        residueSemantic(.after, "K", "P"),
+        &.{
+            makeEvidence(
+                .implementation_exact,
+                .equivalent,
+                "Pyteomics psims_rules",
+                "Lys-C",
+                "5.0.1",
+                "(?<=K)(?!P)",
+                "root terminal policy is explicit",
+            ),
+            sageEvidence(
+                "sage:lysc",
+                "cut after K; restrict next residue P",
+                .equivalent,
+                "Sage additionally deduplicates peptide strings per protein",
+            ),
+        },
+    ),
+    define(
+        "trypsin-lys-c",
+        "Trypsin and Lys-C mix",
+        "after K; after R unless P",
+        TRYPSIN_LYS_C_SEMANTIC,
+        &.{projectEvidence(
+            "project:trypsin_lys_c",
+            "(?<=K)|(?<=R)(?!P): Lys-C cuts every K, trypsin every R not followed by P",
+        )},
     ),
     define(
         "lys-c-followed-by-residue",
@@ -2337,7 +2382,7 @@ test "[unit] - [profile catalog]: writes canonical metadata and source evidence"
         while (fields.next() != null) field_count += 1;
         try std.testing.expectEqual(@as(usize, 5), field_count);
     }
-    try std.testing.expectEqual(@as(usize, 71), supportedCount());
+    try std.testing.expectEqual(@as(usize, 73), supportedCount());
 }
 
 test "[property] - [profile catalog]: every source mapping identifies its rule" {

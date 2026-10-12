@@ -1083,6 +1083,9 @@ test "[integration] - [digest profiles]: preserves semantic rule differences" {
         .{ .name = "trypsin-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 7, 8 } },
         .{ .name = "lys-c-with-x", .sequence = "AAKPAKRXPAA", .sites = &.{6} },
         .{ .name = "lys-c-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 8 } },
+        .{ .name = "lys-c-proline-blocked", .sequence = "AKPAKARPARA", .sites = &.{5} },
+        .{ .name = "trypsin-lys-c", .sequence = "AKPAKARPARA", .sites = &.{ 2, 5, 10 } },
+        .{ .name = "trypsin-low", .sequence = "AKPAKARPARA", .sites = &.{ 5, 10 } },
         .{ .name = "trypsin", .sequence = "WKPA", .sites = &.{2} },
         .{ .name = "trypsin", .sequence = "MRPA", .sites = &.{2} },
         .{ .name = "trypsin-with-x", .sequence = "WKPA", .sites = &.{} },
@@ -2136,5 +2139,5 @@ test "[property] - [every profile]: sites match the definition on random sequenc
         }
         checked += 1;
     }
-    try std.testing.expectEqual(@as(usize, 71), checked);
+    try std.testing.expectEqual(@as(usize, 73), checked);
 }
