@@ -16,7 +16,7 @@ pub const ByteSet = struct {
     }
 
     /// Reports whether `byte` belongs to the set.
-    pub inline fn contains(self: ByteSet, byte: u8) bool {
+    pub inline fn contains(self: *const ByteSet, byte: u8) bool {
         return self.words[byte >> 6] & (@as(u64, 1) << @intCast(byte & 63)) != 0;
     }
 

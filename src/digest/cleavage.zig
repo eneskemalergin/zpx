@@ -15,6 +15,10 @@ pub const Error = error{
     CountOverflow,
 };
 
+/// Hot per-protein kernels are compiled out of line and start on a cache-line boundary,
+/// so their code and its placement do not change when the code around their callers does.
+const kernel_alignment = 64;
+
 /// Writes sorted internal cleavage sites for normalized uppercase `sequence`.
 ///
 /// The caller supplies `out.len >= sequence.len`; capacity is not checked here.
@@ -22,8 +26,8 @@ pub const Error = error{
 /// Every site is a bond strictly inside the protein: `0 < site < sequence.len`.
 pub fn findSites(compiled: rules.CompiledRule, sequence: []const u8, out: []usize) usize {
     return switch (compiled) {
-        .residue => |residue_rule| findSitesResidue(residue_rule, sequence, out),
-        .context => |context_rule| findSitesContext(context_rule, sequence, out),
+        .residue => |residue_rule| @call(.never_inline, findSitesResidue, .{ residue_rule, sequence, out }),
+        .context => |context_rule| @call(.never_inline, findSitesContext, .{ context_rule, sequence, out }),
         .no_cleavage => 0,
     };
 }
@@ -124,13 +128,13 @@ pub const WindowCursor = struct {
 ///
 /// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
 /// Site order and bounds are not validated.
-pub fn countAcceptedWindows(
+pub noinline fn countAcceptedWindows(
     sites: []const usize,
     sequence_len: usize,
     missed: usize,
     min_len: usize,
     max_len: usize,
-) Error!usize {
+) align(kernel_alignment) Error!usize {
     if (min_len == 0 or min_len > max_len) return error.InvalidLength;
     if (sequence_len < min_len) return 0;
     const segment_count = std.math.add(usize, sites.len, 1) catch
@@ -279,7 +283,7 @@ pub const SpanCursor = struct {
 /// Counts the spans `SpanCursor` would return, without building them.
 ///
 /// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
-pub fn countSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) Error!usize {
+pub noinline fn countSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) align(kernel_alignment) Error!usize {
     if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
     var count: usize = 0;
     var at_or_before: usize = 0;
@@ -415,7 +419,7 @@ fn findSitesSimdKr(sequence: []const u8, out: []usize) usize {
     return count;
 }
 
-fn findSitesContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) usize {
+fn findSitesContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
     return switch (rule.kernel) {
         .generic => findSitesGenericContext(rule, sequence, out),
         .single_and_pair_alternatives => findSitesSingleAndPairContext(rule, sequence, out),
@@ -502,16 +506,16 @@ fn contextAccepts(rule: rules.ContextRule, sequence: []const u8, bond: usize) bo
 fn patternMatches(pattern: rules.Pattern, sequence: []const u8, bond: usize) bool {
     if (bond < pattern.before.len or sequence.len - bond < pattern.after.len) return false;
     if (pattern.anchor == .start and bond != pattern.before.len) return false;
-    for (pattern.before, 0..) |set, offset| {
+    for (pattern.before, 0..) |*set, offset| {
         if (!set.contains(sequence[bond - 1 - offset])) return false;
     }
-    for (pattern.after, 0..) |set, offset| {
+    for (pattern.after, 0..) |*set, offset| {
         if (!set.contains(sequence[bond + offset])) return false;
     }
     return true;
 }
 
-fn findSitesResidue(rule: rules.ResidueRule, sequence: []const u8, out: []usize) usize {
+fn findSitesResidue(rule: rules.ResidueRule, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
     if (rule.direction == .after and rule.restrict.isEmpty()) {
         if (rule.kernel == .after_single and rule.cut.eql(K_SET)) {
             return findSitesSimdResidue(sequence, 'K', out);
@@ -524,14 +528,38 @@ fn findSitesResidue(rule: rules.ResidueRule, sequence: []const u8, out: []usize)
 }
 
 fn findSitesResidueGeneric(rule: rules.ResidueRule, sequence: []const u8, out: []usize) usize {
+    if (LetterMask.of(rule.cut)) |cut| {
+        if (LetterMask.of(rule.restrict)) |restrict| {
+            return scanResidueSets(rule.direction, cut, restrict, sequence, out);
+        }
+    }
+    return scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence, out);
+}
+
+/// Set membership for a set whose members all lie in bytes 64 to 127, which hold 'A' to 'Z'.
+/// The set is one register-held word, so a scan never reloads it; `contains` is exact for every byte.
+const LetterMask = struct {
+    bits: u64,
+
+    fn of(set: rules.ByteSet) ?LetterMask {
+        if (set.words[0] | set.words[2] | set.words[3] != 0) return null;
+        return .{ .bits = set.words[1] };
+    }
+
+    inline fn contains(self: LetterMask, byte: u8) bool {
+        return byte >> 6 == 1 and (self.bits >> @intCast(byte & 63)) & 1 != 0;
+    }
+};
+
+fn scanResidueSets(direction: rules.Direction, cut: anytype, restrict: @TypeOf(cut), sequence: []const u8, out: []usize) usize {
     var count: usize = 0;
-    switch (rule.direction) {
+    switch (direction) {
         .after => {
             var index: usize = 0;
             while (index < sequence.len) : (index += 1) {
-                if (!rule.cut.contains(sequence[index])) continue;
+                if (!cut.contains(sequence[index])) continue;
                 const site = index + 1;
-                if (site >= sequence.len or rule.restrict.contains(sequence[site])) continue;
+                if (site >= sequence.len or restrict.contains(sequence[site])) continue;
                 out[count] = site;
                 count += 1;
             }
@@ -539,7 +567,7 @@ fn findSitesResidueGeneric(rule: rules.ResidueRule, sequence: []const u8, out: [
         .before => {
             var index: usize = 1;
             while (index < sequence.len) : (index += 1) {
-                if (!rule.cut.contains(sequence[index]) or rule.restrict.contains(sequence[index])) continue;
+                if (!cut.contains(sequence[index]) or restrict.contains(sequence[index])) continue;
                 out[count] = index;
                 count += 1;
             }
