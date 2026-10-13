@@ -128,6 +128,23 @@ pub fn build(b: *std.Build) void {
     rules_command_module.addImport("definition", definition_module);
     rules_command_module.addImport("rules", rules_module);
 
+    const random_module = b.createModule(.{
+        .root_source_file = b.path("src/random.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const transform_module = b.createModule(.{
+        .root_source_file = b.path("src/transform.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    transform_module.addImport("random", random_module);
+    transform_module.addImport("residue", residue_module);
+    transform_module.addImport("rules", rules_module);
+
+    package_module.addImport("random", random_module);
+    package_module.addImport("transform", transform_module);
+
     const executable_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -187,6 +204,14 @@ pub fn build(b: *std.Build) void {
     const compare_tests = b.addTest(.{ .root_module = compare_module });
     const run_compare_tests = b.addRunArtifact(compare_tests);
     test_step.dependOn(&run_compare_tests.step);
+
+    const random_tests = b.addTest(.{ .root_module = random_module });
+    const run_random_tests = b.addRunArtifact(random_tests);
+    test_step.dependOn(&run_random_tests.step);
+
+    const transform_tests = b.addTest(.{ .root_module = transform_module });
+    const run_transform_tests = b.addRunArtifact(transform_tests);
+    test_step.dependOn(&run_transform_tests.step);
 
     const cleavage_tests = b.addTest(.{ .root_module = cleavage_module });
     const run_cleavage_tests = b.addRunArtifact(cleavage_tests);
