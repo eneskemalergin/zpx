@@ -139,6 +139,7 @@ cmp -- "$check_dir/compare.expected" "$check_dir/compare.out"
 "$binary" decoy --help >"$check_dir/decoy-help.out" 2>"$check_dir/decoy-help.err"
 printf '%s\n' \
     'Usage: zpx decoy INPUT [--method reverse|reverse-switch|pseudo-reverse|shuffle] [RULE] [--keep-initiator] [--seed N] [--tag TEXT] [--tagged fail|pass] [--order interleaved|targets-first|decoys-only] [--report PATH]' \
+    '                 [--contaminants PATH]... [--contaminant-decoys yes|no] [--entrapment PATH]... [--decoy-input PATH]...' \
     '' \
     'Writes a target-decoy protein FASTA: each target record, and a decoy of it whose identifier starts with the tag.' \
     'INPUT is a FASTA path or - for standard input.' \
@@ -151,9 +152,11 @@ printf '%s\n' \
     'reverse-switch and pseudo-reverse need a RULE whose cleavage residues sit on one side of the bond; restrictions do not change which residues move. The other methods take no RULE.' \
     '--keep-initiator keeps a leading M first; it applies to reverse and shuffle. --seed applies to shuffle.' \
     '--tagged fail stops at an input record whose identifier already starts with the tag; pass writes such records as targets and never decoys them again.' \
-    '--order targets-first writes every target, then every decoy, reading INPUT twice; it needs a path.' \
+    'INPUT holds the targets. --contaminants and --entrapment add target-side inputs (an entrapment input is a proteome absent from the sample); --decoy-input adds a database of decoys. Each may repeat.' \
+    'Contaminants get decoys unless --contaminant-decoys no. Decoy-input records are written as decoys, with the tag in front when they lack it, and never transformed.' \
+    '--order targets-first writes every target-side record, then every decoy, reading the inputs twice; it needs paths. Decoy-input records come last in every order.' \
     'Records are written as > identifier, a space and the description when there is one, then the uppercase sequence on one line.' \
-    '--report PATH writes a zpx.decoy-report.v1 JSON document with the settings and the counts of records, residues, decoys, and already-tagged records.' \
+    '--report PATH writes a zpx.decoy-report.v2 JSON document with the settings and, per role, the records, residues, and decoys written.' \
     'Output from a failed command may be partial and must be discarded.' \
     >"$check_dir/decoy-help.expected"
 cmp -- "$check_dir/decoy-help.expected" "$check_dir/decoy-help.out"
@@ -163,7 +166,7 @@ cmp -- "$check_dir/decoy-help.expected" "$check_dir/decoy-help.out"
     >"$check_dir/decoy.out" 2>"$check_dir/decoy.err"
 cmp -- tests/golden/decoy/reverse.fa "$check_dir/decoy.out"
 [[ ! -s $check_dir/decoy.err ]]
-grep -q '"decoys": 5,' "$check_dir/decoy-report.json"
+grep -q '"decoys": 5$' "$check_dir/decoy-report.json"
 
 "$binary" rules --list >"$check_dir/profiles.out" 2>"$check_dir/profiles.err"
 [[ ! -s $check_dir/profiles.err ]]

@@ -165,6 +165,8 @@ fn isUsageError(err: anyerror) bool {
         error.SeedWithoutShuffle,
         error.InitiatorNotKept,
         error.TargetsFirstFromStdin,
+        error.RepeatedStandardInput,
+        error.TooManyInputs,
         => true,
         else => false,
     };
@@ -203,6 +205,8 @@ fn errorText(err: anyerror) []const u8 {
         error.SeedWithoutShuffle => "--seed applies only to shuffle",
         error.InitiatorNotKept => "--keep-initiator applies only to reverse and shuffle",
         error.TargetsFirstFromStdin => "targets-first reads its input twice and needs a path",
+        error.RepeatedStandardInput => "standard input given for more than one input",
+        error.TooManyInputs => "too many inputs",
         error.TaggedInput => "input record already carries the decoy tag",
         error.ReportWriteFailed => "cannot write report",
         error.InputOpenFailed => "cannot open FASTA input",

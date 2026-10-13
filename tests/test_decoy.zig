@@ -309,13 +309,22 @@ const JobRun = struct {
 };
 
 fn runJob(input: []const u8, options: decoy.Options, pass: decoy.Pass, buffer: []u8) !JobRun {
+    return runRole(input, .target, options, pass, buffer);
+}
+
+fn runRole(input: []const u8, role: decoy.InputRole, options: decoy.Options, pass: decoy.Pass, buffer: []u8) !JobRun {
     var source = std.Io.Reader.fixed(input);
     var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
     defer reader.deinit();
     var decoyer = try decoy.Decoyer.init(std.testing.allocator, options);
     defer decoyer.deinit();
     var writer = std.Io.Writer.fixed(buffer);
-    const counts = try decoy.writeReader(&decoyer, &reader, pass, &writer, null);
+    var counts: decoy.Counts = .{};
+    if (role == .decoy) {
+        try decoy.writeDecoyInput(&reader, options.tag, &writer, &counts);
+    } else {
+        try decoy.writeReader(&decoyer, &reader, role, pass, &writer, &counts, null);
+    }
     return .{ .counts = counts, .output = writer.buffered() };
 }
 
@@ -325,11 +334,12 @@ test "[integration] - [decoy job]: writes each pass in record order with normali
 
     const both = try runJob(input, .{}, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">P1 first\nMKRAA\n>rev_P1 first\nAARKM\n>P2\n\n>rev_P2\n\n>P3 third  one\nDAK\n>rev_P3 third  one\nKAD\n", both.output);
-    try std.testing.expectEqual(decoy.Counts{ .records = 3, .residues = 8, .decoys = 3, .tagged = 0 }, both.counts);
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 3, .residues = 8, .decoys = 3 }, both.counts.roles.get(.targets));
+    try std.testing.expectEqual(@as(usize, 0), both.counts.tagged);
 
     const targets = try runJob(input, .{}, .targets, &buffer);
     try std.testing.expectEqualStrings(">P1 first\nMKRAA\n>P2\n\n>P3 third  one\nDAK\n", targets.output);
-    try std.testing.expectEqual(@as(usize, 0), targets.counts.decoys);
+    try std.testing.expectEqual(decoy.RoleCounts{}, targets.counts.roles.get(.targets));
 
     const decoys = try runJob(input, .{ .tag = "DECOY_", .keep_initiator = true }, .decoys, &buffer);
     try std.testing.expectEqualStrings(">DECOY_P1 first\nMAARK\n>DECOY_P2\n\n>DECOY_P3 third  one\nKAD\n", decoys.output);
@@ -345,12 +355,14 @@ test "[integration] - [decoy job]: stops at tagged records unless told to pass t
     defer decoyer.deinit();
     var writer = std.Io.Writer.fixed(&buffer);
     var failed: usize = 99;
-    try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, &reader, .interleaved, &writer, &failed));
+    var counts: decoy.Counts = .{};
+    try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, &reader, .target, .interleaved, &writer, &counts, &failed));
     try std.testing.expectEqual(@as(usize, 1), failed);
 
     const passed = try runJob(input, .{ .tagged = .pass }, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">P1\nAK\n>rev_P1\nKA\n>rev_P0 kept\nKA\n>P2\nCD\n>rev_P2\nDC\n", passed.output);
-    try std.testing.expectEqual(decoy.Counts{ .records = 3, .residues = 6, .decoys = 2, .tagged = 1 }, passed.counts);
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 3, .residues = 6, .decoys = 2 }, passed.counts.roles.get(.targets));
+    try std.testing.expectEqual(@as(usize, 1), passed.counts.tagged);
 
     const only = try runJob(input, .{ .tagged = .pass }, .decoys, &buffer);
     try std.testing.expectEqualStrings(">rev_P1\nKA\n>rev_P2\nDC\n", only.output);
@@ -373,6 +385,28 @@ test "[integration] - [decoy job]: shuffled decoys depend on each record's conte
     try std.testing.expect(!std.mem.eql(u8, first.output, other.output));
 }
 
+test "[integration] - [decoy job]: roles decide decoys and where records are counted" {
+    const input = ">C1 keratin\nAKR\n>rev_D0\nKA\n";
+    var buffer: [512]u8 = undefined;
+
+    const contaminants = try runRole(input, .contaminant, .{ .tagged = .pass }, .interleaved, &buffer);
+    try std.testing.expectEqualStrings(">C1 keratin\nAKR\n>rev_C1 keratin\nRKA\n>rev_D0\nKA\n", contaminants.output);
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 1 }, contaminants.counts.roles.get(.contaminants));
+
+    const bare = try runRole(input, .contaminant, .{ .tagged = .pass, .contaminant_decoys = false }, .interleaved, &buffer);
+    try std.testing.expectEqualStrings(">C1 keratin\nAKR\n>rev_D0\nKA\n", bare.output);
+    try std.testing.expectEqual(@as(usize, 0), bare.counts.roles.get(.contaminants).decoys);
+
+    const entrapment = try runRole(input, .entrapment, .{ .tagged = .pass }, .decoys, &buffer);
+    try std.testing.expectEqualStrings(">rev_C1 keratin\nRKA\n", entrapment.output);
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 1 }, entrapment.counts.roles.get(.entrapment));
+
+    // Decoy inputs are written as decoys: tagged when they lack the tag, never transformed.
+    const decoys = try runRole(input, .decoy, .{}, .interleaved, &buffer);
+    try std.testing.expectEqualStrings(">rev_C1 keratin\nAKR\n>rev_D0\nKA\n", decoys.output);
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5 }, decoys.counts.roles.get(.decoy_inputs));
+}
+
 test "[unit] - [decoy job]: rejects unusable tags and rule-dependent methods without a rule" {
     for ([_][]const u8{ "", "rev ", "a\tb", "x\x01" }) |tag| {
         try std.testing.expectError(error.InvalidTag, decoy.Decoyer.init(std.testing.allocator, .{ .tag = tag }));
@@ -381,24 +415,59 @@ test "[unit] - [decoy job]: rejects unusable tags and rule-dependent methods wit
 }
 
 test "[unit] - [decoy job]: the report names every setting and count" {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    const options: decoy.Options = .{ .method = .@"reverse-switch", .profile = try rules.resolve("trypsin"), .seed = 3, .keep_initiator = true };
-    try decoy.writeReport(&writer, "in\"put.fa", options, .@"targets-first", .{ .records = 4, .residues = 9, .decoys = 3, .tagged = 1 });
+    const options: decoy.Options = .{ .method = .@"reverse-switch", .profile = try rules.resolve("trypsin"), .seed = 3, .keep_initiator = true, .contaminant_decoys = false };
+    var counts: decoy.Counts = .{ .tagged = 1 };
+    counts.roles.set(.targets, .{ .records = 4, .residues = 9, .decoys = 3 });
+    counts.roles.set(.contaminants, .{ .records = 1, .residues = 2 });
+    const inputs = [_]decoy.Input{ .{ .path = "in\"put.fa", .role = .target }, .{ .path = "crap.fa", .role = .contaminant } };
+    try decoy.writeReport(&writer, &inputs, options, .@"targets-first", counts);
     try std.testing.expectEqualStrings(
         \\{
-        \\  "schema": "zpx.decoy-report.v1",
-        \\  "input": "in\"put.fa",
-        \\  "method": "reverse-switch",
-        \\  "rule": "trypsin",
-        \\  "seed": null,
-        \\  "keep_initiator": false,
-        \\  "tag": "rev_",
-        \\  "order": "targets-first",
-        \\  "tagged": "fail",
-        \\  "records": 4,
-        \\  "residues": 9,
-        \\  "decoys": 3,
+        \\  "schema": "zpx.decoy-report.v2",
+        \\  "settings": {
+        \\    "inputs": [
+        \\      {
+        \\        "path": "in\"put.fa",
+        \\        "role": "target"
+        \\      },
+        \\      {
+        \\        "path": "crap.fa",
+        \\        "role": "contaminant"
+        \\      }
+        \\    ],
+        \\    "method": "reverse-switch",
+        \\    "rule": "trypsin",
+        \\    "seed": null,
+        \\    "keep_initiator": false,
+        \\    "tag": "rev_",
+        \\    "tagged": "fail",
+        \\    "order": "targets-first",
+        \\    "contaminant_decoys": false
+        \\  },
+        \\  "roles": {
+        \\    "targets": {
+        \\      "records": 4,
+        \\      "residues": 9,
+        \\      "decoys": 3
+        \\    },
+        \\    "contaminants": {
+        \\      "records": 1,
+        \\      "residues": 2,
+        \\      "decoys": 0
+        \\    },
+        \\    "entrapment": {
+        \\      "records": 0,
+        \\      "residues": 0,
+        \\      "decoys": 0
+        \\    },
+        \\    "decoy_inputs": {
+        \\      "records": 0,
+        \\      "residues": 0,
+        \\      "decoys": 0
+        \\    }
+        \\  },
         \\  "tagged_records": 1
         \\}
         \\
@@ -423,6 +492,7 @@ test "[integration] - [decoy command]: every method and order matches its review
         .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse", "--digest", "trypsin", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/pseudo-reverse-trypsin.fa") },
         .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse", "--digest", "asp-n-before-d", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/pseudo-reverse-asp-n.fa") },
         .{ .args = &.{ FIXTURE_PATH, "--method", "shuffle", "--seed", "7", "--tag", "shuf_", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/shuffle-seed-7.fa") },
+        .{ .args = &.{ FIXTURE_PATH, "--contaminants", "tests/data/decoy-contaminants.fa", "--entrapment", "tests/data/decoy-entrapment.fa", "--decoy-input", "tests/data/decoy-decoys.fa", "--contaminant-decoys", "no", "--order", "targets-first" }, .golden = @embedFile("golden/decoy/roles-targets-first.fa") },
     };
     for (cases) |case| {
         var buffer: [4096]u8 = undefined;
@@ -449,6 +519,11 @@ test "[failure] - [decoy command]: rejects requests that do not fit the method" 
         .{ .args = &.{ FIXTURE_PATH, "--method", "reverse-switch", "--digest", "trypsin", "--cut-after", "K" }, .err = error.ConflictingProfileRule },
         .{ .args = &.{ FIXTURE_PATH, FIXTURE_PATH }, .err = error.UnexpectedArgument },
         .{ .args = &.{ FIXTURE_PATH, "--mass", "1:2" }, .err = error.UnknownOption },
+        .{ .args = &.{ FIXTURE_PATH, "--contaminants", "-", "--decoy-input", "-" }, .err = error.RepeatedStandardInput },
+        .{ .args = &.{ FIXTURE_PATH, "--contaminants", "-", "--order", "targets-first" }, .err = error.TargetsFirstFromStdin },
+        .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "maybe" }, .err = error.InvalidValue },
+        .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "no", "--contaminant-decoys", "yes" }, .err = error.RepeatedOption },
+        .{ .args = &.{ FIXTURE_PATH, "--contaminants" }, .err = error.MissingOptionValue },
     };
     for (cases) |case| {
         var buffer: [256]u8 = undefined;
@@ -469,6 +544,6 @@ test "[integration] - [decoy command]: writes the report next to the records" {
     _ = try runCommand(&.{ FIXTURE_PATH, "--method", "shuffle", "--report", report_path }, &buffer, &diagnostic);
     var report_buffer: [1024]u8 = undefined;
     const report = try directory.dir.readFile(std.testing.io, "report.json", &report_buffer);
-    try std.testing.expect(std.mem.indexOf(u8, report, "\"method\": \"shuffle\",\n  \"rule\": null,\n  \"seed\": 0,") != null);
-    try std.testing.expect(std.mem.endsWith(u8, report, "\"records\": 5,\n  \"residues\": 115,\n  \"decoys\": 5,\n  \"tagged_records\": 0\n}\n"));
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"method\": \"shuffle\",\n    \"rule\": null,\n    \"seed\": 0,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"targets\": {\n      \"records\": 5,\n      \"residues\": 115,\n      \"decoys\": 5\n    },") != null);
 }

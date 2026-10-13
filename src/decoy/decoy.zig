@@ -58,13 +58,50 @@ pub const Options = struct {
     keep_initiator: bool = false,
     tag: []const u8 = "rev_",
     tagged: Tagged = .fail,
+    /// Whether contaminant records get decoys.
+    contaminant_decoys: bool = true,
+};
+
+/// The role an input is declared with.
+pub const InputRole = enum {
+    target,
+    contaminant,
+    /// A foreign proteome known to be absent from the sample.
+    entrapment,
+    /// A database that already holds decoys: written as decoys, never transformed.
+    decoy,
+
+    /// Where the role's records are counted.
+    pub fn counted(self: InputRole) Role {
+        return switch (self) {
+            .target => .targets,
+            .contaminant => .contaminants,
+            .entrapment => .entrapment,
+            .decoy => .decoy_inputs,
+        };
+    }
+};
+
+/// The report's record groups.
+pub const Role = enum { targets, contaminants, entrapment, decoy_inputs };
+
+pub const RoleCounts = struct {
+    records: usize = 0,
+    residues: usize = 0,
+    /// Decoys written for the role's records.
+    decoys: usize = 0,
 };
 
 pub const Counts = struct {
-    records: usize = 0,
-    residues: usize = 0,
-    decoys: usize = 0,
+    roles: std.enums.EnumArray(Role, RoleCounts) = .initFill(.{}),
+    /// Already-tagged target-side records passed through with `Tagged.pass`.
     tagged: usize = 0,
+
+    fn add(self: *Counts, role: Role, residues: usize) error{CountOverflow}!void {
+        const counts = self.roles.getPtr(role);
+        counts.records += 1;
+        counts.residues = std.math.add(usize, counts.residues, residues) catch return error.CountOverflow;
+    }
 };
 
 /// Which records one pass over the input writes.
@@ -181,55 +218,86 @@ pub fn checkTag(tag: []const u8) error{InvalidTag}!void {
     }
 }
 
-/// Reads every record of `reader` and writes what `pass` asks for. `failed_record` receives the
-/// zero-based number of a record that stops the job.
+/// Reads every record of a target, contaminant, or entrapment input and writes what `pass` asks
+/// for. Counts are kept by the passes that write decoys, which read every record. `failed_record`
+/// receives the zero-based number of a record that stops the job.
 pub fn writeReader(
     decoyer: *Decoyer,
     reader: *fasta.Reader,
+    role: InputRole,
     pass: Pass,
     writer: *std.Io.Writer,
+    counts: *Counts,
     failed_record: ?*usize,
-) !Counts {
+) !void {
+    std.debug.assert(role != .decoy);
     const options = decoyer.options;
-    var counts: Counts = .{};
+    const counting = pass != .targets;
+    const decoyed = role != .contaminant or options.contaminant_decoys;
     while (try reader.next()) |record| {
-        counts.records += 1;
-        counts.residues = std.math.add(usize, counts.residues, record.sequence.len) catch return error.CountOverflow;
+        if (counting) try counts.add(role.counted(), record.sequence.len);
         if (std.mem.startsWith(u8, record.identifier, options.tag)) {
             if (options.tagged == .fail) {
                 if (failed_record) |slot| slot.* = record.ordinal;
                 return error.TaggedInput;
             }
-            counts.tagged += 1;
+            if (counting) counts.tagged += 1;
             if (pass != .decoys) try fasta.writeRecord(writer, "", record, record.sequence);
             continue;
         }
         if (pass != .decoys) try fasta.writeRecord(writer, "", record, record.sequence);
-        if (pass != .targets) {
+        if (counting and decoyed) {
             try fasta.writeRecord(writer, options.tag, record, try decoyer.apply(record));
-            counts.decoys += 1;
+            counts.roles.getPtr(role.counted()).decoys += 1;
         }
     }
-    return counts;
 }
 
-/// The `zpx.decoy-report.v1` document: the request and the counts of the pass that read every
+/// Writes every record of a decoy input as a decoy: unchanged when its identifier starts with
+/// `tag`, else with `tag` in front.
+pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, writer: *std.Io.Writer, counts: *Counts) !void {
+    while (try reader.next()) |record| {
+        try counts.add(.decoy_inputs, record.sequence.len);
+        const prefix = if (std.mem.startsWith(u8, record.identifier, tag)) "" else tag;
+        try fasta.writeRecord(writer, prefix, record, record.sequence);
+    }
+}
+
+/// One input file and its role.
+pub const Input = struct {
+    path: []const u8,
+    role: InputRole,
+};
+
+/// The `zpx.decoy-report.v2` document: the request and the counts of the passes that read every
 /// record. It holds nothing about time or host, so equal runs give equal reports.
-pub fn writeReport(writer: *std.Io.Writer, input: []const u8, options: Options, order: Order, counts: Counts) std.Io.Writer.Error!void {
+pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Options, order: Order, counts: Counts) std.Io.Writer.Error!void {
+    const ReportInput = struct { path: []const u8, role: []const u8 };
+    var listed: [max_report_inputs]ReportInput = undefined;
+    for (inputs[0..@min(inputs.len, max_report_inputs)], 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
-        .schema = "zpx.decoy-report.v1",
-        .input = input,
-        .method = @tagName(options.method),
-        .rule = if (options.method.usesRule()) options.profile.?.canonical_id else null,
-        .seed = if (options.method.usesSeed()) options.seed else null,
-        .keep_initiator = options.method.usesInitiator() and options.keep_initiator,
-        .tag = options.tag,
-        .order = @tagName(order),
-        .tagged = @tagName(options.tagged),
-        .records = counts.records,
-        .residues = counts.residues,
-        .decoys = counts.decoys,
+        .schema = "zpx.decoy-report.v2",
+        .settings = .{
+            .inputs = listed[0..@min(inputs.len, max_report_inputs)],
+            .method = @tagName(options.method),
+            .rule = if (options.method.usesRule()) options.profile.?.canonical_id else null,
+            .seed = if (options.method.usesSeed()) options.seed else null,
+            .keep_initiator = options.method.usesInitiator() and options.keep_initiator,
+            .tag = options.tag,
+            .tagged = @tagName(options.tagged),
+            .order = @tagName(order),
+            .contaminant_decoys = options.contaminant_decoys,
+        },
+        .roles = .{
+            .targets = counts.roles.get(.targets),
+            .contaminants = counts.roles.get(.contaminants),
+            .entrapment = counts.roles.get(.entrapment),
+            .decoy_inputs = counts.roles.get(.decoy_inputs),
+        },
         .tagged_records = counts.tagged,
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
 }
+
+/// The most inputs a report lists; the command accepts no more.
+pub const max_report_inputs = 64;
