@@ -29,6 +29,10 @@ pub const Reader = struct {
     line: std.ArrayList(u8) = .empty,
     header: std.ArrayList(u8) = .empty,
     pending_header: std.ArrayList(u8) = .empty,
+    /// Where the identifier and description sit in `header` and `pending_header`, found once
+    /// when each header is validated.
+    header_split: HeaderSplit = .{},
+    pending_split: HeaderSplit = .{},
     sequence: std.ArrayList(u8) = .empty,
     source_id: []const u8,
     ordinal: usize = 0,
@@ -114,6 +118,7 @@ pub const Reader = struct {
 
             if (self.has_pending_header) {
                 std.mem.swap(std.ArrayList(u8), &self.header, &self.pending_header);
+                std.mem.swap(HeaderSplit, &self.header_split, &self.pending_split);
                 self.has_pending_header = false;
                 self.have_record = true;
             } else {
@@ -128,13 +133,13 @@ pub const Reader = struct {
 
             if (line[0] == '>') {
                 if (self.have_record) {
-                    try self.storeHeader(&self.pending_header, line[1..]);
+                    try self.storeHeader(&self.pending_header, &self.pending_split, line[1..]);
                     self.has_pending_header = true;
                     self.returned_record = true;
                     return try self.currentRecord();
                 }
 
-                try self.storeHeader(&self.header, line[1..]);
+                try self.storeHeader(&self.header, &self.header_split, line[1..]);
                 self.have_record = true;
                 continue;
             }
@@ -156,12 +161,13 @@ pub const Reader = struct {
 
     fn currentRecord(self: *Reader) !ProteinRecord {
         if (self.ordinal == std.math.maxInt(usize)) return error.CounterOverflow;
-        const parts = try headerParts(self.header.items, null);
+        const header = self.header.items;
+        const split = self.header_split;
         const record = ProteinRecord{
             .source_id = self.source_id,
             .ordinal = self.ordinal,
-            .identifier = parts.identifier,
-            .description = parts.description,
+            .identifier = header[split.identifier_start..split.identifier_end],
+            .description = header[split.description_start..split.description_end],
             .sequence = self.sequence.items,
         };
         self.ordinal += 1;
@@ -221,11 +227,11 @@ pub const Reader = struct {
         }
     }
 
-    fn storeHeader(self: *Reader, destination: *std.ArrayList(u8), bytes: []const u8) !void {
+    fn storeHeader(self: *Reader, destination: *std.ArrayList(u8), split: *HeaderSplit, bytes: []const u8) !void {
         destination.clearRetainingCapacity();
         try appendChecked(self.allocator, destination, bytes);
         var invalid_offset: usize = 0;
-        _ = headerParts(destination.items, &invalid_offset) catch |err| {
+        split.* = splitHeader(destination.items, &invalid_offset) catch |err| {
             self.failure_column = invalid_offset + 2; // Include the leading `>`.
             if (err == error.InvalidIdentifierByte) self.failure_byte = bytes[invalid_offset];
             return err;
@@ -233,55 +239,51 @@ pub const Reader = struct {
     }
 
     fn appendSequenceLine(self: *Reader, line: []const u8) !void {
-        const trimmed = std.mem.trim(u8, line, " \t");
+        var first: usize = 0;
+        var last = line.len;
+        while (first < last and isBlank(line[first])) : (first += 1) {}
+        while (last > first and isBlank(line[last - 1])) : (last -= 1) {}
+        const trimmed = line[first..last];
         if (trimmed.len == 0) return;
 
-        var all_upper = true;
-        var pos: usize = 0;
-        const upper_lo: SimdBytes = @splat('A');
-        const upper_hi: SimdBytes = @splat('Z');
-        while (trimmed.len - pos >= SIMD_CHUNK) : (pos += SIMD_CHUNK) {
-            const chunk: SimdBytes = trimmed[pos..][0..SIMD_CHUNK].*;
-            const is_upper = (chunk >= upper_lo) & (chunk <= upper_hi);
-            if (!@reduce(.And, is_upper)) {
-                all_upper = false;
-                break;
-            }
-        }
-        if (all_upper and pos < trimmed.len) {
-            if (trimmed.len >= SIMD_CHUNK) {
-                // One more chunk, ending at the line's end, overlapping bytes already checked.
-                const chunk: SimdBytes = trimmed[trimmed.len - SIMD_CHUNK ..][0..SIMD_CHUNK].*;
-                all_upper = @reduce(.And, (chunk >= upper_lo) & (chunk <= upper_hi));
-            } else {
-                for (trimmed[pos..]) |byte| {
-                    if (byte < 'A' or byte > 'Z') {
-                        all_upper = false;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (all_upper) {
-            try appendChecked(self.allocator, &self.sequence, trimmed);
-            return;
-        }
-
-        const new_len = std.math.add(usize, self.sequence.items.len, trimmed.len) catch
-            return error.InputTooLarge;
+        const start = self.sequence.items.len;
+        const new_len = std.math.add(usize, start, trimmed.len) catch return error.InputTooLarge;
         try self.sequence.ensureTotalCapacity(self.allocator, new_len);
-        for (trimmed, 0..) |byte, index| {
+        self.sequence.items.len = new_len;
+        const destination = self.sequence.items[start..];
+
+        // Letters are checked, uppercased, and copied 32 at a time, the last chunk overlapping the
+        // one before it. A chunk holding any other byte, and a line shorter than a chunk, go to the
+        // byte loop, which finds the first such byte.
+        var pos: usize = 0;
+        if (trimmed.len >= SIMD_CHUNK) {
+            while (pos < trimmed.len) {
+                const at = @min(pos, trimmed.len - SIMD_CHUNK);
+                const upper = normalizeChunk(trimmed[at..][0..SIMD_CHUNK].*) orelse break;
+                destination[at..][0..SIMD_CHUNK].* = upper;
+                pos = at + SIMD_CHUNK;
+            }
+        }
+        for (trimmed[pos..], pos..) |byte, index| {
             const normalized = if (byte >= 'a' and byte <= 'z') byte - ('a' - 'A') else byte;
             if (normalized < 'A' or normalized > 'Z') {
-                self.failure_column = @intFromPtr(trimmed.ptr) - @intFromPtr(line.ptr) + index + 1;
+                self.sequence.items.len = start;
+                self.failure_column = first + index + 1;
                 self.failure_byte = byte;
                 return error.InvalidSequenceByte;
             }
-            self.sequence.appendAssumeCapacity(normalized);
+            destination[index] = normalized;
         }
     }
 };
+
+/// `chunk` uppercased, or null when it holds a byte that is not an ASCII letter.
+inline fn normalizeChunk(chunk: SimdBytes) ?[SIMD_CHUNK]u8 {
+    const upper = (chunk >= @as(SimdBytes, @splat('A'))) & (chunk <= @as(SimdBytes, @splat('Z')));
+    const lower = (chunk >= @as(SimdBytes, @splat('a'))) & (chunk <= @as(SimdBytes, @splat('z')));
+    if (!@reduce(.And, upper | lower)) return null;
+    return @select(u8, lower, chunk - @as(SimdBytes, @splat('a' - 'A')), chunk);
+}
 
 /// Index of the first newline in `bytes`, a chunk at a time.
 inline fn findNewline(bytes: []const u8) ?usize {
@@ -320,35 +322,44 @@ pub fn writeRecord(writer: *std.Io.Writer, tag: []const u8, record: ProteinRecor
     try writer.writeByte('\n');
 }
 
-const HeaderParts = struct {
-    identifier: []const u8,
-    description: []const u8,
+/// A header's parts as offsets into its bytes.
+const HeaderSplit = struct {
+    identifier_start: usize = 0,
+    identifier_end: usize = 0,
+    description_start: usize = 0,
+    description_end: usize = 0,
 };
 
-fn headerParts(bytes: []const u8, invalid_offset: ?*usize) error{ EmptyIdentifier, InvalidIdentifierByte }!HeaderParts {
-    var begin: usize = 0;
-    while (begin < bytes.len and (bytes[begin] == ' ' or bytes[begin] == '\t')) : (begin += 1) {}
-    if (invalid_offset) |offset| offset.* = begin;
+inline fn isBlank(byte: u8) bool {
+    return byte == ' ' or byte == '\t';
+}
 
+/// Splits a header (without `>`) into its identifier, the first run of non-blank bytes, and its
+/// description, the rest without surrounding spaces and tabs. On failure, `invalid_offset` is
+/// where the identifier starts, or the offending identifier byte.
+fn splitHeader(bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier, InvalidIdentifierByte }!HeaderSplit {
+    var begin: usize = 0;
+    while (begin < bytes.len and isBlank(bytes[begin])) : (begin += 1) {}
+    invalid_offset.* = begin;
     var end = bytes.len;
-    while (end > begin and (bytes[end - 1] == ' ' or bytes[end - 1] == '\t')) : (end -= 1) {}
+    while (end > begin and isBlank(bytes[end - 1])) : (end -= 1) {}
     if (begin == end) return error.EmptyIdentifier;
 
-    const content = bytes[begin..end];
-    const token_end = std.mem.indexOfAny(u8, content, " \t") orelse content.len;
-    if (token_end == 0) return error.EmptyIdentifier;
-
-    const identifier = content[0..token_end];
-    for (identifier, 0..) |byte, index| {
+    var token_end = begin;
+    while (token_end < end and !isBlank(bytes[token_end])) : (token_end += 1) {
+        const byte = bytes[token_end];
         if (byte < 0x20 or byte == 0x7f) {
-            if (invalid_offset) |offset| offset.* = begin + index;
+            invalid_offset.* = token_end;
             return error.InvalidIdentifierByte;
         }
     }
-
+    var description_start = token_end;
+    while (description_start < end and isBlank(bytes[description_start])) : (description_start += 1) {}
     return .{
-        .identifier = identifier,
-        .description = std.mem.trim(u8, content[token_end..], " \t"),
+        .identifier_start = begin,
+        .identifier_end = token_end,
+        .description_start = description_start,
+        .description_end = end,
     };
 }
 
@@ -500,7 +511,7 @@ test "[property] - [protein reader]: random line layouts read like a direct pars
                 const upper = 'A' + random.uintLessThan(u8, 26);
                 if (index == bad_at) {
                     bad_column = pad_front + index + 1;
-                    try text.append(allocator, "1*-.@["[random.uintLessThan(usize, 6)]);
+                    try text.append(allocator, "1*-.@[`{"[random.uintLessThan(usize, 8)]);
                 } else if (mixed_case and random.uintLessThan(usize, 10) == 0) {
                     try text.append(allocator, upper + ('a' - 'A'));
                 } else {

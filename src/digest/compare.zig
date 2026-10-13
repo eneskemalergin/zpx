@@ -77,6 +77,8 @@ pub fn compareReader(
     var second_sites: std.ArrayList(usize) = .empty;
     defer second_sites.deinit(allocator);
 
+    const first_finder = cleavage.SiteFinder.init(first.rule);
+    const second_finder = cleavage.SiteFinder.init(second.rule);
     var counts: Counts = .{};
     var wrote_header = false;
     while (try reader.next()) |record| {
@@ -86,8 +88,8 @@ pub fn compareReader(
         if (sequence.len == 0) continue;
         try first_sites.resize(allocator, sequence.len);
         try second_sites.resize(allocator, sequence.len);
-        const a = cleavage.findSites(first.rule, sequence, first_sites.items);
-        const b = cleavage.findSites(second.rule, sequence, second_sites.items);
+        const a = first_finder.find(sequence, first_sites.items);
+        const b = second_finder.find(sequence, second_sites.items);
         try addCounter(&counts.first_sites, a);
         try addCounter(&counts.second_sites, b);
 
