@@ -8,6 +8,7 @@ const definition = @import("definition");
 const digest = @import("digest");
 const fasta = @import("fasta");
 const mass = @import("mass");
+const mods = @import("mods");
 const rules = @import("rules");
 
 /// Failure details from `run`. Paths and option values borrow the argument slices.
@@ -24,8 +25,9 @@ pub const Diagnostic = struct {
 };
 
 const HELP_TEXT =
-    "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX [--fixed-mods MODS]] [--format tsv|fasta|count]\n" ++
-    "       zpx digest INPUT --definition PATH [--format tsv|fasta|count]\n" ++
+    "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
+    "                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--format tsv|fasta|count|forms]\n" ++
+    "       zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]\n" ++
     "\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
     "Defaults: --specificity full --missed 0 --length 1: --format tsv\n" ++
@@ -35,21 +37,30 @@ const HELP_TEXT =
     "--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.\n" ++
     "--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded.\n" ++
     "With --mass, peptides containing B, J, X, or Z have no mass and are left out.\n" ++
-    "--fixed-mods RESIDUES:DELTA[,RESIDUES:DELTA...] adds DELTA daltons to each listed residue for --mass, for example C:57.021464; a residue takes at most one.\n" ++
     "Masses are exact decimals with at most nine places; residue masses sum AME2020 monoisotopic element masses.\n" ++
+    "\n" ++
+    "MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS.\n" ++
+    "TERM is a Unimod name (Oxidation, optionally U:Oxidation), a Unimod accession (UNIMOD:35), a formula (Formula:C2H3NO, isotopes as [13C2]), or a signed mass in daltons (+15.994915).\n" ++
+    "POSITIONS lists residues and termini: M, S,T,Y, N-term, C-term, N-term:Q (a Q at the peptide's start), Protein-N-term, Protein-C-term, Protein-N-term:M.\n" ++
+    "--fixed MOD places the modification on every position it matches; --variable MOD makes it optional there. Each repeats.\n" ++
+    "A position takes at most one modification; a fixed one leaves no room for a variable one.\n" ++
+    "--max-variable N (0 to 3) is the most variable modifications one peptidoform carries; it is required with --variable.\n" ++
+    "Unimod is the snapshot of 2026-02-17; modification masses sum AME2020 element masses over each composition.\n" ++
+    "--format forms writes one row per peptidoform: record, identifier, start, end, missed, the ProForma 2.1 peptidoform with every modification inline, and its mass with nine decimals; --mass applies to that mass.\n" ++
+    "With modifications that are not fixed on residues anywhere, --format count adds peptidoforms, the peptides a variable modification may take, and the most forms of one peptide; tsv and fasta take only fixed modifications on residues, which then apply to --mass.\n" ++
     "No empty peptides are emitted.\n" ++
     "Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.\n" ++
     "TSV preserves duplicate occurrences in input, start, then end order.\n" ++
     "FASTA emits one record per accepted occurrence using the input identifier token as its header.\n" ++
     "FASTA preserves duplicate occurrences in input, start, then end order.\n" ++
     "Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.\n" ++
-    "Count output reports records, residues, internal sites, and accepted occurrences; with --mass, also the occurrences skipped for holding B, J, X, or Z.\n" ++
+    "Count output reports records, residues, internal sites, and accepted occurrences; with --mass or forms, also the occurrences skipped for holding B, J, X, or Z.\n" ++
     "Output from a failed command may be partial and must be discarded.\n" ++
     "\n" ++
     "Profile names are case-sensitive canonical identities. Use zpx rules --list for the catalog or zpx rules --explain NAME for one rule.\n" ++
     "Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.\n" ++
     "Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.\n" ++
-    "--definition PATH reads the rule and every digestion setting from one zpx.definition.v1 JSON file; only --format may accompany it.\n" ++
+    "--definition PATH reads the rule and every digestion setting from one zpx.definition.v2 (or v1) JSON file; only --format may accompany it.\n" ++
     "For --cut-after, --restrict excludes the next residue; for --cut-before, it excludes the cut residue.\n" ++
     "Custom rules are bounded residue sets or fixed-width contexts; arbitrary regular expressions are not accepted.\n";
 
@@ -67,6 +78,7 @@ pub fn run(
     defer if (owned_rule) |*rule| rule.deinit();
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
+    var plan: mods.Plan = .{};
 
     if (args.peek()) |first| {
         if (std.mem.eql(u8, first, "--help")) {
@@ -77,7 +89,7 @@ pub fn run(
         }
     }
 
-    const options = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, false, diagnostic);
+    const options = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, &plan, false, diagnostic);
     var reader = try openInput(allocator, io, options.input, diagnostic);
     defer reader.deinit();
     return digest.runReader(allocator, &reader, options, writer) catch |err| {
@@ -118,7 +130,8 @@ pub fn parseInspection(
     owned_definition: *?definition.Definition,
     diagnostic: ?*Diagnostic,
 ) !digest.Options {
-    return parseOptions(allocator, io, args, owned_rule, owned_definition, true, diagnostic);
+    var unused: mods.Plan = .{};
+    return parseOptions(allocator, io, args, owned_rule, owned_definition, &unused, true, diagnostic);
 }
 
 /// Reads and compiles a `zpx.rule.v1` file; `owned` holds the rule the profile borrows.
@@ -189,6 +202,7 @@ fn parseOptions(
     args: *cli.Args,
     owned_rule: *?rules.OwnedRule,
     owned_definition: *?definition.Definition,
+    plan: *mods.Plan,
     inspection: bool,
     diagnostic: ?*Diagnostic,
 ) !digest.Options {
@@ -214,7 +228,7 @@ fn parseOptions(
     var rule_file_seen = false;
     var definition_path: ?[]const u8 = null;
     var mass_window: ?mass.Window = null;
-    var fixed_mods: ?mass.Residues = null;
+    var max_variable: ?usize = null;
 
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--digest")) {
@@ -237,9 +251,18 @@ fn parseOptions(
         } else if (std.mem.eql(u8, arg, "--mass")) {
             if (mass_window != null) return error.RepeatedOption;
             mass_window = try parseMass(try args.requireValue());
-        } else if (std.mem.eql(u8, arg, "--fixed-mods")) {
-            if (fixed_mods != null) return error.RepeatedOption;
-            fixed_mods = try parseFixedMods(try args.requireValue());
+        } else if (std.mem.eql(u8, arg, "--fixed") or std.mem.eql(u8, arg, "--variable")) {
+            const value = try args.requireValue();
+            plan.add(if (arg[2] == 'f') .fixed else .variable, value) catch |err| {
+                if (diagnostic) |detail| {
+                    detail.value = value;
+                    detail.rule.message = definition.modificationMessage(err);
+                }
+                return if (err == error.UnknownModification) error.UnknownModification else error.InvalidModification;
+            };
+        } else if (std.mem.eql(u8, arg, "--max-variable")) {
+            if (max_variable != null) return error.RepeatedOption;
+            max_variable = try parseUnsigned(try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--format")) {
             if (format_seen) return error.RepeatedOption;
             format_seen = true;
@@ -250,6 +273,8 @@ fn parseOptions(
                 format = .fasta;
             } else if (std.mem.eql(u8, name, "count")) {
                 format = .count;
+            } else if (std.mem.eql(u8, name, "forms")) {
+                format = .forms;
             } else {
                 return error.InvalidFormat;
             }
@@ -284,14 +309,17 @@ fn parseOptions(
         }
     }
 
-    const mass_seen = mass_window != null or fixed_mods != null;
+    const mass_seen = mass_window != null or !plan.isEmpty() or max_variable != null;
     if (inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen)) {
         return error.UnexpectedArgument;
     }
-    if (fixed_mods) |residues| {
-        if (mass_window == null) return error.FixedModsWithoutMass;
-        mass_window.?.residues = residues;
+    if (max_variable) |limit| {
+        if (!plan.hasVariable()) return error.LimitWithoutVariable;
+        plan.setMaxVariable(limit) catch return error.InvalidVariableLimit;
+    } else if (plan.hasVariable()) {
+        return error.VariableWithoutLimit;
     }
+    plan.checkResidues() catch return error.InvalidModification;
     if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
     const input_value = if (inspection) "" else input orelse return error.MissingInput;
     const has_custom = cut_after != null or cut_before != null or restrict != null;
@@ -300,6 +328,7 @@ fn parseOptions(
             return error.ConflictingDefinition;
         }
         const parsed = try loadDefinition(allocator, io, path, owned_definition, diagnostic);
+        try checkModifiedFormat(&parsed.modifications, parsed.mass != null, format);
         return .{
             .input = input_value,
             .profile = parsed.profile,
@@ -309,9 +338,12 @@ fn parseOptions(
             .min_len = parsed.min_len,
             .max_len = parsed.max_len,
             .mass = parsed.mass,
+            .modifications = &parsed.modifications,
             .format = format,
         };
     }
+    try checkModifiedFormat(plan, mass_window != null, format);
+    if (mass_window) |*window| window.residues = plan.residues();
     const profile = if (rule_file) |path| blk: {
         if (profile_name != null or has_custom) return error.ConflictingProfileRule;
         break :blk try loadRuleFile(allocator, io, path, owned_rule, diagnostic);
@@ -338,8 +370,17 @@ fn parseOptions(
         .min_len = min_len,
         .max_len = max_len,
         .mass = mass_window,
+        .modifications = if (plan.isEmpty()) null else plan,
         .format = format,
     };
+}
+
+/// Span output (TSV, FASTA) carries no modifications: it takes fixed ones on residues anywhere,
+/// which matter only to a mass window.
+fn checkModifiedFormat(plan: *const mods.Plan, has_mass: bool, format: digest.Format) error{ ModificationsNeedForms, FixedModsWithoutMass }!void {
+    if (plan.isEmpty() or format == .forms or format == .count) return;
+    if (!plan.onlyResidueFixed()) return error.ModificationsNeedForms;
+    if (!has_mass) return error.FixedModsWithoutMass;
 }
 
 fn readBoundedFile(
@@ -392,14 +433,12 @@ pub fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
         try writer.writeAll(":");
         if (window.max != std.math.maxInt(mass.Mass)) try mass.formatDaltons(window.max, writer);
         try writer.writeAll("\n");
-        const standard = mass.Residues.standard();
-        for (window.residues.masses, standard.masses, 'A'..) |modified, base, letter| {
-            if (modified == base) continue;
-            try writer.print("  fixed_mod: {c}:{c}", .{ @as(u8, @intCast(letter)), @as(u8, if (modified > base) '+' else '-') });
-            try mass.formatDaltons(if (modified > base) modified - base else base - modified, writer);
-            try writer.writeAll("\n");
-        }
     }
+    const plan = options.modifications orelse return;
+    var texts: [2 * mods.max_declarations][]const u8 = undefined;
+    for (plan.declarationTexts(.fixed, &texts)) |text| try writer.print("  fixed: {s}\n", .{text});
+    for (plan.declarationTexts(.variable, &texts)) |text| try writer.print("  variable: {s}\n", .{text});
+    if (plan.hasVariable()) try writer.print("  max_variable: {d}\n", .{plan.max_variable});
 }
 
 fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
@@ -408,25 +447,6 @@ fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
     const max = if (colon + 1 == text.len) std.math.maxInt(mass.Mass) else try mass.parseDaltons(text[colon + 1 ..]);
     if (min > max) return error.InvalidMass;
     return .{ .min = min, .max = max };
-}
-
-/// The largest list: each entry names at least one residue, and no residue twice.
-const MAX_FIXED_MODS = 26;
-
-fn parseFixedMods(text: []const u8) error{InvalidModification}!mass.Residues {
-    var list: [MAX_FIXED_MODS]mass.Fixed = undefined;
-    var count: usize = 0;
-    var entries = std.mem.splitScalar(u8, text, ',');
-    while (entries.next()) |entry| {
-        if (count == list.len) return error.InvalidModification;
-        const colon = std.mem.indexOfScalar(u8, entry, ':') orelse return error.InvalidModification;
-        list[count] = .{
-            .residues = entry[0..colon],
-            .delta = mass.parseSignedDaltons(entry[colon + 1 ..]) catch return error.InvalidModification,
-        };
-        count += 1;
-    }
-    return mass.Residues.standard().withFixed(list[0..count]);
 }
 
 const LengthBounds = struct {

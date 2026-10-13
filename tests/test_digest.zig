@@ -317,6 +317,7 @@ test "[integration] - [no-cleavage]: emits records without allocating site scrat
         }, &writer);
         try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 4, .peptides = 1 }, counts);
         const expected = switch (format) {
+            .forms => unreachable,
             .count => "records=1\tresidues=4\tsites=0\tpeptides=1\n",
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tprotein\t0\t4\t0\tAKRP\n",
             .fasta => ">protein\nAKRP\n",
@@ -595,7 +596,7 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
     const cases = [_]struct { document: []const u8, field: ?[]const u8, message: ?[]const u8 }{
         .{ .document = "[]", .field = "$", .message = "expected an object" },
         .{ .document = "{}", .field = "schema", .message = "required field" },
-        .{ .document = "{\"schema\":\"zpx.rule.v1\"}", .field = "schema", .message = "expected zpx.definition.v1" },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\"}", .field = "schema", .message = "expected zpx.definition.v2 or zpx.definition.v1" },
         .{ .document = "{\"schema\":\"zpx.definition.v1\"}", .field = "rule", .message = "required field" },
         .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":7}", .field = "rule", .message = "expected a profile name or a zpx.rule.v1 object" },
         .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"Trypsin\"}", .field = "rule", .message = "expected a supported profile name" },
@@ -811,6 +812,7 @@ test "[integration] - [digest]: propagates failures in headers, rows, and count 
             .format = case.format,
         }, &writer));
         const expected = switch (case.format) {
+            .forms => unreachable,
             .count => "records=1\tresidues=5\tsites=2\tpeptides=3\n",
             .fasta => ">protein\nAAK\n>protein\nR\n>protein\nR\n",
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
@@ -1054,6 +1056,7 @@ test "[integration] - [digest]: propagates a read failure after a complete recor
             .format = format,
         }, &writer));
         const expected = switch (format) {
+            .forms => unreachable,
             .count => "",
             .fasta => ">first\nAK\n",
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
@@ -1092,6 +1095,7 @@ test "[integration] - [digest]: rejects malformed later records without a succes
                     .format = format,
                 }, &writer));
                 const expected = if (separator.len == 0 and !case.valid_header) "" else switch (format) {
+                    .forms => unreachable,
                     .count => "",
                     .fasta => ">first\nAK\n",
                     .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
@@ -1124,6 +1128,7 @@ test "[integration] - [digest]: empty or filtered records emit no TSV header" {
             try std.testing.expectEqual(digest.Counts{ .records = case.records, .residues = case.residues }, counts);
             var expected_buffer: [128]u8 = undefined;
             const expected = switch (format) {
+                .forms => unreachable,
                 .count => try std.fmt.bufPrint(
                     &expected_buffer,
                     "records={d}\tresidues={d}\tsites=0\tpeptides=0\n",
@@ -2434,9 +2439,9 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
     const fixed = try mass.Residues.standard().withFixed(&.{.{ .residues = "C", .delta = 57_021_464_000 }});
     const cases = [_]struct { mass: []const u8, fixed: ?[]const u8, window: mass.Window }{
         .{ .mass = "400:800", .fixed = null, .window = .{ .min = 400_000_000_000, .max = 800_000_000_000 } },
-        .{ .mass = "400:800", .fixed = "C:57.021464", .window = .{ .min = 400_000_000_000, .max = 800_000_000_000, .residues = fixed } },
+        .{ .mass = "400:800", .fixed = "[+57.021464]@C", .window = .{ .min = 400_000_000_000, .max = 800_000_000_000, .residues = fixed } },
         .{ .mass = "0:", .fixed = null, .window = .{} },
-        .{ .mass = "700.5:", .fixed = "C:57.021464", .window = .{ .min = 700_500_000_000, .residues = fixed } },
+        .{ .mass = "700.5:", .fixed = "[+57.021464]@C", .window = .{ .min = 700_500_000_000, .residues = fixed } },
     };
     for (cases) |case| {
         var expected_buffer: [16384]u8 = undefined;
@@ -2453,7 +2458,7 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
         arg_values[len + 1] = case.mass;
         len += 2;
         if (case.fixed) |mods| {
-            arg_values[len] = "--fixed-mods";
+            arg_values[len] = "--fixed";
             arg_values[len + 1] = mods;
             len += 2;
         }
@@ -2498,7 +2503,7 @@ test "[integration] - [mass window]: a definition file with masses matches the o
 
     var from_options_buffer: [4096]u8 = undefined;
     var from_options = std.Io.Writer.fixed(&from_options_buffer);
-    var option_args = cli.Args.init(&.{ "tests/data/digest.fa", "--digest", "trypsin", "--missed", "2", "--mass", "200:900.25", "--fixed-mods", "C:57.021464" });
+    var option_args = cli.Args.init(&.{ "tests/data/digest.fa", "--digest", "trypsin", "--missed", "2", "--mass", "200:900.25", "--fixed", "[+57.021464]@C" });
     _ = try command.run(std.testing.allocator, std.testing.io, &option_args, &from_options, null);
     try std.testing.expectEqualStrings(from_options.buffered(), from_file.buffered());
 
@@ -2506,7 +2511,7 @@ test "[integration] - [mass window]: a definition file with masses matches the o
     var explain = std.Io.Writer.fixed(&explain_buffer);
     var explain_args = cli.Args.init(&.{ "--explain", "--definition", definition_path });
     try rules_command.run(std.testing.allocator, std.testing.io, &explain_args, &explain, null);
-    try std.testing.expect(std.mem.indexOf(u8, explain.buffered(), "  mass: 200.000000000:900.250000000\n  fixed_mod: C:+57.021464000\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, explain.buffered(), "  mass: 200.000000000:900.250000000\n  fixed: [+57.021464]@C\n") != null);
 
     var conflict_args = cli.Args.init(&.{ "tests/data/digest.fa", "--definition", definition_path, "--mass", "1:2" });
     var conflict = std.Io.Writer.fixed(&explain_buffer);
@@ -2515,18 +2520,25 @@ test "[integration] - [mass window]: a definition file with masses matches the o
 
 test "[failure] - [mass window]: rejects malformed mass options" {
     const cases = [_]struct { args: []const []const u8, err: anyerror }{
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--fixed-mods", "C:57.021464" }, .err = error.FixedModsWithoutMass },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C" }, .err = error.FixedModsWithoutMass },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--fixed", "[Acetyl]@N-term", "--mass", "1:" }, .err = error.ModificationsNeedForms },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "1" }, .err = error.ModificationsNeedForms },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--format", "forms" }, .err = error.VariableWithoutLimit },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--max-variable", "1", "--format", "forms" }, .err = error.LimitWithoutVariable },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "4", "--format", "forms" }, .err = error.InvalidVariableLimit },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidised]@M", "--max-variable", "1", "--format", "forms" }, .err = error.UnknownModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--fixed", "[-60]@G", "--format", "forms" }, .err = error.InvalidModification },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "5:1" }, .err = error.InvalidMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "500" }, .err = error.InvalidMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", ":500" }, .err = error.InvalidMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1.0000000001:" }, .err = error.InvalidMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "18446744073.709551615:" }, .err = error.InvalidMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--mass", "2:" }, .err = error.RepeatedOption },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "C" }, .err = error.InvalidModification },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "C:1,C:2" }, .err = error.InvalidModification },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "c:1" }, .err = error.InvalidModification },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "C:1," }, .err = error.InvalidModification },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "B:1" }, .err = error.InvalidModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed", "[1]@C" }, .err = error.UnknownModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed", "[+1]@C,C" }, .err = error.InvalidModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed", "[+1]@c" }, .err = error.InvalidModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed", "[+1]@C," }, .err = error.InvalidModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed", "[+1]@B" }, .err = error.InvalidModification },
     };
     for (cases) |case| {
         var args = cli.Args.init(case.args);

@@ -1,15 +1,19 @@
-//! Parses `zpx.definition.v1` documents: one complete digest set definition in one JSON file.
+//! Parses `zpx.definition.v2` and `zpx.definition.v1` documents: one complete digest set
+//! definition in one JSON file. Version 2 declares modifications in ProForma 2.1's global form
+//! (`fixed`, `variable`, `max_variable`); version 1's `fixed_mods` read as fixed mass deltas.
 //!
-//! The contract is `plan/docs/digest.md`. Unknown fields and duplicate keys are rejected;
-//! omitted optional fields take the same defaults as the command-line options.
+//! Unknown fields and duplicate keys are rejected; omitted optional fields take the same defaults
+//! as the command-line options.
 
 const std = @import("std");
 
 const cleavage = @import("cleavage");
 const mass = @import("mass");
+const mods = @import("mods");
 const rules = @import("rules");
 
-pub const SCHEMA = "zpx.definition.v1";
+pub const SCHEMA = "zpx.definition.v2";
+pub const SCHEMA_V1 = "zpx.definition.v1";
 
 /// The largest document read from a file, in bytes.
 pub const MAX_BYTES: usize = 1 << 20;
@@ -24,6 +28,7 @@ pub const Definition = struct {
     max_len: usize = std.math.maxInt(usize),
     initiator_met: bool = false,
     mass: ?mass.Window = null,
+    modifications: mods.Plan = .{},
 
     pub fn deinit(self: *Definition) void {
         if (self.owned_rule) |*rule| rule.deinit();
@@ -33,7 +38,8 @@ pub const Definition = struct {
 
 pub const Error = error{InvalidDefinitionFile} || std.mem.Allocator.Error;
 
-const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed_mods" };
+const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable" };
+const KEYS_V1 = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed_mods" };
 const LENGTH_KEYS = [_][]const u8{ "min", "max" };
 const MASS_KEYS = LENGTH_KEYS;
 
@@ -68,10 +74,16 @@ pub fn parse(
         .object => |object| object,
         else => return invalid(diagnostic, "$", "expected an object"),
     };
-    try rejectUnknownKeys(&object, KEYS[0..], null, diagnostic);
-
     const schema = object.get("schema") orelse return invalid(diagnostic, "schema", "required field");
-    if (schema != .string or !std.mem.eql(u8, schema.string, SCHEMA)) return invalid(diagnostic, "schema", "expected zpx.definition.v1");
+    const version: u8 = if (schema != .string)
+        return invalid(diagnostic, "schema", "expected zpx.definition.v2 or zpx.definition.v1")
+    else if (std.mem.eql(u8, schema.string, SCHEMA))
+        2
+    else if (std.mem.eql(u8, schema.string, SCHEMA_V1))
+        1
+    else
+        return invalid(diagnostic, "schema", "expected zpx.definition.v2 or zpx.definition.v1");
+    try rejectUnknownKeys(&object, if (version == 2) KEYS[0..] else KEYS_V1[0..], null, diagnostic);
 
     const rule_value = object.get("rule") orelse return invalid(diagnostic, "rule", "required field");
     var result: Definition = switch (rule_value) {
@@ -133,30 +145,87 @@ pub fn parse(
         result.mass = window;
     }
     if (object.get("fixed_mods")) |field| {
-        const mods = switch (field) {
-            .object => |mods| mods,
+        const entries = switch (field) {
+            .object => |entries| entries,
             else => return invalid(diagnostic, "fixed_mods", "expected an object"),
         };
         if (result.mass == null) return invalid(diagnostic, "fixed_mods", "requires mass");
         var list: [26]mass.Fixed = undefined;
-        if (mods.count() > list.len) return invalid(diagnostic, "fixed_mods", "expected at most one modification per residue");
-        var iterator = mods.iterator();
+        if (entries.count() > list.len) return invalid(diagnostic, "fixed_mods", "expected at most one modification per residue");
+        var iterator = entries.iterator();
         var count: usize = 0;
+        var delta_texts: [26][]const u8 = undefined;
         while (iterator.next()) |entry| : (count += 1) {
             const text = switch (entry.value_ptr.*) {
                 .number_string => |text| text,
                 else => return invalidIn(diagnostic, "fixed_mods", entry.key_ptr.*, "expected a number of daltons"),
             };
+            delta_texts[count] = text;
             list[count] = .{
                 .residues = entry.key_ptr.*,
                 .delta = mass.parseSignedDaltons(text) catch
                     return invalidIn(diagnostic, "fixed_mods", entry.key_ptr.*, "expected at most nine decimal places"),
             };
         }
-        result.mass.?.residues = mass.Residues.standard().withFixed(list[0..count]) catch
+        _ = mass.Residues.standard().withFixed(list[0..count]) catch
             return invalid(diagnostic, "fixed_mods", "expected residues A-Z with masses, each modified once, staying positive");
+        // Each entry is a fixed mass delta on its residues: `[+DELTA]@R,S`.
+        for (list[0..count], 0..) |fixed, index| {
+            var buffer: [96]u8 = undefined;
+            var text = std.Io.Writer.fixed(&buffer);
+            const number = delta_texts[index];
+            text.print("[{s}{s}]@", .{ if (number[0] == '-') "" else "+", number }) catch unreachable;
+            for (fixed.residues, 0..) |letter, at| {
+                if (at > 0) text.writeByte(',') catch unreachable;
+                text.writeByte(letter) catch unreachable;
+            }
+            result.modifications.add(.fixed, text.buffered()) catch
+                return invalid(diagnostic, "fixed_mods", "expected residues A-Z with masses, each modified once, staying positive");
+        }
     }
+    if (version == 2) try parseModifications(&object, &result.modifications, diagnostic);
+    if (result.mass) |*window| window.residues = result.modifications.residues();
     return result;
+}
+
+/// Reads `fixed`, `variable`, and `max_variable`: arrays of `[TERM]@POSITIONS` strings and the
+/// limit, which is required with variable modifications and refused without them.
+fn parseModifications(object: *const std.json.ObjectMap, plan: *mods.Plan, diagnostic: ?*rules.RuleFileDiagnostic) error{InvalidDefinitionFile}!void {
+    for ([_]struct { []const u8, mods.Kind }{ .{ "fixed", .fixed }, .{ "variable", .variable } }) |field| {
+        const value = object.get(field[0]) orelse continue;
+        const list = switch (value) {
+            .array => |list| list,
+            else => return invalid(diagnostic, field[0], "expected an array of [TERM]@POSITIONS strings"),
+        };
+        for (list.items) |item| {
+            const text = switch (item) {
+                .string => |text| text,
+                else => return invalid(diagnostic, field[0], "expected an array of [TERM]@POSITIONS strings"),
+            };
+            plan.add(field[1], text) catch |err| return invalid(diagnostic, field[0], modificationMessage(err));
+        }
+    }
+    plan.checkResidues() catch return invalid(diagnostic, "fixed", modificationMessage(error.InvalidModification));
+    if (object.get("max_variable")) |field| {
+        if (!plan.hasVariable()) return invalid(diagnostic, "max_variable", "requires variable modifications");
+        const limit = try unsigned(field, null, "max_variable", 0, diagnostic);
+        plan.setMaxVariable(limit) catch return invalid(diagnostic, "max_variable", "expected 0 to 3");
+    } else if (plan.hasVariable()) {
+        return invalid(diagnostic, "max_variable", "required with variable modifications");
+    }
+}
+
+/// What is wrong with a modification, for diagnostics.
+pub fn modificationMessage(err: mods.PlanError) []const u8 {
+    return switch (err) {
+        error.InvalidModification => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
+        error.UnknownModification => "names no Unimod record",
+        error.ConflictingFixedModifications => "two fixed modifications on one position",
+        error.UnplaceableModification => "a fixed modification always takes its positions",
+        error.RepeatedModification => "declared twice",
+        error.TooManyModifications => "too many modifications",
+        error.InvalidVariableLimit => "expected 0 to 3",
+    };
 }
 
 fn daltons(value: std.json.Value, key: []const u8, diagnostic: ?*rules.RuleFileDiagnostic) error{InvalidDefinitionFile}!mass.Mass {

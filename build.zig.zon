@@ -11,5 +11,7 @@
         "examples",
         "README.md",
         "LICENSE",
+        "NOTICE",
+        "DSL.txt",
     },
 }

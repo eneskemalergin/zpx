@@ -20,4 +20,5 @@ tmp/
 !/tools/versions.sh
 !/tools/requirements.txt
 !/tools/adapters/
+!/tools/unimod/
 /tools/adapters/**/target/

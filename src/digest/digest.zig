@@ -8,11 +8,14 @@ const output = @import("output");
 const rules = @import("rules");
 const cleavage = @import("cleavage");
 const mass = @import("mass");
+const mods = @import("mods");
 
 pub const Format = enum {
     tsv,
     fasta,
     count,
+    /// One row per peptidoform: ProForma 2.1 text and mass.
+    forms,
 };
 
 pub const Options = struct {
@@ -25,6 +28,9 @@ pub const Options = struct {
     max_len: usize = std.math.maxInt(usize),
     initiator_met: bool = false,
     mass: ?MassWindow = null,
+    /// Modifications. With `forms` or `count` every peptidoform is placed or counted; `tsv` and
+    /// `fasta` take only fixed modifications on residues anywhere, through `mass.residues`.
+    modifications: ?*const mods.Plan = null,
     format: Format = .tsv,
 };
 
@@ -37,6 +43,11 @@ pub const Counts = struct {
     /// With a mass window: spans of the set left out because they hold a residue without a
     /// mass (B, J, X, or Z). They pass every other condition; having no mass, they are in no window.
     skipped: usize = 0,
+    /// With modifications: peptidoforms, spans with a slot a variable modification may take, and
+    /// the most peptidoforms of one span.
+    forms: usize = 0,
+    modifiable: usize = 0,
+    most_forms: usize = 0,
 };
 
 // --- Record processing ---
@@ -278,6 +289,9 @@ pub fn runReader(
     options: Options,
     writer: *std.Io.Writer,
 ) !Counts {
+    // Fixed modifications on residues anywhere need only the residue table the spans use.
+    const modified = if (options.modifications) |plan| !plan.onlyResidueFixed() else false;
+    if (options.format == .forms or (options.format == .count and modified)) return runForms(allocator, reader, options, writer);
     var spans = try Spans.init(allocator, .{
         .profile = options.profile,
         .specificity = options.specificity,
@@ -331,9 +345,224 @@ pub fn runReader(
         }
     }
 
-    if (options.format == .count) try writeCount(writer, counts, options.mass != null);
+    if (options.format == .count) try writeCount(writer, counts, options.mass != null, false);
     return counts;
 }
+
+/// Peptidoforms: each span's modifications placed, each form's mass computed, and the forms in the
+/// window written or counted. Spans come from the mass cursors with the window widened by how far
+/// modifications can move a mass, so a span none of whose forms can be in the window costs nothing.
+fn runForms(
+    allocator: std.mem.Allocator,
+    reader: *fasta.Reader,
+    options: Options,
+    writer: *std.Io.Writer,
+) !Counts {
+    const unmodified = mods.Plan{};
+    const plan = options.modifications orelse &unmodified;
+    // Without a window every form counts, so counting needs neither masses nor forms.
+    if (options.format == .count and options.mass == null) return countForms(allocator, reader, options, plan, writer);
+    const unbounded = std.math.maxInt(mass.Mass);
+    const window = options.mass orelse MassWindow{};
+    const bounds = plan.deltaBounds();
+    var spans = try Spans.init(allocator, .{
+        .profile = options.profile,
+        .specificity = options.specificity,
+        .missed = options.missed,
+        .min_len = options.min_len,
+        .max_len = options.max_len,
+        .initiator_met = options.initiator_met,
+        .mass = .{
+            .min = window.min -| bounds.up,
+            .max = if (window.max == unbounded) unbounded else window.max +| bounds.down,
+            .residues = plan.residues(),
+        },
+    });
+    defer spans.deinit();
+    var placer = mods.Placer.init(allocator, plan);
+    defer placer.deinit();
+    placer.record_marks = options.format == .forms;
+    var counts: Counts = .{};
+    var forms = FormWriter{ .writer = writer, .min = window.min, .max = window.max, .write = options.format == .forms };
+    while (try reader.next()) |record| {
+        try addCounter(&counts.records, 1);
+        try addCounter(&counts.residues, record.sequence.len);
+        if (record.sequence.len == 0) continue;
+        try spans.prepare(record.sequence);
+        try addCounter(&counts.sites, spans.sites().len);
+        try addCounter(&counts.skipped, try spans.skipped());
+        try placer.prepare(record.sequence);
+        if (forms.write) try forms.beginRecord(record);
+        const protein_starts_after_initiator = spans.options.initiator_start;
+        var cursor = try spans.cursor();
+        while (cursor.next()) |span| {
+            try placer.select(.{
+                .start = span.start,
+                .end = span.end,
+                .protein_n = span.start == 0 or (protein_starts_after_initiator and span.start == 1),
+                .protein_c = span.end == record.sequence.len,
+            });
+            forms.beginSpan(span, spans.peptideMass(span));
+            try placer.forEach(&forms);
+            const found = forms.rows;
+            if (found == 0) continue;
+            try addCounter(&counts.peptides, 1);
+            try addCounter(&counts.forms, found);
+            if (placer.candidates.items.len > 0) try addCounter(&counts.modifiable, 1);
+            counts.most_forms = @max(counts.most_forms, found);
+        }
+    }
+    if (options.format == .count) try writeCount(writer, counts, true, true);
+    return counts;
+}
+
+/// Counts every peptidoform without a window: the plain span cursors, and each span's count in
+/// constant time from per-protein prefix sums. A span holding a residue without a mass has no
+/// forms and is counted as skipped.
+fn countForms(
+    allocator: std.mem.Allocator,
+    reader: *fasta.Reader,
+    options: Options,
+    plan: *const mods.Plan,
+    writer: *std.Io.Writer,
+) !Counts {
+    var spans = try Spans.init(allocator, .{
+        .profile = options.profile,
+        .specificity = options.specificity,
+        .missed = options.missed,
+        .min_len = options.min_len,
+        .max_len = options.max_len,
+        .initiator_met = options.initiator_met,
+    });
+    defer spans.deinit();
+    var placer = mods.Placer.init(allocator, plan);
+    defer placer.deinit();
+    var counts: Counts = .{};
+    while (try reader.next()) |record| {
+        try addCounter(&counts.records, 1);
+        try addCounter(&counts.residues, record.sequence.len);
+        if (record.sequence.len == 0) continue;
+        try spans.prepare(record.sequence);
+        try addCounter(&counts.sites, spans.sites().len);
+        try placer.prepareCounting(record.sequence);
+        var cursor = try spans.cursor();
+        // One loop per cursor kind, each with its step inlined.
+        const forms = switch (cursor) {
+            inline else => |*inner| countRecordForms(&placer, inner, spans.options.initiator_start, record.sequence.len, &counts),
+        };
+        try addCounter(&counts.forms, std.math.cast(usize, forms) orelse return error.CounterOverflow);
+    }
+    try writeCount(writer, counts, true, true);
+    return counts;
+}
+
+noinline fn countRecordForms(placer: *mods.Placer, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) u64 {
+    var forms: u64 = 0;
+    const Step = @TypeOf(cursor.*);
+    while (@call(.always_inline, Step.next, .{cursor})) |span| {
+        if (placer.holdsUnknown(span.start, span.end)) {
+            @branchHint(.unlikely);
+            counts.skipped += 1;
+            continue;
+        }
+        const found = placer.countSpan(.{
+            .start = span.start,
+            .end = span.end,
+            .protein_n = span.start == 0 or (after_initiator and span.start == 1),
+            .protein_c = span.end == len,
+        });
+        counts.peptides += 1;
+        forms +|= found.forms;
+        counts.modifiable += @intFromBool(found.modifiable);
+        counts.most_forms = @max(counts.most_forms, std.math.cast(usize, found.forms) orelse std.math.maxInt(usize));
+    }
+    return forms;
+}
+
+/// Writes or counts the forms of one span that fall in the window.
+const FormWriter = struct {
+    writer: *std.Io.Writer,
+    min: mass.Mass,
+    max: mass.Mass,
+    write: bool,
+    wrote_header: bool = false,
+    ordinal_field: [output.max_decimal_digits + 1]u8 = undefined,
+    ordinal_len: usize = 0,
+    identifier: []const u8 = "",
+    span: cleavage.Window = undefined,
+    base: mass.Mass = 0,
+    rows: usize = 0,
+    /// What every row of the span starts with: record, identifier, start, end, and missed, each
+    /// followed by a tab.
+    head_buffer: [256]u8 = undefined,
+    head_len: usize = 0,
+
+    const header = "record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n";
+
+    fn beginRecord(self: *FormWriter, record: fasta.ProteinRecord) !void {
+        try output.checkField(record.identifier);
+        const len = output.decimalLength(record.ordinal);
+        output.writeDecimal(self.ordinal_field[0..len], record.ordinal);
+        self.ordinal_field[len] = '\t';
+        self.ordinal_len = len + 1;
+        self.identifier = record.identifier;
+    }
+
+    fn beginSpan(self: *FormWriter, span: cleavage.Window, base: mass.Mass) void {
+        self.span = span;
+        self.base = base;
+        self.rows = 0;
+        self.head_len = 0;
+    }
+
+    /// Writes the span's shared fields, formatting them on its first row in the window only.
+    fn writeHead(self: *FormWriter) !void {
+        const numbers = [_]usize{ self.span.start, self.span.end, self.span.missed };
+        var needed = self.ordinal_len + self.identifier.len + 1;
+        for (numbers) |value| needed += output.decimalLength(value) + 1;
+        if (needed > self.head_buffer.len) {
+            @branchHint(.unlikely);
+            try self.writer.writeAll(self.ordinal_field[0..self.ordinal_len]);
+            try self.writer.writeAll(self.identifier);
+            try self.writer.writeByte('\t');
+            for (numbers) |value| try self.writer.print("{d}\t", .{value});
+            return;
+        }
+        if (self.head_len == 0) {
+            var at: usize = 0;
+            for ([_][]const u8{ self.ordinal_field[0..self.ordinal_len], self.identifier, "\t" }) |part| {
+                @memcpy(self.head_buffer[at..][0..part.len], part);
+                at += part.len;
+            }
+            for (numbers) |value| {
+                const digits = output.decimalLength(value);
+                output.writeDecimal(self.head_buffer[at..][0..digits], value);
+                at += digits;
+                self.head_buffer[at] = '\t';
+                at += 1;
+            }
+            self.head_len = at;
+        }
+        try self.writer.writeAll(self.head_buffer[0..self.head_len]);
+    }
+
+    pub fn form(self: *FormWriter, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
+        const total = @as(i128, self.base) + delta;
+        if (total <= 0 or total < self.min or total > self.max) return;
+        self.rows += 1;
+        if (!self.write) return;
+        if (!self.wrote_header) {
+            @branchHint(.unlikely);
+            try self.writer.writeAll(header);
+            self.wrote_header = true;
+        }
+        try self.writeHead();
+        try placer.writeForm(depth, self.writer);
+        try self.writer.writeByte('\t');
+        try mass.formatDaltons(@intCast(total), self.writer);
+        try self.writer.writeByte('\n');
+    }
+};
 
 // --- Digest output ---
 
@@ -363,7 +592,7 @@ const Emitter = struct {
     noinline fn writeRecord(self: *Emitter, record: fasta.ProteinRecord, cursor: anytype) !void {
         switch (self.format) {
             inline .tsv, .fasta => |format| try self.writeRows(format, record, cursor),
-            .count => unreachable,
+            .count, .forms => unreachable,
         }
     }
 
@@ -387,7 +616,7 @@ const Emitter = struct {
                     try output.writeRow(self.writer, 3, head, 3, .{ window.start, window.end, window.missed }, peptide);
                 },
                 .fasta => try output.writeRow(self.writer, 3, .{ ">", record.identifier, "\n" }, 0, .{}, peptide),
-                .count => comptime unreachable,
+                .count, .forms => comptime unreachable,
             }
             rows += 1;
         }
@@ -395,7 +624,7 @@ const Emitter = struct {
     }
 };
 
-fn writeCount(writer: *std.Io.Writer, counts: Counts, with_mass: bool) !void {
+fn writeCount(writer: *std.Io.Writer, counts: Counts, with_mass: bool, with_forms: bool) !void {
     var buffer: [160]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\tpeptides={d}", .{
         counts.records,
@@ -405,6 +634,7 @@ fn writeCount(writer: *std.Io.Writer, counts: Counts, with_mass: bool) !void {
     });
     try writer.writeAll(line);
     if (with_mass) try writer.print("\tskipped={d}", .{counts.skipped});
+    if (with_forms) try writer.print("\tpeptidoforms={d}\tmodifiable={d}\tmost_forms={d}", .{ counts.forms, counts.modifiable, counts.most_forms });
     try writer.writeAll("\n");
 }
 
