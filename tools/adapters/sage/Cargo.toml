@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 sage-core = { path = "../../src/sage-0.14.7/crates/sage" }
-rayon = "=1.9.0"
 
 [profile.release]
 lto = "fat"

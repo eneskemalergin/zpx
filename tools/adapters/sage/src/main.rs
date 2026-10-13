@@ -1,4 +1,7 @@
 //! Runs the pinned Sage FASTA parser and full- or semi-specific digest without a search index.
+//!
+//! Each protein is digested and written before the next, with Sage's per-protein digest, so
+//! memory holds one protein's peptides. The rows are those of `Fasta::digest`, in the same order.
 
 use sage_core::enzyme::{Enzyme, EnzymeParameters};
 use sage_core::fasta::Fasta;
@@ -37,33 +40,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Keep input records whose identifiers contain the decoy tag.
     let db = Fasta::parse(std::fs::read_to_string(&args[0])?, "rev_", false);
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build_global()?;
-    let peptides = db.digest(&EnzymeParameters {
+    let parameters = EnzymeParameters {
         missed_cleavages: missed,
         min_len,
         max_len,
         enyzme: Enzyme::new(cleave, restrict, true, semi),
-    });
+    };
+    let rows = args[5] == "tsv";
     let mut out = BufWriter::new(io::stdout().lock());
-    if args[5] == "count" {
+    if rows {
+        writeln!(out, "identifier\tmissed\tpeptide")?;
+    }
+    let mut count = 0usize;
+    for (protein, sequence) in &db.targets {
+        let digests = parameters.digest(sequence, protein.clone());
+        count += digests.len();
+        if rows {
+            for peptide in digests {
+                writeln!(
+                    out,
+                    "{}\t{}\t{}",
+                    peptide.protein, peptide.missed_cleavages, peptide.sequence
+                )?;
+            }
+        }
+    }
+    if !rows {
         writeln!(
             out,
             "records={}\tresidues={}\tpeptides={}",
             db.targets.len(),
             db.targets.iter().map(|(_, seq)| seq.len()).sum::<usize>(),
-            peptides.len()
+            count
         )?;
-    } else {
-        writeln!(out, "identifier\tmissed\tpeptide")?;
-        for peptide in peptides {
-            writeln!(
-                out,
-                "{}\t{}\t{}",
-                peptide.protein, peptide.missed_cleavages, peptide.sequence
-            )?;
-        }
     }
     out.flush()?;
     Ok(())
