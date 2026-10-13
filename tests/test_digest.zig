@@ -2636,3 +2636,76 @@ test "[property] - [residue]: the FASTA reader accepts exactly the alphabet, in 
         }
     }
 }
+
+test "[property] - [rule comparison]: rows are the bonds where exactly one rule's oracle cuts" {
+    const compare = @import("compare");
+    var prng = std.Random.DefaultPrng.init(0xc0a9);
+    const random = prng.random();
+    const ids = rules.catalogIds();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    var sequences: [6][120]u8 = undefined;
+    var lengths: [6]usize = undefined;
+    var first_sites: [120]usize = undefined;
+    var second_sites: [120]usize = undefined;
+    var compared: usize = 0;
+    for (0..400) |round| {
+        const first_index = random.uintLessThan(usize, ids.len);
+        // Often a close relative: neighbors in the catalog are frequently dialects of one enzyme.
+        const offset = if (round % 2 == 0) 1 else random.uintLessThan(usize, ids.len);
+        const first = rules.resolve(ids[first_index]) catch continue;
+        const second = rules.resolve(ids[(first_index + offset) % ids.len]) catch continue;
+        var letters: [52]u8 = undefined;
+        const first_letters = ruleLetters(first.rule, letters[0..26]);
+        const second_letters = ruleLetters(second.rule, letters[26..52]);
+        text.clearRetainingCapacity();
+        for (&sequences, &lengths, 0..) |*sequence, *length, record| {
+            length.* = random.uintLessThan(usize, sequence.len + 1);
+            for (sequence[0..length.*]) |*byte| {
+                const pick = random.uintLessThan(u8, 8);
+                byte.* = if (pick < 3 and first_letters.len > 0)
+                    first_letters[random.uintLessThan(usize, first_letters.len)]
+                else if (pick < 6 and second_letters.len > 0)
+                    second_letters[random.uintLessThan(usize, second_letters.len)]
+                else
+                    'A' + random.uintLessThan(u8, 26);
+            }
+            try text.print(std.testing.allocator, ">p{d}\n{s}\n", .{ record, sequence[0..length.*] });
+        }
+
+        var expected_buffer: [65536]u8 = undefined;
+        var expected = std.Io.Writer.fixed(&expected_buffer);
+        var first_only: usize = 0;
+        var second_only: usize = 0;
+        for (sequences, lengths, 0..) |sequence, length, record| {
+            const a = oracleSites(first.rule, sequence[0..length], &first_sites);
+            const b = oracleSites(second.rule, sequence[0..length], &second_sites);
+            for (1..@max(length, 1)) |bond| {
+                const in_first = std.mem.indexOfScalar(usize, first_sites[0..a], bond) != null;
+                const in_second = std.mem.indexOfScalar(usize, second_sites[0..b], bond) != null;
+                if (in_first == in_second) continue;
+                if (in_first) first_only += 1 else second_only += 1;
+                if (first_only + second_only == 1) try expected.writeAll("record\tidentifier\tbond\tcut_by\tcontext\n");
+                const left = sequence[bond -| compare.context_width..bond];
+                const right = sequence[bond..@min(length, bond + compare.context_width)];
+                try expected.print("{d}\tp{d}\t{d}\t{s}\t{s}|{s}\n", .{ record, record, bond, if (in_first) first.canonical_id else second.canonical_id, left, right });
+            }
+        }
+
+        var rows_buffer: [65536]u8 = undefined;
+        var rows = std.Io.Writer.fixed(&rows_buffer);
+        var input = std.Io.Reader.fixed(text.items);
+        var reader = fasta.Reader.init(std.testing.allocator, &input, "test");
+        defer reader.deinit();
+        const counts = try compare.compareReader(std.testing.allocator, &reader, first, second, .tsv, &rows);
+        std.testing.expectEqualStrings(expected.buffered(), rows.buffered()) catch |err| {
+            std.debug.print("{s} against {s}\n", .{ first.canonical_id, second.canonical_id });
+            return err;
+        };
+        try std.testing.expectEqual(first_only, counts.first_only);
+        try std.testing.expectEqual(second_only, counts.second_only);
+        compared += @intFromBool(first_only + second_only > 0);
+    }
+    // Most pairs differ somewhere on these sequences, so the rows are exercised.
+    try std.testing.expect(compared > 200);
+}

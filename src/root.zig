@@ -8,6 +8,7 @@ pub const fasta = @import("fasta");
 pub const rules = @import("rules");
 pub const cleavage = @import("cleavage");
 pub const digest = @import("digest");
+pub const compare = @import("compare");
 pub const definition = @import("definition");
 pub const mass = @import("mass");
 pub const residue = @import("residue");

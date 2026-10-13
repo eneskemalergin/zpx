@@ -76,7 +76,18 @@ pub fn build(b: *std.Build) void {
     digest_module.addImport("cleavage", cleavage_module);
     digest_module.addImport("mass", mass_module);
 
+    const compare_module = b.createModule(.{
+        .root_source_file = b.path("src/digest/compare.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    compare_module.addImport("fasta", fasta_module);
+    compare_module.addImport("output", output_module);
+    compare_module.addImport("rules", rules_module);
+    compare_module.addImport("cleavage", cleavage_module);
+
     package_module.addImport("fasta", fasta_module);
+    package_module.addImport("compare", compare_module);
     package_module.addImport("rules", rules_module);
     package_module.addImport("cleavage", cleavage_module);
     package_module.addImport("digest", digest_module);
@@ -160,6 +171,10 @@ pub fn build(b: *std.Build) void {
     const run_rules_tests = b.addRunArtifact(rules_tests);
     test_step.dependOn(&run_rules_tests.step);
 
+    const compare_tests = b.addTest(.{ .root_module = compare_module });
+    const run_compare_tests = b.addRunArtifact(compare_tests);
+    test_step.dependOn(&run_compare_tests.step);
+
     const cleavage_tests = b.addTest(.{ .root_module = cleavage_module });
     const run_cleavage_tests = b.addRunArtifact(cleavage_tests);
     test_step.dependOn(&run_cleavage_tests.step);
@@ -178,6 +193,7 @@ pub fn build(b: *std.Build) void {
     digest_test_module.addImport("rules", rules_module);
     digest_test_module.addImport("mass", mass_module);
     digest_test_module.addImport("residue", residue_module);
+    digest_test_module.addImport("compare", compare_module);
 
     const digest_tests = b.addTest(.{ .root_module = digest_test_module });
     const run_digest_tests = b.addRunArtifact(digest_tests);
