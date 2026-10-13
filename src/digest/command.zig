@@ -34,7 +34,7 @@ const HELP_TEXT =
     "--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded.\n" ++
     "With --mass, peptides containing B, J, X, or Z have no mass and are left out.\n" ++
     "--fixed-mods RESIDUES:DELTA[,RESIDUES:DELTA...] adds DELTA daltons to each listed residue for --mass, for example C:57.021464; a residue takes at most one.\n" ++
-    "Masses are exact decimals with at most nine places; residue masses sum NIST monoisotopic element masses.\n" ++
+    "Masses are exact decimals with at most nine places; residue masses sum AME2020 monoisotopic element masses.\n" ++
     "No empty peptides are emitted.\n" ++
     "Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.\n" ++
     "TSV preserves duplicate occurrences in input, start, then end order.\n" ++

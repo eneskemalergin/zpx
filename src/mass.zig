@@ -17,16 +17,17 @@ pub const per_dalton: Mass = 1_000_000_000;
 
 pub const ParseError = error{InvalidMass};
 
-/// Monoisotopic element masses in picodaltons (1e-12 Da): the NIST values Pyteomics carries in
-/// `nist_mass` (H 1.00782503207, C 12, N 14.0030740048, O 15.99491461956, S 31.972071, Se 79.9165213).
+/// Monoisotopic element masses in picodaltons (1e-12 Da), from the 2020 Atomic Mass Evaluation
+/// (AME2020: Wang et al., Chinese Physics C 45, 030003, 2021): 1H, 14N, and 16O from its table of
+/// the most precise masses, 32S and 80Se from its main table, each truncated to the picodalton.
 const Element = enum { H, C, N, O, S, Se };
 const element_picodaltons = std.enums.EnumArray(Element, u64).init(.{
-    .H = 1_007_825_032_070,
+    .H = 1_007_825_031_898,
     .C = 12_000_000_000_000,
-    .N = 14_003_074_004_800,
-    .O = 15_994_914_619_560,
-    .S = 31_972_071_000_000,
-    .Se = 79_916_521_300_000,
+    .N = 14_003_074_004_251,
+    .O = 15_994_914_619_257,
+    .S = 31_972_071_173_500,
+    .Se = 79_916_521_800_000,
 });
 
 const Composition = struct { H: u32 = 0, C: u32 = 0, N: u32 = 0, O: u32 = 0, S: u32 = 0, Se: u32 = 0 };
@@ -170,9 +171,27 @@ pub fn formatDaltons(value: Mass, writer: *std.Io.Writer) std.Io.Writer.Error!vo
 
 // --- Tests ---
 
-test "[unit] - [mass]: residues and water equal Pyteomics' masses rounded to nanodaltons" {
-    // std_aa_mass and calculate_mass(formula='H2O') from Pyteomics, which uses the same element table.
-    const expected = [_]struct { u8, f64 }{
+test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to nanodaltons" {
+    // Exact decimal sums of the AME2020 element masses over each composition, rounded half up.
+    const expected = [_]struct { u8, Mass }{
+        .{ 'G', 57_021_463_719 },  .{ 'A', 71_037_113_783 },  .{ 'S', 87_032_028_402 },  .{ 'P', 97_052_763_847 },
+        .{ 'V', 99_068_413_911 },  .{ 'T', 101_047_678_466 }, .{ 'C', 103_009_184_956 }, .{ 'L', 113_084_063_974 },
+        .{ 'I', 113_084_063_974 }, .{ 'N', 114_042_927_438 }, .{ 'D', 115_026_943_022 }, .{ 'Q', 128_058_577_502 },
+        .{ 'K', 128_094_963_011 }, .{ 'E', 129_042_593_085 }, .{ 'M', 131_040_485_084 }, .{ 'H', 137_058_911_855 },
+        .{ 'F', 147_068_413_911 }, .{ 'U', 150_953_635_583 }, .{ 'R', 156_101_111_019 }, .{ 'Y', 163_063_328_530 },
+        .{ 'W', 186_079_312_947 }, .{ 'O', 237_147_726_857 },
+    };
+    const table = Residues.standard();
+    for (expected) |entry| try std.testing.expectEqual(entry[1], table.of(entry[0]));
+    try std.testing.expectEqual(@as(Mass, 18_010_564_683), water);
+    // Exactly the ambiguity codes have no mass.
+    for (residue.letters) |letter| try std.testing.expectEqual(residue.ambiguous.contains(letter), table.of(letter) == 0);
+}
+
+test "[unit] - [mass]: residues stay within 6 nanodaltons of Pyteomics' older element table, apart from S and Se" {
+    // std_aa_mass from Pyteomics, whose element masses come from an earlier evaluation. Its
+    // sulfur is 173.5 nDa and its selenium 500 nDa below AME2020's, which moves C, M, and U.
+    const pyteomics = [_]struct { u8, f64 }{
         .{ 'G', 57.02146372057 },  .{ 'A', 71.03711378471 },  .{ 'S', 87.03202840427 },  .{ 'P', 97.05276384885 },
         .{ 'V', 99.06841391299 },  .{ 'T', 101.04767846841 }, .{ 'C', 103.00918478471 }, .{ 'L', 113.08406397713 },
         .{ 'I', 113.08406397713 }, .{ 'N', 114.04292744114 }, .{ 'D', 115.02694302383 }, .{ 'Q', 128.05857750528 },
@@ -181,13 +200,15 @@ test "[unit] - [mass]: residues and water equal Pyteomics' masses rounded to nan
         .{ 'W', 186.07931294986 }, .{ 'O', 237.14772686285 },
     };
     const table = Residues.standard();
-    for (expected) |entry| {
-        const want: Mass = @intFromFloat(@round(entry[1] * 1e9));
-        try std.testing.expectEqual(want, table.of(entry[0]));
+    for (pyteomics) |entry| {
+        const theirs: i64 = @intFromFloat(@round(entry[1] * 1e9));
+        const bound: u64 = switch (entry[0]) {
+            'C', 'M' => 200,
+            'U' => 600,
+            else => 6,
+        };
+        try std.testing.expect(@abs(@as(i64, @intCast(table.of(entry[0]))) - theirs) <= bound);
     }
-    try std.testing.expectEqual(@as(Mass, 18_010_564_684), water);
-    // Exactly the ambiguity codes have no mass.
-    for (residue.letters) |letter| try std.testing.expectEqual(residue.ambiguous.contains(letter), table.of(letter) == 0);
 }
 
 test "[unit] - [mass]: decimal daltons parse exactly" {
