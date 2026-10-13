@@ -1,0 +1,143 @@
+{
+  "schema": "zpx.check-report.v1",
+  "inputs": [
+    {
+      "path": "tests/data/check-malformed.fa",
+      "role": "target",
+      "records": 5,
+      "residues": 40,
+      "empty_records": 0,
+      "shortest": 4,
+      "longest": 11
+    }
+  ],
+  "roles": {
+    "targets": {
+      "records": 5,
+      "residues": 40
+    },
+    "contaminants": {
+      "records": 0,
+      "residues": 0
+    },
+    "entrapment": {
+      "records": 0,
+      "residues": 0
+    },
+    "decoy_inputs": {
+      "records": 0,
+      "residues": 0
+    }
+  },
+  "residues": {
+    "A": 1,
+    "B": 1,
+    "C": 1,
+    "D": 2,
+    "E": 3,
+    "F": 3,
+    "G": 1,
+    "H": 0,
+    "I": 3,
+    "J": 0,
+    "K": 6,
+    "L": 4,
+    "M": 2,
+    "N": 0,
+    "O": 0,
+    "P": 2,
+    "Q": 0,
+    "R": 0,
+    "S": 2,
+    "T": 3,
+    "U": 0,
+    "V": 2,
+    "W": 2,
+    "X": 1,
+    "Y": 0,
+    "Z": 1
+  },
+  "records_with": {
+    "B": 1,
+    "J": 0,
+    "O": 0,
+    "U": 0,
+    "X": 1,
+    "Z": 1
+  },
+  "malformed": {
+    "count": {
+      "sequence_before_header": 1,
+      "empty_identifier": 1,
+      "invalid_identifier_byte": 1,
+      "invalid_sequence_byte": 2
+    },
+    "first": [
+      {
+        "input": "tests/data/check-malformed.fa",
+        "line": 1,
+        "column": 1,
+        "kind": "sequence_before_header",
+        "byte": null
+      },
+      {
+        "input": "tests/data/check-malformed.fa",
+        "line": 4,
+        "column": 3,
+        "kind": "empty_identifier",
+        "byte": null
+      },
+      {
+        "input": "tests/data/check-malformed.fa",
+        "line": 6,
+        "column": 5,
+        "kind": "invalid_identifier_byte",
+        "byte": 1
+      },
+      {
+        "input": "tests/data/check-malformed.fa",
+        "line": 7,
+        "column": 3,
+        "kind": "invalid_sequence_byte",
+        "byte": 42
+      },
+      {
+        "input": "tests/data/check-malformed.fa",
+        "line": 7,
+        "column": 6,
+        "kind": "invalid_sequence_byte",
+        "byte": 49
+      }
+    ]
+  },
+  "duplicates": {
+    "identifiers": 1,
+    "sequences": 1,
+    "examples": {
+      "identifiers": [
+        {
+          "identifier": "good",
+          "records": 2
+        }
+      ],
+      "sequences": [
+        {
+          "identifier": "good",
+          "records": 2
+        }
+      ]
+    }
+  },
+  "decoy_tags": [
+    {
+      "tag": "rev_",
+      "records": 1
+    },
+    {
+      "tag": "good",
+      "records": 2
+    }
+  ],
+  "peptides": null,
+  "valid": false
+}

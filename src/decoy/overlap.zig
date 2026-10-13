@@ -65,9 +65,20 @@ const SpanChunks = struct {
     }
 };
 
+/// Per-group counts kept besides the overlap when `Analysis.records` is set.
+pub const RecordCounts = struct {
+    /// Spans before deduplication.
+    occurrences: [4]usize = @splat(0),
+    /// Distinct peptides found in two or more records of the group; repeats within one record
+    /// count once.
+    shared: [4]usize = @splat(0),
+};
+
 pub const Analysis = struct {
     allocator: std.mem.Allocator,
     spans: digest.Spans,
+    /// When set, `finish` also fills it: occurrences and shared peptides per group.
+    records: ?RecordCounts = null,
     residues: identity.Store,
     peptides: [4][buckets]SpanChunks = @splat(@splat(.{})),
     /// Every record's sequence, for duplicate sequences.
@@ -129,6 +140,10 @@ pub const Analysis = struct {
         defer for (masses) |side| {
             for (side) |list| allocator.free(list);
         };
+        // Each record's first residue in the store, ascending: the owners of shared peptides.
+        const record_starts = try allocator.alloc(u32, if (self.records != null) self.sequences.items.len else 0);
+        defer allocator.free(record_starts);
+        for (record_starts, self.sequences.items[0..record_starts.len]) |*start, span| start.* = span.offset;
         var entrapment_known: usize = 0;
         var entrapment_all: usize = 0;
         var entrapment_shared: usize = 0;
@@ -143,7 +158,13 @@ pub const Analysis = struct {
             for (0..4) |group| {
                 const spans = try self.peptides[group][bucket].take(allocator);
                 defer allocator.free(spans);
-                sets[group] = try identity.PeptideSet.init(allocator, residues, spans, .il_then_exact);
+                if (self.records) |*records| {
+                    sets[group] = try identity.PeptideSet.initCounting(allocator, residues, spans, .il_then_exact, record_starts);
+                    records.occurrences[group] += spans.len;
+                    for (sets[group].counts) |owners| records.shared[group] += @intFromBool(owners >= 2);
+                } else {
+                    sets[group] = try identity.PeptideSet.init(allocator, residues, spans, .il_then_exact);
+                }
                 made += 1;
             }
             const targets, const contaminants, const entrapment, const decoys = .{ &sets[0], &sets[1], &sets[2], &sets[3] };

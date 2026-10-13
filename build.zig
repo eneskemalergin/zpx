@@ -180,6 +180,27 @@ pub fn build(b: *std.Build) void {
     decoy_command_module.addImport("digest", digest_module);
     decoy_command_module.addImport("rules", rules_module);
 
+    const check_module = b.createModule(.{
+        .root_source_file = b.path("src/check/check.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    check_module.addImport("decoy", decoy_module);
+    check_module.addImport("fasta", fasta_module);
+    check_module.addImport("identity", identity_module);
+    package_module.addImport("check", check_module);
+
+    const check_command_module = b.createModule(.{
+        .root_source_file = b.path("src/check/command.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    check_command_module.addImport("check", check_module);
+    check_command_module.addImport("cli", cli_module);
+    check_command_module.addImport("command", command_module);
+    check_command_module.addImport("decoy", decoy_module);
+    check_command_module.addImport("definition", definition_module);
+
     const executable_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -191,6 +212,7 @@ pub fn build(b: *std.Build) void {
     executable_module.addImport("command", command_module);
     executable_module.addImport("rules_command", rules_command_module);
     executable_module.addImport("decoy_command", decoy_command_module);
+    executable_module.addImport("check_command", check_command_module);
 
     const executable = b.addExecutable(.{
         .name = "zpx",
@@ -208,6 +230,7 @@ pub fn build(b: *std.Build) void {
     test_module.addImport("command", command_module);
     test_module.addImport("rules_command", rules_command_module);
     test_module.addImport("decoy_command", decoy_command_module);
+    test_module.addImport("check_command", check_command_module);
 
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
@@ -300,6 +323,24 @@ pub fn build(b: *std.Build) void {
     const decoy_tests = b.addTest(.{ .root_module = decoy_test_module });
     const run_decoy_tests = b.addRunArtifact(decoy_tests);
     test_step.dependOn(&run_decoy_tests.step);
+
+    const check_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/test_check.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    check_test_module.addImport("check", check_module);
+    check_test_module.addImport("check_command", check_command_module);
+    check_test_module.addImport("cli", cli_module);
+    check_test_module.addImport("command", command_module);
+    check_test_module.addImport("decoy", decoy_module);
+    check_test_module.addImport("digest", digest_module);
+    check_test_module.addImport("fasta", fasta_module);
+    check_test_module.addImport("random", random_module);
+    check_test_module.addImport("rules", rules_module);
+    const check_tests = b.addTest(.{ .root_module = check_test_module });
+    const run_check_tests = b.addRunArtifact(check_tests);
+    test_step.dependOn(&run_check_tests.step);
 
     const example = b.addExecutable(.{
         .name = "digest_count",
