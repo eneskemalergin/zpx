@@ -6,6 +6,8 @@
 
 const std = @import("std");
 
+const residue = @import("residue");
+
 /// A mass in nanodaltons. The largest value is about 1.8e10 Da.
 pub const Mass = u64;
 /// A mass difference in nanodaltons, such as a modification that removes atoms.
@@ -101,24 +103,24 @@ pub const Residues = struct {
         var seen: u26 = 0;
         for (fixed) |modification| {
             if (modification.residues.len == 0) return error.InvalidModification;
-            for (modification.residues) |residue| {
-                if (residue < 'A' or residue > 'Z') return error.InvalidModification;
-                const bit = @as(u26, 1) << @intCast(residue - 'A');
+            for (modification.residues) |letter| {
+                if (letter < 'A' or letter > 'Z') return error.InvalidModification;
+                const bit = @as(u26, 1) << @intCast(letter - 'A');
                 if (seen & bit != 0) return error.InvalidModification;
                 seen |= bit;
-                const current = table.masses[residue - 'A'];
+                const current = table.masses[letter - 'A'];
                 if (current == 0) return error.InvalidModification;
                 const shifted = @as(i128, current) + modification.delta;
                 if (shifted <= 0 or shifted > std.math.maxInt(Mass)) return error.InvalidModification;
-                table.masses[residue - 'A'] = @intCast(shifted);
+                table.masses[letter - 'A'] = @intCast(shifted);
             }
         }
         return table;
     }
 
     /// The mass of a normalized residue ('A' to 'Z'), or 0 when it has none.
-    pub inline fn of(self: *const Residues, residue: u8) Mass {
-        return self.masses[residue -% 'A'];
+    pub inline fn of(self: *const Residues, letter: u8) Mass {
+        return self.masses[letter -% 'A'];
     }
 };
 
@@ -184,7 +186,8 @@ test "[unit] - [mass]: residues and water equal Pyteomics' masses rounded to nan
         try std.testing.expectEqual(want, table.of(entry[0]));
     }
     try std.testing.expectEqual(@as(Mass, 18_010_564_684), water);
-    for ("BJXZ") |ambiguous| try std.testing.expectEqual(@as(Mass, 0), table.of(ambiguous));
+    // Exactly the ambiguity codes have no mass.
+    for (residue.letters) |letter| try std.testing.expectEqual(residue.ambiguous.contains(letter), table.of(letter) == 0);
 }
 
 test "[unit] - [mass]: decimal daltons parse exactly" {

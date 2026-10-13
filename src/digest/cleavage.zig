@@ -2,12 +2,13 @@
 
 const std = @import("std");
 
+const residue = @import("residue");
 const rules = @import("rules");
 
 const SIMD_CHUNK: usize = 32;
 const SimdBytes = @Vector(SIMD_CHUNK, u8);
-const K_SET = rules.ByteSet.init("K");
-const KR_SET = rules.ByteSet.init("KR");
+const K_SET = residue.Set.init("K");
+const KR_SET = residue.Set.init("KR");
 
 pub const Error = error{
     InvalidLength,
@@ -1008,8 +1009,8 @@ const ContextAnchor = struct {
     after: ResidueList,
 
     fn of(rule: rules.ContextRule) ?ContextAnchor {
-        var before = rules.ByteSet{};
-        var after = rules.ByteSet{};
+        var before = residue.Set{};
+        var after = residue.Set{};
         for (rule.alternatives) |alternative| {
             const match = &alternative.match;
             if (match.before.len == 0 and match.after.len == 0) return null;
@@ -1032,13 +1033,13 @@ const ContextAnchor = struct {
         return mask;
     }
 
-    fn members(set: *const rules.ByteSet) u32 {
+    fn members(set: *const residue.Set) u32 {
         var total: u32 = 0;
         for (set.words) |word| total += @popCount(word);
         return total;
     }
 
-    fn addSet(into: *rules.ByteSet, from: *const rules.ByteSet) void {
+    fn addSet(into: *residue.Set, from: *const residue.Set) void {
         for (&into.words, from.words) |*word, other| word.* |= other;
     }
 };
@@ -1143,7 +1144,7 @@ const ResidueList = struct {
     bytes: [capacity]u8 = undefined,
     len: usize = 0,
 
-    fn of(set: rules.ByteSet) ?ResidueList {
+    fn of(set: residue.Set) ?ResidueList {
         var list: ResidueList = .{};
         for (set.words, 0..) |word, index| {
             var rest = word;
@@ -1213,7 +1214,7 @@ fn findSitesSimdSets(rule: rules.ResidueRule, cut: ResidueList, restrict: Residu
 const LetterMask = struct {
     bits: u64,
 
-    fn of(set: rules.ByteSet) ?LetterMask {
+    fn of(set: residue.Set) ?LetterMask {
         if (set.words[0] | set.words[2] | set.words[3] != 0) return null;
         return .{ .bits = set.words[1] };
     }
@@ -1253,19 +1254,19 @@ fn scanResidueSets(direction: rules.Direction, cut: anytype, restrict: @TypeOf(c
 test "[unit] - [context kernel]: applies local rejection before alternatives" {
     const blocked = [_]rules.Pattern{
         .{
-            .before = &.{rules.ByteSet.init("K")},
-            .after = &.{rules.ByteSet.init("P")},
+            .before = &.{residue.Set.init("K")},
+            .after = &.{residue.Set.init("P")},
         },
     };
     const alternatives = [_]rules.ContextAlternative{
         .{
-            .match = .{ .before = &.{rules.ByteSet.init("K")} },
+            .match = .{ .before = &.{residue.Set.init("K")} },
             .reject = blocked[0..],
         },
         .{
             .match = .{
-                .before = &.{ rules.ByteSet.init("K"), rules.ByteSet.init("W") },
-                .after = &.{rules.ByteSet.init("P")},
+                .before = &.{ residue.Set.init("K"), residue.Set.init("W") },
+                .after = &.{residue.Set.init("P")},
             },
         },
     };
@@ -1338,8 +1339,8 @@ test "[property] - [residue kernel]: chunked set scans match the scalar scan" {
 
         const rule = rules.ResidueRule{
             .direction = if (random.boolean()) .after else .before,
-            .cut = rules.ByteSet.init(cut_bytes[0..cut_len]),
-            .restrict = rules.ByteSet.init(restrict_bytes[0..restrict_len]),
+            .cut = residue.Set.init(cut_bytes[0..cut_len]),
+            .restrict = residue.Set.init(restrict_bytes[0..restrict_len]),
         };
         const want = scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence[0..len], &expected, 0, 0);
         const got = findSites(.{ .residue = rule }, sequence[0..len], &actual);

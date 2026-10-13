@@ -2,48 +2,7 @@
 
 const std = @import("std");
 
-/// Fixed-width membership set for residue bytes.
-pub const ByteSet = struct {
-    words: [4]u64 = .{ 0, 0, 0, 0 },
-
-    /// Builds a membership set from byte values.
-    pub fn init(bytes: []const u8) ByteSet {
-        var result: ByteSet = .{};
-        for (bytes) |byte| {
-            result.words[byte >> 6] |= @as(u64, 1) << @intCast(byte & 63);
-        }
-        return result;
-    }
-
-    /// Reports whether `byte` belongs to the set.
-    pub inline fn contains(self: *const ByteSet, byte: u8) bool {
-        return self.words[byte >> 6] & (@as(u64, 1) << @intCast(byte & 63)) != 0;
-    }
-
-    /// Reports whether both sets contain the same bytes.
-    pub inline fn eql(self: ByteSet, other: ByteSet) bool {
-        return self.words[0] == other.words[0] and
-            self.words[1] == other.words[1] and
-            self.words[2] == other.words[2] and
-            self.words[3] == other.words[3];
-    }
-
-    /// Reports whether no byte is present in the set.
-    pub inline fn isEmpty(self: ByteSet) bool {
-        return self.words[0] == 0 and self.words[1] == 0 and
-            self.words[2] == 0 and self.words[3] == 0;
-    }
-
-    /// Returns this set with every byte in `excluded` removed.
-    pub fn without(self: ByteSet, excluded: ByteSet) ByteSet {
-        return .{ .words = .{
-            self.words[0] & ~excluded.words[0],
-            self.words[1] & ~excluded.words[1],
-            self.words[2] & ~excluded.words[2],
-            self.words[3] & ~excluded.words[3],
-        } };
-    }
-};
+const residue = @import("residue");
 
 /// The side of a residue on which a cleavage bond occurs.
 pub const Direction = enum {
@@ -68,15 +27,15 @@ pub const ResidueKernel = enum {
 /// A residue-set rule before execution-kernel selection.
 pub const ResidueSpec = struct {
     direction: Direction,
-    cut: ByteSet,
-    restrict: ByteSet = .{},
+    cut: residue.Set,
+    restrict: residue.Set = .{},
 };
 
 /// A residue-set rule with its selected execution kernel.
 pub const ResidueRule = struct {
     direction: Direction,
-    cut: ByteSet,
-    restrict: ByteSet = .{},
+    cut: residue.Set,
+    restrict: residue.Set = .{},
     kernel: ResidueKernel = .generic,
 };
 
@@ -89,9 +48,9 @@ pub const PatternAnchor = enum {
 /// A fixed-width predicate around a candidate cleavage bond.
 pub const Pattern = struct {
     /// Membership sets nearest-to-farthest on the left side of the bond.
-    before: []const ByteSet = &.{},
+    before: []const residue.Set = &.{},
     /// Membership sets nearest-to-farthest on the right side of the bond.
-    after: []const ByteSet = &.{},
+    after: []const residue.Set = &.{},
     /// Requires the left context to begin at the sequence start.
     anchor: PatternAnchor = .none,
 };
@@ -255,67 +214,67 @@ const CUSTOM_DEFINITION = RuleDefinition{
     }},
 };
 
-const ALL_RESIDUES = ByteSet.init("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-const NOT_P = ALL_RESIDUES.without(ByteSet.init("P"));
-const NOT_R = ALL_RESIDUES.without(ByteSet.init("R"));
-const NOT_HKR = ALL_RESIDUES.without(ByteSet.init("HKR"));
-const NOT_DE = ALL_RESIDUES.without(ByteSet.init("DE"));
-const NOT_E = ALL_RESIDUES.without(ByteSet.init("E"));
-const NOT_MP = ALL_RESIDUES.without(ByteSet.init("MP"));
-const NOT_PY = ALL_RESIDUES.without(ByteSet.init("PY"));
-const NOT_DMPW = ALL_RESIDUES.without(ByteSet.init("DMPW"));
-const NOT_PEDQKR = ALL_RESIDUES.without(ByteSet.init("PEDQKR"));
+const ALL_RESIDUES = residue.all;
+const NOT_P = ALL_RESIDUES.without(residue.Set.init("P"));
+const NOT_R = ALL_RESIDUES.without(residue.Set.init("R"));
+const NOT_HKR = ALL_RESIDUES.without(residue.Set.init("HKR"));
+const NOT_DE = ALL_RESIDUES.without(residue.Set.init("DE"));
+const NOT_E = ALL_RESIDUES.without(residue.Set.init("E"));
+const NOT_MP = ALL_RESIDUES.without(residue.Set.init("MP"));
+const NOT_PY = ALL_RESIDUES.without(residue.Set.init("PY"));
+const NOT_DMPW = ALL_RESIDUES.without(residue.Set.init("DMPW"));
+const NOT_PEDQKR = ALL_RESIDUES.without(residue.Set.init("PEDQKR"));
 
 const TRYPSIN_BLOCK_P = [_]Pattern{
     .{
-        .before = &.{ByteSet.init("KR")},
-        .after = &.{ByteSet.init("P")},
+        .before = &.{residue.Set.init("KR")},
+        .after = &.{residue.Set.init("P")},
     },
 };
 
 const TRYPSIN_ALTERNATIVES = [_]ContextAlternative{
     .{
-        .match = .{ .before = &.{ByteSet.init("KR")} },
+        .match = .{ .before = &.{residue.Set.init("KR")} },
         .reject = TRYPSIN_BLOCK_P[0..],
     },
     .{
         .match = .{
-            .before = &.{ ByteSet.init("K"), ByteSet.init("W") },
-            .after = &.{ByteSet.init("P")},
+            .before = &.{ residue.Set.init("K"), residue.Set.init("W") },
+            .after = &.{residue.Set.init("P")},
         },
     },
     .{
         .match = .{
-            .before = &.{ ByteSet.init("R"), ByteSet.init("M") },
-            .after = &.{ByteSet.init("P")},
+            .before = &.{ residue.Set.init("R"), residue.Set.init("M") },
+            .after = &.{residue.Set.init("P")},
         },
     },
 };
 
 const TRYPSIN_EXCEPTIONS = [_]Pattern{
     .{
-        .before = &.{ ByteSet.init("K"), ByteSet.init("CD") },
-        .after = &.{ByteSet.init("D")},
+        .before = &.{ residue.Set.init("K"), residue.Set.init("CD") },
+        .after = &.{residue.Set.init("D")},
     },
     .{
-        .before = &.{ ByteSet.init("K"), ByteSet.init("C") },
-        .after = &.{ByteSet.init("HY")},
+        .before = &.{ residue.Set.init("K"), residue.Set.init("C") },
+        .after = &.{residue.Set.init("HY")},
     },
     .{
-        .before = &.{ ByteSet.init("R"), ByteSet.init("C") },
-        .after = &.{ByteSet.init("K")},
+        .before = &.{ residue.Set.init("R"), residue.Set.init("C") },
+        .after = &.{residue.Set.init("K")},
     },
     .{
-        .before = &.{ ByteSet.init("R"), ByteSet.init("R") },
-        .after = &.{ByteSet.init("HR")},
+        .before = &.{ residue.Set.init("R"), residue.Set.init("R") },
+        .after = &.{residue.Set.init("HR")},
     },
 };
 
 const FORMIC_ACID_ALTERNATIVES = [_]ContextAlternative{
     .{
         .match = .{
-            .before = &.{ByteSet.init("DBX")},
-            .after = &.{ByteSet.init("DBX")},
+            .before = &.{residue.Set.init("DBX")},
+            .after = &.{residue.Set.init("DBX")},
         },
     },
 };
@@ -323,7 +282,7 @@ const FORMIC_ACID_ALTERNATIVES = [_]ContextAlternative{
 const PROLINE_ENDOPEPTIDASE_ALTERNATIVES = [_]ContextAlternative{
     .{
         .match = .{
-            .before = &.{ ByteSet.init("PX"), ByteSet.init("HKRX") },
+            .before = &.{ residue.Set.init("PX"), residue.Set.init("HKRX") },
             .after = &.{NOT_P},
         },
     },
@@ -349,9 +308,9 @@ const PROLINE_ENDOPEPTIDASE_SEMANTIC = SemanticRule{ .context = .{
 /// A trypsin and Lys-C mix: Lys-C cuts after every K, trypsin after every R not followed by P.
 const TRYPSIN_LYS_C_SEMANTIC = contextSemantic(
     &.{
-        .{ .match = .{ .before = &.{ByteSet.init("K")} } },
+        .{ .match = .{ .before = &.{residue.Set.init("K")} } },
         .{ .match = .{
-            .before = &.{ByteSet.init("R")},
+            .before = &.{residue.Set.init("R")},
             .after = &.{NOT_P},
         } },
     },
@@ -365,11 +324,11 @@ const ASP_N_BEFORE_D_SEMANTIC = residueSemantic(.before, "D", "");
 const CHYMOTRYPSIN_HIGH_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ByteSet.init("FY")},
+            .before = &.{residue.Set.init("FY")},
             .after = &.{NOT_P},
         } },
         .{ .match = .{
-            .before = &.{ByteSet.init("W")},
+            .before = &.{residue.Set.init("W")},
             .after = &.{NOT_MP},
         } },
     },
@@ -379,19 +338,19 @@ const CHYMOTRYPSIN_HIGH_SEMANTIC = contextSemantic(
 const CHYMOTRYPSIN_LOW_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ByteSet.init("FLY")},
+            .before = &.{residue.Set.init("FLY")},
             .after = &.{NOT_P},
         } },
         .{ .match = .{
-            .before = &.{ByteSet.init("W")},
+            .before = &.{residue.Set.init("W")},
             .after = &.{NOT_MP},
         } },
         .{ .match = .{
-            .before = &.{ByteSet.init("M")},
+            .before = &.{residue.Set.init("M")},
             .after = &.{NOT_PY},
         } },
         .{ .match = .{
-            .before = &.{ByteSet.init("H")},
+            .before = &.{residue.Set.init("H")},
             .after = &.{NOT_DMPW},
         } },
     },
@@ -403,7 +362,7 @@ const CNBR_AFTER_M_SEMANTIC = residueSemantic(.after, "M", "");
 const ENTEROKINASE_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("K"), ByteSet.init("DE"), ByteSet.init("DE"), ByteSet.init("DE") },
+            .before = &.{ residue.Set.init("K"), residue.Set.init("DE"), residue.Set.init("DE"), residue.Set.init("DE") },
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -413,7 +372,7 @@ const ENTEROKINASE_SEMANTIC = contextSemantic(
 const FACTOR_XA_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("R"), ByteSet.init("G"), ByteSet.init("DE"), ByteSet.init("AFGILTVM") },
+            .before = &.{ residue.Set.init("R"), residue.Set.init("G"), residue.Set.init("DE"), residue.Set.init("AFGILTVM") },
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -427,7 +386,7 @@ const GLUTAMYL_AFTER_E_SEMANTIC = residueSemantic(.after, "E", "");
 const GRANZYME_B_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("P"), ByteSet.init("E"), ByteSet.init("I") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("P"), residue.Set.init("E"), residue.Set.init("I") },
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -437,8 +396,8 @@ const GRANZYME_B_SEMANTIC = contextSemantic(
 const HYDROXYLAMINE_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ByteSet.init("N")},
-            .after = &.{ByteSet.init("G")},
+            .before = &.{residue.Set.init("N")},
+            .after = &.{residue.Set.init("G")},
         } },
     },
     &.{},
@@ -449,7 +408,7 @@ const LYSN_BEFORE_K_SEMANTIC = residueSemantic(.before, "K", "");
 const TRYPSIN_SIMPLE_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ByteSet.init("KR")},
+            .before = &.{residue.Set.init("KR")},
         } },
     },
     &.{},
@@ -458,7 +417,7 @@ const TRYPSIN_SIMPLE_SEMANTIC = contextSemantic(
 const LYS_C_FOLLOWED_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ByteSet.init("K")},
+            .before = &.{residue.Set.init("K")},
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -469,7 +428,7 @@ const LYSARGINASE_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ALL_RESIDUES},
-            .after = &.{ByteSet.init("KR")},
+            .after = &.{residue.Set.init("KR")},
         } },
     },
     &.{},
@@ -481,7 +440,7 @@ const NTCB_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ALL_RESIDUES},
-            .after = &.{ByteSet.init("C")},
+            .after = &.{residue.Set.init("C")},
         } },
     },
     &.{},
@@ -490,7 +449,7 @@ const NTCB_SEMANTIC = contextSemantic(
 const IODOSOBENZOATE_FOLLOWED_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ByteSet.init("W")},
+            .before = &.{residue.Set.init("W")},
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -501,10 +460,10 @@ const PEPSIN_PH2_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P, NOT_HKR },
-            .after = &.{ ByteSet.init("FLWY"), NOT_P },
+            .after = &.{ residue.Set.init("FLWY"), NOT_P },
         } },
         .{ .match = .{
-            .before = &.{ ByteSet.init("FLWY"), NOT_P, NOT_HKR },
+            .before = &.{ residue.Set.init("FLWY"), NOT_P, NOT_HKR },
             .after = &.{ ALL_RESIDUES, NOT_P },
         } },
     },
@@ -515,19 +474,19 @@ const PEPSIN_PH2_CLEAVER_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P, NOT_HKR },
-            .after = &.{ ByteSet.init("FLWY"), NOT_P },
+            .after = &.{ residue.Set.init("FLWY"), NOT_P },
         } },
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P },
-            .after = &.{ ByteSet.init("FLWY"), NOT_P },
+            .after = &.{ residue.Set.init("FLWY"), NOT_P },
             .anchor = .start,
         } },
         .{ .match = .{
-            .before = &.{ ByteSet.init("FLWY"), NOT_P, NOT_HKR },
+            .before = &.{ residue.Set.init("FLWY"), NOT_P, NOT_HKR },
             .after = &.{ ALL_RESIDUES, NOT_P },
         } },
         .{ .match = .{
-            .before = &.{ ByteSet.init("FLWY"), NOT_P },
+            .before = &.{ residue.Set.init("FLWY"), NOT_P },
             .after = &.{ ALL_RESIDUES, NOT_P },
             .anchor = .start,
         } },
@@ -539,19 +498,19 @@ const PEPSIN_13_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P, NOT_HKR },
-            .after = &.{ ByteSet.init("FL"), NOT_P },
+            .after = &.{ residue.Set.init("FL"), NOT_P },
         } },
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P },
-            .after = &.{ ByteSet.init("FL"), NOT_P },
+            .after = &.{ residue.Set.init("FL"), NOT_P },
             .anchor = .start,
         } },
         .{ .match = .{
-            .before = &.{ ByteSet.init("FL"), NOT_P, NOT_HKR },
+            .before = &.{ residue.Set.init("FL"), NOT_P, NOT_HKR },
             .after = &.{ ALL_RESIDUES, NOT_P },
         } },
         .{ .match = .{
-            .before = &.{ ByteSet.init("FL"), NOT_P },
+            .before = &.{ residue.Set.init("FL"), NOT_P },
             .after = &.{ ALL_RESIDUES, NOT_P },
             .anchor = .start,
         } },
@@ -562,7 +521,7 @@ const PEPSIN_13_SEMANTIC = contextSemantic(
 const PROLINE_CLASSIC_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("P"), ByteSet.init("HKR") },
+            .before = &.{ residue.Set.init("P"), residue.Set.init("HKR") },
             .after = &.{NOT_P},
         } },
     },
@@ -574,7 +533,7 @@ const PROTEINASE_K_AFTER_AEFILTVWY_SEMANTIC = residueSemantic(.after, "AEFILTVWY
 const STAPHYLOCOCCAL_PEPTIDASE_I_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("E"), NOT_E },
+            .before = &.{ residue.Set.init("E"), NOT_E },
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -585,7 +544,7 @@ const THERMOLYSIN_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{NOT_DE},
-            .after = &.{ByteSet.init("AFILMV")},
+            .after = &.{residue.Set.init("AFILMV")},
         } },
     },
     &.{},
@@ -596,15 +555,15 @@ const TRYPSIN_LOW_SEMANTIC = residueSemantic(.after, "KR", "P");
 const THROMBIN_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("R"), ByteSet.init("G") },
-            .after = &.{ByteSet.init("G")},
+            .before = &.{ residue.Set.init("R"), residue.Set.init("G") },
+            .after = &.{residue.Set.init("G")},
         } },
         .{ .match = .{
             .before = &.{
-                ByteSet.init("R"),
-                ByteSet.init("P"),
-                ByteSet.init("AFGILTVW"),
-                ByteSet.init("AFGILTVM"),
+                residue.Set.init("R"),
+                residue.Set.init("P"),
+                residue.Set.init("AFGILTVW"),
+                residue.Set.init("AFGILTVM"),
             },
             .after = &.{ NOT_DE, NOT_DE },
         } },
@@ -615,7 +574,7 @@ const THROMBIN_SEMANTIC = contextSemantic(
 const CASPASE_1_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("HAT"), ALL_RESIDUES, ByteSet.init("FWYL") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("HAT"), ALL_RESIDUES, residue.Set.init("FWYL") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -625,7 +584,7 @@ const CASPASE_1_SEMANTIC = contextSemantic(
 const CASPASE_2_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("A"), ByteSet.init("V"), ByteSet.init("D") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("A"), residue.Set.init("V"), residue.Set.init("D") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -635,7 +594,7 @@ const CASPASE_2_SEMANTIC = contextSemantic(
 const CASPASE_3_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("Q"), ByteSet.init("M"), ByteSet.init("D") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("Q"), residue.Set.init("M"), residue.Set.init("D") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -645,7 +604,7 @@ const CASPASE_3_SEMANTIC = contextSemantic(
 const CASPASE_4_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("V"), ByteSet.init("E"), ByteSet.init("L") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("V"), residue.Set.init("E"), residue.Set.init("L") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -655,7 +614,7 @@ const CASPASE_4_SEMANTIC = contextSemantic(
 const CASPASE_5_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("H"), ByteSet.init("E"), ByteSet.init("LW") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("H"), residue.Set.init("E"), residue.Set.init("LW") },
             .after = &.{},
         } },
     },
@@ -665,7 +624,7 @@ const CASPASE_5_SEMANTIC = contextSemantic(
 const CASPASE_6_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("HI"), ByteSet.init("E"), ByteSet.init("V") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("HI"), residue.Set.init("E"), residue.Set.init("V") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -675,7 +634,7 @@ const CASPASE_6_SEMANTIC = contextSemantic(
 const CASPASE_7_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("V"), ByteSet.init("E"), ByteSet.init("D") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("V"), residue.Set.init("E"), residue.Set.init("D") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -685,7 +644,7 @@ const CASPASE_7_SEMANTIC = contextSemantic(
 const CASPASE_8_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("T"), ByteSet.init("E"), ByteSet.init("IL") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("T"), residue.Set.init("E"), residue.Set.init("IL") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -695,7 +654,7 @@ const CASPASE_8_SEMANTIC = contextSemantic(
 const CASPASE_9_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("H"), ByteSet.init("E"), ByteSet.init("L") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("H"), residue.Set.init("E"), residue.Set.init("L") },
             .after = &.{},
         } },
     },
@@ -705,7 +664,7 @@ const CASPASE_9_SEMANTIC = contextSemantic(
 const CASPASE_10_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ ByteSet.init("D"), ByteSet.init("A"), ByteSet.init("E"), ByteSet.init("I") },
+            .before = &.{ residue.Set.init("D"), residue.Set.init("A"), residue.Set.init("E"), residue.Set.init("I") },
             .after = &.{},
         } },
     },
@@ -1512,8 +1471,8 @@ fn sageEvidence(
 fn residueSemantic(direction: Direction, cut: []const u8, restrict: []const u8) SemanticRule {
     return .{ .residue = .{
         .direction = direction,
-        .cut = ByteSet.init(cut),
-        .restrict = ByteSet.init(restrict),
+        .cut = residue.Set.init(cut),
+        .restrict = residue.Set.init(restrict),
     } };
 }
 
@@ -1546,8 +1505,8 @@ fn compileRule(semantic: SemanticRule) CompiledRule {
 
 fn selectResidueKernel(spec: ResidueSpec) ResidueKernel {
     if (spec.direction != .after or !spec.restrict.isEmpty()) return .generic;
-    if (spec.cut.eql(ByteSet.init("K"))) return .after_single;
-    if (spec.cut.eql(ByteSet.init("KR"))) return .after_pair;
+    if (spec.cut.eql(residue.Set.init("K"))) return .after_single;
+    if (spec.cut.eql(residue.Set.init("KR"))) return .after_pair;
     return .generic;
 }
 
@@ -1616,7 +1575,7 @@ pub fn compileCustom(
 // --- Rule-file parsing ---
 
 const RULE_FILE_SCHEMA = "zpx.rule.v1";
-const RULE_FILE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const RULE_FILE_ALPHABET = residue.letters;
 const MAX_RULE_FILE_ALTERNATIVES: usize = 64;
 const MAX_RULE_FILE_PATTERNS: usize = 128;
 const MAX_RULE_FILE_WIDTH: usize = 8;
@@ -2022,11 +1981,11 @@ fn parseRuleSets(
     object: *const std.json.ObjectMap,
     key: []const u8,
     diagnostic: ?*RuleFileDiagnostic,
-) (ResolveError || std.mem.Allocator.Error)![]const ByteSet {
+) (ResolveError || std.mem.Allocator.Error)![]const residue.Set {
     const values = try ruleFileArray(object, key, false, diagnostic);
     if (values.len > MAX_RULE_FILE_WIDTH) return invalidRuleField(diagnostic, key, "expected at most 8 positions");
 
-    var sets: std.ArrayList(ByteSet) = .empty;
+    var sets: std.ArrayList(residue.Set) = .empty;
     for (values, 0..) |*value, index| {
         errdefer |err| if (err == error.InvalidRuleFile) prependRuleField(diagnostic, key, index);
         try sets.append(allocator, try parseRuleSet(value, diagnostic));
@@ -2034,12 +1993,12 @@ fn parseRuleSets(
     return sets.toOwnedSlice(allocator);
 }
 
-fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*RuleFileDiagnostic) ResolveError!ByteSet {
+fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*RuleFileDiagnostic) ResolveError!residue.Set {
     return switch (value.*) {
         .string => |include| blk: {
             if (include.len == 0) return invalidRuleField(diagnostic, null, "expected a nonempty residue set");
             try validateRuleResidues(include, null, diagnostic);
-            break :blk ByteSet.init(include);
+            break :blk residue.Set.init(include);
         },
         .object => |object| blk: {
             try validateRuleFileKeys(&object, &.{ "include", "exclude" }, diagnostic);
@@ -2048,7 +2007,7 @@ fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*RuleFileDiagnostic) 
             if (include.len == 0) return invalidRuleField(diagnostic, "include", "expected a nonempty residue set");
             try validateRuleResidues(include, "include", diagnostic);
             try validateRuleResidues(exclude, "exclude", diagnostic);
-            break :blk ByteSet.init(include).without(ByteSet.init(exclude));
+            break :blk residue.Set.init(include).without(residue.Set.init(exclude));
         },
         else => invalidRuleField(diagnostic, null, "expected a residue string or an include/exclude object"),
     };
@@ -2205,7 +2164,7 @@ fn writePatternExplanation(
     try writer.print(" anchor={s}\n", .{@tagName(pattern.anchor)});
 }
 
-fn writeByteSetList(writer: *std.Io.Writer, sets: []const ByteSet) !void {
+fn writeByteSetList(writer: *std.Io.Writer, sets: []const residue.Set) !void {
     try writer.writeByte('[');
     for (sets, 0..) |set, index| {
         if (index > 0) try writer.writeByte(',');
@@ -2214,7 +2173,7 @@ fn writeByteSetList(writer: *std.Io.Writer, sets: []const ByteSet) !void {
     try writer.writeByte(']');
 }
 
-fn writeByteSet(writer: *std.Io.Writer, set: ByteSet) !void {
+fn writeByteSet(writer: *std.Io.Writer, set: residue.Set) !void {
     try writer.writeByte('[');
     var byte: u8 = 'A';
     while (byte <= 'Z') : (byte += 1) {
@@ -2243,7 +2202,7 @@ fn patternsEql(left: Pattern, right: Pattern) bool {
         setsEql(left.before, right.before) and setsEql(left.after, right.after);
 }
 
-fn setsEql(left: []const ByteSet, right: []const ByteSet) bool {
+fn setsEql(left: []const residue.Set, right: []const residue.Set) bool {
     if (left.len != right.len) return false;
     for (left, right) |left_set, right_set| {
         if (!left_set.eql(right_set)) return false;
@@ -2497,7 +2456,7 @@ test "[unit] - [custom rule file]: compiles fixed-width alternatives and exclusi
             try std.testing.expectEqual(@as(usize, 1), context.alternatives[0].match.after.len);
             try std.testing.expect(
                 context.alternatives[0].match.after[0].eql(
-                    ALL_RESIDUES.without(ByteSet.init("PEDQKR")),
+                    ALL_RESIDUES.without(residue.Set.init("PEDQKR")),
                 ),
             );
         },

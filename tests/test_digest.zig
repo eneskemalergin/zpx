@@ -8,6 +8,7 @@ const digest = @import("digest");
 const command = @import("command");
 const definition = @import("definition");
 const cleavage = @import("cleavage");
+const ResidueSet = @import("residue").Set;
 const rules = @import("rules");
 const mass = @import("mass");
 
@@ -2122,18 +2123,18 @@ fn oraclePattern(pattern: rules.Pattern, sequence: []const u8, bond: usize) bool
     return true;
 }
 
-fn setHas(set: rules.ByteSet, byte: u8) bool {
+fn setHas(set: ResidueSet, byte: u8) bool {
     return (set.words[byte / 64] >> @intCast(byte % 64)) & 1 == 1;
 }
 
 /// The letters a rule mentions, so random sequences can be dense in them.
 fn ruleLetters(rule: rules.CompiledRule, letters: *[26]u8) []const u8 {
-    var seen = rules.ByteSet{};
+    var seen = ResidueSet{};
     const Collect = struct {
-        fn set(into: *rules.ByteSet, from: rules.ByteSet) void {
+        fn set(into: *ResidueSet, from: ResidueSet) void {
             for (&into.words, from.words) |*word, other| word.* |= other;
         }
-        fn pattern(into: *rules.ByteSet, from: rules.Pattern) void {
+        fn pattern(into: *ResidueSet, from: rules.Pattern) void {
             for (from.before) |item| set(into, item);
             for (from.after) |item| set(into, item);
         }
@@ -2612,6 +2613,26 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
             for (expected[0..count]) |span| try std.testing.expectEqual(span, windows.next() orelse return error.MissingSpan);
             try std.testing.expect(windows.next() == null);
             try std.testing.expectEqual(count, try cleavage.countMassWindows(protein, missed, min_len, max_len, initiator, bounds));
+        }
+    }
+}
+
+test "[property] - [residue]: the FASTA reader accepts exactly the alphabet, in either case" {
+    const residue = @import("residue");
+    for (0..256) |value| {
+        const byte: u8 = @intCast(value);
+        // Line breaks, a header mark, and blanks that the reader trims are not residues.
+        if (byte == '\n' or byte == '\r' or byte == '>' or byte == ' ' or byte == '\t') continue;
+        const text = [_]u8{ '>', 'p', '\n', 'A', byte, 'A', '\n' };
+        var input = std.Io.Reader.fixed(&text);
+        var reader = fasta.Reader.init(std.testing.allocator, &input, "test");
+        defer reader.deinit();
+        const upper = std.ascii.toUpper(byte);
+        if (residue.all.contains(upper)) {
+            const record = (try reader.next()) orelse return error.MissingRecord;
+            try std.testing.expectEqualStrings(&.{ 'A', upper, 'A' }, record.sequence);
+        } else {
+            try std.testing.expectError(error.InvalidSequenceByte, reader.next());
         }
     }
 }

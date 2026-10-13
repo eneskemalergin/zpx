@@ -39,21 +39,29 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const residue_module = b.createModule(.{
+        .root_source_file = b.path("src/residue.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const mass_module = b.createModule(.{
         .root_source_file = b.path("src/mass.zig"),
         .target = target,
         .optimize = optimize,
     });
+    mass_module.addImport("residue", residue_module);
     const rules_module = b.createModule(.{
         .root_source_file = b.path("src/digest/rules.zig"),
         .target = target,
         .optimize = optimize,
     });
+    rules_module.addImport("residue", residue_module);
     const cleavage_module = b.createModule(.{
         .root_source_file = b.path("src/digest/cleavage.zig"),
         .target = target,
         .optimize = optimize,
     });
+    cleavage_module.addImport("residue", residue_module);
     cleavage_module.addImport("rules", rules_module);
 
     const digest_module = b.createModule(.{
@@ -73,6 +81,7 @@ pub fn build(b: *std.Build) void {
     package_module.addImport("cleavage", cleavage_module);
     package_module.addImport("digest", digest_module);
     package_module.addImport("mass", mass_module);
+    package_module.addImport("residue", residue_module);
 
     const definition_module = b.createModule(.{
         .root_source_file = b.path("src/digest/definition.zig"),
@@ -139,6 +148,10 @@ pub fn build(b: *std.Build) void {
     const run_output_tests = b.addRunArtifact(output_tests);
     test_step.dependOn(&run_output_tests.step);
 
+    const residue_tests = b.addTest(.{ .root_module = residue_module });
+    const run_residue_tests = b.addRunArtifact(residue_tests);
+    test_step.dependOn(&run_residue_tests.step);
+
     const mass_tests = b.addTest(.{ .root_module = mass_module });
     const run_mass_tests = b.addRunArtifact(mass_tests);
     test_step.dependOn(&run_mass_tests.step);
@@ -164,6 +177,7 @@ pub fn build(b: *std.Build) void {
     digest_test_module.addImport("cleavage", cleavage_module);
     digest_test_module.addImport("rules", rules_module);
     digest_test_module.addImport("mass", mass_module);
+    digest_test_module.addImport("residue", residue_module);
 
     const digest_tests = b.addTest(.{ .root_module = digest_test_module });
     const run_digest_tests = b.addRunArtifact(digest_tests);
