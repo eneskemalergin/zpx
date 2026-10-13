@@ -325,7 +325,7 @@ test "[integration] - [no-cleavage]: emits records without allocating site scrat
 
 test "[property] - [windows]: every short site layout matches independent spans" {
     var sites: [8]usize = undefined;
-    var expected: [36]cleavage.Window = undefined;
+    var expected: [64]cleavage.Window = undefined;
     for (0..9) |length| {
         const layouts = @as(usize, 1) << @intCast(length -| 1);
         for (0..layouts) |layout| {
@@ -341,17 +341,31 @@ test "[property] - [windows]: every short site layout matches independent spans"
             boundaries[0] = 0;
             @memcpy(boundaries[1..][0..site_count], internal_sites);
             boundaries[site_count + 1] = length;
-            for ([_]usize{ 0, 1, 2, 6, 7, 8, std.math.maxInt(usize) }) |missed| {
+            for ([_]bool{ false, true }) |initiator| for ([_]usize{ 0, 1, 2, 6, 7, 8, std.math.maxInt(usize) }) |missed| {
                 for (1..10) |min_len| {
                     for (min_len..10) |max_len| {
-                        const count = scalarWindows(internal_sites, length, missed, min_len, max_len, &expected);
-                        var cursor = try cleavage.WindowCursor.init(internal_sites, length, missed, min_len, max_len);
-                        for (expected[0..count]) |window| {
-                            try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
+                        // The initiator start adds bond 1 as a start boundary; without it the
+                        // windows' own reference applies.
+                        const count = if (initiator)
+                            scalarSpans(.full, true, internal_sites, length, missed, min_len, max_len, &expected)
+                        else
+                            scalarWindows(internal_sites, length, missed, min_len, max_len, &expected);
+                        if (initiator) {
+                            var cursor = try cleavage.InitiatorWindowCursor.init(internal_sites, length, missed, min_len, max_len);
+                            for (expected[0..count]) |window| {
+                                try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
+                            }
+                            try std.testing.expect(cursor.next() == null);
+                            try std.testing.expect(cursor.next() == null);
+                        } else {
+                            var cursor = try cleavage.WindowCursor.init(internal_sites, length, missed, min_len, max_len);
+                            for (expected[0..count]) |window| {
+                                try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
+                            }
+                            try std.testing.expect(cursor.next() == null);
+                            try std.testing.expect(cursor.next() == null);
                         }
-                        try std.testing.expect(cursor.next() == null);
-                        try std.testing.expect(cursor.next() == null);
-                        try std.testing.expectEqual(count, try cleavage.countAcceptedWindows(
+                        if (!initiator) try std.testing.expectEqual(count, try cleavage.countAcceptedWindows(
                             internal_sites,
                             length,
                             missed,
@@ -363,10 +377,11 @@ test "[property] - [windows]: every short site layout matches independent spans"
                             missed,
                             min_len,
                             max_len,
+                            initiator,
                         ));
                     }
                 }
-            }
+            };
         }
     }
 }
@@ -2575,11 +2590,11 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
         try std.testing.expect(cursor.next() == null);
         try std.testing.expect(cursor.next() == null);
         try std.testing.expectEqual(count, try cleavage.countMassSpans(protein, options));
-        if (specificity == .full and !initiator) {
-            var windows = try cleavage.MassWindowCursor.init(protein, missed, min_len, max_len, bounds);
+        if (specificity == .full) {
+            var windows = try cleavage.MassWindowCursor.init(protein, missed, min_len, max_len, initiator, bounds);
             for (expected[0..count]) |span| try std.testing.expectEqual(span, windows.next() orelse return error.MissingSpan);
             try std.testing.expect(windows.next() == null);
-            try std.testing.expectEqual(count, try cleavage.countMassWindows(protein, missed, min_len, max_len, bounds));
+            try std.testing.expectEqual(count, try cleavage.countMassWindows(protein, missed, min_len, max_len, initiator, bounds));
         }
     }
 }

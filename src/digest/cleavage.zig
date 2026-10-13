@@ -48,88 +48,113 @@ fn initiatorAdds(initiator_start: bool, sequence_len: usize, first_site: ?usize)
 }
 
 /// Iterates over accepted missed-cleavage windows without allocating.
-pub const WindowCursor = struct {
-    sites: []const usize,
-    sequence_len: usize,
-    segment_count: usize,
-    max_width: usize,
-    min_len: usize,
-    max_len: usize,
-    segment: usize = 0,
-    width: usize = 1,
-    first_end: usize = 1,
+pub const WindowCursor = WindowCursorOf(false);
 
-    /// Borrows `sites` for the cursor's lifetime.
-    ///
-    /// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
-    /// Site order and bounds are not validated.
-    pub fn init(
+/// `WindowCursor` with the initiator start: segment 0's windows are given again from bond 1,
+/// after those from 0, with the same ends and missed counts and one residue shorter. A separate
+/// type keeps that step out of the loops that run without it.
+pub const InitiatorWindowCursor = WindowCursorOf(true);
+
+fn WindowCursorOf(comptime with_initiator: bool) type {
+    return struct {
+        const Self = @This();
+
         sites: []const usize,
         sequence_len: usize,
-        missed: usize,
+        segment_count: usize,
+        max_width: usize,
         min_len: usize,
         max_len: usize,
-    ) Error!WindowCursor {
-        if (min_len == 0 or min_len > max_len) return error.InvalidLength;
-        const segment_count = std.math.add(usize, sites.len, 1) catch
-            return error.InputTooLarge;
-        const max_width = if (missed == std.math.maxInt(usize))
-            segment_count
-        else
-            @min(std.math.add(usize, missed, 1) catch segment_count, segment_count);
-        return .{
-            .sites = sites,
-            .sequence_len = sequence_len,
-            .segment_count = segment_count,
-            .max_width = max_width,
-            .min_len = min_len,
-            .max_len = max_len,
-            .segment = if (sequence_len < min_len) segment_count else 0,
-        };
-    }
+        segment: usize = 0,
+        width: usize = 1,
+        first_end: usize = 1,
+        /// The start of segment 0's windows: 0, then 1 on the initiator start's pass.
+        first_start: if (with_initiator) usize else void = if (with_initiator) 0 else {},
+        /// Whether the initiator start adds windows: bond 1 is not already a site.
+        initiator: if (with_initiator) bool else void = if (with_initiator) false else {},
 
-    /// Returns the next accepted window, or `null` when the segments are exhausted.
-    pub fn next(self: *WindowCursor) ?Window {
-        while (self.segment < self.segment_count) {
-            const width_limit = @min(self.max_width, self.segment_count - self.segment);
-            if (self.width > width_limit) {
-                self.segment += 1;
-                self.width = 1;
-                continue;
-            }
-
-            const segment = self.segment;
-            const start = if (segment == 0) 0 else self.sites[segment - 1];
-            if (self.width == 1) {
-                if (self.sequence_len - start < self.min_len) {
-                    self.segment = self.segment_count;
-                    return null;
-                }
-                self.first_end = @max(self.first_end, segment + 1);
-                const end_limit = segment + width_limit;
-                while (self.first_end < end_limit and
-                    segmentEnd(self.sites, self.sequence_len, self.first_end) - start < self.min_len)
-                {
-                    self.first_end += 1;
-                }
-                self.width = self.first_end - segment;
-            }
-            const width = self.width;
-            const end = segmentEnd(self.sites, self.sequence_len, segment + width);
-            const length = end - start;
-            if (width == width_limit or length >= self.max_len) {
-                self.segment += 1;
-                self.width = 1;
-            } else {
-                self.width += 1;
-            }
-            if (length < self.min_len or length > self.max_len) continue;
-
-            return .{ .start = start, .end = end, .missed = width - 1 };
+        /// Borrows `sites` for the cursor's lifetime.
+        ///
+        /// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
+        /// Site order and bounds are not validated.
+        pub fn init(
+            sites: []const usize,
+            sequence_len: usize,
+            missed: usize,
+            min_len: usize,
+            max_len: usize,
+        ) Error!Self {
+            if (min_len == 0 or min_len > max_len) return error.InvalidLength;
+            const segment_count = std.math.add(usize, sites.len, 1) catch
+                return error.InputTooLarge;
+            const max_width = if (missed == std.math.maxInt(usize))
+                segment_count
+            else
+                @min(std.math.add(usize, missed, 1) catch segment_count, segment_count);
+            var self = Self{
+                .sites = sites,
+                .sequence_len = sequence_len,
+                .segment_count = segment_count,
+                .max_width = max_width,
+                .min_len = min_len,
+                .max_len = max_len,
+                .segment = if (sequence_len < min_len) segment_count else 0,
+            };
+            if (with_initiator) self.initiator = initiatorAdds(true, sequence_len, if (sites.len > 0) sites[0] else null);
+            return self;
         }
-        return null;
-    }
-};
+
+        /// Returns the next accepted window, or `null` when the segments are exhausted.
+        pub fn next(self: *Self) ?Window {
+            while (self.segment < self.segment_count) {
+                const width_limit = @min(self.max_width, self.segment_count - self.segment);
+                if (self.width > width_limit) {
+                    self.nextSegment();
+                    continue;
+                }
+
+                const segment = self.segment;
+                const first_start = if (with_initiator) self.first_start else 0;
+                const start = if (segment == 0) first_start else self.sites[segment - 1];
+                if (self.width == 1) {
+                    if (self.sequence_len - start < self.min_len) {
+                        self.segment = self.segment_count;
+                        return null;
+                    }
+                    self.first_end = @max(self.first_end, segment + 1);
+                    const end_limit = segment + width_limit;
+                    while (self.first_end < end_limit and
+                        segmentEnd(self.sites, self.sequence_len, self.first_end) - start < self.min_len)
+                    {
+                        self.first_end += 1;
+                    }
+                    self.width = self.first_end - segment;
+                }
+                const width = self.width;
+                const end = segmentEnd(self.sites, self.sequence_len, segment + width);
+                const length = end - start;
+                if (width == width_limit or length >= self.max_len) {
+                    self.nextSegment();
+                } else {
+                    self.width += 1;
+                }
+                if (length < self.min_len or length > self.max_len) continue;
+
+                return .{ .start = start, .end = end, .missed = width - 1 };
+            }
+            return null;
+        }
+
+        inline fn nextSegment(self: *Self) void {
+            if (with_initiator and self.initiator and self.first_start == 0) {
+                self.first_start = 1;
+            } else {
+                self.segment += 1;
+            }
+            self.width = 1;
+        }
+    };
+}
 
 /// Counts accepted windows in linear time over the cleavage sites.
 ///
@@ -184,14 +209,22 @@ pub noinline fn countAcceptedWindows(
 const max_counted_widths = 8;
 
 /// Counts accepted windows from a protein's boundaries: 0, then its sites in increasing order,
-/// then its length. Gives the same count as `countAcceptedWindows` over the sites alone.
-pub fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize) Error!usize {
+/// then its length. Gives the same count as `WindowCursor` over the sites alone.
+pub fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool) Error!usize {
     if (min_len == 0 or min_len > max_len) return error.InvalidLength;
     std.debug.assert(boundaries.len >= 2);
-    if (missed >= max_counted_widths) {
-        return countAcceptedWindows(boundaries[1 .. boundaries.len - 1], boundaries[boundaries.len - 1], missed, min_len, max_len);
+    const segments = boundaries.len - 1;
+    var count = if (missed >= max_counted_widths)
+        try countAcceptedWindows(boundaries[1..segments], boundaries[segments], missed, min_len, max_len)
+    else
+        countWindowsByWidth(boundaries, missed + 1, min_len, max_len);
+    if (initiatorAdds(initiator_start, boundaries[segments], boundaries[1])) {
+        // From bond 1, the ends of segment 0's windows, each one residue shorter.
+        for (boundaries[1 .. 1 + @min(missed +| 1, segments)]) |end| {
+            count += @intFromBool(end - 1 -% min_len <= max_len - min_len);
+        }
     }
-    return countWindowsByWidth(boundaries, missed + 1, min_len, max_len);
+    return count;
 }
 
 /// One pass per window width: a window of `width` segments starting at boundary `s`
@@ -673,8 +706,8 @@ const MassScan = struct {
 };
 
 /// Iterates the spans within mass bounds of one protein, for every specificity, by increasing
-/// start, then increasing end, without allocating. For full spans without the initiator start
-/// `MassWindowCursor` gives the same spans with less work per start.
+/// start, then increasing end, without allocating. For full spans `MassWindowCursor` gives the
+/// same spans with less work per start.
 pub const MassSpanCursor = struct {
     scan: MassScan,
     range: MassScan.Range = undefined,
@@ -734,7 +767,7 @@ noinline fn countMassScan(comptime specificity: Specificity, initial: MassScan) 
 }
 
 // Per-protein state for full spans within mass bounds: indexes into the boundaries (0, the sites,
-// then the length) that only grow with the start, as `MassEnds` does over positions.
+// then the length) that only grow with the start.
 const MassWindowEnds = struct {
     // The first end boundary that meets both minimums.
     first: usize = 0,
@@ -742,10 +775,10 @@ const MassWindowEnds = struct {
     last: usize = 0,
     unknown_index: usize = 0,
 
-    // The end boundaries of the spans from boundary `segment`, or null when there are none.
-    fn ends(self: *MassWindowEnds, boundaries: []const usize, widths: usize, min_len: usize, max_len: usize, bounds: MassBounds, segment: usize) ?[2]usize {
+    // The end boundaries of the spans from `start`, which lies in boundary `segment`'s segment and
+    // is that boundary or the initiator start; null when there are none.
+    fn ends(self: *MassWindowEnds, boundaries: []const usize, widths: usize, min_len: usize, max_len: usize, bounds: MassBounds, segment: usize, start: usize) ?[2]usize {
         const running = bounds.running;
-        const start = boundaries[segment];
         const base = running[start];
         const limit = segment + @min(widths, boundaries.len - 1 - segment);
         while (self.unknown_index < bounds.unknown.len and bounds.unknown[self.unknown_index] < start) self.unknown_index += 1;
@@ -764,55 +797,78 @@ const MassWindowEnds = struct {
     }
 };
 
-fn windowWidths(missed: usize, segments: usize) usize {
-    return @min(missed +| 1, segments);
-}
-
 /// Full spans within mass bounds, from a protein's boundaries: 0, its sites in increasing order,
 /// then its length. Gives the windows of `WindowCursor` whose mass is in bounds and whose residues
-/// all have masses, in the same order.
+/// all have masses, in the same order, the initiator start included.
 pub const MassWindowCursor = struct {
     boundaries: []const usize,
     widths: usize,
     min_len: usize,
     max_len: usize,
     bounds: MassBounds,
+    initiator: bool,
     ends: MassWindowEnds = .{},
+    // The segment whose start comes next, and that start: its boundary, or bond 1 for segment 0's second pass.
     segment: usize = 0,
+    start: usize = 0,
+    // The current start and its end boundaries.
+    current_segment: usize = 0,
+    current_start: usize = 0,
     end: usize = 1,
     last: usize = 0,
 
     /// Borrows `boundaries` for the cursor's lifetime. It holds at least the two ends.
-    pub fn init(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, bounds: MassBounds) Error!MassWindowCursor {
+    pub fn init(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool, bounds: MassBounds) Error!MassWindowCursor {
         _ = try checkMassOptions(boundaries, .{ .specificity = .full, .missed = missed, .min_len = min_len, .max_len = max_len, .mass = bounds });
-        return .{ .boundaries = boundaries, .widths = windowWidths(missed, boundaries.len - 1), .min_len = min_len, .max_len = max_len, .bounds = bounds };
+        const segments = boundaries.len - 1;
+        return .{
+            .boundaries = boundaries,
+            .widths = @min(missed +| 1, segments),
+            .min_len = min_len,
+            .max_len = max_len,
+            .bounds = bounds,
+            .initiator = initiatorAdds(initiator_start, boundaries[segments], boundaries[1]),
+        };
     }
 
     pub fn next(self: *MassWindowCursor) ?Window {
         while (self.end > self.last) {
             if (self.segment + 1 >= self.boundaries.len) return null;
             const segment = self.segment;
-            self.segment += 1;
-            const range = self.ends.ends(self.boundaries, self.widths, self.min_len, self.max_len, self.bounds, segment) orelse continue;
+            const start = self.start;
+            if (self.initiator and segment == 0 and start == 0) {
+                self.start = 1;
+            } else {
+                self.segment += 1;
+                self.start = self.boundaries[self.segment];
+            }
+            const range = self.ends.ends(self.boundaries, self.widths, self.min_len, self.max_len, self.bounds, segment, start) orelse continue;
+            self.current_segment = segment;
+            self.current_start = start;
             self.end = range[0];
             self.last = range[1];
         }
         const end = self.end;
         self.end += 1;
-        const segment = self.segment - 1;
-        return .{ .start = self.boundaries[segment], .end = self.boundaries[end], .missed = end - segment - 1 };
+        return .{ .start = self.current_start, .end = self.boundaries[end], .missed = end - self.current_segment - 1 };
     }
 };
 
 /// Counts the spans `MassWindowCursor` would return.
-pub noinline fn countMassWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, bounds: MassBounds) align(kernel_alignment) Error!usize {
+pub noinline fn countMassWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool, bounds: MassBounds) align(kernel_alignment) Error!usize {
     _ = try checkMassOptions(boundaries, .{ .specificity = .full, .missed = missed, .min_len = min_len, .max_len = max_len, .mass = bounds });
-    const widths = windowWidths(missed, boundaries.len - 1);
+    const segments = boundaries.len - 1;
+    const widths = @min(missed +| 1, segments);
     var ends: MassWindowEnds = .{};
     var count: usize = 0;
-    for (0..boundaries.len - 1) |segment| {
-        const range = ends.ends(boundaries, widths, min_len, max_len, bounds, segment) orelse continue;
-        count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CountOverflow;
+    for (0..segments) |segment| {
+        if (ends.ends(boundaries, widths, min_len, max_len, bounds, segment, boundaries[segment])) |range| {
+            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CountOverflow;
+        }
+        if (segment == 0 and initiatorAdds(initiator_start, boundaries[segments], boundaries[1])) {
+            const range = ends.ends(boundaries, widths, min_len, max_len, bounds, 0, 1) orelse continue;
+            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CountOverflow;
+        }
     }
     return count;
 }
