@@ -4,9 +4,10 @@ const std = @import("std");
 
 const cli = @import("cli");
 const command = @import("command");
+const rules_command = @import("rules_command");
 const zpx = @import("zpx");
 
-const HELP_TEXT = "Usage: zpx [--help|--version|digest]\n";
+const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules]\n";
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -77,6 +78,15 @@ fn run(
     if (std.mem.eql(u8, first, "digest")) {
         var diagnostic: command.Diagnostic = .{};
         _ = command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
+            try writeDiagnostic(stderr, err, diagnostic);
+            return if (isUsageError(err)) .usage else .failure;
+        };
+        return .success;
+    }
+
+    if (std.mem.eql(u8, first, "rules")) {
+        var diagnostic: command.Diagnostic = .{};
+        rules_command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
             try writeDiagnostic(stderr, err, diagnostic);
             return if (isUsageError(err)) .usage else .failure;
         };
@@ -354,7 +364,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
 test "[cli] - [profile listing]: writes canonical semantic and source metadata" {
     var stdout_buffer: [32768]u8 = undefined;
     var stderr_buffer: [256]u8 = undefined;
-    const args = [_][]const u8{ "digest", "--list-profiles" };
+    const args = [_][]const u8{ "rules", "--list" };
 
     const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
 
@@ -376,7 +386,7 @@ test "[cli] - [profile listing]: writes canonical semantic and source metadata" 
 test "[cli] - [profile inspection]: writes the resolved rule, policy, and evidence" {
     var stdout_buffer: [4096]u8 = undefined;
     var stderr_buffer: [256]u8 = undefined;
-    const args = [_][]const u8{ "digest", "--explain", "trypsin-no-proline" };
+    const args = [_][]const u8{ "rules", "--explain", "trypsin-no-proline" };
 
     const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
 
@@ -433,7 +443,7 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
 test "[cli] - [profile inspection]: explains a definition file with every setting explicit" {
     var stdout_buffer: [8192]u8 = undefined;
     var stderr_buffer: [256]u8 = undefined;
-    const args = [_][]const u8{ "digest", "--explain", "--definition", "tests/data/digest-definition.json" };
+    const args = [_][]const u8{ "rules", "--explain", "--definition", "tests/data/digest-definition.json" };
 
     const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
 
@@ -450,7 +460,7 @@ test "[cli] - [profile inspection]: explains a definition file with every settin
 test "[cli] - [profile inspection]: rejects unknown names without output" {
     var stdout_buffer: [256]u8 = undefined;
     var stderr_buffer: [256]u8 = undefined;
-    const args = [_][]const u8{ "digest", "--explain", "unknown" };
+    const args = [_][]const u8{ "rules", "--explain", "unknown" };
 
     const result = try runForTest(args[0..], &stdout_buffer, &stderr_buffer);
 
@@ -489,7 +499,7 @@ test "[failure] - [digest diagnostics]: reports FASTA positions and file errors"
     try directory.dir.deleteFile(std.testing.io, "input.fa");
     const file_cases = [_]struct { args: []const []const u8, message: []const u8 }{
         .{ .args = &.{ "digest", input_path, "--digest", "trypsin" }, .message = "cannot open FASTA input" },
-        .{ .args = &.{ "digest", "--explain", "--rule-file", input_path }, .message = "cannot open rule file" },
+        .{ .args = &.{ "rules", "--explain", "--rule-file", input_path }, .message = "cannot open rule file" },
     };
     for (file_cases) |case| {
         const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
@@ -525,7 +535,7 @@ test "[failure] - [digest diagnostics]: identifies invalid rule fields and JSON 
         try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = case.document });
         var stdout_buffer: [256]u8 = undefined;
         var stderr_buffer: [1024]u8 = undefined;
-        const result = try runForTest(&.{ "digest", "--explain", "--rule-file", rule_path }, &stdout_buffer, &stderr_buffer);
+        const result = try runForTest(&.{ "rules", "--explain", "--rule-file", rule_path }, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.usage, result.exit_code);
         try std.testing.expectEqualStrings("", result.stdout);
         var expected_buffer: [1024]u8 = undefined;
@@ -573,7 +583,7 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
         try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = document });
         var stdout_buffer: [4096]u8 = undefined;
         var stderr_buffer: [256]u8 = undefined;
-        const result = try runForTest(&.{ "digest", "--explain", "--rule-file", rule_path }, &stdout_buffer, &stderr_buffer);
+        const result = try runForTest(&.{ "rules", "--explain", "--rule-file", rule_path }, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.success, result.exit_code);
         try std.testing.expectEqualStrings("", result.stderr);
         var expected_buffer: [4096]u8 = undefined;
@@ -603,7 +613,7 @@ test "[cli] - [profile inspection]: renders context and no-cleavage shapes" {
     var stdout_buffer: [8192]u8 = undefined;
     var stderr_buffer: [256]u8 = undefined;
 
-    const context_args = [_][]const u8{ "digest", "--explain", "trypsin" };
+    const context_args = [_][]const u8{ "rules", "--explain", "trypsin" };
     const context_result = try runForTest(context_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, context_result.exit_code);
     try std.testing.expectEqualStrings("", context_result.stderr);
@@ -616,7 +626,7 @@ test "[cli] - [profile inspection]: renders context and no-cleavage shapes" {
             "  accept[0].reject[0]: before=[[KR]] after=[[P]] anchor=none\n",
     ) != null);
 
-    const no_cleavage_args = [_][]const u8{ "digest", "--explain", "no-cleavage" };
+    const no_cleavage_args = [_][]const u8{ "rules", "--explain", "no-cleavage" };
     const no_cleavage_result = try runForTest(no_cleavage_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, no_cleavage_result.exit_code);
     try std.testing.expectEqualStrings("", no_cleavage_result.stderr);
@@ -631,7 +641,7 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
     var stdout_buffer: [4096]u8 = undefined;
     var stderr_buffer: [256]u8 = undefined;
     const valid = try runForTest(
-        &.{ "digest", "--explain", "--cut-after", "KR", "--restrict", "P" },
+        &.{ "rules", "--explain", "--cut-after", "KR", "--restrict", "P" },
         &stdout_buffer,
         &stderr_buffer,
     );
@@ -645,12 +655,12 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
             "  kind: residue_set\n  direction: after\n  cut: [KR]\n  restrict: [P]\n",
     ));
     for ([_][]const []const u8{
-        &.{ "digest", "--explain", "--cut-before", "D", "input.fa" },
-        &.{ "digest", "--explain", "--cut-before", "D", "--missed", "1" },
-        &.{ "digest", "--explain", "--cut-before", "D", "--length", "1:10" },
-        &.{ "digest", "--explain", "--cut-before", "D", "--format", "count" },
-        &.{ "digest", "--explain", "--cut-before", "D", "--specificity", "semi" },
-        &.{ "digest", "--explain", "--cut-before", "D", "--initiator-met" },
+        &.{ "rules", "--explain", "--cut-before", "D", "input.fa" },
+        &.{ "rules", "--explain", "--cut-before", "D", "--missed", "1" },
+        &.{ "rules", "--explain", "--cut-before", "D", "--length", "1:10" },
+        &.{ "rules", "--explain", "--cut-before", "D", "--format", "count" },
+        &.{ "rules", "--explain", "--cut-before", "D", "--specificity", "semi" },
+        &.{ "rules", "--explain", "--cut-before", "D", "--initiator-met" },
     }) |args| {
         const invalid = try runForTest(args, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.usage, invalid.exit_code);
@@ -737,4 +747,49 @@ test "[cli] - [digest]: loads a bounded versioned rule file" {
         result.stdout,
     );
     try std.testing.expectEqualStrings("", result.stderr);
+}
+
+test "[cli] - [rule comparison]: reports the bonds only one rule cuts, with context, and counts them" {
+    var stdout_buffer: [1024]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const rows = try runForTest(&.{ "rules", "--compare", "trypsin", "trypsin-no-proline", "tests/data/digest-profiles.fa" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, rows.exit_code);
+    try std.testing.expectEqualStrings(
+        "record\tidentifier\tbond\tcut_by\tcontext\n" ++
+            "1\tprofile-differences\t3\ttrypsin-no-proline\tAAK|PAKR\n",
+        rows.stdout,
+    );
+    try std.testing.expectEqualStrings("", rows.stderr);
+
+    const counts = try runForTest(&.{ "rules", "--compare", "trypsin", "trypsin-no-proline", "tests/data/digest-profiles.fa", "--format", "count" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, counts.exit_code);
+    try std.testing.expectEqualStrings("records=3\tresidues=23\tfirst_sites=4\tsecond_sites=5\tfirst_only=0\tsecond_only=1\n", counts.stdout);
+
+    // A rule file stands in for a profile when its path has a slash.
+    const file = try runForTest(&.{ "rules", "--compare", "tests/data/digest-rule-pockets.json", "trypsin-no-proline", "tests/data/digest-profiles.fa", "--format", "count" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, file.exit_code);
+    try std.testing.expectEqualStrings("records=3\tresidues=23\tfirst_sites=2\tsecond_sites=5\tfirst_only=0\tsecond_only=3\n", file.stdout);
+}
+
+test "[cli] - [rule comparison]: rejects incomplete and unknown requests with usage status" {
+    const cases = [_]struct { args: []const []const u8, message: []const u8 }{
+        .{ .args = &.{"rules"}, .message = "error: missing option value\n" },
+        .{ .args = &.{ "rules", "trypsin" }, .message = "error: unexpected argument\n" },
+        .{ .args = &.{ "rules", "--list", "extra" }, .message = "error: unexpected argument\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin" }, .message = "error: missing option value\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low" }, .message = "error: missing FASTA input\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "Trypsin", "tests/data/digest.fa" }, .message = "error: unknown digest profile: \"Trypsin\"\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "fasta" }, .message = "error: invalid output format\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "tsv", "--format", "count" }, .message = "error: repeated option\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "tests/data/digest.fa" }, .message = "error: unexpected argument\n" },
+        .{ .args = &.{ "digest", "--list-profiles" }, .message = "error: unknown option\n" },
+    };
+    for (cases) |case| {
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [256]u8 = undefined;
+        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expectEqualStrings(case.message, result.stderr);
+    }
 }
