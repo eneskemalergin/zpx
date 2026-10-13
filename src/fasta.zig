@@ -239,55 +239,51 @@ pub const Reader = struct {
     }
 
     fn appendSequenceLine(self: *Reader, line: []const u8) !void {
-        const trimmed = std.mem.trim(u8, line, " \t");
+        var first: usize = 0;
+        var last = line.len;
+        while (first < last and isBlank(line[first])) : (first += 1) {}
+        while (last > first and isBlank(line[last - 1])) : (last -= 1) {}
+        const trimmed = line[first..last];
         if (trimmed.len == 0) return;
 
-        var all_upper = true;
-        var pos: usize = 0;
-        const upper_lo: SimdBytes = @splat('A');
-        const upper_hi: SimdBytes = @splat('Z');
-        while (trimmed.len - pos >= SIMD_CHUNK) : (pos += SIMD_CHUNK) {
-            const chunk: SimdBytes = trimmed[pos..][0..SIMD_CHUNK].*;
-            const is_upper = (chunk >= upper_lo) & (chunk <= upper_hi);
-            if (!@reduce(.And, is_upper)) {
-                all_upper = false;
-                break;
-            }
-        }
-        if (all_upper and pos < trimmed.len) {
-            if (trimmed.len >= SIMD_CHUNK) {
-                // One more chunk, ending at the line's end, overlapping bytes already checked.
-                const chunk: SimdBytes = trimmed[trimmed.len - SIMD_CHUNK ..][0..SIMD_CHUNK].*;
-                all_upper = @reduce(.And, (chunk >= upper_lo) & (chunk <= upper_hi));
-            } else {
-                for (trimmed[pos..]) |byte| {
-                    if (byte < 'A' or byte > 'Z') {
-                        all_upper = false;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (all_upper) {
-            try appendChecked(self.allocator, &self.sequence, trimmed);
-            return;
-        }
-
-        const new_len = std.math.add(usize, self.sequence.items.len, trimmed.len) catch
-            return error.InputTooLarge;
+        const start = self.sequence.items.len;
+        const new_len = std.math.add(usize, start, trimmed.len) catch return error.InputTooLarge;
         try self.sequence.ensureTotalCapacity(self.allocator, new_len);
-        for (trimmed, 0..) |byte, index| {
+        self.sequence.items.len = new_len;
+        const destination = self.sequence.items[start..];
+
+        // Letters are checked, uppercased, and copied 32 at a time, the last chunk overlapping the
+        // one before it. A chunk holding any other byte, and a line shorter than a chunk, go to the
+        // byte loop, which finds the first such byte.
+        var pos: usize = 0;
+        if (trimmed.len >= SIMD_CHUNK) {
+            while (pos < trimmed.len) {
+                const at = @min(pos, trimmed.len - SIMD_CHUNK);
+                const upper = normalizeChunk(trimmed[at..][0..SIMD_CHUNK].*) orelse break;
+                destination[at..][0..SIMD_CHUNK].* = upper;
+                pos = at + SIMD_CHUNK;
+            }
+        }
+        for (trimmed[pos..], pos..) |byte, index| {
             const normalized = if (byte >= 'a' and byte <= 'z') byte - ('a' - 'A') else byte;
             if (normalized < 'A' or normalized > 'Z') {
-                self.failure_column = @intFromPtr(trimmed.ptr) - @intFromPtr(line.ptr) + index + 1;
+                self.sequence.items.len = start;
+                self.failure_column = first + index + 1;
                 self.failure_byte = byte;
                 return error.InvalidSequenceByte;
             }
-            self.sequence.appendAssumeCapacity(normalized);
+            destination[index] = normalized;
         }
     }
 };
+
+/// `chunk` uppercased, or null when it holds a byte that is not an ASCII letter.
+inline fn normalizeChunk(chunk: SimdBytes) ?[SIMD_CHUNK]u8 {
+    const upper = (chunk >= @as(SimdBytes, @splat('A'))) & (chunk <= @as(SimdBytes, @splat('Z')));
+    const lower = (chunk >= @as(SimdBytes, @splat('a'))) & (chunk <= @as(SimdBytes, @splat('z')));
+    if (!@reduce(.And, upper | lower)) return null;
+    return @select(u8, lower, chunk - @as(SimdBytes, @splat('a' - 'A')), chunk);
+}
 
 /// Index of the first newline in `bytes`, a chunk at a time.
 inline fn findNewline(bytes: []const u8) ?usize {
@@ -515,7 +511,7 @@ test "[property] - [protein reader]: random line layouts read like a direct pars
                 const upper = 'A' + random.uintLessThan(u8, 26);
                 if (index == bad_at) {
                     bad_column = pad_front + index + 1;
-                    try text.append(allocator, "1*-.@["[random.uintLessThan(usize, 6)]);
+                    try text.append(allocator, "1*-.@[`{"[random.uintLessThan(usize, 8)]);
                 } else if (mixed_case and random.uintLessThan(usize, 10) == 0) {
                     try text.append(allocator, upper + ('a' - 'A'));
                 } else {
