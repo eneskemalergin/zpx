@@ -1,11 +1,12 @@
 //! Modifications: Unimod terms, formulas, and mass deltas declared in ProForma 2.1's
-//! global-modification form (`[TERM]@POSITIONS`), compiled into the placement rules of one set
-//! definition, and the peptidoforms of each span: counted exactly or enumerated in canonical order.
+//! global-modification form (`[TERM]@POSITIONS`, optionally `^N`), compiled into the placement
+//! rules of one set definition, and the peptidoforms of each span: counted exactly or enumerated
+//! in canonical order. Also the compiled Unimod table: lookup by name, accession, and mass.
 //!
 //! A span has `len + 2` slots: 0 is its N-terminal group, `i + 1` its residue `i`, and `len + 1`
 //! its C-terminal group. Each slot carries at most one modification. Fixed modifications take
-//! every slot they match; variable ones are optional on the slots fixed ones leave free, at most
-//! `max_variable` per peptidoform.
+//! every slot they match; a variable one may take any slot it matches, replacing a fixed one
+//! there, at most `max_variable` per peptidoform and at most its cap of each capped one.
 
 const std = @import("std");
 
@@ -17,21 +18,21 @@ pub const Delta = mass.Delta;
 /// The most modifications of each kind one plan holds, and the most positions one declaration lists.
 pub const max_declarations = 32;
 pub const max_targets = 32;
-/// The most variable modifications one peptidoform carries: an 8-byte placement holds three.
-pub const max_variable_limit = 3;
+/// The most variable modifications one peptidoform carries, as MSFragger and Comet allow.
+pub const max_variable_limit = 5;
 
 // --- Unimod ---
 
 const unimod_len = unimod.records.len;
 
-/// The Unimod table without compositions: what lookups and masses need at run time.
+/// The Unimod table in flat arrays: names back to back, compositions and sites as runs of small
+/// pairs, each ending where the next record's begins. Deltas are summed at compile time.
 const unimod_accessions: [unimod_len]u16 = blk: {
     @setEvalBranchQuota(100_000);
     var accessions: [unimod_len]u16 = undefined;
     for (unimod.records, &accessions) |record, *accession| accession.* = record[0];
     break :blk accessions;
 };
-/// Every name, back to back, and where each ends: 16 bits a name instead of a 16-byte slice.
 const unimod_names_len = blk: {
     @setEvalBranchQuota(100_000);
     var len: usize = 0;
@@ -48,16 +49,25 @@ const unimod_names: [unimod_names_len]u8 = blk: {
     }
     break :blk names;
 };
-const unimod_name_ends: [unimod_len]u16 = blk: {
+const unimod_name_ends: [unimod_len]u16 = runEnds(1);
+/// The tabulated masses as printed, back to back like the names.
+const unimod_tabulated_len = blk: {
     @setEvalBranchQuota(100_000);
-    var ends: [unimod_len]u16 = undefined;
-    var at: usize = 0;
-    for (unimod.records, &ends) |record, *end| {
-        at += record[1].len;
-        end.* = at;
-    }
-    break :blk ends;
+    var len: usize = 0;
+    for (unimod.records) |record| len += record[2].len;
+    break :blk len;
 };
+const unimod_tabulated: [unimod_tabulated_len]u8 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var text: [unimod_tabulated_len]u8 = undefined;
+    var at: usize = 0;
+    for (unimod.records) |record| {
+        @memcpy(text[at..][0..record[2].len], record[2]);
+        at += record[2].len;
+    }
+    break :blk text;
+};
+const unimod_tabulated_ends: [unimod_len]u16 = runEnds(2);
 const unimod_deltas: [unimod_len]Delta = blk: {
     @setEvalBranchQuota(2_000_000);
     var deltas: [unimod_len]Delta = undefined;
@@ -65,11 +75,75 @@ const unimod_deltas: [unimod_len]Delta = blk: {
     break :blk deltas;
 };
 
+/// One element of a compiled composition.
+const Atom = packed struct { element: mass.Element, count: i16 };
+const unimod_atoms_len = blk: {
+    @setEvalBranchQuota(100_000);
+    var len: usize = 0;
+    for (unimod.records) |record| len += record[3].len;
+    break :blk len;
+};
+const unimod_atoms: [unimod_atoms_len]Atom = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var atoms: [unimod_atoms_len]Atom = undefined;
+    var at: usize = 0;
+    for (unimod.records) |record| {
+        for (record[3]) |pair| {
+            atoms[at] = .{ .element = pair[0], .count = pair[1] };
+            at += 1;
+        }
+    }
+    break :blk atoms;
+};
+const unimod_atom_ends: [unimod_len]u16 = runEnds(3);
+
+/// One Unimod specificity: a residue letter, or 'n' and 'c' for the termini, and where.
+pub const Site = struct { site: u8, position: unimod.Position };
+const unimod_sites_len = blk: {
+    @setEvalBranchQuota(100_000);
+    var len: usize = 0;
+    for (unimod.records) |record| len += record[4].len;
+    break :blk len;
+};
+const unimod_sites: [unimod_sites_len]Site = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var sites: [unimod_sites_len]Site = undefined;
+    var at: usize = 0;
+    for (unimod.records) |record| {
+        for (record[4]) |site| {
+            sites[at] = .{ .site = site[0], .position = site[1] };
+            at += 1;
+        }
+    }
+    break :blk sites;
+};
+const unimod_site_ends: [unimod_len]u16 = runEnds(4);
+
+/// Where each record's run of field `field` ends in its flat array.
+fn runEnds(comptime field: usize) [unimod_len]u16 {
+    @setEvalBranchQuota(100_000);
+    var result: [unimod_len]u16 = undefined;
+    var at: usize = 0;
+    for (unimod.records, &result) |record, *end| {
+        at += record[field].len;
+        end.* = at;
+    }
+    return result;
+}
+
+fn run(comptime T: type, items: []const T, run_ends: []const u16, index: usize) []const T {
+    const start = if (index == 0) 0 else run_ends[index - 1];
+    return items[start..run_ends[index]];
+}
+
 fn compositionDelta(comptime composition: []const struct { mass.Element, i32 }) Delta {
     var atoms: [composition.len]mass.Atoms = undefined;
     for (composition, &atoms) |pair, *slot| slot.* = .{ .element = pair[0], .count = pair[1] };
     return mass.deltaOf(&atoms) catch unreachable;
 }
+
+pub const unimod_snapshot = unimod.snapshot;
+pub const unimod_count = unimod_len;
 
 /// A Unimod record by its accession.
 pub fn unimodByAccession(accession: u16) ?usize {
@@ -96,13 +170,120 @@ pub fn unimodAccession(index: usize) u16 {
 }
 
 pub fn unimodName(index: usize) []const u8 {
-    const start = if (index == 0) 0 else unimod_name_ends[index - 1];
-    return unimod_names[start..unimod_name_ends[index]];
+    return run(u8, &unimod_names, &unimod_name_ends, index);
 }
 
 pub fn unimodDelta(index: usize) Delta {
     return unimod_deltas[index];
 }
+
+/// Unimod's tabulated monoisotopic mass, as printed.
+pub fn unimodTabulated(index: usize) []const u8 {
+    return run(u8, &unimod_tabulated, &unimod_tabulated_ends, index);
+}
+
+pub fn unimodSites(index: usize) []const Site {
+    return run(Site, &unimod_sites, &unimod_site_ends, index);
+}
+
+/// Writes record `index`'s composition as a ProForma formula, usable as `Formula:`: plain symbols
+/// for the monoisotopic nuclides, bracketed mass numbers for the labels, counts other than 1.
+pub fn writeUnimodFormula(index: usize, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (run(Atom, &unimod_atoms, &unimod_atom_ends, index)) |atom| {
+        const name = @tagName(atom.element);
+        if (std.ascii.isDigit(name[0])) {
+            try writer.print("[{s}{d}]", .{ name, atom.count });
+        } else if (atom.count == 1) {
+            try writer.writeAll(name);
+        } else {
+            try writer.print("{s}{d}", .{ name, atom.count });
+        }
+    }
+}
+
+/// Writes a site as a position this module parses: `M`, `N-term:Q`, `Protein-N-term`. Unimod
+/// lists a few terminal groups at position Anywhere; they read as any terminus.
+pub fn writeSite(site: Site, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (site.position == .anywhere and (site.site == 'n' or site.site == 'c')) {
+        return writer.writeAll(if (site.site == 'n') "N-term" else "C-term");
+    }
+    const terminus: []const u8 = switch (site.position) {
+        .anywhere => "",
+        .any_n_term => "N-term",
+        .any_c_term => "C-term",
+        .protein_n_term => "Protein-N-term",
+        .protein_c_term => "Protein-C-term",
+    };
+    if (site.site == 'n' or site.site == 'c') return writer.writeAll(terminus);
+    if (terminus.len > 0) try writer.print("{s}:", .{terminus});
+    try writer.writeByte(site.site);
+}
+
+/// Records and pairs of records whose delta is within `tolerance` of `target`, every one, in
+/// order of absolute error, then accessions. `pairs` adds unordered pairs, a record with itself
+/// included. Release with `deinit`.
+pub const MassMatches = struct {
+    matches: std.ArrayList(Match) = .empty,
+
+    pub const Match = struct { error_nda: Delta, first: u16, second: ?u16 };
+
+    pub fn find(allocator: std.mem.Allocator, target: Delta, tolerance: u64, pairs: bool) !MassMatches {
+        var result = MassMatches{};
+        errdefer result.matches.deinit(allocator);
+        // Records in order of delta, once per call.
+        var order: [unimod_len]u16 = undefined;
+        for (&order, 0..) |*slot, index| slot.* = @intCast(index);
+        // Ties broken by index make both orders total, so the unstable sort is deterministic.
+        std.sort.pdq(u16, &order, {}, struct {
+            fn less(_: void, a: u16, b: u16) bool {
+                return unimod_deltas[a] < unimod_deltas[b] or (unimod_deltas[a] == unimod_deltas[b] and a < b);
+            }
+        }.less);
+        const tolerance_signed: i128 = tolerance;
+        const low = @as(i128, target) - tolerance_signed;
+        const high = @as(i128, target) + tolerance_signed;
+        try result.addRange(allocator, &order, 0, low, high, target, null);
+        if (pairs) {
+            for (order, 0..) |first, at| {
+                const delta = unimod_deltas[first];
+                try result.addRange(allocator, &order, at, low - delta, high - delta, target, first);
+            }
+        }
+        std.sort.pdq(Match, result.matches.items, {}, struct {
+            fn less(_: void, a: Match, b: Match) bool {
+                if (@abs(a.error_nda) != @abs(b.error_nda)) return @abs(a.error_nda) < @abs(b.error_nda);
+                const a_key = .{ unimod_accessions[a.first], if (a.second) |s| unimod_accessions[s] else 0 };
+                const b_key = .{ unimod_accessions[b.first], if (b.second) |s| unimod_accessions[s] else 0 };
+                return a_key[0] < b_key[0] or (a_key[0] == b_key[0] and a_key[1] < b_key[1]);
+            }
+        }.less);
+        return result;
+    }
+
+    /// Adds the records from `order[from..]` whose delta lies in `[low, high]`, each paired with `first`.
+    fn addRange(self: *MassMatches, allocator: std.mem.Allocator, order: []const u16, from: usize, low: i128, high: i128, target: Delta, first: ?u16) !void {
+        const lower = from + std.sort.lowerBound(u16, order[from..], low, struct {
+            fn compare(key: i128, item: u16) std.math.Order {
+                return std.math.order(key, unimod_deltas[item]);
+            }
+        }.compare);
+        for (order[lower..]) |index| {
+            const delta: i128 = unimod_deltas[index];
+            if (delta > high) break;
+            const total = delta + (if (first) |other| unimod_deltas[other] else 0);
+            // A pair is listed once, its records in order of accession.
+            const one, const two = if (first) |other|
+                (if (unimod_accessions[other] <= unimod_accessions[index]) .{ other, @as(?u16, index) } else .{ index, @as(?u16, other) })
+            else
+                .{ index, @as(?u16, null) };
+            try self.matches.append(allocator, .{ .error_nda = @intCast(total - target), .first = one, .second = two });
+        }
+    }
+
+    pub fn deinit(self: *MassMatches, allocator: std.mem.Allocator) void {
+        self.matches.deinit(allocator);
+    }
+};
 
 // --- Declarations ---
 
@@ -128,17 +309,23 @@ pub const Target = struct {
 
 pub const DeclarationError = error{ InvalidModification, UnknownModification };
 
-/// A parsed `[TERM]@POSITIONS`. `term` borrows the declaration's text inside the brackets.
+/// A parsed `[TERM]@POSITIONS^N`. `term` borrows the declaration's text inside the brackets.
 pub const Declaration = struct {
     term: []const u8,
     delta: Delta,
-    /// The Unimod accession when the term names a Unimod record.
-    accession: ?u16 = null,
+    /// The Unimod record when the term names one.
+    record: ?usize = null,
     targets: [max_targets]Target = undefined,
     target_count: usize = 0,
+    /// The most of this modification one peptidoform carries; 0 for no cap of its own.
+    cap: u8 = 0,
 
     pub fn targetSlice(self: *const Declaration) []const Target {
         return self.targets[0..self.target_count];
+    }
+
+    pub fn accession(self: *const Declaration) ?u16 {
+        return if (self.record) |index| unimod_accessions[index] else null;
     }
 };
 
@@ -158,7 +345,14 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     var declaration = Declaration{ .term = text[1..close], .delta = 0 };
     try resolveTerm(&declaration);
 
-    var positions = std.mem.splitScalar(u8, text[close + 2 ..], ',');
+    var rest = text[close + 2 ..];
+    if (std.mem.lastIndexOfScalar(u8, rest, '^')) |caret| {
+        const cap = std.fmt.parseInt(u8, rest[caret + 1 ..], 10) catch return error.InvalidModification;
+        if (cap == 0 or cap > max_variable_limit or rest[caret + 1] == '+') return error.InvalidModification;
+        declaration.cap = cap;
+        rest = rest[0..caret];
+    }
+    var positions = std.mem.splitScalar(u8, rest, ',');
     while (positions.next()) |position| {
         const target = try parsePosition(position);
         for (declaration.targetSlice()) |seen| {
@@ -171,13 +365,21 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     return declaration;
 }
 
+/// Resolves a bare term (`Oxidation`, `UNIMOD:35`, `Formula:C2H3NO`, `+15.994915`) to its delta
+/// and Unimod record.
+pub fn parseTerm(term: []const u8) DeclarationError!Declaration {
+    var declaration = Declaration{ .term = term, .delta = 0 };
+    try resolveTerm(&declaration);
+    return declaration;
+}
+
 fn resolveTerm(declaration: *Declaration) DeclarationError!void {
     const term = declaration.term;
     if (term.len == 0) return error.InvalidModification;
     if (std.mem.startsWith(u8, term, "UNIMOD:")) {
         const accession = std.fmt.parseInt(u16, term["UNIMOD:".len..], 10) catch return error.UnknownModification;
         const index = unimodByAccession(accession) orelse return error.UnknownModification;
-        declaration.accession = accession;
+        declaration.record = index;
         declaration.delta = unimod_deltas[index];
     } else if (std.mem.startsWith(u8, term, "Formula:")) {
         var atoms: [64]mass.Atoms = undefined;
@@ -188,7 +390,7 @@ fn resolveTerm(declaration: *Declaration) DeclarationError!void {
     } else {
         const name = if (std.mem.startsWith(u8, term, "U:")) term[2..] else term;
         const index = unimodByName(name) orelse return error.UnknownModification;
-        declaration.accession = unimod_accessions[index];
+        declaration.record = index;
         declaration.delta = unimod_deltas[index];
     }
 }
@@ -218,6 +420,34 @@ fn hasMass(letter: u8) bool {
     return letter >= 'A' and letter <= 'Z' and mass.Residues.standard().of(letter) != 0;
 }
 
+/// Whether one of Unimod's specificities of `record` covers `target`: the same residue or
+/// terminus at the same or a wider position.
+pub fn siteCovers(record: usize, target: Target) bool {
+    for (unimodSites(record)) |listed| {
+        // A terminal group listed at position Anywhere is at any terminus.
+        var site = listed;
+        if (site.position == .anywhere and site.site == 'n') site.position = .any_n_term;
+        if (site.position == .anywhere and site.site == 'c') site.position = .any_c_term;
+        const n_side = site.position == .any_n_term or site.position == .protein_n_term;
+        const c_side = site.position == .any_c_term or site.position == .protein_c_term;
+        const covered = if (target.residue == 0) switch (target.where) {
+            .anywhere => false,
+            .n_term => site.site == 'n' and site.position == .any_n_term,
+            .protein_n_term => site.site == 'n' and n_side,
+            .c_term => site.site == 'c' and site.position == .any_c_term,
+            .protein_c_term => site.site == 'c' and c_side,
+        } else site.site == target.residue and switch (target.where) {
+            .anywhere => site.position == .anywhere,
+            .n_term => site.position == .anywhere or site.position == .any_n_term,
+            .protein_n_term => site.position == .anywhere or n_side,
+            .c_term => site.position == .anywhere or site.position == .any_c_term,
+            .protein_c_term => site.position == .anywhere or c_side,
+        };
+        if (covered) return true;
+    }
+    return false;
+}
+
 // --- Plans ---
 
 pub const Kind = enum { fixed, variable };
@@ -225,18 +455,19 @@ pub const Kind = enum { fixed, variable };
 pub const PlanError = DeclarationError || error{
     /// Two fixed modifications could take one slot.
     ConflictingFixedModifications,
-    /// A variable modification whose every position a fixed one always takes.
-    UnplaceableModification,
     RepeatedModification,
     TooManyModifications,
     InvalidVariableLimit,
+    /// A cap on a fixed modification.
+    CappedFixedModification,
 };
 
 const Entry = struct {
     delta: Delta,
     term_start: u16,
     term_len: u16,
-    accession: ?u16,
+    record: ?usize,
+    cap: u8 = 0,
 };
 
 /// The modifications of one set definition, compiled into per-slot rules. Plain data: copy it
@@ -247,6 +478,8 @@ pub const Plan = struct {
     fixed_count: u8 = 0,
     variable: [max_declarations]Entry = undefined,
     variable_count: u8 = 0,
+    /// Whether some variable modification has a cap of its own below `max_variable`.
+    capped: bool = false,
     /// Every declaration's text, for rendering and explaining.
     text: [4096]u8 = undefined,
     text_len: u16 = 0,
@@ -263,6 +496,7 @@ pub const Plan = struct {
     /// Adds one declaration of `kind`. Fails without changing the plan.
     pub fn add(self: *Plan, kind: Kind, text: []const u8) PlanError!void {
         const declaration = try parseDeclaration(text);
+        if (kind == .fixed and declaration.cap != 0) return error.CappedFixedModification;
         for (self.declarations[0..self.declaration_count]) |seen| {
             if (std.mem.eql(u8, self.text[seen.start..][0..seen.len], text)) return error.RepeatedModification;
         }
@@ -274,7 +508,7 @@ pub const Plan = struct {
         next.declarations[next.declaration_count] = .{ .kind = kind, .start = next.text_len, .len = @intCast(text.len) };
         next.declaration_count += 1;
         next.text_len += @intCast(text.len);
-        const entry = Entry{ .delta = declaration.delta, .term_start = term_start, .term_len = @intCast(declaration.term.len), .accession = declaration.accession };
+        const entry = Entry{ .delta = declaration.delta, .term_start = term_start, .term_len = @intCast(declaration.term.len), .record = declaration.record, .cap = declaration.cap };
         switch (kind) {
             .fixed => {
                 if (next.fixed_count == max_declarations) return error.TooManyModifications;
@@ -312,35 +546,35 @@ pub const Plan = struct {
                 }
             },
         }
-        try next.checkPlaceable();
+        next.updateCapped();
         self.* = next;
     }
 
-    /// Fails when some variable modification can never be placed: every position it lists is one
-    /// a fixed modification always takes.
-    fn checkPlaceable(self: *const Plan) PlanError!void {
-        for (0..self.variable_count) |index| {
-            const bit = @as(u32, 1) << @intCast(index);
-            var placeable = false;
-            for (self.variable_residue, 0..) |row, where| {
-                for (row, 0..) |mask, letter| {
-                    if (mask & bit == 0) continue;
-                    if (self.fixed_residue[0][letter] == 0 and (where == 0 or self.fixed_residue[where][letter] == 0)) placeable = true;
-                }
-            }
-            for (self.variable_group, 0..) |mask, slot| {
-                if (mask & bit == 0) continue;
-                // The peptide's terminus takes its fixed group modification on every span.
-                const peptide_fixed = self.fixed_group[if (slot == 0 or slot == 2) 0 else 1];
-                if (peptide_fixed == 0 and self.fixed_group[slot] == 0) placeable = true;
-            }
-            if (!placeable) return error.UnplaceableModification;
+    fn updateCapped(self: *Plan) void {
+        self.capped = false;
+        for (self.variable[0..self.variable_count]) |entry| {
+            if (entry.cap != 0 and entry.cap < self.max_variable) self.capped = true;
         }
     }
 
     pub fn setMaxVariable(self: *Plan, limit: usize) PlanError!void {
         if (limit > max_variable_limit) return error.InvalidVariableLimit;
         self.max_variable = @intCast(limit);
+        self.updateCapped();
+    }
+
+    /// The first declaration with a Unimod term and a position none of the record's
+    /// specificities covers, or null.
+    pub fn outsideUnimodSites(self: *const Plan) ?[]const u8 {
+        for (self.declarations[0..self.declaration_count]) |entry| {
+            const text = self.text[entry.start..][0..entry.len];
+            const declaration = parseDeclaration(text) catch unreachable;
+            const record = declaration.record orelse continue;
+            for (declaration.targetSlice()) |target| {
+                if (!siteCovers(record, target)) return text;
+            }
+        }
+        return null;
     }
 
     pub fn isEmpty(self: *const Plan) bool {
@@ -419,12 +653,16 @@ pub const Plan = struct {
     }
 
     /// How far modifications can move a span's mass from its residues plus water: every
-    /// conditional fixed modification and up to `max_variable` variable ones, each direction.
+    /// conditional fixed modification, and up to `max_variable` variable ones, each of which may
+    /// also take a fixed one's place.
     pub fn deltaBounds(self: *const Plan) struct { up: u64, down: u64 } {
         var up: u64 = 0;
         var down: u64 = 0;
+        var largest_fixed: u64 = 0;
+        var smallest_fixed: u64 = 0;
         const conditional = self.conditionalFixed();
         for (conditional[0..self.fixed_count], self.fixed[0..self.fixed_count]) |is_conditional, entry| {
+            if (entry.delta > 0) largest_fixed = @max(largest_fixed, @as(u64, @intCast(entry.delta))) else smallest_fixed = @max(smallest_fixed, @abs(entry.delta));
             if (!is_conditional) continue;
             // A conditional fixed modification applies at most once per end of a span.
             if (entry.delta > 0) up +|= 2 * @as(u64, @intCast(entry.delta)) else down +|= 2 * @abs(entry.delta);
@@ -434,8 +672,9 @@ pub const Plan = struct {
         for (self.variable[0..self.variable_count]) |entry| {
             if (entry.delta > 0) largest_up = @max(largest_up, @as(u64, @intCast(entry.delta))) else largest_down = @max(largest_down, @abs(entry.delta));
         }
-        up +|= largest_up * self.max_variable;
-        down +|= largest_down * self.max_variable;
+        // A variable modification replacing a fixed one also removes the fixed one's delta.
+        up +|= (largest_up +| smallest_fixed) *| self.max_variable;
+        down +|= (largest_down +| largest_fixed) *| self.max_variable;
         return .{ .up = up, .down = down };
     }
 
@@ -456,10 +695,12 @@ pub const Plan = struct {
 
 // --- Peptidoforms of one span ---
 
-/// A slot a variable modification may take, with a bit per allowed variable modification.
+/// A slot a variable modification may take, with a bit per allowed variable modification, and
+/// the delta of the fixed modification a variable one would replace there.
 pub const Candidate = struct {
     slot: u32,
     mask: u32,
+    displaced: Delta = 0,
 };
 
 /// What a span is: its coordinates in the protein and whether it touches the protein's ends.
@@ -471,13 +712,50 @@ pub const SpanContext = struct {
     protein_c: bool,
 };
 
+/// The sum of C(n, k) for k from 0 to `limit`, with every divisor known at compile time.
+inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
+    switch (limit) {
+        inline 0...max_variable_limit => |top| {
+            var total: T = 1;
+            var term: T = 1;
+            // Below `short_span` residues nothing overflows; once k passes n the term is 0 and
+            // stays 0, so wrapping on n - (k - 1) is harmless.
+            inline for (1..top + 1) |k| {
+                term = term *% (n -% (k - 1)) / k;
+                total +%= term;
+            }
+            return total;
+        },
+        else => unreachable,
+    }
+}
+
+/// The elementary symmetric sums e0 to e5 from the power sums p1 to p5 (Newton's identities):
+/// k e_k = sum over i of (-1)^(i-1) e_(k-i) p_i, exact in signed integers.
+inline fn elementary(comptime T: type, power: [max_variable_limit]u64) [max_variable_limit + 1]T {
+    const S = if (T == u64) i128 else i256;
+    var e: [max_variable_limit + 1]S = undefined;
+    e[0] = 1;
+    inline for (1..max_variable_limit + 1) |k| {
+        var sum: S = 0;
+        inline for (1..k + 1) |i| {
+            const term = e[k - i] * @as(S, power[i - 1]);
+            sum = if (i % 2 == 1) sum + term else sum - term;
+        }
+        e[k] = @divExact(sum, k);
+    }
+    var result: [max_variable_limit + 1]T = undefined;
+    inline for (&result, e) |*slot, value| slot.* = std.math.cast(T, value) orelse std.math.maxInt(T);
+    return result;
+}
+
 /// The per-protein and per-span state for one plan. One `Placer` serves a whole input.
 pub const Placer = struct {
     allocator: std.mem.Allocator,
     plan: *const Plan,
     sequence: []const u8 = &.{},
-    /// Per protein: the number of residues before each position that a variable modification may
-    /// take anywhere, and their positions.
+    /// Per protein: the residues a variable modification may take anywhere (a fixed one there
+    /// or not), and how many come before each position.
     prefix: std.ArrayList(u32) = .empty,
     positions: std.ArrayList(u32) = .empty,
     /// Per span: the variable candidates in canonical slot order.
@@ -490,12 +768,13 @@ pub const Placer = struct {
     /// Per span: the sum of the fixed modifications that depend on its ends.
     conditional_delta: Delta = 0,
     span: SpanContext = undefined,
-    /// Enumeration state.
+    /// Enumeration state: the chosen modifications, and how many of each so far.
     chosen: [max_variable_limit]Choice = undefined,
+    used: [max_declarations]u8 = @splat(0),
     /// Per protein, for counting: prefix sums of the choices at each residue a variable
-    /// modification may take anywhere, of their squares, and of their cubes; and the number of
+    /// modification may take anywhere and of their powers up to the fifth; and the number of
     /// residues without a mass before each position.
-    sums: std.ArrayList([3]u64) = .empty,
+    sums: std.ArrayList([max_variable_limit]u64) = .empty,
     unknown: std.ArrayList(u32) = .empty,
     /// Whether `select` records the fixed marks `writeForm` needs; counting does without them.
     record_marks: bool = true,
@@ -507,22 +786,32 @@ pub const Placer = struct {
     /// Every residue has at most one variable modification: a span's count needs only how many
     /// candidates it holds, `prefix` alone.
     single_choice: bool = false,
+    /// Each variable modification's delta, and the variable residue masks, copied for the hot loops.
+    variable_deltas: [max_declarations]Delta = @splat(0),
 
-    const Choice = struct { candidate: u32, id: u8 };
+    pub const Choice = struct { candidate: u32, id: u8 };
     const Mark = struct { slot: u32, term: []const u8 };
 
     pub fn init(allocator: std.mem.Allocator, plan: *const Plan) Placer {
         var single = true;
-        for (plan.variable_residue[0], plan.fixed_residue[0]) |mask, fixed| {
-            if (fixed == 0 and @popCount(mask) > 1) single = false;
+        for (plan.variable_residue[0]) |mask| {
+            if (@popCount(mask) > 1) single = false;
         }
         var classes: [256]u8 = @splat(2);
         for (mass.Residues.standard().masses, 'A'..) |residue_mass, letter| {
             if (residue_mass == 0) continue;
-            const index = letter - 'A';
-            classes[letter] = @intFromBool(plan.fixed_residue[0][index] == 0 and plan.variable_residue[0][index] != 0);
+            classes[letter] = @intFromBool(plan.variable_residue[0][letter - 'A'] != 0);
         }
-        return .{ .allocator = allocator, .plan = plan, .anywhere_only = plan.anywhereOnly(), .single_choice = single, .classes = classes };
+        var deltas: [max_declarations]Delta = @splat(0);
+        for (plan.variable[0..plan.variable_count], deltas[0..plan.variable_count]) |entry, *delta| delta.* = entry.delta;
+        return .{
+            .allocator = allocator,
+            .plan = plan,
+            .anywhere_only = plan.anywhereOnly(),
+            .single_choice = single,
+            .classes = classes,
+            .variable_deltas = deltas,
+        };
     }
 
     pub fn deinit(self: *Placer) void {
@@ -536,7 +825,7 @@ pub const Placer = struct {
         self.unknown.deinit(self.allocator);
     }
 
-    /// Finds the residues of `sequence` that variable modifications may take anywhere.
+    /// Finds the residues of `sequence` that modifications may take anywhere.
     pub fn prepare(self: *Placer, sequence: []const u8) !void {
         self.sequence = sequence;
         try self.prefix.resize(self.allocator, sequence.len + 1);
@@ -555,7 +844,8 @@ pub const Placer = struct {
             if (fixed[index] != 0) {
                 try self.fixed_positions.append(self.allocator, @intCast(position));
                 fixed_found += 1;
-            } else if (anywhere[index] != 0) {
+            }
+            if (anywhere[index] != 0) {
                 try self.positions.append(self.allocator, @intCast(position));
                 found += 1;
             }
@@ -571,9 +861,8 @@ pub const Placer = struct {
         try self.sums.resize(self.allocator, sequence.len + 1);
         try self.unknown.resize(self.allocator, sequence.len + 1);
         const anywhere = &self.plan.variable_residue[0];
-        const fixed = &self.plan.fixed_residue[0];
         const standard = mass.Residues.standard();
-        var sum: [3]u64 = .{ 0, 0, 0 };
+        var sum: [max_variable_limit]u64 = @splat(0);
         var unknown: u32 = 0;
         for (sequence, self.sums.items[0..sequence.len], self.unknown.items[0..sequence.len]) |letter, *sum_slot, *unknown_slot| {
             sum_slot.* = sum;
@@ -583,10 +872,12 @@ pub const Placer = struct {
                 unknown += 1;
                 continue;
             }
-            const options: u64 = if (fixed[index] == 0) @popCount(anywhere[index]) else 0;
-            sum[0] += options;
-            sum[1] += options * options;
-            sum[2] += options * options * options;
+            const options: u64 = @popCount(anywhere[index]);
+            var power: u64 = options;
+            for (&sum) |*slot| {
+                slot.* += power;
+                power *= options;
+            }
         }
         self.sums.items[sequence.len] = sum;
         self.unknown.items[sequence.len] = unknown;
@@ -621,34 +912,20 @@ pub const Placer = struct {
     /// whether some slot of it may take a variable modification. The interior residues' count of
     /// ways to choose k candidates, each with one of its modifications, is the k-th elementary
     /// symmetric sum of their choices, which Newton's identities give from the power sums; the
-    /// ends and the termini join it by convolution.
+    /// ends and the termini join it by convolution. Valid only for plans without caps.
     pub inline fn countSpan(self: *Placer, span: SpanContext) SpanCount {
+        std.debug.assert(!self.plan.capped);
         const len = span.end - span.start;
-        if (self.anywhere_only and self.single_choice) {
+        if (self.anywhere_only and self.single_choice and len <= short_span) {
             // Each candidate has one choice: k of n candidates in C(n, k) ways.
             const n: u64 = self.prefix.items[span.end] - self.prefix.items[span.start];
-            const total: u64 = switch (self.plan.max_variable) {
-                0 => 1,
-                1 => 1 + n,
-                2 => 1 + n + n *| (n -| 1) / 2,
-                else => 1 +| n +| n *| (n -| 1) / 2 +| n *| (n -| 1) *| (n -| 2) / 6,
-            };
-            return .{ .forms = total, .modifiable = n > 0 };
-        }
-        if (self.anywhere_only and len <= short_span) {
-            // Every residue follows the anywhere rules, and short spans stay within u64.
-            const high = self.sums.items[span.end];
-            const low = self.sums.items[span.start];
-            const e = elementary(u64, high[0] - low[0], high[1] - low[1], high[2] - low[2]);
-            var total: u64 = 1;
-            for (1..@as(usize, self.plan.max_variable) + 1) |k| total += @intCast(e[k]);
-            return .{ .forms = total, .modifiable = high[0] != low[0] };
+            return .{ .forms = binomialSum(u64, n, self.plan.max_variable), .modifiable = n > 0 };
         }
         return self.countSpanGeneral(span);
     }
 
     pub const SpanCount = struct { forms: u64, modifiable: bool };
-    /// Spans up to this length count in u64 on the fast path.
+    /// Spans up to this length count in u64: C(4096 * 32, 5) is below 2^64.
     const short_span = 4096;
 
     inline fn countSpanGeneral(self: *Placer, span: SpanContext) SpanCount {
@@ -660,64 +937,117 @@ pub const Placer = struct {
         return self.countSpanIn(u64, span);
     }
 
+    /// Spans longer than `short_span` residues, which digestion rarely makes: in u128, with the
+    /// limit at run time, so this rare path stays one small function.
     noinline fn countLongSpan(self: *Placer, span: SpanContext) SpanCount {
-        return self.countSpanIn(u128, span);
+        const plan = self.plan;
+        const len = span.end - span.start;
+        const limit: usize = plan.max_variable;
+        var modifiable = false;
+        var interior: [max_variable_limit + 1]u128 = .{ 1, 0, 0, 0, 0, 0 };
+        const ends_have_rules = !self.anywhere_only;
+        const interior_start = if (ends_have_rules) span.start + 1 else span.start;
+        const interior_end = if (ends_have_rules) span.end - 1 else span.end;
+        if (self.single_choice) {
+            const n: u128 = self.prefix.items[interior_end] - self.prefix.items[interior_start];
+            if (n > 0) modifiable = true;
+            for (1..limit + 1) |k| interior[k] = interior[k - 1] * (n -| (k - 1)) / k;
+        } else {
+            var power: [max_variable_limit]u64 = undefined;
+            for (&power, self.sums.items[interior_end], self.sums.items[interior_start]) |*slot, h, l| slot.* = h - l;
+            if (power[0] > 0) modifiable = true;
+            interior = elementary(u128, power);
+        }
+        var ends_ways: [max_variable_limit + 1]u128 = .{ 1, 0, 0, 0, 0, 0 };
+        if (ends_have_rules) {
+            const n_choices: u32 = @popCount(plan.variable_group[0] | (if (span.protein_n) plan.variable_group[2] else 0));
+            const c_choices: u32 = @popCount(plan.variable_group[1] | (if (span.protein_c) plan.variable_group[3] else 0));
+            for ([_]u32{ n_choices, self.residueChoices(span, 0, len), self.residueChoices(span, len - 1, len), c_choices }) |options| {
+                if (options == 0) continue;
+                modifiable = true;
+                var k: usize = limit;
+                while (k > 0) : (k -= 1) ends_ways[k] +|= ends_ways[k - 1] *| options;
+            }
+        }
+        var total: u128 = 0;
+        for (0..limit + 1) |k| {
+            for (0..k + 1) |i| total +|= interior[i] *| ends_ways[k - i];
+        }
+        return .{ .forms = std.math.cast(u64, total) orelse std.math.maxInt(u64), .modifiable = modifiable };
     }
 
     /// The count in integers of type `T`: u64 is exact for spans up to `short_span` residues.
     inline fn countSpanIn(self: *const Placer, comptime T: type, span: SpanContext) SpanCount {
+        switch (self.plan.max_variable) {
+            inline 0...max_variable_limit => |limit| return self.countSpanUpTo(T, limit, span),
+            else => unreachable,
+        }
+    }
+
+    /// The count for a limit known at compile time, so every convolution unrolls to its length.
+    inline fn countSpanUpTo(self: *const Placer, comptime T: type, comptime limit: usize, span: SpanContext) SpanCount {
         const plan = self.plan;
         const len = span.end - span.start;
-        var ends: [max_variable_limit + 1]T = .{ 1, 0, 0, 0 };
         var modifiable = false;
-        const n_fixed = plan.fixed_group[0] != 0 or (span.protein_n and plan.fixed_group[2] != 0);
-        const n_choices: u32 = if (n_fixed) 0 else @popCount(plan.variable_group[0] | (if (span.protein_n) plan.variable_group[2] else 0));
-        const c_fixed = plan.fixed_group[1] != 0 or (span.protein_c and plan.fixed_group[3] != 0);
-        const c_choices: u32 = if (c_fixed) 0 else @popCount(plan.variable_group[1] | (if (span.protein_c) plan.variable_group[3] else 0));
+        var interior: [limit + 1]T = undefined;
+        interior[0] = 1;
+        inline for (1..limit + 1) |k| interior[k] = 0;
+        // With anywhere rules only, every residue is interior.
+        const ends_have_rules = !self.anywhere_only;
+        const interior_start = if (ends_have_rules) span.start + 1 else span.start;
+        const interior_end = if (ends_have_rules) span.end - 1 else span.end;
+        if (interior_end > interior_start) {
+            if (self.single_choice) {
+                const n: T = self.prefix.items[interior_end] - self.prefix.items[interior_start];
+                if (n > 0) modifiable = true;
+                // C(n, k), each divisor known at compile time.
+                var term: T = 1;
+                inline for (1..limit + 1) |k| {
+                    term = term *% (n -% (k - 1)) / k;
+                    interior[k] = term;
+                }
+            } else {
+                const high = self.sums.items[interior_end];
+                const low = self.sums.items[interior_start];
+                var power: [max_variable_limit]u64 = undefined;
+                for (&power, high, low) |*slot, h, l| slot.* = h - l;
+                if (power[0] > 0) modifiable = true;
+                const e = elementary(T, power);
+                inline for (1..limit + 1) |k| interior[k] = e[k];
+            }
+        }
+        if (!ends_have_rules) {
+            var total: T = 0;
+            inline for (interior) |value| total +%= value;
+            return .{ .forms = std.math.cast(u64, total) orelse std.math.maxInt(u64), .modifiable = modifiable };
+        }
+        var ends_ways: [limit + 1]T = undefined;
+        ends_ways[0] = 1;
+        inline for (1..limit + 1) |k| ends_ways[k] = 0;
+        const n_choices: u32 = @popCount(plan.variable_group[0] | (if (span.protein_n) plan.variable_group[2] else 0));
+        const c_choices: u32 = @popCount(plan.variable_group[1] | (if (span.protein_c) plan.variable_group[3] else 0));
         const first = self.residueChoices(span, 0, len);
         const last = if (len > 1) self.residueChoices(span, len - 1, len) else 0;
         for ([_]u32{ n_choices, first, last, c_choices }) |options| {
             if (options == 0) continue;
             modifiable = true;
-            var k: usize = max_variable_limit;
-            while (k > 0) : (k -= 1) ends[k] += ends[k - 1] * options;
-        }
-        var interior: [max_variable_limit + 1]T = .{ 1, 0, 0, 0 };
-        if (len > 2 and self.single_choice) {
-            const n: T = self.prefix.items[span.end - 1] - self.prefix.items[span.start + 1];
-            if (n > 0) modifiable = true;
-            interior = .{ 1, n, n * (n -| 1) / 2, n * (n -| 1) * (n -| 2) / 6 };
-        } else if (len > 2) {
-            const high = self.sums.items[span.end - 1];
-            const low = self.sums.items[span.start + 1];
-            if (high[0] != low[0]) modifiable = true;
-            interior = elementary(T, high[0] - low[0], high[1] - low[1], high[2] - low[2]);
+            comptime var k = limit;
+            inline while (k > 0) : (k -= 1) ends_ways[k] +%= ends_ways[k - 1] *% options;
         }
         var total: T = 0;
-        for (0..@as(usize, plan.max_variable) + 1) |k| {
-            for (0..k + 1) |i| total +|= interior[i] *| ends[k - i];
+        inline for (0..limit + 1) |k| {
+            inline for (0..k + 1) |i| total +%= interior[i] *% ends_ways[k - i];
         }
         return .{ .forms = std.math.cast(u64, total) orelse std.math.maxInt(u64), .modifiable = modifiable };
     }
 
-    /// The elementary symmetric sums e0 to e3 from the power sums p1 to p3 (Newton's identities).
-    inline fn elementary(comptime T: type, p1_sum: u64, p2_sum: u64, p3_sum: u64) [max_variable_limit + 1]T {
-        const p1: T = p1_sum;
-        const p2: T = p2_sum;
-        const p3: T = p3_sum;
-        return .{ 1, p1, (p1 * p1 - p2) / 2, (p1 * p1 * p1 + 2 * p3 - 3 * p1 * p2) / 6 };
-    }
-
-    /// The choices of variable modifications on residue `offset` of a span: 0 when a fixed one takes it.
+    /// The choices of variable modifications on residue `offset` of a span.
     inline fn residueChoices(self: *const Placer, span: SpanContext, offset: usize, len: usize) u32 {
         const plan = self.plan;
         const index = self.sequence[span.start + offset] - 'A';
-        const at_n = offset == 0;
-        const at_c = offset == len - 1;
-        if (fixedOn(plan, span, index, at_n, at_c) != 0) return 0;
         var mask = plan.variable_residue[0][index];
-        if (at_n) mask |= plan.variable_residue[1][index] | (if (span.protein_n) plan.variable_residue[3][index] else 0);
-        if (at_c) mask |= plan.variable_residue[2][index] | (if (span.protein_c) plan.variable_residue[4][index] else 0);
+        if (offset == 0) mask |= plan.variable_residue[1][index] | (if (span.protein_n) plan.variable_residue[3][index] else 0);
+        if (offset == len - 1) mask |= plan.variable_residue[2][index] | (if (span.protein_c) plan.variable_residue[4][index] else 0);
         return @popCount(mask);
     }
 
@@ -732,13 +1062,14 @@ pub const Placer = struct {
 
         // The N-terminal group.
         const n_fixed = if (plan.fixed_group[0] != 0) plan.fixed_group[0] else if (span.protein_n) plan.fixed_group[2] else 0;
+        var displaced: Delta = 0;
         if (n_fixed != 0) {
-            self.conditional_delta += plan.fixed[n_fixed - 1].delta;
-            try self.marks.append(self.allocator, .{ .slot = 0, .term = plan.fixedTerm(n_fixed - 1) });
-        } else {
-            const mask = plan.variable_group[0] | (if (span.protein_n) plan.variable_group[2] else 0);
-            if (mask != 0) try self.candidates.append(self.allocator, .{ .slot = 0, .mask = mask });
+            displaced = plan.fixed[n_fixed - 1].delta;
+            self.conditional_delta += displaced;
+            if (self.record_marks) try self.marks.append(self.allocator, .{ .slot = 0, .term = plan.fixedTerm(n_fixed - 1) });
         }
+        const n_mask = plan.variable_group[0] | (if (span.protein_n) plan.variable_group[2] else 0);
+        if (n_mask != 0) try self.candidates.append(self.allocator, .{ .slot = 0, .mask = n_mask, .displaced = displaced });
 
         // Residues: the first and the last get their terminal rules; the interior ones only the
         // anywhere rules, whose positions `prepare` found.
@@ -753,51 +1084,51 @@ pub const Placer = struct {
         if (len > 2) {
             for (self.positions.items[self.prefix.items[span.start + 1]..self.prefix.items[span.end - 1]]) |position| {
                 const index = self.sequence[position] - 'A';
-                try self.candidates.append(self.allocator, .{ .slot = @intCast(position - span.start + 1), .mask = plan.variable_residue[0][index] });
+                const fixed = plan.fixed_residue[0][index];
+                try self.candidates.append(self.allocator, .{
+                    .slot = @intCast(position - span.start + 1),
+                    .mask = plan.variable_residue[0][index],
+                    .displaced = if (fixed != 0) plan.fixed[fixed - 1].delta else 0,
+                });
             }
         }
         if (len > 1) try self.selectResidue(len - 1, len);
 
         // The C-terminal group.
         const c_fixed = if (plan.fixed_group[1] != 0) plan.fixed_group[1] else if (span.protein_c) plan.fixed_group[3] else 0;
+        displaced = 0;
         if (c_fixed != 0) {
-            self.conditional_delta += plan.fixed[c_fixed - 1].delta;
-            try self.marks.append(self.allocator, .{ .slot = @intCast(len + 1), .term = plan.fixedTerm(c_fixed - 1) });
-        } else {
-            const mask = plan.variable_group[1] | (if (span.protein_c) plan.variable_group[3] else 0);
-            if (mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(len + 1), .mask = mask });
+            displaced = plan.fixed[c_fixed - 1].delta;
+            self.conditional_delta += displaced;
+            if (self.record_marks) try self.marks.append(self.allocator, .{ .slot = @intCast(len + 1), .term = plan.fixedTerm(c_fixed - 1) });
         }
+        const c_mask = plan.variable_group[1] | (if (span.protein_c) plan.variable_group[3] else 0);
+        if (c_mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(len + 1), .mask = c_mask, .displaced = displaced });
     }
 
     /// Adds residue `offset` of a span of `len` residues, with its terminal rules, as a
-    /// candidate, or its conditional fixed modification to the span's delta.
-    fn selectResidue(self: *Placer, offset: usize, len: usize) !void {
+    /// candidate, and its conditional fixed modification to the span's delta.
+    inline fn selectResidue(self: *Placer, offset: usize, len: usize) !void {
         const plan = self.plan;
         const index = self.sequence[self.span.start + offset] - 'A';
         const at_n = offset == 0;
         const at_c = offset == len - 1;
         const fixed_id = self.residueFixed(index, at_n, at_c);
-        if (fixed_id != 0) {
-            if (plan.fixed_residue[0][index] == 0) {
-                self.conditional_delta += plan.fixed[fixed_id - 1].delta;
-                try self.marks.append(self.allocator, .{ .slot = @intCast(offset + 1), .term = plan.fixedTerm(fixed_id - 1) });
-            }
-            return;
+        const displaced: Delta = if (fixed_id != 0) plan.fixed[fixed_id - 1].delta else 0;
+        if (fixed_id != 0 and plan.fixed_residue[0][index] == 0) {
+            self.conditional_delta += displaced;
+            if (self.record_marks) try self.marks.append(self.allocator, .{ .slot = @intCast(offset + 1), .term = plan.fixedTerm(fixed_id - 1) });
         }
         var mask = plan.variable_residue[0][index];
         if (at_n) mask |= plan.variable_residue[1][index] | (if (self.span.protein_n) plan.variable_residue[3][index] else 0);
         if (at_c) mask |= plan.variable_residue[2][index] | (if (self.span.protein_c) plan.variable_residue[4][index] else 0);
-        if (mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(offset + 1), .mask = mask });
+        if (mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(offset + 1), .mask = mask, .displaced = displaced });
     }
 
     /// The fixed modification (index plus one) on a residue of the selected span, or 0.
     fn residueFixed(self: *const Placer, index: usize, at_n: bool, at_c: bool) u8 {
-        return fixedOn(self.plan, self.span, index, at_n, at_c);
-    }
-
-    /// The fixed modification (index plus one) on a residue of `span`, or 0.
-    inline fn fixedOn(plan: *const Plan, span: SpanContext, index: usize, at_n: bool, at_c: bool) u8 {
-        const rows = &plan.fixed_residue;
+        const rows = &self.plan.fixed_residue;
+        const span = self.span;
         if (rows[0][index] != 0) return rows[0][index];
         if (at_n and rows[1][index] != 0) return rows[1][index];
         if (at_n and span.protein_n and rows[3][index] != 0) return rows[3][index];
@@ -807,9 +1138,16 @@ pub const Placer = struct {
     }
 
     /// The number of peptidoforms of the selected span, without building any: a count of the
-    /// ways to choose up to `max_variable` candidates, each with one of its modifications.
-    pub fn count(self: *const Placer) u64 {
-        var ways: [max_variable_limit + 1]u64 = .{ 1, 0, 0, 0 };
+    /// ways to choose up to `max_variable` candidates, each with one of its modifications, within
+    /// the caps.
+    pub fn count(self: *Placer) u64 {
+        if (self.plan.capped) {
+            var counter = Counter{};
+            self.forEach(&counter) catch unreachable;
+            return counter.forms;
+        }
+        var ways: [max_variable_limit + 1]u64 = @splat(0);
+        ways[0] = 1;
         const limit = self.plan.max_variable;
         for (self.candidates.items) |candidate| {
             const options: u64 = @popCount(candidate.mask);
@@ -821,23 +1159,126 @@ pub const Placer = struct {
         return total;
     }
 
-    /// Calls `visitor.form(placer, delta)` for each peptidoform of the selected span in canonical
-    /// order: the unmodified form first, then by the slots of the variable modifications, leftmost
-    /// first, then by declaration order at each slot. `delta` is the sum of every modification on
-    /// the span; `chosen()` names the variable ones.
-    pub fn forEach(self: *Placer, visitor: anytype) !void {
-        try self.visit(visitor, 0, 0, self.conditional_delta);
+    /// The number of forms of the selected span whose mass, `base` plus their modifications, lies
+    /// in `[min, max]` and is positive. When each candidate has one choice, a form's mass depends
+    /// only on how many of each (modification, displaced fixed delta) group it carries, so the walk
+    /// is over count vectors weighted by binomial coefficients instead of over forms.
+    pub fn countWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) u64 {
+        var groups: [2 * max_declarations]Group = undefined;
+        var len: usize = 0;
+        for (self.candidates.items) |candidate| {
+            if (@popCount(candidate.mask) != 1) return self.countWithinByForms(base, min, max);
+            const id: u8 = @ctz(candidate.mask);
+            const delta = self.variable_deltas[id] - candidate.displaced;
+            for (groups[0..len]) |*group| {
+                if (group.id == id and group.delta == delta) {
+                    group.n += 1;
+                    break;
+                }
+            } else {
+                if (len == groups.len) return self.countWithinByForms(base, min, max);
+                groups[len] = .{ .id = id, .delta = delta, .n = 1 };
+                len += 1;
+            }
+        }
+        const start = @as(i128, base) + self.conditional_delta;
+        // When even the extremes of the span's forms lie in the window, every form does: without
+        // caps that is the sum of C(n, k) over the candidates, with no walk at all.
+        if (!self.plan.capped) {
+            var lowest: i128 = 0;
+            var highest: i128 = 0;
+            for (groups[0..len]) |group| {
+                lowest = @min(lowest, group.delta);
+                highest = @max(highest, group.delta);
+            }
+            const limit: i128 = self.plan.max_variable;
+            const low = start + lowest * limit;
+            const high = start + highest * limit;
+            if (low > 0 and low >= min and high <= max) {
+                return binomialSum(u64, self.candidates.items.len, self.plan.max_variable);
+            }
+            if (high < min or low > max) return 0;
+        }
+        return self.walk(groups[0..len], self.plan.max_variable, start, min, max);
     }
 
-    fn visit(self: *Placer, visitor: anytype, depth: usize, from: usize, delta: Delta) !void {
+    const Group = struct { id: u8, delta: Delta, n: u64 };
+
+    fn walk(self: *Placer, groups: []const Group, remaining: usize, total: i128, min: mass.Mass, max: mass.Mass) u64 {
+        if (groups.len == 0) return @intFromBool(total > 0 and total >= min and total <= max);
+        const group = groups[0];
+        const cap = self.plan.variable[group.id].cap;
+        var limit: u64 = @min(remaining, group.n);
+        if (cap != 0) limit = @min(limit, cap - self.used[group.id]);
+        var sum: u64 = 0;
+        var ways: u64 = 1;
+        var c: u64 = 0;
+        while (true) {
+            self.used[group.id] += @intCast(c);
+            const rest = self.walk(groups[1..], remaining - c, total + @as(i128, group.delta) * c, min, max);
+            self.used[group.id] -= @intCast(c);
+            sum +|= ways *| rest;
+            if (c == limit) break;
+            c += 1;
+            ways = ways *| (group.n - c + 1) / c;
+        }
+        return sum;
+    }
+
+    fn countWithinByForms(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) u64 {
+        var counter = WindowCounter{ .base = base, .min = min, .max = max };
+        self.forEach(&counter) catch unreachable;
+        return counter.forms;
+    }
+
+    const WindowCounter = struct {
+        base: mass.Mass,
+        min: mass.Mass,
+        max: mass.Mass,
+        forms: u64 = 0,
+
+        pub fn form(self: *WindowCounter, _: *Placer, _: usize, delta: Delta) error{}!void {
+            const total = @as(i128, self.base) + delta;
+            self.forms += @intFromBool(total > 0 and total >= self.min and total <= self.max);
+        }
+    };
+
+    const Counter = struct {
+        forms: u64 = 0,
+
+        pub fn form(self: *Counter, _: *Placer, _: usize, _: Delta) error{}!void {
+            self.forms += 1;
+        }
+    };
+
+    /// Calls `visitor.form(placer, depth, delta)` for each peptidoform of the selected span in
+    /// canonical order: the unmodified form first, then by the slots of the variable
+    /// modifications, leftmost first, then by declaration order at each slot. `delta` is the sum
+    /// of every modification on the span; `choices(depth)` names the variable ones.
+    pub fn forEach(self: *Placer, visitor: anytype) !void {
+        // Plans without caps never look at the counts of each modification.
+        if (self.plan.capped) {
+            try self.visit(true, visitor, 0, 0, self.conditional_delta);
+        } else {
+            try self.visit(false, visitor, 0, 0, self.conditional_delta);
+        }
+    }
+
+    fn visit(self: *Placer, comptime capped: bool, visitor: anytype, depth: usize, from: usize, delta: Delta) !void {
         try visitor.form(self, depth, delta);
         if (depth == self.plan.max_variable) return;
         for (self.candidates.items[from..], from..) |candidate, index| {
             var mask = candidate.mask;
             while (mask != 0) : (mask &= mask - 1) {
                 const id: u8 = @ctz(mask);
+                if (capped) {
+                    const cap = self.plan.variable[id].cap;
+                    if (cap != 0 and self.used[id] == cap) continue;
+                    self.used[id] += 1;
+                }
                 self.chosen[depth] = .{ .candidate = @intCast(index), .id = id };
-                try self.visit(visitor, depth + 1, index + 1, delta + self.plan.variable[id].delta);
+                try self.visit(capped, visitor, depth + 1, index + 1, delta + self.variable_deltas[id] - candidate.displaced);
+                if (capped) self.used[id] -= 1;
             }
         }
     }
@@ -854,27 +1295,34 @@ pub const Placer = struct {
 
     /// Writes the visited form in ProForma 2.1: `[TERM]-` for the N-terminal group, `X[TERM]` for
     /// a residue, `-[TERM]` for the C-terminal group, every modification inline.
-    pub fn writeForm(self: *const Placer, depth: usize, writer: *std.Io.Writer) !void {
+    pub inline fn writeForm(self: *const Placer, depth: usize, writer: *std.Io.Writer) !void {
         const span = self.span;
         const peptide = self.sequence[span.start..span.end];
         const len = peptide.len;
         const marks = self.marks.items;
         const chosen = self.chosen[0..depth];
-        // Fixed marks and chosen variable ones, merged by slot: they never share one.
+        // Fixed marks and chosen variable ones, merged by slot; a chosen one replaces a fixed
+        // one on its slot.
+        var chosen_slots: [max_variable_limit + 1]u32 = undefined;
+        for (chosen, chosen_slots[0..depth]) |choice, *slot| slot.* = self.candidates.items[choice.candidate].slot;
+        chosen_slots[depth] = std.math.maxInt(u32);
         var mark_at: usize = 0;
         var chosen_at: usize = 0;
         var written: usize = 0;
-        while (mark_at < marks.len or chosen_at < chosen.len) {
-            const take_mark = chosen_at == chosen.len or
-                (mark_at < marks.len and marks[mark_at].slot < self.candidates.items[chosen[chosen_at].candidate].slot);
-            const slot: usize, const term: []const u8 = if (take_mark) blk: {
-                defer mark_at += 1;
-                break :blk .{ marks[mark_at].slot, marks[mark_at].term };
-            } else blk: {
-                defer chosen_at += 1;
-                const choice = chosen[chosen_at];
-                break :blk .{ self.candidates.items[choice.candidate].slot, self.plan.variableTerm(choice.id) };
-            };
+        while (true) {
+            const next_chosen = chosen_slots[chosen_at];
+            var slot: usize = undefined;
+            var term: []const u8 = undefined;
+            if (mark_at < marks.len and marks[mark_at].slot < next_chosen) {
+                slot = marks[mark_at].slot;
+                term = marks[mark_at].term;
+                mark_at += 1;
+            } else if (chosen_at < depth) {
+                if (mark_at < marks.len and marks[mark_at].slot == next_chosen) mark_at += 1;
+                slot = next_chosen;
+                term = self.plan.variableTerm(chosen[chosen_at].id);
+                chosen_at += 1;
+            } else break;
             if (slot == 0) {
                 try writer.writeByte('[');
                 try writer.writeAll(term);
@@ -963,7 +1411,14 @@ test "[unit] - [unimod]: records are found by name, ignoring case, and by access
 test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failures" {
     const oxidation = try parseDeclaration("[Oxidation]@M");
     try std.testing.expectEqualStrings("Oxidation", oxidation.term);
-    try std.testing.expectEqual(@as(?u16, 35), oxidation.accession);
+    try std.testing.expectEqual(@as(?u16, 35), oxidation.accession());
+    try std.testing.expectEqual(@as(u8, 0), oxidation.cap);
+    const capped = try parseDeclaration("[Phospho]@S,T,Y^2");
+    try std.testing.expectEqual(@as(u8, 2), capped.cap);
+    try std.testing.expectEqual(@as(usize, 3), capped.target_count);
+    try std.testing.expectEqual(@as(u8, 5), (try parseDeclaration("[Oxidation]@M^5")).cap);
+    try std.testing.expectEqual(@as(?u16, null), (try parseTerm("+1")).accession());
+    try std.testing.expectEqual(@as(?u16, 21), (try parseTerm("Phospho")).accession());
     try std.testing.expectEqual(@as(usize, 1), oxidation.target_count);
     try std.testing.expectEqual(Target{ .where = .anywhere, .residue = 'M' }, oxidation.targets[0]);
 
@@ -986,29 +1441,37 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:x]@M", "[UNIMOD:99999]@M" };
     for (unknown) |text| try std.testing.expectError(error.UnknownModification, parseDeclaration(text));
     const invalid = [_][]const u8{
-        "",                 "Oxidation@M",       "[Oxidation]",        "[Oxidation]@",   "[Oxidation]M",
-        "[Oxidation]@m",    "[Oxidation]@X",     "[Oxidation]@B",      "[Oxidation]@MM", "[Oxidation]@M,M",
-        "[Oxidation]@M,",   "[]@M",              "[Formula:Xx]@M",     "[+1e3]@M",       "[Oxidation]@n-term",
-        "[Acetyl]@N-term:", "[Acetyl]@N-term:X", "[Acetyl]@Protein-N", "[Oxidation@M",   "[[Oxidation]@M",
+        "",                 "Oxidation@M",       "[Oxidation]",        "[Oxidation]@",    "[Oxidation]M",
+        "[Oxidation]@m",    "[Oxidation]@X",     "[Oxidation]@B",      "[Oxidation]@MM",  "[Oxidation]@M,M",
+        "[Oxidation]@M,",   "[]@M",              "[Formula:Xx]@M",     "[+1e3]@M",        "[Oxidation]@n-term",
+        "[Acetyl]@N-term:", "[Acetyl]@N-term:X", "[Acetyl]@Protein-N", "[Oxidation@M",    "[[Oxidation]@M",
+        "[Oxidation]@M^0",  "[Oxidation]@M^6",   "[Oxidation]@M^",     "[Oxidation]@M^x", "[Oxidation]@M^+1",
+        "[Oxidation]@^1",   "[Oxidation]@M^1^1",
     };
     for (invalid) |text| try std.testing.expectError(error.InvalidModification, parseDeclaration(text));
 }
 
-test "[failure] - [plans]: conflicting, repeated, and unplaceable modifications are refused" {
+test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications are refused" {
     var plan = Plan{};
     try plan.add(.fixed, "[Carbamidomethyl]@C");
     try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Formula:C2H3NO]@C"));
     try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Acetyl]@N-term:C"));
     try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Carbamidomethyl]@C"));
-    try std.testing.expectError(error.UnplaceableModification, plan.add(.variable, "[Oxidation]@C"));
+    try std.testing.expectError(error.CappedFixedModification, plan.add(.fixed, "[Oxidation]@M^1"));
+    // A variable modification may take a fixed one's slot: it replaces it there.
     try plan.add(.variable, "[Oxidation]@C,M");
     try plan.add(.fixed, "[TMT6plex]@N-term");
     try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Acetyl]@Protein-N-term"));
-    try std.testing.expectError(error.UnplaceableModification, plan.add(.variable, "[Acetyl]@Protein-N-term"));
-    try std.testing.expectError(error.InvalidVariableLimit, plan.setMaxVariable(4));
+    try plan.add(.variable, "[Acetyl]@Protein-N-term^1");
+    try std.testing.expectError(error.InvalidVariableLimit, plan.setMaxVariable(6));
     // A failed add leaves the plan as it was.
     try std.testing.expectEqual(@as(u8, 2), plan.fixed_count);
-    try std.testing.expectEqual(@as(u8, 1), plan.variable_count);
+    try std.testing.expectEqual(@as(u8, 2), plan.variable_count);
+    // A cap counts only when it is below the limit.
+    try plan.setMaxVariable(1);
+    try std.testing.expect(!plan.capped);
+    try plan.setMaxVariable(2);
+    try std.testing.expect(plan.capped);
     try std.testing.expect(!plan.onlyResidueFixed());
     var residue_only = Plan{};
     try residue_only.add(.fixed, "[Carbamidomethyl]@C");
@@ -1048,8 +1511,8 @@ const Oracle = struct {
         span: SpanContext,
     ) ![]Form {
         const slots = peptide.len + 2;
-        var fixed_at = try allocator.alloc(?usize, slots);
-        var options = try allocator.alloc(std.ArrayList(usize), slots);
+        const fixed_at = try allocator.alloc(?usize, slots);
+        const options = try allocator.alloc(std.ArrayList(usize), slots);
         for (0..slots) |slot| {
             fixed_at[slot] = null;
             options[slot] = .empty;
@@ -1058,7 +1521,7 @@ const Oracle = struct {
                     if (matches(target, slot, peptide, span)) fixed_at[slot] = id;
                 }
             }
-            if (fixed_at[slot] != null) continue;
+            // A variable modification may replace a fixed one on its slot.
             for (variable, 0..) |declaration, id| {
                 for (declaration.targetSlice()) |target| {
                     if (matches(target, slot, peptide, span)) {
@@ -1072,6 +1535,20 @@ const Oracle = struct {
         const choice = try allocator.alloc(?usize, slots);
         @memset(choice, null);
         try enumerate(allocator, &result, fixed, variable, limit, peptide, fixed_at, options, choice, 0, 0);
+        // Caps: drop the forms with more of a modification than its cap.
+        var kept: usize = 0;
+        for (result.items) |form| {
+            var counts: [max_declarations]usize = @splat(0);
+            for (form.key) |key| counts[key % 64] += 1;
+            const within = for (variable, 0..) |declaration, id| {
+                if (declaration.cap != 0 and counts[id] > declaration.cap) break false;
+            } else true;
+            if (within) {
+                result.items[kept] = form;
+                kept += 1;
+            }
+        }
+        result.items.len = kept;
         std.mem.sort(Form, result.items, {}, struct {
             fn less(_: void, a: Form, b: Form) bool {
                 return std.mem.order(u32, a.key, b.key) == .lt;
@@ -1148,14 +1625,17 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
     const allocator = arena.allocator();
     const pool = [_]struct { Kind, []const u8 }{
         .{ .variable, "[Oxidation]@M" },
-        .{ .variable, "[Phospho]@S,T,Y" },
+        .{ .variable, "[Phospho]@S,T,Y^2" },
         .{ .variable, "[Acetyl]@Protein-N-term,K" },
         .{ .variable, "[Gln->pyro-Glu]@N-term:Q" },
-        .{ .variable, "[Deamidated]@N,Q" },
+        .{ .variable, "[Deamidated]@N,Q^1" },
         .{ .variable, "[Amidated]@C-term" },
         .{ .variable, "[Methyl]@Protein-C-term:K,C-term,E" },
         // A second choice on K and S, so residues offer several modifications.
         .{ .variable, "[Formyl]@K,S" },
+        // Variable modifications on fixed ones' slots, which they replace.
+        .{ .variable, "[Methylthio]@C" },
+        .{ .variable, "[Propionyl]@N-term" },
         .{ .fixed, "[Carbamidomethyl]@C" },
         .{ .fixed, "[TMT6plex]@N-term" },
         .{ .fixed, "[Formula:H-1N-1O]@Protein-C-term" },
@@ -1177,7 +1657,7 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 .variable => try variable.append(allocator, declaration),
             }
         }
-        try plan.setMaxVariable(@intCast((seed >> 40) % 4));
+        try plan.setMaxVariable(@intCast((seed >> 40) % 6));
         const alphabet = "MSTYKQNCEPRGA";
         var protein: [12]u8 = undefined;
         const protein_len = 1 + (seed >> 20) % protein.len;
@@ -1200,14 +1680,184 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 const expected = try Oracle.forms(allocator, fixed.items, variable.items, plan.max_variable, peptide, span);
                 try std.testing.expectEqual(expected.len, recorder.forms.items.len);
                 try std.testing.expectEqual(@as(u64, expected.len), placer.count());
-                var counter = Placer.init(allocator, &plan);
-                try counter.prepareCounting(protein[0..protein_len]);
-                try std.testing.expectEqual(@as(u64, expected.len), counter.countSpan(span).forms);
-                try std.testing.expectEqual(placer.candidates.items.len > 0, counter.countSpan(span).modifiable);
+                if (!plan.capped) {
+                    var counter = Placer.init(allocator, &plan);
+                    try counter.prepareCounting(protein[0..protein_len]);
+                    try std.testing.expectEqual(@as(u64, expected.len), counter.countSpan(span).forms);
+                    try std.testing.expectEqual(placer.candidates.items.len > 0, counter.countSpan(span).modifiable);
+                }
                 for (expected, recorder.forms.items) |want, got| {
                     try std.testing.expectEqualStrings(want.text, got.text);
                     try std.testing.expectEqual(want.mass, got.mass);
                 }
+                // Counting within a window, from count vectors, equals the forms in it.
+                const low: mass.Mass = (state >> 7) % 2_000 * mass.per_dalton;
+                const high = low + (state >> 19) % 1_500 * mass.per_dalton;
+                var within: u64 = 0;
+                for (expected) |want| within += @intFromBool(want.mass > 0 and want.mass >= low and want.mass <= high);
+                try std.testing.expectEqual(within, placer.countWithin(base, low, high));
+            }
+        }
+    }
+}
+
+test "[unit] - [unimod]: sites cover the positions Unimod lists, and the narrower ones within them" {
+    const oxidation = unimodByName("Oxidation").?;
+    try std.testing.expect(siteCovers(oxidation, .{ .where = .anywhere, .residue = 'M' }));
+    try std.testing.expect(siteCovers(oxidation, .{ .where = .n_term, .residue = 'M' }));
+    try std.testing.expect(siteCovers(oxidation, .{ .where = .protein_c_term, .residue = 'M' }));
+    try std.testing.expect(!siteCovers(oxidation, .{ .where = .anywhere, .residue = 'A' }));
+    try std.testing.expect(!siteCovers(oxidation, .{ .where = .n_term }));
+    // Oxidation of G only at a C-terminus: covered there, not anywhere.
+    try std.testing.expect(siteCovers(oxidation, .{ .where = .c_term, .residue = 'G' }));
+    try std.testing.expect(siteCovers(oxidation, .{ .where = .protein_c_term, .residue = 'G' }));
+    try std.testing.expect(!siteCovers(oxidation, .{ .where = .anywhere, .residue = 'G' }));
+    try std.testing.expect(!siteCovers(oxidation, .{ .where = .n_term, .residue = 'G' }));
+    const acetyl = unimodByName("Acetyl").?;
+    try std.testing.expect(siteCovers(acetyl, .{ .where = .n_term }));
+    try std.testing.expect(siteCovers(acetyl, .{ .where = .protein_n_term }));
+    try std.testing.expect(!siteCovers(acetyl, .{ .where = .c_term }));
+    // Gln->pyro-Glu: Q at any N-terminus, and so at the protein's.
+    const pyro = unimodByName("Gln->pyro-Glu").?;
+    try std.testing.expect(siteCovers(pyro, .{ .where = .n_term, .residue = 'Q' }));
+    try std.testing.expect(siteCovers(pyro, .{ .where = .protein_n_term, .residue = 'Q' }));
+    try std.testing.expect(!siteCovers(pyro, .{ .where = .anywhere, .residue = 'Q' }));
+
+    var plan = Plan{};
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.add(.variable, "[Formula:O]@P");
+    try plan.add(.variable, "[Phospho]@S,T,Y");
+    try std.testing.expectEqual(@as(?[]const u8, null), plan.outsideUnimodSites());
+    try plan.add(.variable, "[Phospho]@G");
+    try std.testing.expectEqualStrings("[Phospho]@G", plan.outsideUnimodSites().?);
+}
+
+test "[unit] - [unimod]: formulas and sites are written so they parse back" {
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeUnimodFormula(unimodByName("TMTpro").?, &writer);
+    try std.testing.expectEqualStrings("H25C8[13C7]N[15N2]O3", writer.buffered());
+    // The written formula gives the record's delta again, for every record.
+    for (0..unimod_len) |index| {
+        writer = std.Io.Writer.fixed(&buffer);
+        try writeUnimodFormula(index, &writer);
+        var atoms: [64]mass.Atoms = undefined;
+        const parsed = mass.parseFormula(writer.buffered(), &atoms) catch {
+            // Only records without atoms have an empty formula.
+            try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
+            continue;
+        };
+        try std.testing.expectEqual(unimodDelta(index), try mass.deltaOf(parsed));
+        // Every site, written, parses as the position it names.
+        for (unimodSites(index)) |site| {
+            writer = std.Io.Writer.fixed(&buffer);
+            try writeSite(site, &writer);
+            _ = try parsePosition(writer.buffered());
+        }
+    }
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeSite(.{ .site = 'Q', .position = .any_n_term }, &writer);
+    try std.testing.expectEqualStrings("N-term:Q", writer.buffered());
+}
+
+test "[property] - [unimod]: mass matches equal a scan of every record and every pair" {
+    const allocator = std.testing.allocator;
+    var seed: u64 = 7;
+    for (0..40) |trial| {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        // Targets near a record's delta or a pair's sum, and arbitrary ones.
+        const a = (seed >> 11) % unimod_len;
+        const b = (seed >> 29) % unimod_len;
+        const target: Delta = switch (trial % 3) {
+            0 => unimod_deltas[a] + @as(Delta, @intCast((seed >> 50) % 2000)) - 1000,
+            1 => unimod_deltas[a] + unimod_deltas[b],
+            else => @as(Delta, @intCast((seed >> 20) % 400_000_000_000)) - 100_000_000_000,
+        };
+        const tolerance: u64 = (seed >> 40) % 20_000_000;
+        var found = try MassMatches.find(allocator, target, tolerance, true);
+        defer found.deinit(allocator);
+        var expected: usize = 0;
+        for (0..unimod_len) |i| {
+            if (@abs(@as(i128, unimod_deltas[i]) - target) <= tolerance) expected += 1;
+            for (i..unimod_len) |j| {
+                if (@abs(@as(i128, unimod_deltas[i]) + unimod_deltas[j] - target) <= tolerance) expected += 1;
+            }
+        }
+        try std.testing.expectEqual(expected, found.matches.items.len);
+        for (found.matches.items, 0..) |match, at| {
+            const sum = @as(i128, unimod_deltas[match.first]) + (if (match.second) |s| unimod_deltas[s] else 0);
+            try std.testing.expectEqual(sum - target, match.error_nda);
+            if (at > 0) try std.testing.expect(@abs(found.matches.items[at - 1].error_nda) <= @abs(match.error_nda));
+        }
+    }
+    // Oxidation and Phospho together, within a microdalton.
+    var both = try MassMatches.find(allocator, 95_961_245_506, 1000, true);
+    defer both.deinit(allocator);
+    var named = false;
+    for (both.matches.items) |match| {
+        if (match.second) |second| {
+            if (unimodAccession(match.first) == 21 and unimodAccession(second) == 35) named = true;
+        }
+    }
+    try std.testing.expect(named);
+}
+
+test "[unit] - [unimod]: a terminal group Unimod lists at position Anywhere is at any terminus" {
+    const biotin_n = unimodByAccession(1251).?;
+    try std.testing.expect(siteCovers(biotin_n, .{ .where = .n_term }));
+    try std.testing.expect(siteCovers(biotin_n, .{ .where = .protein_n_term }));
+    try std.testing.expect(!siteCovers(biotin_n, .{ .where = .c_term }));
+    const biotin_c = unimodByAccession(811).?;
+    try std.testing.expect(siteCovers(biotin_c, .{ .where = .c_term }));
+    try std.testing.expect(siteCovers(biotin_c, .{ .where = .protein_c_term }));
+}
+
+test "[edge] - [placements]: counting within a window includes forms exactly at its bounds" {
+    var plan = Plan{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try plan.setMaxVariable(1);
+    var placer = Placer.init(std.testing.allocator, &plan);
+    defer placer.deinit();
+    try placer.prepare("MK");
+    try placer.select(.{ .start = 0, .end = 2, .protein_n = true, .protein_c = true });
+    const base = mass.water + mass.Residues.standard().of('M') + mass.Residues.standard().of('K');
+    const oxidized = base + @as(mass.Mass, @intCast(unimodDelta(unimodByName("Oxidation").?)));
+    // The heaviest form exactly at the lower bound, the lightest exactly at the upper bound.
+    try std.testing.expectEqual(@as(u64, 1), placer.countWithin(base, oxidized, oxidized + 1));
+    try std.testing.expectEqual(@as(u64, 1), placer.countWithin(base, base - 1, base));
+    try std.testing.expectEqual(@as(u64, 2), placer.countWithin(base, base, oxidized));
+    try std.testing.expectEqual(@as(u64, 0), placer.countWithin(base, oxidized + 1, oxidized + 2));
+    try std.testing.expectEqual(@as(u64, 0), placer.countWithin(base, 0, base - 1));
+}
+
+test "[property] - [placements]: spans longer than the u64 path count the same in u128" {
+    const allocator = std.testing.allocator;
+    const plans = [_][]const []const u8{
+        &.{"[Oxidation]@M"},
+        &.{ "[Oxidation]@M", "[Acetyl]@Protein-N-term" },
+        &.{ "[Phospho]@S,T,Y", "[Formyl]@S,K", "[Amidated]@C-term" },
+    };
+    var protein: [6000]u8 = undefined;
+    var state: u64 = 3;
+    for (&protein) |*letter| {
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        letter.* = "MSTKAGPE"[(state >> 33) % 8];
+    }
+    for (plans) |declarations| {
+        for (0..max_variable_limit + 1) |limit| {
+            var plan = Plan{};
+            for (declarations) |text| try plan.add(.variable, text);
+            try plan.setMaxVariable(limit);
+            var placer = Placer.init(allocator, &plan);
+            defer placer.deinit();
+            try placer.prepare(&protein);
+            var counter = Placer.init(allocator, &plan);
+            defer counter.deinit();
+            try counter.prepareCounting(&protein);
+            for ([_][2]usize{ .{ 0, 6000 }, .{ 17, 5000 }, .{ 900, 5000 } }) |bounds| {
+                const span = SpanContext{ .start = bounds[0], .end = bounds[1], .protein_n = bounds[0] == 0, .protein_c = bounds[1] == protein.len };
+                try placer.select(span);
+                try std.testing.expectEqual(placer.count(), counter.countSpan(span).forms);
             }
         }
     }

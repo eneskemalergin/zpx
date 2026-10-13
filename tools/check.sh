@@ -52,7 +52,7 @@ trap 'rm -rf -- "$check_dir"' EXIT
 # --- Installed command checks ---
 
 "$binary" --help >"$check_dir/help.out" 2>"$check_dir/help.err"
-printf '%s\n' 'Usage: zpx [--help|--version|digest|rules|decoy|check]' >"$check_dir/help.expected"
+printf '%s\n' 'Usage: zpx [--help|--version|digest|rules|decoy|check|mods]' >"$check_dir/help.expected"
 cmp -- "$check_dir/help.expected" "$check_dir/help.out"
 [[ ! -s $check_dir/help.err ]]
 
@@ -69,7 +69,7 @@ set -e
 [[ ! -s $check_dir/unknown.out ]]
 printf '%s\n%s\n' \
     'error: unknown option: --unknown' \
-    'Usage: zpx [--help|--version|digest|rules|decoy|check]' >"$check_dir/unknown.expected"
+    'Usage: zpx [--help|--version|digest|rules|decoy|check|mods]' >"$check_dir/unknown.expected"
 cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 # --- Digest behavior checks ---
@@ -77,7 +77,7 @@ cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 "$binary" digest --help >"$check_dir/digest-help.out" 2>"$check_dir/digest-help.err"
 printf '%s\n' \
     'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]' \
-    '                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--format tsv|fasta|count|forms]' \
+    '                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--format tsv|fasta|count|forms]' \
     '       zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]' \
     '' \
     'INPUT is a FASTA path or - for standard input.' \
@@ -90,12 +90,14 @@ printf '%s\n' \
     'With --mass, peptides containing B, J, X, or Z have no mass and are left out.' \
     'Masses are exact decimals with at most nine places; residue masses sum AME2020 monoisotopic element masses.' \
     '' \
-    'MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS.' \
+    'MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS, and for a variable one optionally ^N.' \
     'TERM is a Unimod name (Oxidation, optionally U:Oxidation), a Unimod accession (UNIMOD:35), a formula (Formula:C2H3NO, isotopes as [13C2]), or a signed mass in daltons (+15.994915).' \
     "POSITIONS lists residues and termini: M, S,T,Y, N-term, C-term, N-term:Q (a Q at the peptide's start), Protein-N-term, Protein-C-term, Protein-N-term:M." \
     '--fixed MOD places the modification on every position it matches; --variable MOD makes it optional there. Each repeats.' \
-    'A position takes at most one modification; a fixed one leaves no room for a variable one.' \
-    '--max-variable N (0 to 3) is the most variable modifications one peptidoform carries; it is required with --variable.' \
+    "A position takes at most one modification; a variable one placed on a fixed one's position replaces it." \
+    '--max-variable N (0 to 5) is the most variable modifications one peptidoform carries; it is required with --variable.' \
+    'A variable MOD ending in ^N (1 to 5), as [Phospho]@S,T,Y^2, carries at most N of that modification in one peptidoform.' \
+    '--strict-sites refuses a Unimod modification on a position none of its Unimod specificities covers.' \
     'Unimod is the snapshot of 2026-02-17; modification masses sum AME2020 element masses over each composition.' \
     '--format forms writes one row per peptidoform: record, identifier, start, end, missed, the ProForma 2.1 peptidoform with every modification inline, and its mass with nine decimals; --mass applies to that mass.' \
     'With modifications that are not fixed on residues anywhere, --format count adds peptidoforms, the peptides a variable modification may take, and the most forms of one peptide; tsv and fasta take only fixed modifications on residues, which then apply to --mass.' \
@@ -123,6 +125,27 @@ cmp -- "$check_dir/digest-help.expected" "$check_dir/digest-help.out"
     --variable '[Gln->pyro-Glu]@N-term:Q' --max-variable 2 --format forms >"$check_dir/forms.out" 2>"$check_dir/forms.err"
 cmp -- tests/golden/mods/forms.tsv "$check_dir/forms.out"
 [[ ! -s $check_dir/forms.err ]]
+
+"$binary" mods --help >"$check_dir/mods-help.out" 2>"$check_dir/mods-help.err"
+printf '%s\n' \
+    'Usage: zpx mods --list' \
+    '       zpx mods --explain MOD' \
+    '       zpx mods --mass DELTA [--tolerance DA] [--combinations 1|2]' \
+    '' \
+    'The Unimod snapshot of 2026-02-17, every record compiled in; deltas sum AME2020 element masses over each composition.' \
+    "--list writes TSV: accession, name, delta, unimod_delta (as Unimod tabulates it), formula (usable as Formula:), and sites (Unimod's specificities as positions, ; between them)." \
+    "--explain MOD explains a declaration ([Oxidation]@M^2) or a bare term (Oxidation, UNIMOD:35, Formula:C2H3NO, +15.994915): its record, delta, formula, Unimod's sites, and the declared positions and cap." \
+    "--mass DELTA writes TSV of every record whose delta is within --tolerance daltons of DELTA (default 0.01), and with --combinations 2 every unordered pair whose summed delta is: error (delta minus DELTA), delta, accessions, and names, a pair's joined by +, closest first." \
+    'Masses are exact decimals with at most nine places.' \
+    >"$check_dir/mods-help.expected"
+cmp -- "$check_dir/mods-help.expected" "$check_dir/mods-help.out"
+[[ ! -s $check_dir/mods-help.err ]]
+
+"$binary" mods --explain '[Oxidation]@M^2' >"$check_dir/mods-explain.out" 2>"$check_dir/mods-explain.err"
+grep -Fqx 'accession: UNIMOD:35' "$check_dir/mods-explain.out"
+grep -Fqx 'delta: 15.994914619' "$check_dir/mods-explain.out"
+grep -Fqx 'cap: 2' "$check_dir/mods-explain.out"
+[[ ! -s $check_dir/mods-explain.err ]]
 
 "$binary" rules --help >"$check_dir/rules-help.out" 2>"$check_dir/rules-help.err"
 printf '%s\n' \

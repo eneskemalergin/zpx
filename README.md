@@ -25,6 +25,7 @@ The executable is `zpx`:
 - `zpx rules`: lists the built-in enzyme rules, explains one rule, and compares two rules bond by bond on a database. Custom rules come from options or a rule file.
 - `zpx digest`: full, semi-specific, or non-specific digestion with missed cleavages, length limits, the initiator methionine, and a neutral mass window. Fixed and variable modifications, named from Unimod or by formula in ProForma 2.1 notation, give peptidoforms with exact masses. Writes TSV with coordinates, FASTA, peptidoforms, or counts.
 - `zpx decoy`: writes a target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminant, entrapment, and decoy inputs, shuffled-peptide entrapment proteins, and a JSON report of the target-decoy peptide overlap.
+- `zpx mods`: lists the compiled Unimod table, explains one modification (its record, delta, formula, and Unimod's sites), and finds the records, or pairs of records, whose mass matches a shift an open search observed.
 - `zpx check`: reads a database to the end and reports malformed records with their line and column, the residue census, duplicate identifiers and sequences, existing decoy tags, and per-role peptide counts.
 
 ## Quick start
@@ -49,7 +50,7 @@ A definition file holds the settings that define a peptide set, so the commands 
  "fixed": ["[Carbamidomethyl]@C"], "variable": ["[Oxidation]@M"], "max_variable": 2}
 ```
 
-A modification is written as in ProForma 2.1's global modifications, `[TERM]@POSITIONS`: a Unimod name (`Oxidation`) or accession (`UNIMOD:35`), a formula (`Formula:C2H3NO`), or a signed mass, then residues and termini (`M`, `S,T,Y`, `N-term:Q`, `Protein-N-term`). Masses come from elemental compositions and the AME2020 atomic masses, as exact integers.
+A modification is written as in ProForma 2.1's global modifications, `[TERM]@POSITIONS`: a Unimod name (`Oxidation`) or accession (`UNIMOD:35`), a formula (`Formula:C2H3NO`), or a signed mass, then residues and termini (`M`, `S,T,Y`, `N-term:Q`, `Protein-N-term`), and for a variable one an optional cap (`[Phospho]@S,T,Y^2`). A variable modification may replace a fixed one on its position, as with fixed TMT and a variable protein N-terminal acetyl. Masses come from elemental compositions and the AME2020 atomic masses, as exact integers.
 
 `zpx check` exits 0 for a clean database, 3 when its report is complete but some record is malformed, 1 when it fails, and 2 for a usage error. Each command's `--help` lists its options.
 

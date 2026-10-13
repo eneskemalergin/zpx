@@ -218,6 +218,16 @@ pub fn build(b: *std.Build) void {
     check_command_module.addImport("decoy", decoy_module);
     check_command_module.addImport("definition", definition_module);
 
+    const mods_command_module = b.createModule(.{
+        .root_source_file = b.path("src/mods_command.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    mods_command_module.addImport("cli", cli_module);
+    mods_command_module.addImport("command", command_module);
+    mods_command_module.addImport("mass", mass_module);
+    mods_command_module.addImport("mods", mods_module);
+
     const executable_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -230,6 +240,7 @@ pub fn build(b: *std.Build) void {
     executable_module.addImport("rules_command", rules_command_module);
     executable_module.addImport("decoy_command", decoy_command_module);
     executable_module.addImport("check_command", check_command_module);
+    executable_module.addImport("mods_command", mods_command_module);
 
     const executable = b.addExecutable(.{
         .name = "zpx",
@@ -248,6 +259,7 @@ pub fn build(b: *std.Build) void {
     test_module.addImport("rules_command", rules_command_module);
     test_module.addImport("decoy_command", decoy_command_module);
     test_module.addImport("check_command", check_command_module);
+    test_module.addImport("mods_command", mods_command_module);
 
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
@@ -273,6 +285,10 @@ pub fn build(b: *std.Build) void {
     const mass_tests = b.addTest(.{ .root_module = mass_module });
     const run_mass_tests = b.addRunArtifact(mass_tests);
     test_step.dependOn(&run_mass_tests.step);
+
+    const mods_command_tests = b.addTest(.{ .root_module = mods_command_module });
+    const run_mods_command_tests = b.addRunArtifact(mods_command_tests);
+    test_step.dependOn(&run_mods_command_tests.step);
 
     const mods_tests = b.addTest(.{ .root_module = mods_module });
     const run_mods_tests = b.addRunArtifact(mods_tests);
@@ -391,6 +407,7 @@ pub fn build(b: *std.Build) void {
     mods_test_module.addImport("fasta", fasta_module);
     mods_test_module.addImport("mass", mass_module);
     mods_test_module.addImport("mods", mods_module);
+    mods_test_module.addImport("mods_command", mods_command_module);
     mods_test_module.addImport("rules", rules_module);
     const mods_integration_tests = b.addTest(.{ .root_module = mods_test_module });
     const run_mods_integration_tests = b.addRunArtifact(mods_integration_tests);

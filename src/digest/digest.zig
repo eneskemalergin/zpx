@@ -361,7 +361,8 @@ fn runForms(
     const unmodified = mods.Plan{};
     const plan = options.modifications orelse &unmodified;
     // Without a window every form counts, so counting needs neither masses nor forms.
-    if (options.format == .count and options.mass == null) return countForms(allocator, reader, options, plan, writer);
+    // Caps need the forms themselves; every other plan counts from prefix sums.
+    if (options.format == .count and options.mass == null and !plan.capped) return countForms(allocator, reader, options, plan, writer);
     const unbounded = std.math.maxInt(mass.Mass);
     const window = options.mass orelse MassWindow{};
     const bounds = plan.deltaBounds();
@@ -402,9 +403,12 @@ fn runForms(
                 .protein_n = span.start == 0 or (protein_starts_after_initiator and span.start == 1),
                 .protein_c = span.end == record.sequence.len,
             });
-            forms.beginSpan(span, spans.peptideMass(span));
-            try placer.forEach(&forms);
-            const found = forms.rows;
+            const base = spans.peptideMass(span);
+            const found = if (forms.write) found: {
+                forms.beginSpan(span, base);
+                try placer.forEach(&forms);
+                break :found forms.rows;
+            } else std.math.cast(usize, placer.countWithin(base, window.min, window.max)) orelse return error.CounterOverflow;
             if (found == 0) continue;
             try addCounter(&counts.peptides, 1);
             try addCounter(&counts.forms, found);
@@ -516,7 +520,7 @@ const FormWriter = struct {
     }
 
     /// Writes the span's shared fields, formatting them on its first row in the window only.
-    fn writeHead(self: *FormWriter) !void {
+    inline fn writeHead(self: *FormWriter) !void {
         const numbers = [_]usize{ self.span.start, self.span.end, self.span.missed };
         var needed = self.ordinal_len + self.identifier.len + 1;
         for (numbers) |value| needed += output.decimalLength(value) + 1;
@@ -546,7 +550,7 @@ const FormWriter = struct {
         try self.writer.writeAll(self.head_buffer[0..self.head_len]);
     }
 
-    pub fn form(self: *FormWriter, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
+    pub inline fn form(self: *FormWriter, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
         const total = @as(i128, self.base) + delta;
         if (total <= 0 or total < self.min or total > self.max) return;
         self.rows += 1;

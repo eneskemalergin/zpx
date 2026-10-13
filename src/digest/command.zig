@@ -26,7 +26,7 @@ pub const Diagnostic = struct {
 
 const HELP_TEXT =
     "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
-    "                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--format tsv|fasta|count|forms]\n" ++
+    "                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--format tsv|fasta|count|forms]\n" ++
     "       zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]\n" ++
     "\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
@@ -39,12 +39,14 @@ const HELP_TEXT =
     "With --mass, peptides containing B, J, X, or Z have no mass and are left out.\n" ++
     "Masses are exact decimals with at most nine places; residue masses sum AME2020 monoisotopic element masses.\n" ++
     "\n" ++
-    "MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS.\n" ++
+    "MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS, and for a variable one optionally ^N.\n" ++
     "TERM is a Unimod name (Oxidation, optionally U:Oxidation), a Unimod accession (UNIMOD:35), a formula (Formula:C2H3NO, isotopes as [13C2]), or a signed mass in daltons (+15.994915).\n" ++
     "POSITIONS lists residues and termini: M, S,T,Y, N-term, C-term, N-term:Q (a Q at the peptide's start), Protein-N-term, Protein-C-term, Protein-N-term:M.\n" ++
     "--fixed MOD places the modification on every position it matches; --variable MOD makes it optional there. Each repeats.\n" ++
-    "A position takes at most one modification; a fixed one leaves no room for a variable one.\n" ++
-    "--max-variable N (0 to 3) is the most variable modifications one peptidoform carries; it is required with --variable.\n" ++
+    "A position takes at most one modification; a variable one placed on a fixed one's position replaces it.\n" ++
+    "--max-variable N (0 to 5) is the most variable modifications one peptidoform carries; it is required with --variable.\n" ++
+    "A variable MOD ending in ^N (1 to 5), as [Phospho]@S,T,Y^2, carries at most N of that modification in one peptidoform.\n" ++
+    "--strict-sites refuses a Unimod modification on a position none of its Unimod specificities covers.\n" ++
     "Unimod is the snapshot of 2026-02-17; modification masses sum AME2020 element masses over each composition.\n" ++
     "--format forms writes one row per peptidoform: record, identifier, start, end, missed, the ProForma 2.1 peptidoform with every modification inline, and its mass with nine decimals; --mass applies to that mass.\n" ++
     "With modifications that are not fixed on residues anywhere, --format count adds peptidoforms, the peptides a variable modification may take, and the most forms of one peptide; tsv and fasta take only fixed modifications on residues, which then apply to --mass.\n" ++
@@ -229,6 +231,7 @@ fn parseOptions(
     var definition_path: ?[]const u8 = null;
     var mass_window: ?mass.Window = null;
     var max_variable: ?usize = null;
+    var strict_sites = false;
 
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--digest")) {
@@ -260,6 +263,9 @@ fn parseOptions(
                 }
                 return if (err == error.UnknownModification) error.UnknownModification else error.InvalidModification;
             };
+        } else if (std.mem.eql(u8, arg, "--strict-sites")) {
+            if (strict_sites) return error.RepeatedOption;
+            strict_sites = true;
         } else if (std.mem.eql(u8, arg, "--max-variable")) {
             if (max_variable != null) return error.RepeatedOption;
             max_variable = try parseUnsigned(try args.requireValue());
@@ -309,7 +315,7 @@ fn parseOptions(
         }
     }
 
-    const mass_seen = mass_window != null or !plan.isEmpty() or max_variable != null;
+    const mass_seen = mass_window != null or !plan.isEmpty() or max_variable != null or strict_sites;
     if (inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen)) {
         return error.UnexpectedArgument;
     }
@@ -320,6 +326,12 @@ fn parseOptions(
         return error.VariableWithoutLimit;
     }
     plan.checkResidues() catch return error.InvalidModification;
+    if (strict_sites) {
+        if (plan.outsideUnimodSites()) |declaration| {
+            if (diagnostic) |detail| detail.value = declaration;
+            return error.OutsideUnimodSites;
+        }
+    }
     if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
     const input_value = if (inspection) "" else input orelse return error.MissingInput;
     const has_custom = cut_after != null or cut_before != null or restrict != null;

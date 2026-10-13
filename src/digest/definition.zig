@@ -38,7 +38,7 @@ pub const Definition = struct {
 
 pub const Error = error{InvalidDefinitionFile} || std.mem.Allocator.Error;
 
-const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable" };
+const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable", "strict_sites" };
 const KEYS_V1 = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed_mods" };
 const LENGTH_KEYS = [_][]const u8{ "min", "max" };
 const MASS_KEYS = LENGTH_KEYS;
@@ -188,8 +188,9 @@ pub fn parse(
     return result;
 }
 
-/// Reads `fixed`, `variable`, and `max_variable`: arrays of `[TERM]@POSITIONS` strings and the
-/// limit, which is required with variable modifications and refused without them.
+/// Reads `fixed`, `variable`, `max_variable`, and `strict_sites`: arrays of `[TERM]@POSITIONS`
+/// strings, the limit, which is required with variable modifications and refused without them,
+/// and whether positions must be within Unimod's sites.
 fn parseModifications(object: *const std.json.ObjectMap, plan: *mods.Plan, diagnostic: ?*rules.RuleFileDiagnostic) error{InvalidDefinitionFile}!void {
     for ([_]struct { []const u8, mods.Kind }{ .{ "fixed", .fixed }, .{ "variable", .variable } }) |field| {
         const value = object.get(field[0]) orelse continue;
@@ -209,9 +210,15 @@ fn parseModifications(object: *const std.json.ObjectMap, plan: *mods.Plan, diagn
     if (object.get("max_variable")) |field| {
         if (!plan.hasVariable()) return invalid(diagnostic, "max_variable", "requires variable modifications");
         const limit = try unsigned(field, null, "max_variable", 0, diagnostic);
-        plan.setMaxVariable(limit) catch return invalid(diagnostic, "max_variable", "expected 0 to 3");
+        plan.setMaxVariable(limit) catch return invalid(diagnostic, "max_variable", "expected 0 to 5");
     } else if (plan.hasVariable()) {
         return invalid(diagnostic, "max_variable", "required with variable modifications");
+    }
+    if (object.get("strict_sites")) |field| {
+        if (field != .bool) return invalid(diagnostic, "strict_sites", "expected true or false");
+        if (field.bool) {
+            if (plan.outsideUnimodSites() != null) return invalid(diagnostic, "strict_sites", "a modification is declared outside its Unimod sites");
+        }
     }
 }
 
@@ -221,10 +228,10 @@ pub fn modificationMessage(err: mods.PlanError) []const u8 {
         error.InvalidModification => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
         error.UnknownModification => "names no Unimod record",
         error.ConflictingFixedModifications => "two fixed modifications on one position",
-        error.UnplaceableModification => "a fixed modification always takes its positions",
+        error.CappedFixedModification => "a fixed modification takes no cap",
         error.RepeatedModification => "declared twice",
         error.TooManyModifications => "too many modifications",
-        error.InvalidVariableLimit => "expected 0 to 3",
+        error.InvalidVariableLimit => "expected 0 to 5",
     };
 }
 
