@@ -11,6 +11,7 @@ pub const digest = @import("digest");
 pub const compare = @import("compare");
 pub const definition = @import("definition");
 pub const mass = @import("mass");
+pub const mods = @import("mods");
 pub const residue = @import("residue");
 pub const random = @import("random");
 pub const transform = @import("transform");

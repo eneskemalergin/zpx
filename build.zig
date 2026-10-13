@@ -50,6 +50,19 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     mass_module.addImport("residue", residue_module);
+    const unimod_module = b.createModule(.{
+        .root_source_file = b.path("src/unimod.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    unimod_module.addImport("mass", mass_module);
+    const mods_module = b.createModule(.{
+        .root_source_file = b.path("src/mods.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    mods_module.addImport("mass", mass_module);
+    mods_module.addImport("unimod", unimod_module);
     const rules_module = b.createModule(.{
         .root_source_file = b.path("src/digest/rules.zig"),
         .target = target,
@@ -93,6 +106,7 @@ pub fn build(b: *std.Build) void {
     package_module.addImport("digest", digest_module);
     package_module.addImport("mass", mass_module);
     package_module.addImport("residue", residue_module);
+    package_module.addImport("mods", mods_module);
 
     const definition_module = b.createModule(.{
         .root_source_file = b.path("src/digest/definition.zig"),
@@ -257,6 +271,10 @@ pub fn build(b: *std.Build) void {
     const run_mass_tests = b.addRunArtifact(mass_tests);
     test_step.dependOn(&run_mass_tests.step);
 
+    const mods_tests = b.addTest(.{ .root_module = mods_module });
+    const run_mods_tests = b.addRunArtifact(mods_tests);
+    test_step.dependOn(&run_mods_tests.step);
+
     const rules_tests = b.addTest(.{ .root_module = rules_module });
     const run_rules_tests = b.addRunArtifact(rules_tests);
     test_step.dependOn(&run_rules_tests.step);
@@ -341,6 +359,22 @@ pub fn build(b: *std.Build) void {
     const check_tests = b.addTest(.{ .root_module = check_test_module });
     const run_check_tests = b.addRunArtifact(check_tests);
     test_step.dependOn(&run_check_tests.step);
+
+    // Regenerates `src/unimod.zig` from a Unimod snapshot: zig build unimod -- UNIMOD_XML DATE
+    const unimod_generator = b.addExecutable(.{
+        .name = "unimod-generate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/unimod/generate.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "mass", .module = mass_module }},
+        }),
+    });
+    const run_unimod_generator = b.addRunArtifact(unimod_generator);
+    if (b.args) |args| run_unimod_generator.addArgs(args);
+    run_unimod_generator.addArg(b.pathFromRoot("src/unimod.zig"));
+    const unimod_step = b.step("unimod", "Regenerate src/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
+    unimod_step.dependOn(&run_unimod_generator.step);
 
     const example = b.addExecutable(.{
         .name = "digest_count",
