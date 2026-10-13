@@ -1,0 +1,72 @@
+<!-- markdownlint-disable MD033 MD041 -->
+
+<h1 align="center">z-peptide</h1>
+
+<p align="center">
+  Exactly defined peptide sets from protein FASTA. Streaming, native, in Zig.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0">
+  <img src="https://img.shields.io/badge/status-early%20development-C17D10?style=flat-square" alt="Status: early development">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-4B9D6E?style=flat-square" alt="Apache 2.0"></a>
+</p>
+
+---
+
+z-peptide turns a protein database into the peptides a proteomics search will look for, and says exactly which ones: the enzyme rule, the specificity, the missed cleavages, the length and mass limits, and where each peptide sits in its protein. I am building it as the peptide side of my Zig mass-spectrometry tools, next to [zmz](https://github.com/eneskemalergin/zmz) and [mzBridge](https://github.com/eneskemalergin/mzBridge): digestion, decoys, and database checks for search engines and for people preparing their databases.
+
+It reads one protein at a time, so memory stays bounded by the longest protein unless a job needs the whole set (duplicates, overlap, unique peptides), and then it says so. The same input and settings always give the same bytes.
+
+## Commands
+
+The executable is `zpx`:
+
+- `zpx rules`: lists the built-in enzyme rules, explains one rule, and compares two rules bond by bond on a database. Custom rules come from options or a rule file.
+- `zpx digest`: full, semi-specific, or non-specific digestion with missed cleavages, length limits, the initiator methionine, and a neutral mass window with fixed modifications. Writes TSV with coordinates, FASTA, or counts.
+- `zpx decoy`: writes a target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminant, entrapment, and decoy inputs, shuffled-peptide entrapment proteins, and a JSON report of the target-decoy peptide overlap.
+- `zpx check`: reads a database to the end and reports malformed records with their line and column, the residue census, duplicate identifiers and sequences, existing decoy tags, and per-role peptide counts.
+
+## Quick start
+
+```bash
+zig build -Doptimize=ReleaseFast
+zig build test --summary all
+
+zpx rules --explain trypsin
+zpx digest human.fasta --digest trypsin --missed 2 --length 7:50 --format count
+zpx decoy human.fasta --method reverse-switch --digest trypsin > target-decoy.fasta
+zpx check target-decoy.fasta --definition peptides.json
+```
+
+A definition file holds the settings that define a peptide set, so the commands that take one agree on it:
+
+```json
+{"schema": "zpx.definition.v1", "rule": "trypsin", "specificity": "full", "missed": 2, "length": {"min": 7, "max": 50}}
+```
+
+`zpx check` exits 0 for a clean database, 3 when its report is complete but some record is malformed, 1 when it fails, and 2 for a usage error. Each command's `--help` lists its options.
+
+Requires **Zig 0.16.0** exactly and nothing else. Only x86_64 Linux is tested.
+
+## Zig API
+
+The same jobs are available as the `zpx` package module, exported by `build.zig`; [`src/root.zig`](src/root.zig) lists its modules, and [`examples/`](examples/) has a program built and run by `zig build test`.
+
+## Status
+
+Early development. The commands, their output, and the API may still change; nothing is promised until a release. Next come modifications and peptidoform masses, then the target-decoy search space that a search engine indexes, then mapping peptides back to proteins.
+
+z-peptide stops at the neutral peptide and its mass. It does not read spectra, score matches, estimate FDR, or infer proteins.
+
+## License
+
+Apache 2.0. See [LICENSE](LICENSE).
+
+---
+
+<p align="center"><em>
+Cut after each K,<br>
+a thousand fragments counted,<br>
+none of them misplaced.
+</em></p>
