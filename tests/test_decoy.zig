@@ -201,12 +201,12 @@ test "[property] - [decoy transforms]: random proteins keep length and compositi
     }
 }
 
-test "[property] - [decoy transforms]: long random proteins equal the oracles" {
-    // Proteins over few letters, so cleavage residues come in runs and segments are short and long.
-    // Nine cut letters take the table path.
+test "[property] - [decoy transforms]: long random proteins equal the oracles on the 32-at-a-time paths" {
+    // Proteins over few letters, so cleavage residues come in runs and segments are short and long;
+    // the output has room past the decoy, as the job gives it. Nine cut letters take the table path.
     var generator = random.Generator.init(77);
     var sequence: [900]u8 = undefined;
-    var got: [900]u8 = undefined;
+    var got: [900 + transform.room]u8 = undefined;
     var want: [900]u8 = undefined;
     var sites: [900]usize = undefined;
     var boundaries: [902]usize = undefined;

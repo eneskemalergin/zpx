@@ -1,7 +1,8 @@
 //! Decoy transforms: pure functions from a target protein (with its cleavage sites, a cut table,
 //! or a generator) to a decoy of the same length and composition.
 //!
-//! Each writes `out[0..sequence.len]`, which must not overlap `sequence`.
+//! Each writes `out[0..sequence.len]`, which must not overlap `sequence`. With `room` bytes or
+//! more past that in `out`, some transforms work 32 bytes at a time and leave those bytes unspecified.
 
 const std = @import("std");
 
@@ -12,6 +13,9 @@ const rules = @import("rules");
 /// The side of the bond a rule's cleavage residue sits on: `after` for rules that cut after
 /// their residue (trypsin), so it ends a peptide; `before` for rules that cut before it (Asp-N).
 pub const Side = rules.Direction;
+
+/// Bytes past `sequence.len` in `out` that let transforms write 32 bytes at a time.
+pub const room = 32;
 
 /// Cleavage residues: a byte-indexed table, and the letters themselves when there are at most
 /// `max_letters`, which `reverseSwitch` compares 32 residues at a time.
@@ -132,20 +136,21 @@ pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: Sid
 /// `boundaries` is 0, the sites in increasing order, then `sequence.len`.
 pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize, side: Side) void {
     std.debug.assert(boundaries.len >= 2 and boundaries[0] == 0 and boundaries[boundaries.len - 1] == sequence.len);
+    const has_room = out.len >= sequence.len + room;
     for (boundaries[0 .. boundaries.len - 1], boundaries[1..]) |start, end| {
-        var first = start;
-        var last = end;
-        switch (side) {
-            .after => if (end < sequence.len) {
-                last -= 1;
-                out[last] = sequence[last];
-            },
-            .before => if (start > 0) {
-                out[start] = sequence[start];
-                first += 1;
-            },
+        const first = if (side == .before and start > 0) start + 1 else start;
+        const last = if (side == .after and end < sequence.len) end - 1 else end;
+        if (has_room and last - first <= 32 and last >= 32) {
+            // One reversed 32-byte load ending at `last`; the bytes past the range are written
+            // again by later segments or fall in the room.
+            const chunk: Chunk = sequence[last - 32 ..][0..32].*;
+            out[first..][0..32].* = @shuffle(u8, chunk, undefined, reversed_lanes);
+        } else {
+            reverseInto(out[first..last], sequence[first..last]);
         }
-        reverseInto(out[first..last], sequence[first..last]);
+        // The residue at the site, written after the block that may cover it.
+        if (last < end) out[last] = sequence[last];
+        if (first > start) out[start] = sequence[start];
     }
 }
 

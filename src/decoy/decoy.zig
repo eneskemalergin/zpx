@@ -150,7 +150,8 @@ pub const Decoyer = struct {
     /// The decoy of `record`, valid until the next call.
     pub fn apply(self: *Decoyer, record: fasta.ProteinRecord) ![]const u8 {
         const sequence = record.sequence;
-        try self.out.resize(self.allocator, sequence.len);
+        // The transforms' room past the decoy lets them write 32 bytes at a time.
+        try self.out.resize(self.allocator, std.math.add(usize, sequence.len, transform.room) catch return error.InputTooLarge);
         const out = self.out.items;
         switch (self.options.method) {
             .reverse => transform.reverse(out, sequence, self.options.keep_initiator),
@@ -166,7 +167,7 @@ pub const Decoyer = struct {
             },
             .shuffle => transform.shuffle(out, sequence, self.options.keep_initiator, random.contentSeed(self.options.seed, &.{ record.identifier, sequence })),
         }
-        return out;
+        return out[0..sequence.len];
     }
 };
 
