@@ -4,10 +4,11 @@ const std = @import("std");
 
 const cli = @import("cli");
 const command = @import("command");
+const decoy_command = @import("decoy_command");
 const rules_command = @import("rules_command");
 const zpx = @import("zpx");
 
-const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules]\n";
+const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules|decoy]\n";
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -93,6 +94,15 @@ fn run(
         return .success;
     }
 
+    if (std.mem.eql(u8, first, "decoy")) {
+        var diagnostic: command.Diagnostic = .{};
+        decoy_command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
+            try writeDiagnostic(stderr, err, diagnostic);
+            return if (isUsageError(err)) .usage else .failure;
+        };
+        return .success;
+    }
+
     try stderr.print("error: unknown option: {s}\n{s}", .{ first, HELP_TEXT });
     return .usage;
 }
@@ -109,6 +119,7 @@ fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: command.Diagno
         try writer.writeByte('\n');
     }
     if (detail.byte) |byte| try writer.print("  byte: 0x{x:0>2}\n", .{byte});
+    if (detail.record) |record| try writer.print("  record: {d}\n", .{record});
     if (detail.rule.field()) |field| {
         try writer.print("  field: \"{f}\"{s}\n", .{ std.zig.fmtString(field), if (detail.rule.field_truncated) " (truncated)" else "" });
     }
@@ -144,6 +155,16 @@ fn isUsageError(err: anyerror) bool {
         error.InvalidModification,
         error.FixedModsWithoutMass,
         error.InvalidValue,
+        error.InvalidMethod,
+        error.InvalidOrder,
+        error.InvalidTaggedPolicy,
+        error.InvalidTag,
+        error.MissingDecoyRule,
+        error.UnexpectedDecoyRule,
+        error.RuleWithoutCleavageSide,
+        error.SeedWithoutShuffle,
+        error.InitiatorNotKept,
+        error.TargetsFirstFromStdin,
         => true,
         else => false,
     };
@@ -172,6 +193,18 @@ fn errorText(err: anyerror) []const u8 {
         error.InvalidModification => "invalid fixed modification",
         error.FixedModsWithoutMass => "fixed modifications need a mass range",
         error.InvalidValue => "invalid numeric value",
+        error.InvalidMethod => "invalid decoy method",
+        error.InvalidOrder => "invalid output order",
+        error.InvalidTaggedPolicy => "invalid tagged-record policy",
+        error.InvalidTag => "invalid decoy tag",
+        error.MissingDecoyRule => "decoy method needs a rule",
+        error.UnexpectedDecoyRule => "decoy method takes no rule",
+        error.RuleWithoutCleavageSide => "rule has no single cleavage side",
+        error.SeedWithoutShuffle => "--seed applies only to shuffle",
+        error.InitiatorNotKept => "--keep-initiator applies only to reverse and shuffle",
+        error.TargetsFirstFromStdin => "targets-first reads its input twice and needs a path",
+        error.TaggedInput => "input record already carries the decoy tag",
+        error.ReportWriteFailed => "cannot write report",
         error.InputOpenFailed => "cannot open FASTA input",
         error.RuleFileOpenFailed => "cannot open rule file",
         error.RuleFileReadFailed => "rule file read failed",
@@ -359,6 +392,37 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
         try std.testing.expectEqualStrings("", result.stdout);
         try std.testing.expectEqualStrings(case.message, result.stderr);
     }
+}
+
+test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
+    const usage_cases = [_]struct { args: []const []const u8, message: []const u8 }{
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--method", "pseudo-reverse" }, .message = "error: decoy method needs a rule\n" },
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--digest", "trypsin" }, .message = "error: decoy method takes no rule\n" },
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--method", "reverse-switch", "--digest", "formic-acid" }, .message = "error: rule has no single cleavage side\n" },
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--tag", "rev " }, .message = "error: invalid decoy tag: \"rev \"\n" },
+        .{ .args = &.{ "decoy", "-", "--order", "targets-first" }, .message = "error: targets-first reads its input twice and needs a path\n" },
+    };
+    for (usage_cases) |case| {
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [256]u8 = undefined;
+        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expectEqualStrings(case.message, result.stderr);
+    }
+
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">P1\nAK\n>rev_P1\nKA\n" });
+    const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
+    defer std.testing.allocator.free(input_path);
+    var stdout_buffer: [256]u8 = undefined;
+    var stderr_buffer: [512]u8 = undefined;
+    const result = try runForTest(&.{ "decoy", input_path }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+    var expected_buffer: [512]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buffer, "error: input record already carries the decoy tag: \"rev_\"\n  source: \"{f}\"\n  record: 1\n", .{std.zig.fmtString(input_path)});
+    try std.testing.expectEqualStrings(expected, result.stderr);
 }
 
 test "[cli] - [profile listing]: writes canonical semantic and source metadata" {

@@ -1,4 +1,4 @@
-//! Reads normalized protein records from one FASTA input.
+//! Reads normalized protein records from one FASTA input, and writes records back.
 //!
 //! A reader owns its current header and sequence. Returned records borrow
 //! those buffers until the next call to `next`.
@@ -304,6 +304,22 @@ fn stripTrailingCr(bytes: []const u8) []const u8 {
     return bytes;
 }
 
+/// Writes one record as `>`, `tag`, the identifier, a space and the description when there is
+/// one, a newline, then `sequence` on one line. A record read back has the tagged identifier, the
+/// same description, and the same sequence.
+pub fn writeRecord(writer: *std.Io.Writer, tag: []const u8, record: ProteinRecord, sequence: []const u8) std.Io.Writer.Error!void {
+    try writer.writeByte('>');
+    try writer.writeAll(tag);
+    try writer.writeAll(record.identifier);
+    if (record.description.len > 0) {
+        try writer.writeByte(' ');
+        try writer.writeAll(record.description);
+    }
+    try writer.writeByte('\n');
+    try writer.writeAll(sequence);
+    try writer.writeByte('\n');
+}
+
 const HeaderParts = struct {
     identifier: []const u8,
     description: []const u8,
@@ -374,6 +390,28 @@ test "[property] - [protein reader]: preserves records across buffered and unbuf
             try std.testing.expect((try reader.next()) == null);
         }
     }
+}
+
+test "[property] - [protein writer]: written records read back with the tag, description, and sequence" {
+    const input = ">first  two\twords \naa\nK\n>second\n\n>third\tdesc\nRR\n";
+    var source = std.Io.Reader.fixed(input);
+    var reader = Reader.init(std.testing.allocator, &source, "test");
+    defer reader.deinit();
+    var written: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&written);
+    while (try reader.next()) |record| try writeRecord(&writer, "rev_", record, record.sequence);
+    try std.testing.expectEqualStrings(">rev_first two\twords\nAAK\n>rev_second\n\n>rev_third desc\nRR\n", writer.buffered());
+
+    var again = std.Io.Reader.fixed(writer.buffered());
+    var second_reader = Reader.init(std.testing.allocator, &again, "test");
+    defer second_reader.deinit();
+    for ([_][3][]const u8{ .{ "rev_first", "two\twords", "AAK" }, .{ "rev_second", "", "" }, .{ "rev_third", "desc", "RR" } }) |expected| {
+        const record = (try second_reader.next()).?;
+        try std.testing.expectEqualStrings(expected[0], record.identifier);
+        try std.testing.expectEqualStrings(expected[1], record.description);
+        try std.testing.expectEqualStrings(expected[2], record.sequence);
+    }
+    try std.testing.expect((try second_reader.next()) == null);
 }
 
 test "[failure] - [protein reader]: rejects sequence before the first header" {

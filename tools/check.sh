@@ -52,7 +52,7 @@ trap 'rm -rf -- "$check_dir"' EXIT
 # --- Installed command checks ---
 
 "$binary" --help >"$check_dir/help.out" 2>"$check_dir/help.err"
-printf '%s\n' 'Usage: zpx [--help|--version|digest|rules]' >"$check_dir/help.expected"
+printf '%s\n' 'Usage: zpx [--help|--version|digest|rules|decoy]' >"$check_dir/help.expected"
 cmp -- "$check_dir/help.expected" "$check_dir/help.out"
 [[ ! -s $check_dir/help.err ]]
 
@@ -69,7 +69,7 @@ set -e
 [[ ! -s $check_dir/unknown.out ]]
 printf '%s\n%s\n' \
     'error: unknown option: --unknown' \
-    'Usage: zpx [--help|--version|digest|rules]' >"$check_dir/unknown.expected"
+    'Usage: zpx [--help|--version|digest|rules|decoy]' >"$check_dir/unknown.expected"
 cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 # --- Digest behavior checks ---
@@ -135,6 +135,35 @@ cmp -- "$check_dir/rules-help.expected" "$check_dir/rules-help.out"
 printf '%s\n' $'records=3\tresidues=23\tfirst_sites=4\tsecond_sites=5\tfirst_only=0\tsecond_only=1' >"$check_dir/compare.expected"
 cmp -- "$check_dir/compare.expected" "$check_dir/compare.out"
 [[ ! -s $check_dir/compare.err ]]
+
+"$binary" decoy --help >"$check_dir/decoy-help.out" 2>"$check_dir/decoy-help.err"
+printf '%s\n' \
+    'Usage: zpx decoy INPUT [--method reverse|reverse-switch|pseudo-reverse|shuffle] [RULE] [--keep-initiator] [--seed N] [--tag TEXT] [--tagged fail|pass] [--order interleaved|targets-first|decoys-only] [--report PATH]' \
+    '' \
+    'Writes a target-decoy protein FASTA: each target record, and a decoy of it whose identifier starts with the tag.' \
+    'INPUT is a FASTA path or - for standard input.' \
+    'Defaults: --method reverse --tag rev_ --tagged fail --order interleaved --seed 0' \
+    'reverse reads each protein backwards.' \
+    "reverse-switch reverses each protein, then moves each cleavage residue past the residue next to it, back to its rule's side of the bond." \
+    "pseudo-reverse reverses each segment between the rule's cleavage sites, keeping the residue at each site in place." \
+    'shuffle permutes each protein with xoshiro256** seeded from --seed, the identifier, and the residues; it is meant for entrapment and comparisons, not searches.' \
+    'RULE is --digest NAME, --rule-file PATH, or --cut-after RESIDUES|--cut-before RESIDUES with optional --restrict RESIDUES.' \
+    'reverse-switch and pseudo-reverse need a RULE whose cleavage residues sit on one side of the bond; restrictions do not change which residues move. The other methods take no RULE.' \
+    '--keep-initiator keeps a leading M first; it applies to reverse and shuffle. --seed applies to shuffle.' \
+    '--tagged fail stops at an input record whose identifier already starts with the tag; pass writes such records as targets and never decoys them again.' \
+    '--order targets-first writes every target, then every decoy, reading INPUT twice; it needs a path.' \
+    'Records are written as > identifier, a space and the description when there is one, then the uppercase sequence on one line.' \
+    '--report PATH writes a zpx.decoy-report.v1 JSON document with the settings and the counts of records, residues, decoys, and already-tagged records.' \
+    'Output from a failed command may be partial and must be discarded.' \
+    >"$check_dir/decoy-help.expected"
+cmp -- "$check_dir/decoy-help.expected" "$check_dir/decoy-help.out"
+[[ ! -s $check_dir/decoy-help.err ]]
+
+"$binary" decoy - --report "$check_dir/decoy-report.json" <tests/data/decoy.fa \
+    >"$check_dir/decoy.out" 2>"$check_dir/decoy.err"
+cmp -- tests/golden/decoy/reverse.fa "$check_dir/decoy.out"
+[[ ! -s $check_dir/decoy.err ]]
+grep -q '"decoys": 5,' "$check_dir/decoy-report.json"
 
 "$binary" rules --list >"$check_dir/profiles.out" 2>"$check_dir/profiles.err"
 [[ ! -s $check_dir/profiles.err ]]
