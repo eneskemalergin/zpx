@@ -6,6 +6,7 @@
 const std = @import("std");
 
 const cleavage = @import("cleavage");
+const mass = @import("mass");
 const rules = @import("rules");
 
 pub const SCHEMA = "zpx.definition.v1";
@@ -22,6 +23,7 @@ pub const Definition = struct {
     min_len: usize = 1,
     max_len: usize = std.math.maxInt(usize),
     initiator_met: bool = false,
+    mass: ?mass.Window = null,
 
     pub fn deinit(self: *Definition) void {
         if (self.owned_rule) |*rule| rule.deinit();
@@ -31,8 +33,9 @@ pub const Definition = struct {
 
 pub const Error = error{InvalidDefinitionFile} || std.mem.Allocator.Error;
 
-const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met" };
+const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed_mods" };
 const LENGTH_KEYS = [_][]const u8{ "min", "max" };
+const MASS_KEYS = LENGTH_KEYS;
 
 /// Parses one definition document. Resets `diagnostic` and fills it on invalid input.
 pub fn parse(
@@ -49,7 +52,8 @@ pub fn parse(
     defer scanner.deinit();
     var position: std.json.Diagnostics = .{};
     if (diagnostic != null) scanner.enableDiagnostics(&position);
-    const value = std.json.parseFromTokenSourceLeaky(std.json.Value, document_allocator, &scanner, .{}) catch |err| switch (err) {
+    // Numbers stay as their text, so masses parse exactly.
+    const value = std.json.parseFromTokenSourceLeaky(std.json.Value, document_allocator, &scanner, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             if (diagnostic) |detail| {
@@ -114,7 +118,54 @@ pub fn parse(
         if (field != .bool) return invalid(diagnostic, "initiator_met", "expected true or false");
         result.initiator_met = field.bool;
     }
+    if (object.get("mass")) |field| {
+        const bounds = switch (field) {
+            .object => |bounds| bounds,
+            else => return invalid(diagnostic, "mass", "expected an object"),
+        };
+        try rejectUnknownKeys(&bounds, MASS_KEYS[0..], "mass", diagnostic);
+        var window = mass.Window{};
+        if (bounds.get("min")) |min| window.min = try daltons(min, "min", diagnostic);
+        if (bounds.get("max")) |max| {
+            if (max != .null) window.max = try daltons(max, "max", diagnostic);
+        }
+        if (window.max < window.min) return invalidIn(diagnostic, "mass", "max", "expected null or at least min");
+        result.mass = window;
+    }
+    if (object.get("fixed_mods")) |field| {
+        const mods = switch (field) {
+            .object => |mods| mods,
+            else => return invalid(diagnostic, "fixed_mods", "expected an object"),
+        };
+        if (result.mass == null) return invalid(diagnostic, "fixed_mods", "requires mass");
+        var list: [26]mass.Fixed = undefined;
+        if (mods.count() > list.len) return invalid(diagnostic, "fixed_mods", "expected at most one modification per residue");
+        var iterator = mods.iterator();
+        var count: usize = 0;
+        while (iterator.next()) |entry| : (count += 1) {
+            const text = switch (entry.value_ptr.*) {
+                .number_string => |text| text,
+                else => return invalidIn(diagnostic, "fixed_mods", entry.key_ptr.*, "expected a number of daltons"),
+            };
+            list[count] = .{
+                .residues = entry.key_ptr.*,
+                .delta = mass.parseSignedDaltons(text) catch
+                    return invalidIn(diagnostic, "fixed_mods", entry.key_ptr.*, "expected at most nine decimal places"),
+            };
+        }
+        result.mass.?.residues = mass.Residues.standard().withFixed(list[0..count]) catch
+            return invalid(diagnostic, "fixed_mods", "expected residues A-Z with masses, each modified once, staying positive");
+    }
     return result;
+}
+
+fn daltons(value: std.json.Value, key: []const u8, diagnostic: ?*rules.RuleFileDiagnostic) error{InvalidDefinitionFile}!mass.Mass {
+    const message = "expected a non-negative number of daltons with at most nine decimal places";
+    const text = switch (value) {
+        .number_string => |text| text,
+        else => return invalidIn(diagnostic, "mass", key, message),
+    };
+    return mass.parseDaltons(text) catch invalidIn(diagnostic, "mass", key, message);
 }
 
 fn unsigned(
@@ -125,8 +176,12 @@ fn unsigned(
     diagnostic: ?*rules.RuleFileDiagnostic,
 ) error{InvalidDefinitionFile}!usize {
     const message = if (minimum == 0) "expected a non-negative integer" else "expected a positive integer";
+    // An integer that fits i64, written without a fraction or exponent; -0 is not one.
     const number = switch (value) {
-        .integer => |number| number,
+        .number_string => |text| if (std.json.Scanner.isNumberFormattedLikeAnInteger(text))
+            std.fmt.parseInt(i64, text, 10) catch return invalidIn(diagnostic, parent, key, message)
+        else
+            return invalidIn(diagnostic, parent, key, message),
         else => return invalidIn(diagnostic, parent, key, message),
     };
     if (number < minimum) return invalidIn(diagnostic, parent, key, message);

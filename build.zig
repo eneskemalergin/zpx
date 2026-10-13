@@ -66,6 +66,7 @@ pub fn build(b: *std.Build) void {
     digest_module.addImport("output", output_module);
     digest_module.addImport("rules", rules_module);
     digest_module.addImport("cleavage", cleavage_module);
+    digest_module.addImport("mass", mass_module);
 
     package_module.addImport("fasta", fasta_module);
     package_module.addImport("rules", rules_module);
@@ -80,6 +81,7 @@ pub fn build(b: *std.Build) void {
     });
     definition_module.addImport("cleavage", cleavage_module);
     definition_module.addImport("rules", rules_module);
+    definition_module.addImport("mass", mass_module);
     package_module.addImport("definition", definition_module);
 
     const command_module = b.createModule(.{
@@ -92,6 +94,7 @@ pub fn build(b: *std.Build) void {
     command_module.addImport("definition", definition_module);
     command_module.addImport("digest", digest_module);
     command_module.addImport("fasta", fasta_module);
+    command_module.addImport("mass", mass_module);
     command_module.addImport("rules", rules_module);
 
     const executable_module = b.createModule(.{
@@ -160,6 +163,7 @@ pub fn build(b: *std.Build) void {
     digest_test_module.addImport("definition", definition_module);
     digest_test_module.addImport("cleavage", cleavage_module);
     digest_test_module.addImport("rules", rules_module);
+    digest_test_module.addImport("mass", mass_module);
 
     const digest_tests = b.addTest(.{ .root_module = digest_test_module });
     const run_digest_tests = b.addRunArtifact(digest_tests);
