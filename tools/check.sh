@@ -52,7 +52,7 @@ trap 'rm -rf -- "$check_dir"' EXIT
 # --- Installed command checks ---
 
 "$binary" --help >"$check_dir/help.out" 2>"$check_dir/help.err"
-printf '%s\n' 'Usage: zpx [--help|--version|digest]' >"$check_dir/help.expected"
+printf '%s\n' 'Usage: zpx [--help|--version|digest|rules]' >"$check_dir/help.expected"
 cmp -- "$check_dir/help.expected" "$check_dir/help.out"
 [[ ! -s $check_dir/help.err ]]
 
@@ -69,7 +69,7 @@ set -e
 [[ ! -s $check_dir/unknown.out ]]
 printf '%s\n%s\n' \
     'error: unknown option: --unknown' \
-    'Usage: zpx [--help|--version|digest]' >"$check_dir/unknown.expected"
+    'Usage: zpx [--help|--version|digest|rules]' >"$check_dir/unknown.expected"
 cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 # --- Digest behavior checks ---
@@ -78,11 +78,6 @@ cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 printf '%s\n' \
     'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX [--fixed-mods MODS]] [--format tsv|fasta|count]' \
     '       zpx digest INPUT --definition PATH [--format tsv|fasta|count]' \
-    '       zpx digest --list-profiles' \
-    '       zpx digest --explain NAME' \
-    '       zpx digest --explain --rule-file PATH' \
-    '       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]' \
-    '       zpx digest --explain --definition PATH' \
     '' \
     'INPUT is a FASTA path or - for standard input.' \
     'Defaults: --specificity full --missed 0 --length 1: --format tsv' \
@@ -103,7 +98,7 @@ printf '%s\n' \
     'Count output reports records, residues, internal sites, and accepted occurrences; with --mass, also the occurrences skipped for holding B, J, X, or Z.' \
     'Output from a failed command may be partial and must be discarded.' \
     '' \
-    'Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.' \
+    'Profile names are case-sensitive canonical identities. Use zpx rules --list for the catalog or zpx rules --explain NAME for one rule.' \
     'Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.' \
     'Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.' \
     '--definition PATH reads the rule and every digestion setting from one zpx.definition.v1 JSON file; only --format may accompany it.' \
@@ -113,14 +108,42 @@ printf '%s\n' \
 cmp -- "$check_dir/digest-help.expected" "$check_dir/digest-help.out"
 [[ ! -s $check_dir/digest-help.err ]]
 
-"$binary" digest --list-profiles >"$check_dir/profiles.out" 2>"$check_dir/profiles.err"
+"$binary" rules --help >"$check_dir/rules-help.out" 2>"$check_dir/rules-help.err"
+printf '%s\n' \
+    'Usage: zpx rules --list' \
+    '       zpx rules --explain NAME' \
+    '       zpx rules --explain --rule-file PATH' \
+    '       zpx rules --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]' \
+    '       zpx rules --explain --definition PATH' \
+    '       zpx rules --compare RULE RULE INPUT [--format tsv|count]' \
+    '' \
+    '--list writes the profile catalog: name, status, shape, summary, and evidence.' \
+    '--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting.' \
+    '--compare reports the bonds of INPUT where exactly one of the two rules cuts.' \
+    'RULE is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json.' \
+    'INPUT is a FASTA path or - for standard input.' \
+    'TSV rows give the record, the identifier, the bond (zero-based: between residues bond - 1 and bond), the rule that cuts it, and up to four residues on each side of it.' \
+    "Count output reports records, residues, each rule's sites, and the bonds only the first or only the second rule cuts." \
+    'Profile names are case-sensitive canonical identities.' \
+    'Output from a failed command may be partial and must be discarded.' \
+    >"$check_dir/rules-help.expected"
+cmp -- "$check_dir/rules-help.expected" "$check_dir/rules-help.out"
+[[ ! -s $check_dir/rules-help.err ]]
+
+"$binary" rules --compare trypsin trypsin-no-proline - --format count <tests/data/digest-profiles.fa \
+    >"$check_dir/compare.out" 2>"$check_dir/compare.err"
+printf '%s\n' $'records=3\tresidues=23\tfirst_sites=4\tsecond_sites=5\tfirst_only=0\tsecond_only=1' >"$check_dir/compare.expected"
+cmp -- "$check_dir/compare.expected" "$check_dir/compare.out"
+[[ ! -s $check_dir/compare.err ]]
+
+"$binary" rules --list >"$check_dir/profiles.out" 2>"$check_dir/profiles.err"
 [[ ! -s $check_dir/profiles.err ]]
 IFS= read -r profile_header <"$check_dir/profiles.out"
 [[ $profile_header == $'name\tstatus\tshape\tsummary\tevidence' ]]
 grep -Fq $'trypsin\tsupported\tfixed_context\t' "$check_dir/profiles.out"
 grep -Fq 'OpenMS Enzymes.xml:Trypsin' "$check_dir/profiles.out"
 
-"$binary" digest --explain trypsin-no-proline >"$check_dir/explain.out" 2>"$check_dir/explain.err"
+"$binary" rules --explain trypsin-no-proline >"$check_dir/explain.out" 2>"$check_dir/explain.err"
 [[ ! -s $check_dir/explain.err ]]
 grep -Fqx 'profile: trypsin-no-proline' "$check_dir/explain.out"
 grep -Fqx 'shape: residue_set' "$check_dir/explain.out"
@@ -154,7 +177,7 @@ cmp -- tests/golden/digest/none.tsv "$check_dir/none.out"
 cmp -- tests/golden/digest/initiator.tsv "$check_dir/initiator.out"
 [[ ! -s $check_dir/initiator.err ]]
 
-"$binary" digest --explain --definition tests/data/digest-definition.json >"$check_dir/definition-explain.out" 2>"$check_dir/definition-explain.err"
+"$binary" rules --explain --definition tests/data/digest-definition.json >"$check_dir/definition-explain.out" 2>"$check_dir/definition-explain.err"
 [[ ! -s $check_dir/definition-explain.err ]]
 grep -Fqx 'profile: trypsin' "$check_dir/definition-explain.out"
 grep -Fqx '  specificity: semi' "$check_dir/definition-explain.out"
@@ -227,7 +250,9 @@ expect_error 2 'unknown option' digest tests/data/digest.fa --digest=trypsin
 for option in --digest --specificity --missed --length --format --cut-after --cut-before --restrict; do
     expect_error 2 'missing option value' digest tests/data/digest.fa "$option"
 done
-expect_error 2 'missing option value' digest --explain
+expect_error 2 'missing option value' rules --explain
+expect_error 2 'unknown option' digest --list-profiles
+expect_error 2 'missing FASTA input' rules --compare trypsin trypsin-low
 for value in '' -1 +1 ' 1' '1 ' 1x 18446744073709551616; do
     expect_error 2 'invalid numeric value' digest "$check_dir/missing.fa" --digest trypsin --missed "$value"
 done

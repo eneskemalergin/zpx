@@ -117,6 +117,17 @@ pub fn build(b: *std.Build) void {
     command_module.addImport("mass", mass_module);
     command_module.addImport("rules", rules_module);
 
+    const rules_command_module = b.createModule(.{
+        .root_source_file = b.path("src/digest/rules_command.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    rules_command_module.addImport("cli", cli_module);
+    rules_command_module.addImport("command", command_module);
+    rules_command_module.addImport("compare", compare_module);
+    rules_command_module.addImport("definition", definition_module);
+    rules_command_module.addImport("rules", rules_module);
+
     const executable_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -126,6 +137,7 @@ pub fn build(b: *std.Build) void {
     executable_module.addImport("zpx", package_module);
     executable_module.addImport("cli", cli_module);
     executable_module.addImport("command", command_module);
+    executable_module.addImport("rules_command", rules_command_module);
 
     const executable = b.addExecutable(.{
         .name = "zpx",
@@ -141,6 +153,7 @@ pub fn build(b: *std.Build) void {
     test_module.addImport("zpx", package_module);
     test_module.addImport("cli", cli_module);
     test_module.addImport("command", command_module);
+    test_module.addImport("rules_command", rules_command_module);
 
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
@@ -194,6 +207,7 @@ pub fn build(b: *std.Build) void {
     digest_test_module.addImport("mass", mass_module);
     digest_test_module.addImport("residue", residue_module);
     digest_test_module.addImport("compare", compare_module);
+    digest_test_module.addImport("rules_command", rules_command_module);
 
     const digest_tests = b.addTest(.{ .root_module = digest_test_module });
     const run_digest_tests = b.addRunArtifact(digest_tests);

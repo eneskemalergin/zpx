@@ -24,11 +24,6 @@ pub const Diagnostic = struct {
 const HELP_TEXT =
     "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX [--fixed-mods MODS]] [--format tsv|fasta|count]\n" ++
     "       zpx digest INPUT --definition PATH [--format tsv|fasta|count]\n" ++
-    "       zpx digest --list-profiles\n" ++
-    "       zpx digest --explain NAME\n" ++
-    "       zpx digest --explain --rule-file PATH\n" ++
-    "       zpx digest --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]\n" ++
-    "       zpx digest --explain --definition PATH\n" ++
     "\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
     "Defaults: --specificity full --missed 0 --length 1: --format tsv\n" ++
@@ -49,7 +44,7 @@ const HELP_TEXT =
     "Count output reports records, residues, internal sites, and accepted occurrences; with --mass, also the occurrences skipped for holding B, J, X, or Z.\n" ++
     "Output from a failed command may be partial and must be discarded.\n" ++
     "\n" ++
-    "Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.\n" ++
+    "Profile names are case-sensitive canonical identities. Use zpx rules --list for the catalog or zpx rules --explain NAME for one rule.\n" ++
     "Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.\n" ++
     "Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.\n" ++
     "--definition PATH reads the rule and every digestion setting from one zpx.definition.v1 JSON file; only --format may accompany it.\n" ++
@@ -78,53 +73,79 @@ pub fn run(
             try writer.writeAll(HELP_TEXT);
             return .{};
         }
-        if (std.mem.eql(u8, first, "--list-profiles")) {
-            _ = args.next();
-            try args.requireEnd();
-            try rules.writeCatalog(writer);
-            return .{};
-        }
-        if (std.mem.eql(u8, first, "--explain")) {
-            _ = args.next();
-            const next = args.peek() orelse return error.MissingOptionValue;
-            if (std.mem.startsWith(u8, next, "--")) {
-                const options = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, true, diagnostic);
-                try rules.writeExplanation(writer, options.profile);
-                if (owned_definition != null) try writeSettings(writer, options);
-                return .{};
-            }
-            const name = try args.requireValue();
-            try args.requireEnd();
-            const profile = rules.resolve(name) catch |err| {
-                if (diagnostic) |detail| detail.value = name;
-                return err;
-            };
-            try rules.writeExplanation(writer, profile);
-            return .{};
-        }
     }
 
     const options = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, false, diagnostic);
-    var reader = fasta.Reader.open(allocator, io, options.input) catch |err| {
+    var reader = try openInput(allocator, io, options.input, diagnostic);
+    defer reader.deinit();
+    return digest.runReader(allocator, &reader, options, writer) catch |err| {
+        recordInputFailure(&reader, options.input, diagnostic);
+        return err;
+    };
+}
+
+/// Opens a FASTA input, recording the path and cause in `diagnostic` when it cannot.
+pub fn openInput(allocator: std.mem.Allocator, io: std.Io, input: []const u8, diagnostic: ?*Diagnostic) !fasta.Reader {
+    return fasta.Reader.open(allocator, io, input) catch |err| {
         if (diagnostic) |detail| {
-            detail.source = options.input;
+            detail.source = input;
             detail.cause = err;
         }
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InputOpenFailed;
     };
-    defer reader.deinit();
-    return digest.runReader(allocator, &reader, options, writer) catch |err| {
-        if (reader.failure != null) {
-            if (diagnostic) |detail| {
-                detail.source = options.input;
-                detail.line = reader.line_number;
-                detail.column = reader.failure_column;
-                detail.byte = reader.failure_byte;
-                if (reader.owned_file_reader) |file_reader| detail.cause = file_reader.err;
-            }
+}
+
+/// Records where `reader` failed, when the failure was in the input.
+pub fn recordInputFailure(reader: *const fasta.Reader, input: []const u8, diagnostic: ?*Diagnostic) void {
+    if (reader.failure == null) return;
+    const detail = diagnostic orelse return;
+    detail.source = input;
+    detail.line = reader.line_number;
+    detail.column = reader.failure_column;
+    detail.byte = reader.failure_byte;
+    if (reader.owned_file_reader) |file_reader| detail.cause = file_reader.err;
+}
+
+/// Parses the rule options that `zpx rules --explain` takes: one rule (residue flags or a rule
+/// file) or a definition file, and nothing else.
+pub fn parseInspection(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: *cli.Args,
+    owned_rule: *?rules.OwnedRule,
+    owned_definition: *?definition.Definition,
+    diagnostic: ?*Diagnostic,
+) !digest.Options {
+    return parseOptions(allocator, io, args, owned_rule, owned_definition, true, diagnostic);
+}
+
+/// Reads and compiles a `zpx.rule.v1` file; `owned` holds the rule the profile borrows.
+pub fn loadRuleFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    owned: *?rules.OwnedRule,
+    diagnostic: ?*Diagnostic,
+) !rules.Profile {
+    errdefer if (diagnostic) |detail| {
+        detail.source = path;
+    };
+    const bytes = readBoundedFile(allocator, io, path, MAX_RULE_FILE_BYTES, diagnostic) catch |err| return switch (err) {
+        error.FileOpenFailed => error.RuleFileOpenFailed,
+        error.FileReadFailed => error.RuleFileReadFailed,
+        error.FileTooLarge => error.RuleFileTooLarge,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    defer allocator.free(bytes);
+    owned.* = rules.compileRuleFile(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
+        if (diagnostic) |detail| {
+            detail.line = detail.rule.line;
+            detail.column = detail.rule.column;
+            detail.cause = detail.rule.cause;
         }
         return err;
     };
+    return owned.*.?.profile();
 }
 
 // --- Option parsing ---
@@ -278,27 +299,9 @@ fn parseOptions(
             .format = format,
         };
     }
-    const profile = if (rule_file != null) blk: {
+    const profile = if (rule_file) |path| blk: {
         if (profile_name != null or has_custom) return error.ConflictingProfileRule;
-        errdefer if (diagnostic) |detail| {
-            detail.source = rule_file.?;
-        };
-        const bytes = readBoundedFile(allocator, io, rule_file.?, MAX_RULE_FILE_BYTES, diagnostic) catch |err| return switch (err) {
-            error.FileOpenFailed => error.RuleFileOpenFailed,
-            error.FileReadFailed => error.RuleFileReadFailed,
-            error.FileTooLarge => error.RuleFileTooLarge,
-            error.OutOfMemory => error.OutOfMemory,
-        };
-        defer allocator.free(bytes);
-        owned_rule.* = rules.compileRuleFile(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
-            if (diagnostic) |detail| {
-                detail.line = detail.rule.line;
-                detail.column = detail.rule.column;
-                detail.cause = detail.rule.cause;
-            }
-            return err;
-        };
-        break :blk owned_rule.*.?.profile();
+        break :blk try loadRuleFile(allocator, io, path, owned_rule, diagnostic);
     } else if (has_custom) blk: {
         if (profile_name != null) return error.ConflictingProfileRule;
         break :blk try rules.compileCustom(
@@ -355,7 +358,8 @@ fn readBoundedFile(
     return bytes;
 }
 
-fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
+/// Writes the digestion settings a definition sets, every default made explicit.
+pub fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
     try writer.writeAll("settings:\n");
     try writer.print("  specificity: {s}\n", .{@tagName(options.specificity)});
     if (options.specificity == .none) {

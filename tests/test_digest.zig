@@ -9,6 +9,7 @@ const command = @import("command");
 const definition = @import("definition");
 const cleavage = @import("cleavage");
 const ResidueSet = @import("residue").Set;
+const rules_command = @import("rules_command");
 const rules = @import("rules");
 const mass = @import("mass");
 
@@ -865,13 +866,17 @@ fn runCustomFileWithAllocator(
     var output_buffer: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
     var diagnostic: command.Diagnostic = .{};
-    const counts = try command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
-    try std.testing.expectEqual(if (inspection) digest.Counts{} else digest.Counts{
-        .records = 3,
-        .residues = 11,
-        .sites = sites,
-        .peptides = sites + 2,
-    }, counts);
+    if (inspection) {
+        try rules_command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
+    } else {
+        const counts = try command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
+        try std.testing.expectEqual(digest.Counts{
+            .records = 3,
+            .residues = 11,
+            .sites = sites,
+            .peptides = sites + 2,
+        }, counts);
+    }
     try std.testing.expect(writer.buffered().len != 0);
 }
 
@@ -2500,7 +2505,7 @@ test "[integration] - [mass window]: a definition file with masses matches the o
     var explain_buffer: [4096]u8 = undefined;
     var explain = std.Io.Writer.fixed(&explain_buffer);
     var explain_args = cli.Args.init(&.{ "--explain", "--definition", definition_path });
-    _ = try command.run(std.testing.allocator, std.testing.io, &explain_args, &explain, null);
+    try rules_command.run(std.testing.allocator, std.testing.io, &explain_args, &explain, null);
     try std.testing.expect(std.mem.indexOf(u8, explain.buffered(), "  mass: 200.000000000:900.250000000\n  fixed_mod: C:+57.021464000\n") != null);
 
     var conflict_args = cli.Args.init(&.{ "tests/data/digest.fa", "--definition", definition_path, "--mass", "1:2" });
@@ -2522,7 +2527,6 @@ test "[failure] - [mass window]: rejects malformed mass options" {
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "c:1" }, .err = error.InvalidModification },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "C:1," }, .err = error.InvalidModification },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "B:1" }, .err = error.InvalidModification },
-        .{ .args = &.{ "--explain", "--digest", "trypsin", "--mass", "1:" }, .err = error.UnexpectedArgument },
     };
     for (cases) |case| {
         var args = cli.Args.init(case.args);
@@ -2531,6 +2535,12 @@ test "[failure] - [mass window]: rejects malformed mass options" {
         try std.testing.expectError(case.err, command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
         try std.testing.expectEqualStrings("", writer.buffered());
     }
+    // A rule explanation takes no mass window.
+    var args = cli.Args.init(&.{ "--explain", "--digest", "trypsin", "--mass", "1:" });
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try std.testing.expectError(error.UnexpectedArgument, rules_command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
+    try std.testing.expectEqualStrings("", writer.buffered());
 }
 
 test "[property] - [mass spans]: every mass kernel matches the reference on long proteins with equal masses" {
