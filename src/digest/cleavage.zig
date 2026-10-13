@@ -32,13 +32,14 @@ pub fn findSites(compiled: rules.CompiledRule, sequence: []const u8, out: []usiz
     return finder.find(sequence, out);
 }
 
-/// A rule prepared once for finding the sites of many proteins: a context rule's anchor
-/// residues are found here, not per protein.
+/// A rule prepared once for finding the sites of many proteins: a context rule's chunked
+/// evaluation or anchor residues are built here, not per protein.
 pub const SiteFinder = struct {
     rule: rules.CompiledRule,
     context: ContextPlan = .generic,
 
     const ContextPlan = union(enum) {
+        vector: VectorContext,
         anchored: ContextAnchor,
         generic,
     };
@@ -46,7 +47,14 @@ pub const SiteFinder = struct {
     pub fn init(compiled: rules.CompiledRule) SiteFinder {
         var finder: SiteFinder = .{ .rule = compiled };
         if (compiled != .context) return finder;
-        if (ContextAnchor.of(compiled.context)) |found| finder.context = .{ .anchored = found };
+        const rule = compiled.context;
+        const vector = VectorContext.of(rule);
+        const anchor = ContextAnchor.of(rule);
+        if (vector != null and (anchor == null or vector.?.cost() < anchor.?.cost(rule))) {
+            finder.context = .{ .vector = vector.? };
+        } else if (anchor) |found| {
+            finder.context = .{ .anchored = found };
+        }
         return finder;
     }
 
@@ -975,6 +983,7 @@ fn findSitesSimdKr(sequence: []const u8, out: []usize) usize {
 
 fn findSitesContext(rule: rules.ContextRule, plan: *const SiteFinder.ContextPlan, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
     switch (plan.*) {
+        .vector => |*vector| return findSitesVectorContext(rule, vector, sequence, out),
         .anchored => |anchor| return findSitesAnchoredContext(rule, anchor, sequence, out),
         .generic => {},
     }
@@ -1027,6 +1036,191 @@ fn findSitesSingleAndPairContext(rule: rules.ContextRule, sequence: []const u8, 
     return count;
 }
 
+/// A context rule evaluated for 32 bonds at once. Each distinct (offset, letter) the rule's
+/// patterns name is compared once per chunk; sets are unions of those comparisons, patterns are
+/// intersections of sets, and the rule combines patterns as `contextAccepts` does. A set is its
+/// letters when it has at most `ResidueList.capacity` of them, or else the complement of such a
+/// list among the letters: proteins hold only the letters A to Z, so the complement decides
+/// membership exactly. Rules beyond the limits below, or with a pattern anchored at the protein
+/// start, keep the per-bond paths.
+const VectorContext = struct {
+    const max_width = 4;
+    /// Offsets from the chunk start: `-(max_width - 1)` for the farthest residue before the bond
+    /// up to `max_width` for the farthest after it.
+    const max_shifts = 2 * max_width;
+    const max_compares = 32;
+    const max_sets = 16;
+    const max_patterns = 16;
+    const max_alternatives = 4;
+    const max_rejects = 4;
+
+    const Compare = struct { shift: u8, letter: u8 };
+    const SetPlan = struct { compares: u32, negate: bool };
+    const PatternPlan = struct { sets: u16 };
+    const AlternativePlan = struct { match: u8, rejects: u16 };
+
+    shift_count: usize = 0,
+    shifts: [max_shifts]isize = undefined,
+    compare_count: usize = 0,
+    compares: [max_compares]Compare = undefined,
+    set_count: usize = 0,
+    sets: [max_sets]SetPlan = undefined,
+    pattern_count: usize = 0,
+    patterns: [max_patterns]PatternPlan = undefined,
+    alternative_count: usize = 0,
+    alternatives: [max_alternatives]AlternativePlan = undefined,
+    /// Global rejects, as a mask over `patterns`.
+    rejects: u16 = 0,
+    /// The most residues any pattern reads before and after its bond.
+    reach_before: usize = 0,
+    reach_after: usize = 0,
+
+    fn of(rule: rules.ContextRule) ?VectorContext {
+        if (rule.alternatives.len > max_alternatives or rule.reject.len > max_rejects) return null;
+        var plan: VectorContext = .{ .alternative_count = rule.alternatives.len };
+        for (rule.alternatives, 0..) |alternative, index| {
+            if (alternative.reject.len > max_rejects) return null;
+            var rejects: u16 = 0;
+            for (alternative.reject) |pattern| rejects |= @as(u16, 1) << (plan.addPattern(pattern) orelse return null);
+            plan.alternatives[index] = .{ .match = plan.addPattern(alternative.match) orelse return null, .rejects = rejects };
+        }
+        for (rule.reject) |pattern| plan.rejects |= @as(u16, 1) << (plan.addPattern(pattern) orelse return null);
+        return plan;
+    }
+
+    fn addPattern(self: *VectorContext, pattern: rules.Pattern) ?u4 {
+        if (pattern.anchor != .none) return null;
+        if (pattern.before.len > max_width or pattern.after.len > max_width) return null;
+        var sets: u16 = 0;
+        for (pattern.before, 0..) |set, offset| sets |= @as(u16, 1) << (self.addSet(set, -@as(isize, @intCast(offset))) orelse return null);
+        for (pattern.after, 0..) |set, offset| sets |= @as(u16, 1) << (self.addSet(set, @as(isize, @intCast(offset)) + 1) orelse return null);
+        self.reach_before = @max(self.reach_before, pattern.before.len);
+        self.reach_after = @max(self.reach_after, pattern.after.len);
+        for (self.patterns[0..self.pattern_count], 0..) |existing, index| {
+            if (existing.sets == sets) return @intCast(index);
+        }
+        if (self.pattern_count == max_patterns) return null;
+        self.patterns[self.pattern_count] = .{ .sets = sets };
+        self.pattern_count += 1;
+        return @intCast(self.pattern_count - 1);
+    }
+
+    fn addSet(self: *VectorContext, set: residue.Set, shift: isize) ?u4 {
+        var negate = false;
+        const list = ResidueList.of(set) orelse blk: {
+            // Only sets within the letters can be decided by their complement among them.
+            if (!set.without(residue.all).isEmpty()) return null;
+            negate = true;
+            break :blk ResidueList.of(residue.all.without(set)) orelse return null;
+        };
+        var compares: u32 = 0;
+        for (list.bytes[0..list.len]) |letter| compares |= @as(u32, 1) << (self.addCompare(shift, letter) orelse return null);
+        for (self.sets[0..self.set_count], 0..) |existing, index| {
+            if (existing.compares == compares and existing.negate == negate) return @intCast(index);
+        }
+        if (self.set_count == max_sets) return null;
+        self.sets[self.set_count] = .{ .compares = compares, .negate = negate };
+        self.set_count += 1;
+        return @intCast(self.set_count - 1);
+    }
+
+    fn addCompare(self: *VectorContext, shift: isize, letter: u8) ?u5 {
+        const shift_index = for (self.shifts[0..self.shift_count], 0..) |existing, index| {
+            if (existing == shift) break index;
+        } else blk: {
+            self.shifts[self.shift_count] = shift;
+            self.shift_count += 1;
+            break :blk self.shift_count - 1;
+        };
+        for (self.compares[0..self.compare_count], 0..) |existing, index| {
+            if (existing.shift == shift_index and existing.letter == letter) return @intCast(index);
+        }
+        if (self.compare_count == max_compares) return null;
+        self.compares[self.compare_count] = .{ .shift = @intCast(shift_index), .letter = letter };
+        self.compare_count += 1;
+        return @intCast(self.compare_count - 1);
+    }
+
+    /// Estimated cycles per 32 bonds; see `ContextAnchor.cost`.
+    fn cost(self: *const VectorContext) f64 {
+        var terms: usize = 0;
+        for (self.sets[0..self.set_count]) |set| terms += @popCount(set.compares);
+        for (self.patterns[0..self.pattern_count]) |pattern| terms += @popCount(pattern.sets);
+        return 7 + 0.6 * @as(f64, @floatFromInt(self.compare_count)) + 3.4 * @as(f64, @floatFromInt(terms));
+    }
+
+    /// Lane `i` is set when bond `pos + i + 1` is a site. Reads residues
+    /// `pos + 1 - reach_before` to `pos + 32 + reach_after`.
+    inline fn sites(self: *const VectorContext, sequence: []const u8, pos: usize) u32 {
+        var chunks: [max_shifts]SimdBytes = undefined;
+        for (self.shifts[0..self.shift_count], 0..) |shift, index| {
+            chunks[index] = sequence[@as(usize, @intCast(@as(isize, @intCast(pos)) + shift))..][0..SIMD_CHUNK].*;
+        }
+        var equal: [max_compares]u32 = undefined;
+        for (self.compares[0..self.compare_count], 0..) |compare, index| {
+            equal[index] = laneMask(chunks[compare.shift] == @as(SimdBytes, @splat(compare.letter)));
+        }
+        var set_masks: [max_sets]u32 = undefined;
+        for (self.sets[0..self.set_count], 0..) |set, index| {
+            var mask: u32 = 0;
+            var rest = set.compares;
+            while (rest != 0) : (rest &= rest - 1) mask |= equal[@ctz(rest)];
+            set_masks[index] = if (set.negate) ~mask else mask;
+        }
+        var pattern_masks: [max_patterns]u32 = undefined;
+        for (self.patterns[0..self.pattern_count], 0..) |pattern, index| {
+            var mask: u32 = ~@as(u32, 0);
+            var rest = pattern.sets;
+            while (rest != 0) : (rest &= rest - 1) mask &= set_masks[@ctz(rest)];
+            pattern_masks[index] = mask;
+        }
+        var accepted: u32 = 0;
+        for (self.alternatives[0..self.alternative_count]) |alternative| {
+            var mask = pattern_masks[alternative.match];
+            var rest = alternative.rejects;
+            while (rest != 0) : (rest &= rest - 1) mask &= ~pattern_masks[@ctz(rest)];
+            accepted |= mask;
+        }
+        var rest = self.rejects;
+        while (rest != 0) : (rest &= rest - 1) accepted &= ~pattern_masks[@ctz(rest)];
+        return accepted;
+    }
+};
+
+/// Bonds near the ends, where a pattern would read outside the protein, go bond by bond; the
+/// rest go 32 at a time.
+fn findSitesVectorContext(rule: rules.ContextRule, vector: *const VectorContext, sequence: []const u8, out: []usize) usize {
+    // A chunk at `pos` covers bonds `pos + 1` to `pos + 32`; it may start once every pattern's
+    // residues before the first bond exist, and must end where every bond is internal and every
+    // pattern's residues after the last bond exist.
+    const first = @max(vector.reach_before, 1) - 1;
+    const tail = @max(vector.reach_after, 1);
+    var count = findSitesGenericContextBetween(rule, sequence, out, 1, @min(first + 1, sequence.len), 0);
+    var pos = first;
+    while (pos + SIMD_CHUNK + tail <= sequence.len) : (pos += SIMD_CHUNK) {
+        var mask = vector.sites(sequence, pos);
+        while (mask != 0) : (mask &= mask - 1) {
+            out[count] = pos + @ctz(mask) + 1;
+            count += 1;
+        }
+    }
+    return findSitesGenericContext(rule, sequence, out, pos + 1, count);
+}
+
+/// Residue frequencies by letter, A to Z, in UniProtKB/Swiss-Prot proteins: the expected share of
+/// positions holding each residue, for estimating how many bonds an anchor residue selects.
+/// Ambiguity codes and the rare U and O count as absent.
+const residue_frequency = blk: {
+    var table: [26]f64 = @splat(0);
+    for ([_]struct { u8, f64 }{
+        .{ 'A', 0.0825 }, .{ 'R', 0.0553 }, .{ 'N', 0.0406 }, .{ 'D', 0.0546 }, .{ 'C', 0.0138 },
+        .{ 'Q', 0.0393 }, .{ 'E', 0.0672 }, .{ 'G', 0.0707 }, .{ 'H', 0.0227 }, .{ 'I', 0.0591 },
+        .{ 'L', 0.0965 }, .{ 'K', 0.0580 }, .{ 'M', 0.0241 }, .{ 'F', 0.0386 }, .{ 'P', 0.0474 },
+        .{ 'S', 0.0665 }, .{ 'T', 0.0536 }, .{ 'W', 0.0110 }, .{ 'Y', 0.0292 }, .{ 'V', 0.0686 },
+    }) |entry| table[entry[0] - 'A'] = entry[1];
+    break :blk table;
+};
+
 /// Residues that every site must show next to its bond: each alternative of a context rule
 /// requires its nearest residue before the bond to be in one set, or its nearest residue after
 /// the bond to be in another. The union of the smaller of each alternative's two sets, kept per
@@ -1062,6 +1256,28 @@ const ContextAnchor = struct {
         return mask;
     }
 
+    /// Estimated cycles per 32 bonds: the expected candidates in a typical protein, each checked
+    /// against every pattern position. With `VectorContext.cost`, fitted on the context rules of
+    /// the catalog over the human proteome.
+    fn cost(self: *const ContextAnchor, rule: rules.ContextRule) f64 {
+        var positions: usize = 0;
+        for (rule.alternatives) |alternative| {
+            positions += alternative.match.before.len + alternative.match.after.len;
+            for (alternative.reject) |pattern| positions += pattern.before.len + pattern.after.len;
+        }
+        for (rule.reject) |pattern| positions += pattern.before.len + pattern.after.len;
+        const expected = 32 * (frequencyOf(&self.before) + frequencyOf(&self.after));
+        return expected * (12 + 2.2 * @as(f64, @floatFromInt(positions)));
+    }
+
+    fn frequencyOf(list: *const ResidueList) f64 {
+        var total: f64 = 0;
+        for (list.bytes[0..list.len]) |byte| {
+            if (byte >= 'A' and byte <= 'Z') total += residue_frequency[byte - 'A'];
+        }
+        return total;
+    }
+
     fn members(set: *const residue.Set) u32 {
         var total: u32 = 0;
         for (set.words) |word| total += @popCount(word);
@@ -1094,9 +1310,14 @@ fn findSitesAnchoredContext(rule: rules.ContextRule, anchor: ContextAnchor, sequ
 
 /// Checks every bond from `from`, with `already` sites in `out`.
 fn findSitesGenericContext(rule: rules.ContextRule, sequence: []const u8, out: []usize, from: usize, already: usize) usize {
+    return findSitesGenericContextBetween(rule, sequence, out, from, sequence.len, already);
+}
+
+/// Checks bonds `from` up to `end`, with `already` sites in `out`.
+fn findSitesGenericContextBetween(rule: rules.ContextRule, sequence: []const u8, out: []usize, from: usize, end: usize, already: usize) usize {
     var count = already;
     var bond = @max(from, 1);
-    while (bond < sequence.len) : (bond += 1) {
+    while (bond < end) : (bond += 1) {
         if (!contextAccepts(rule, sequence, bond)) continue;
         out[count] = bond;
         count += 1;
@@ -1385,4 +1606,58 @@ test "[edge] - [spans]: the non-specific count is exact near the limit and repor
     // A window shorter than the protein: lengths 3 to 5 in 10 residues give 8 + 7 + 6 spans.
     try std.testing.expectEqual(@as(usize, 21), try countSpans(&.{}, 10, .{ .specificity = .none, .missed = 0, .min_len = 3, .max_len = 5 }));
     try std.testing.expectEqual(@as(usize, 0), try countSpans(&.{}, 2, .{ .specificity = .none, .missed = 0, .min_len = 3, .max_len = 5 }));
+}
+
+test "[property] - [context sites]: the chunked, anchored, and per-bond paths agree on every catalog context rule" {
+    var prng = std.Random.DefaultPrng.init(0xc0de);
+    const random = prng.random();
+    var vector_rules: usize = 0;
+    for (rules.catalogIds()) |name| {
+        const profile = rules.resolve(name) catch continue;
+        if (profile.rule != .context) continue;
+        vector_rules += @intFromBool(try expectContextPathsAgree(profile.rule.context, random));
+    }
+    try std.testing.expectEqual(@as(usize, 31), vector_rules);
+
+    // Rules naming a set and its complement at one offset, which the chunked path must keep apart.
+    const p_set = [_]residue.Set{residue.Set.init("P")};
+    const not_p = [_]residue.Set{residue.all.without(residue.Set.init("P"))};
+    const k_set = [_]residue.Set{residue.Set.init("K")};
+    const r_set = [_]residue.Set{residue.Set.init("R")};
+    const complements = [_]rules.ContextRule{
+        .{ .alternatives = &.{
+            .{ .match = .{ .before = &k_set, .after = &not_p } },
+            .{ .match = .{ .before = &r_set, .after = &p_set } },
+        } },
+        .{ .alternatives = &.{.{ .match = .{ .before = &k_set } }}, .reject = &.{ .{ .after = &not_p }, .{ .before = &p_set } } },
+    };
+    for (complements) |rule| try std.testing.expect(try expectContextPathsAgree(rule, random));
+}
+
+/// Checks the chunked and anchored paths, where the rule has them, against the per-bond path on
+/// random proteins; returns whether the chunked path applies.
+fn expectContextPathsAgree(rule: rules.ContextRule, random: std.Random) !bool {
+    var sequence: [300]u8 = undefined;
+    var expected: [300]usize = undefined;
+    var actual: [300]usize = undefined;
+    // Few letters make every context, exception, and run of residues common.
+    const alphabets = [_][]const u8{ residue.letters, "DEKPRGW", "KRPWM", "DEVHQIL", "AFILMVYW" };
+    const vector = VectorContext.of(rule);
+    const anchor = ContextAnchor.of(rule);
+    for (0..300) |_| {
+        const len = random.uintLessThan(usize, sequence.len + 1);
+        const alphabet = alphabets[random.uintLessThan(usize, alphabets.len)];
+        for (sequence[0..len]) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        const s = sequence[0..len];
+        const count = findSitesGenericContext(rule, s, &expected, 1, 0);
+        if (vector) |*plan| {
+            const got = findSitesVectorContext(rule, plan, s, &actual);
+            try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..got]);
+        }
+        if (anchor) |found| {
+            const got = findSitesAnchoredContext(rule, found, s, &actual);
+            try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..got]);
+        }
+    }
+    return vector != null;
 }
