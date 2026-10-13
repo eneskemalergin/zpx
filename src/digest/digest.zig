@@ -63,6 +63,7 @@ pub const MassWindow = mass.Window;
 pub const Spans = struct {
     allocator: std.mem.Allocator,
     set: SpanSet,
+    finder: cleavage.SiteFinder,
     /// Per protein: 0, its sites, then its length.
     boundaries_buffer: std.ArrayList(usize) = .empty,
     /// A rule without sites needs only the two ends, so it allocates nothing.
@@ -82,7 +83,7 @@ pub const Spans = struct {
 
     pub fn init(allocator: std.mem.Allocator, set: SpanSet) error{ InvalidLength, InvalidMass }!Spans {
         if (set.min_len == 0 or set.min_len > set.max_len) return error.InvalidLength;
-        var self = Spans{ .allocator = allocator, .set = set };
+        var self = Spans{ .allocator = allocator, .set = set, .finder = .init(set.profile.rule) };
         if (set.mass) |window| {
             if (window.min > window.max) return error.InvalidMass;
             for (window.residues.masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
@@ -112,7 +113,7 @@ pub const Spans = struct {
             try self.boundaries_buffer.resize(self.allocator, slots);
             break :buffer self.boundaries_buffer.items;
         };
-        const site_count = if (sequence.len == 0) 0 else cleavage.findSites(self.set.profile.rule, sequence, boundaries[1..]);
+        const site_count = if (sequence.len == 0) 0 else self.finder.find(sequence, boundaries[1..]);
         boundaries[0] = 0;
         boundaries[site_count + 1] = sequence.len;
         self.boundaries = boundaries[0 .. site_count + 2];

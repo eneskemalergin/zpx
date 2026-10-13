@@ -128,6 +128,7 @@ pub const Decoyer = struct {
     options: Options,
     cleavage: Cleavage = .{ .side = .after, .residues = .{} },
     cut: transform.Cut = .init(.{}),
+    finder: cleavage.SiteFinder = .init(.no_cleavage),
     out: std.ArrayList(u8) = .empty,
     boundaries: std.ArrayList(usize) = .empty,
 
@@ -138,6 +139,7 @@ pub const Decoyer = struct {
             const profile = options.profile orelse return error.MissingDecoyRule;
             self.cleavage = cleavageOf(profile.rule) orelse return error.RuleWithoutCleavageSide;
             self.cut = .init(self.cleavage.residues);
+            self.finder = .init(profile.rule);
         }
         return self;
     }
@@ -160,7 +162,7 @@ pub const Decoyer = struct {
                 // Room for both ends and up to `len - 1` sites.
                 try self.boundaries.resize(self.allocator, @max(std.math.add(usize, sequence.len, 1) catch return error.InputTooLarge, 2));
                 const slots = self.boundaries.items;
-                const sites = if (sequence.len == 0) 0 else cleavage.findSites(self.options.profile.?.rule, sequence, slots[1..]);
+                const sites = if (sequence.len == 0) 0 else self.finder.find(sequence, slots[1..]);
                 slots[0] = 0;
                 slots[sites + 1] = sequence.len;
                 transform.pseudoReverse(out, sequence, slots[0 .. sites + 2], self.cleavage.side);

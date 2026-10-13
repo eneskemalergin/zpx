@@ -26,13 +26,39 @@ const kernel_alignment = 64;
 /// The caller supplies `out.len >= sequence.len`; capacity is not checked here.
 /// A no-cleavage rule needs no output capacity.
 /// Every site is a bond strictly inside the protein: `0 < site < sequence.len`.
+/// Prepares the rule on every call; a caller scanning many proteins keeps a `SiteFinder`.
 pub fn findSites(compiled: rules.CompiledRule, sequence: []const u8, out: []usize) usize {
-    return switch (compiled) {
-        .residue => |residue_rule| @call(.never_inline, findSitesResidue, .{ residue_rule, sequence, out }),
-        .context => |context_rule| @call(.never_inline, findSitesContext, .{ context_rule, sequence, out }),
-        .no_cleavage => 0,
-    };
+    const finder = SiteFinder.init(compiled);
+    return finder.find(sequence, out);
 }
+
+/// A rule prepared once for finding the sites of many proteins: a context rule's anchor
+/// residues are found here, not per protein.
+pub const SiteFinder = struct {
+    rule: rules.CompiledRule,
+    context: ContextPlan = .generic,
+
+    const ContextPlan = union(enum) {
+        anchored: ContextAnchor,
+        generic,
+    };
+
+    pub fn init(compiled: rules.CompiledRule) SiteFinder {
+        var finder: SiteFinder = .{ .rule = compiled };
+        if (compiled != .context) return finder;
+        if (ContextAnchor.of(compiled.context)) |found| finder.context = .{ .anchored = found };
+        return finder;
+    }
+
+    /// Writes the sites of `sequence` as `findSites` does.
+    pub fn find(self: *const SiteFinder, sequence: []const u8, out: []usize) usize {
+        return switch (self.rule) {
+            .residue => |residue_rule| @call(.never_inline, findSitesResidue, .{ residue_rule, sequence, out }),
+            .context => |context_rule| @call(.never_inline, findSitesContext, .{ context_rule, &self.context, sequence, out }),
+            .no_cleavage => 0,
+        };
+    }
+};
 
 // --- Peptide windows ---
 
@@ -947,8 +973,11 @@ fn findSitesSimdKr(sequence: []const u8, out: []usize) usize {
     return count;
 }
 
-fn findSitesContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
-    if (ContextAnchor.of(rule)) |anchor| return findSitesAnchoredContext(rule, anchor, sequence, out);
+fn findSitesContext(rule: rules.ContextRule, plan: *const SiteFinder.ContextPlan, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
+    switch (plan.*) {
+        .anchored => |anchor| return findSitesAnchoredContext(rule, anchor, sequence, out),
+        .generic => {},
+    }
     return switch (rule.kernel) {
         .generic => findSitesGenericContext(rule, sequence, out, 1, 0),
         .single_and_pair_alternatives => findSitesSingleAndPairContext(rule, sequence, out),
