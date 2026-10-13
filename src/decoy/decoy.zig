@@ -241,7 +241,7 @@ pub const Entrapper = struct {
     /// Target-side pieces of at least `checked_len` residues, for the collision check.
     store: identity.Store,
     pieces: std.ArrayList(identity.Span) = .empty,
-    index: ?identity.PeptideSet = null,
+    index: ?identity.Index = null,
     sites: std.ArrayList(usize) = .empty,
     positions: std.ArrayList(u32) = .empty,
     out: std.ArrayList(u8) = .empty,
@@ -260,7 +260,7 @@ pub const Entrapper = struct {
     }
 
     pub fn deinit(self: *Entrapper) void {
-        if (self.index) |*set| set.deinit();
+        if (self.index) |*index| index.deinit();
         self.store.deinit();
         self.pieces.deinit(self.allocator);
         self.sites.deinit(self.allocator);
@@ -282,8 +282,10 @@ pub const Entrapper = struct {
     }
 
     pub fn finishIndex(self: *Entrapper) !void {
-        self.index = try identity.PeptideSet.init(self.allocator, self.store.residues.items, self.pieces.items, .il);
+        var set = try identity.PeptideSet.init(self.allocator, self.store.residues.items, self.pieces.items, .il);
+        defer set.deinit();
         self.pieces.clearAndFree(self.allocator);
+        self.index = try identity.Index.init(self.allocator, &set);
     }
 
     /// The entrapment protein of copy `copy` (1 based) of `record`, valid until the next call.

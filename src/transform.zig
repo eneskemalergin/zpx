@@ -217,22 +217,23 @@ pub const Classes = struct {
 /// holding it, from the last down, each swapping with a draw among the positions before it.
 /// `positions` must hold at least `piece.len` entries.
 pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, generator: *random.Generator, positions: []u32) void {
-    // Positions grouped by class, in order, by counting.
-    var starts: [28]u32 = @splat(0);
+    // The classes present, then, class by class in increasing order, one scan collecting that
+    // class's positions: pieces hold few classes, and scans carry no chains of counters.
+    // Shuffling within a class keeps every position's class, so later scans see the same classes.
+    var present: u32 = 0;
     for (piece) |byte| {
         const class = classes.of[byte];
-        if (class != Classes.fixed) starts[class + 1] += 1;
+        if (class != Classes.fixed) present |= @as(u32, 1) << @intCast(class);
     }
-    for (1..starts.len) |index| starts[index] += starts[index - 1];
-    var next = starts;
-    for (piece, 0..) |byte, position| {
-        const class = classes.of[byte];
-        if (class == Classes.fixed) continue;
-        positions[next[class]] = @intCast(position);
-        next[class] += 1;
-    }
-    for (0..starts.len - 1) |class| {
-        const group = positions[starts[class]..starts[class + 1]];
+    var rest = present;
+    while (rest != 0) : (rest &= rest - 1) {
+        const class: u8 = @ctz(rest);
+        var len: usize = 0;
+        for (piece, 0..) |byte, position| {
+            positions[len] = @intCast(position);
+            len += @intFromBool(classes.of[byte] == class);
+        }
+        const group = positions[0..len];
         var i = group.len;
         while (i > 1) {
             i -= 1;
