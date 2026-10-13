@@ -4,6 +4,8 @@ pub const Status = enum(u8) {
     success = 0,
     failure = 1,
     usage = 2,
+    /// The command finished and found problems it reports (`zpx check`).
+    findings = 3,
 };
 
 pub const Error = error{

@@ -1,0 +1,142 @@
+{
+  "schema": "zpx.check-report.v1",
+  "inputs": [
+    {
+      "path": "tests/data/decoy.fa",
+      "role": "target",
+      "records": 5,
+      "residues": 115,
+      "empty_records": 1,
+      "shortest": 0,
+      "longest": 88
+    },
+    {
+      "path": "tests/data/decoy-contaminants.fa",
+      "role": "contaminant",
+      "records": 2,
+      "residues": 55,
+      "empty_records": 0,
+      "shortest": 12,
+      "longest": 43
+    },
+    {
+      "path": "tests/data/decoy-decoys.fa",
+      "role": "decoy",
+      "records": 2,
+      "residues": 9,
+      "empty_records": 0,
+      "shortest": 4,
+      "longest": 5
+    }
+  ],
+  "roles": {
+    "targets": {
+      "records": 5,
+      "residues": 115
+    },
+    "contaminants": {
+      "records": 2,
+      "residues": 55
+    },
+    "entrapment": {
+      "records": 0,
+      "residues": 0
+    },
+    "decoy_inputs": {
+      "records": 2,
+      "residues": 9
+    }
+  },
+  "residues": {
+    "A": 21,
+    "B": 0,
+    "C": 8,
+    "D": 11,
+    "E": 11,
+    "F": 12,
+    "G": 11,
+    "H": 5,
+    "I": 6,
+    "J": 0,
+    "K": 15,
+    "L": 13,
+    "M": 3,
+    "N": 8,
+    "O": 0,
+    "P": 5,
+    "Q": 6,
+    "R": 6,
+    "S": 15,
+    "T": 4,
+    "U": 0,
+    "V": 12,
+    "W": 2,
+    "X": 0,
+    "Y": 5,
+    "Z": 0
+  },
+  "records_with": {
+    "B": 0,
+    "J": 0,
+    "O": 0,
+    "U": 0,
+    "X": 0,
+    "Z": 0
+  },
+  "malformed": {
+    "count": {
+      "sequence_before_header": 0,
+      "empty_identifier": 0,
+      "invalid_identifier_byte": 0,
+      "invalid_sequence_byte": 0
+    },
+    "first": []
+  },
+  "duplicates": {
+    "identifiers": 0,
+    "sequences": 0,
+    "examples": {
+      "identifiers": [],
+      "sequences": []
+    }
+  },
+  "decoy_tags": [
+    {
+      "tag": "rev_",
+      "records": 1
+    }
+  ],
+  "peptides": {
+    "occurrences": {
+      "targets": 25,
+      "contaminants": 3,
+      "entrapment": 0,
+      "decoys": 3
+    },
+    "distinct": {
+      "targets": 25,
+      "contaminants": 3,
+      "entrapment": 0,
+      "decoys": 3
+    },
+    "shared": {
+      "targets": 0,
+      "contaminants": 0,
+      "entrapment": 0,
+      "decoys": 0
+    },
+    "unique": {
+      "targets": 25,
+      "contaminants": 3,
+      "entrapment": 0,
+      "decoys": 3
+    },
+    "shared_exact": 0,
+    "shared_il": 0,
+    "unique_ratio": 0.107143,
+    "length_distance": 0.714286,
+    "mass_distance": 0.928571,
+    "entrapment_ratio": null
+  },
+  "valid": true
+}

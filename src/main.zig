@@ -4,11 +4,12 @@ const std = @import("std");
 
 const cli = @import("cli");
 const command = @import("command");
+const check_command = @import("check_command");
 const decoy_command = @import("decoy_command");
 const rules_command = @import("rules_command");
 const zpx = @import("zpx");
 
-const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules|decoy]\n";
+const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules|decoy|check]\n";
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -103,6 +104,15 @@ fn run(
         return .success;
     }
 
+    if (std.mem.eql(u8, first, "check")) {
+        var diagnostic: command.Diagnostic = .{};
+        const valid = check_command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
+            try writeDiagnostic(stderr, err, diagnostic);
+            return if (isUsageError(err)) .usage else .failure;
+        };
+        return if (valid) .success else .findings;
+    }
+
     try stderr.print("error: unknown option: {s}\n{s}", .{ first, HELP_TEXT });
     return .usage;
 }
@@ -171,6 +181,7 @@ fn isUsageError(err: anyerror) bool {
         error.EntrapmentTagWithoutCopies,
         error.EntrapmentFromStdin,
         error.OverlapWithoutReport,
+        error.TooManyTags,
         => true,
         else => false,
     };
@@ -215,6 +226,7 @@ fn errorText(err: anyerror) []const u8 {
         error.EntrapmentTagWithoutCopies => "--entrapment-tag needs --entrapment-copies",
         error.EntrapmentFromStdin => "entrapment generation reads its inputs twice and needs paths",
         error.OverlapWithoutReport => "--overlap needs --report",
+        error.TooManyTags => "too many tags",
         error.TaggedInput => "input record already carries the decoy tag",
         error.ReportWriteFailed => "cannot write report",
         error.InputOpenFailed => "cannot open FASTA input",
@@ -435,6 +447,37 @@ test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
     var expected_buffer: [512]u8 = undefined;
     const expected = try std.fmt.bufPrint(&expected_buffer, "error: input record already carries the decoy tag: \"rev_\"\n  source: \"{f}\"\n  record: 1\n", .{std.zig.fmtString(input_path)});
     try std.testing.expectEqualStrings(expected, result.stderr);
+}
+
+test "[cli] - [check]: exits 0 for a clean database, 3 for malformed records, 2 for usage errors" {
+    var stdout_buffer: [16384]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const clean = try runForTest(&.{ "check", "tests/data/decoy.fa" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, clean.exit_code);
+    try std.testing.expect(std.mem.endsWith(u8, clean.stdout, "\"valid\": true\n}\n"));
+    try std.testing.expectEqualStrings("", clean.stderr);
+
+    const malformed = try runForTest(&.{ "check", "tests/data/check-malformed.fa", "--tag", "good" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.findings, malformed.exit_code);
+    try std.testing.expect(std.mem.endsWith(u8, malformed.stdout, "\"valid\": false\n}\n"));
+    try std.testing.expectEqualStrings("", malformed.stderr);
+
+    const usage_cases = [_]struct { args: []const []const u8, message: []const u8 }{
+        .{ .args = &.{"check"}, .message = "error: missing FASTA input\n" },
+        .{ .args = &.{ "check", "-", "--decoy-input", "-" }, .message = "error: standard input given for more than one input\n" },
+        .{ .args = &.{ "check", "tests/data/decoy.fa", "--tag", "rev " }, .message = "error: invalid decoy tag: \"rev \"\n" },
+    };
+    for (usage_cases) |case| {
+        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expectEqualStrings(case.message, result.stderr);
+    }
+
+    const missing = try runForTest(&.{ "check", "tests/data/missing.fa" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.failure, missing.exit_code);
+    try std.testing.expectEqualStrings("", missing.stdout);
+    try std.testing.expectEqualStrings("error: cannot open FASTA input\n  source: \"tests/data/missing.fa\"\n  cause: FileNotFound\n", missing.stderr);
 }
 
 test "[cli] - [profile listing]: writes canonical semantic and source metadata" {

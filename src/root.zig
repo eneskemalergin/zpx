@@ -16,3 +16,4 @@ pub const random = @import("random");
 pub const transform = @import("transform");
 pub const decoy = @import("decoy");
 pub const identity = @import("identity");
+pub const check = @import("check");

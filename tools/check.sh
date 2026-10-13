@@ -52,7 +52,7 @@ trap 'rm -rf -- "$check_dir"' EXIT
 # --- Installed command checks ---
 
 "$binary" --help >"$check_dir/help.out" 2>"$check_dir/help.err"
-printf '%s\n' 'Usage: zpx [--help|--version|digest|rules|decoy]' >"$check_dir/help.expected"
+printf '%s\n' 'Usage: zpx [--help|--version|digest|rules|decoy|check]' >"$check_dir/help.expected"
 cmp -- "$check_dir/help.expected" "$check_dir/help.out"
 [[ ! -s $check_dir/help.err ]]
 
@@ -69,7 +69,7 @@ set -e
 [[ ! -s $check_dir/unknown.out ]]
 printf '%s\n%s\n' \
     'error: unknown option: --unknown' \
-    'Usage: zpx [--help|--version|digest|rules|decoy]' >"$check_dir/unknown.expected"
+    'Usage: zpx [--help|--version|digest|rules|decoy|check]' >"$check_dir/unknown.expected"
 cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 # --- Digest behavior checks ---
@@ -170,6 +170,28 @@ cmp -- "$check_dir/decoy-help.expected" "$check_dir/decoy-help.out"
 cmp -- tests/golden/decoy/reverse.fa "$check_dir/decoy.out"
 [[ ! -s $check_dir/decoy.err ]]
 grep -q '"decoys": 5$' "$check_dir/decoy-report.json"
+
+"$binary" check --help >"$check_dir/check-help.out" 2>"$check_dir/check-help.err"
+printf '%s\n' \
+    'Usage: zpx check INPUT [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]... [--tag TEXT]... [--definition PATH]' \
+    '' \
+    'Reads every input to the end and writes a zpx.check-report.v1 JSON report: records per input and role, the residue census and the records holding B, J, O, U, X, or Z, malformed records with their locations, duplicate identifiers and sequences, and records carrying decoy tags.' \
+    'INPUT holds the targets; --contaminants, --entrapment, and --decoy-input add inputs with those roles. Each may repeat. One input may be - for standard input.' \
+    'Malformed records are logged, not fatal: a non-blank line before the first header is skipped, a blank or control-byte identifier is kept as read, and a byte that is not a letter in a sequence is dropped. All are counted; the first 100 are listed with input, line, column, and byte.' \
+    'Common decoy tags are rev_, REV_, DECOY_, decoy_, XXX_, ##, shuffled_, and random_; --tag adds one.' \
+    '--definition PATH digests every record under a zpx.definition.v1 file and adds peptide counts per role (occurrences, distinct, shared by two or more records, unique) and the target-decoy comparison; records with a decoy tag count as decoys there.' \
+    'Exit status: 0 when no record is malformed, 3 when the report is complete but some record is malformed, 1 when the check fails, 2 for usage errors.' \
+    >"$check_dir/check-help.expected"
+cmp -- "$check_dir/check-help.expected" "$check_dir/check-help.out"
+[[ ! -s $check_dir/check-help.err ]]
+
+set +e
+"$binary" check tests/data/check-malformed.fa --tag good >"$check_dir/check.out" 2>"$check_dir/check.err"
+check_status=$?
+set -e
+[[ $check_status -eq 3 ]]
+cmp -- tests/golden/check/malformed.json "$check_dir/check.out"
+[[ ! -s $check_dir/check.err ]]
 
 "$binary" rules --list >"$check_dir/profiles.out" 2>"$check_dir/profiles.err"
 [[ ! -s $check_dir/profiles.err ]]

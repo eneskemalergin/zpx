@@ -1,0 +1,181 @@
+//! Tests the check job against naive recounts, and the command against reviewed goldens.
+
+const std = @import("std");
+
+const check = @import("check");
+const check_command = @import("check_command");
+const cli = @import("cli");
+const command = @import("command");
+const decoy = @import("decoy");
+const digest = @import("digest");
+const fasta = @import("fasta");
+const random = @import("random");
+const rules = @import("rules");
+
+const Record = struct { identifier: []const u8, sequence: []const u8, role: decoy.InputRole };
+
+fn naiveCount(items: []const []const u8, item: []const u8) usize {
+    var count: usize = 0;
+    for (items) |other| count += @intFromBool(std.mem.eql(u8, other, item));
+    return count;
+}
+
+/// Distinct items minus duplicates: the number equal to an earlier one.
+fn naiveDuplicates(items: []const []const u8) usize {
+    var duplicates: usize = 0;
+    for (items, 0..) |item, index| {
+        for (items[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier, item)) {
+                duplicates += 1;
+                break;
+            }
+        }
+    }
+    return duplicates;
+}
+
+test "[property] - [check]: every count equals a naive recount of the records" {
+    const allocator = std.testing.allocator;
+    var generator = random.Generator.init(5);
+    const profile = try rules.resolve("trypsin-low");
+    const set: digest.SpanSet = .{ .profile = profile, .missed = 1, .min_len = 2, .max_len = 10 };
+    for (0..40) |_| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        // Records over few letters and few names, so duplicates, tags, and shared peptides occur.
+        var records: std.ArrayList(Record) = .empty;
+        const count: usize = @intCast(1 + generator.below(25));
+        for (0..count) |_| {
+            const len: usize = @intCast(generator.below(30));
+            const sequence = try scratch.alloc(u8, len);
+            for (sequence) |*byte| byte.* = "AKRPGBXU"[@intCast(generator.below(8))];
+            const identifier = try std.fmt.allocPrint(scratch, "{s}p{d}", .{ ([_][]const u8{ "", "", "rev_", "DECOY_" })[@intCast(generator.below(4))], generator.below(8) });
+            const role: decoy.InputRole = @enumFromInt(generator.below(4));
+            try records.append(scratch, .{ .identifier = identifier, .sequence = sequence, .role = role });
+        }
+        var analysis = try decoy.overlap.Analysis.init(allocator, set);
+        defer analysis.deinit();
+        var checker = try check.Checker.init(allocator, &.{}, &analysis);
+        defer checker.deinit();
+        var inputs: [4]check.InputCounts = undefined;
+        for (std.enums.values(decoy.InputRole), 0..) |role, index| {
+            var text: std.ArrayList(u8) = .empty;
+            for (records.items) |record| {
+                if (record.role != role) continue;
+                try text.print(scratch, ">{s}\n{s}\n", .{ record.identifier, record.sequence });
+            }
+            var source = std.Io.Reader.fixed(text.items);
+            var reader = fasta.Reader.init(allocator, &source, "test");
+            defer reader.deinit();
+            inputs[index] = .{ .path = "test", .role = role };
+            try checker.readInput(&reader, &inputs[index]);
+        }
+        var report = try checker.finish(&inputs);
+        defer report.deinit(allocator);
+
+        // Records are read role by role, so recount in that order.
+        var ordered: std.ArrayList(Record) = .empty;
+        for (std.enums.values(decoy.InputRole)) |role| {
+            for (records.items) |record| {
+                if (record.role == role) try ordered.append(scratch, record);
+            }
+        }
+        var names: std.ArrayList([]const u8) = .empty;
+        var sequences: std.ArrayList([]const u8) = .empty;
+        var letters: [26]u64 = @splat(0);
+        var with_x: usize = 0;
+        var rev_tagged: usize = 0;
+        for (ordered.items) |record| {
+            try names.append(scratch, record.identifier);
+            try sequences.append(scratch, record.sequence);
+            for (record.sequence) |byte| letters[byte - 'A'] += 1;
+            with_x += @intFromBool(std.mem.indexOfScalar(u8, record.sequence, 'X') != null);
+            rev_tagged += @intFromBool(std.mem.startsWith(u8, record.identifier, "rev_"));
+        }
+        try std.testing.expectEqualSlices(u64, &letters, &checker.residues);
+        try std.testing.expectEqual(with_x, checker.records_with[std.mem.indexOfScalar(u8, check.rare_letters, 'X').?]);
+        try std.testing.expectEqual(rev_tagged, checker.tag_records[0]);
+        try std.testing.expectEqual(naiveDuplicates(names.items), report.duplicate_identifiers);
+        try std.testing.expectEqual(naiveDuplicates(sequences.items), report.duplicate_sequences);
+        for (report.identifier_examples) |example| try std.testing.expectEqual(naiveCount(names.items, example.identifier), example.records);
+        for (report.sequence_examples) |example| {
+            // The label is an identifier of a record holding the duplicated sequence.
+            const record = for (ordered.items) |item| {
+                if (std.mem.eql(u8, item.identifier, example.identifier)) break item;
+            } else unreachable;
+            try std.testing.expectEqual(naiveCount(sequences.items, record.sequence), example.records);
+        }
+
+        // Peptides per group, by the job's own grouping: tagged records and decoy inputs are decoys.
+        var spans = try digest.Spans.init(allocator, set);
+        defer spans.deinit();
+        for (0..4) |group| {
+            var occurrences: usize = 0;
+            var peptides: std.ArrayList([]const u8) = .empty;
+            var owners: std.ArrayList(usize) = .empty;
+            for (ordered.items, 0..) |record, owner| {
+                const tagged = std.mem.startsWith(u8, record.identifier, "rev_") or std.mem.startsWith(u8, record.identifier, "DECOY_");
+                const record_group: usize = if (tagged or record.role == .decoy) 3 else @intFromEnum(record.role);
+                if (record_group != group) continue;
+                try spans.prepare(record.sequence);
+                var cursor = try spans.cursor();
+                while (cursor.next()) |window| {
+                    occurrences += 1;
+                    try peptides.append(scratch, record.sequence[window.start..window.end]);
+                    try owners.append(scratch, owner);
+                }
+            }
+            var distinct: usize = 0;
+            var shared: usize = 0;
+            for (peptides.items, 0..) |peptide, index| {
+                if (naiveCount(peptides.items[0..index], peptide) > 0) continue;
+                distinct += 1;
+                for (peptides.items, owners.items) |other, owner| {
+                    if (std.mem.eql(u8, other, peptide) and owner != owners.items[index]) {
+                        shared += 1;
+                        break;
+                    }
+                }
+            }
+            try std.testing.expectEqual(occurrences, report.records.occurrences[group]);
+            try std.testing.expectEqual(shared, report.records.shared[group]);
+            const found = report.overlap.?.peptides;
+            try std.testing.expectEqual(distinct, ([4]usize{ found.targets, found.contaminants, found.entrapment, found.decoys })[group]);
+        }
+    }
+}
+
+fn runCheck(args: []const []const u8, buffer: []u8) !struct { valid: bool, output: []const u8 } {
+    var cursor = cli.Args.init(args);
+    var writer = std.Io.Writer.fixed(buffer);
+    var diagnostic: command.Diagnostic = .{};
+    const valid = try check_command.run(std.testing.allocator, std.testing.io, &cursor, &writer, &diagnostic);
+    return .{ .valid = valid, .output = writer.buffered() };
+}
+
+test "[integration] - [check command]: clean and malformed databases match their reviewed goldens" {
+    var buffer: [16384]u8 = undefined;
+    const clean = try runCheck(&.{ "tests/data/decoy.fa", "--contaminants", "tests/data/decoy-contaminants.fa", "--decoy-input", "tests/data/decoy-decoys.fa", "--definition", "tests/data/decoy-overlap.json" }, &buffer);
+    try std.testing.expect(clean.valid);
+    try std.testing.expectEqualStrings(@embedFile("golden/check/clean.json"), clean.output);
+
+    const malformed = try runCheck(&.{ "tests/data/check-malformed.fa", "--tag", "good" }, &buffer);
+    try std.testing.expect(!malformed.valid);
+    try std.testing.expectEqualStrings(@embedFile("golden/check/malformed.json"), malformed.output);
+}
+
+test "[failure] - [check command]: rejects incomplete and repeated requests" {
+    const cases = [_]struct { args: []const []const u8, err: anyerror }{
+        .{ .args = &.{}, .err = error.MissingInput },
+        .{ .args = &.{ "a.fa", "b.fa" }, .err = error.UnexpectedArgument },
+        .{ .args = &.{ "-", "--contaminants", "-" }, .err = error.RepeatedStandardInput },
+        .{ .args = &.{ "a.fa", "--definition", "x", "--definition", "y" }, .err = error.RepeatedOption },
+        .{ .args = &.{ "a.fa", "--tag", "a b" }, .err = error.InvalidTag },
+        .{ .args = &.{ "a.fa", "--mass", "1:2" }, .err = error.UnknownOption },
+    };
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        try std.testing.expectError(case.err, runCheck(case.args, &buffer));
+    }
+}
