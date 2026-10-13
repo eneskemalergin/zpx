@@ -1,0 +1,315 @@
+//! Tests modified digestion end to end: `zpx digest --format forms` and `count` against an
+//! enumeration written from the declarations alone, the definition file's modification fields,
+//! and the command's reviewed goldens.
+
+const std = @import("std");
+
+const cli = @import("cli");
+const command = @import("command");
+const digest = @import("digest");
+const fasta = @import("fasta");
+const mass = @import("mass");
+const mods = @import("mods");
+const rules = @import("rules");
+
+/// The peptidoforms of one peptide from its declarations: each slot's fixed modification, else
+/// any one of the variable ones that match it, every combination within the limit, sorted by
+/// (slot, declaration) lists with the unmodified form first.
+const Reference = struct {
+    const Form = struct { text: []const u8, mass: i128, key: []const u32 };
+
+    fn matches(target: mods.Target, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
+        const len = peptide.len;
+        if (slot == 0) return target.residue == 0 and (target.where == .n_term or (target.where == .protein_n_term and protein_n));
+        if (slot == len + 1) return target.residue == 0 and (target.where == .c_term or (target.where == .protein_c_term and protein_c));
+        if (target.residue != peptide[slot - 1]) return false;
+        return switch (target.where) {
+            .anywhere => true,
+            .n_term => slot == 1,
+            .protein_n_term => slot == 1 and protein_n,
+            .c_term => slot == len,
+            .protein_c_term => slot == len and protein_c,
+        };
+    }
+
+    fn forms(
+        allocator: std.mem.Allocator,
+        fixed: []const mods.Declaration,
+        variable: []const mods.Declaration,
+        limit: usize,
+        peptide: []const u8,
+        protein_n: bool,
+        protein_c: bool,
+    ) ![]Form {
+        const slots = peptide.len + 2;
+        const fixed_at = try allocator.alloc(?usize, slots);
+        const options = try allocator.alloc(std.ArrayList(usize), slots);
+        for (0..slots) |slot| {
+            fixed_at[slot] = null;
+            options[slot] = .empty;
+            for (fixed, 0..) |declaration, id| {
+                for (declaration.targetSlice()) |target| {
+                    if (matches(target, slot, peptide, protein_n, protein_c)) fixed_at[slot] = id;
+                }
+            }
+            if (fixed_at[slot] != null) continue;
+            for (variable, 0..) |declaration, id| {
+                for (declaration.targetSlice()) |target| {
+                    if (matches(target, slot, peptide, protein_n, protein_c)) {
+                        try options[slot].append(allocator, id);
+                        break;
+                    }
+                }
+            }
+        }
+        var result: std.ArrayList(Form) = .empty;
+        const choice = try allocator.alloc(?usize, slots);
+        @memset(choice, null);
+        try enumerate(allocator, &result, fixed, variable, limit, peptide, fixed_at, options, choice, 0, 0);
+        std.mem.sort(Form, result.items, {}, struct {
+            fn less(_: void, a: Form, b: Form) bool {
+                return std.mem.order(u32, a.key, b.key) == .lt;
+            }
+        }.less);
+        return result.items;
+    }
+
+    fn enumerate(
+        allocator: std.mem.Allocator,
+        result: *std.ArrayList(Form),
+        fixed: []const mods.Declaration,
+        variable: []const mods.Declaration,
+        limit: usize,
+        peptide: []const u8,
+        fixed_at: []const ?usize,
+        options: []const std.ArrayList(usize),
+        choice: []?usize,
+        slot: usize,
+        used: usize,
+    ) !void {
+        if (slot == choice.len) {
+            var text: std.ArrayList(u8) = .empty;
+            var key: std.ArrayList(u32) = .empty;
+            var total: i128 = mass.water;
+            for (peptide) |letter| total += mass.Residues.standard().of(letter);
+            for (0..choice.len) |at| {
+                const term: ?[]const u8 = if (choice[at]) |id| blk: {
+                    total += variable[id].delta;
+                    try key.append(allocator, @intCast(at * 64 + id));
+                    break :blk variable[id].term;
+                } else if (fixed_at[at]) |id| blk: {
+                    total += fixed[id].delta;
+                    break :blk fixed[id].term;
+                } else null;
+                if (at == 0) {
+                    if (term) |t| try text.print(allocator, "[{s}]-", .{t});
+                } else if (at == choice.len - 1) {
+                    if (term) |t| try text.print(allocator, "-[{s}]", .{t});
+                } else {
+                    try text.append(allocator, peptide[at - 1]);
+                    if (term) |t| try text.print(allocator, "[{s}]", .{t});
+                }
+            }
+            try result.append(allocator, .{ .text = text.items, .mass = total, .key = key.items });
+            return;
+        }
+        try enumerate(allocator, result, fixed, variable, limit, peptide, fixed_at, options, choice, slot + 1, used);
+        if (used == limit) return;
+        for (options[slot].items) |id| {
+            choice[slot] = id;
+            try enumerate(allocator, result, fixed, variable, limit, peptide, fixed_at, options, choice, slot + 1, used + 1);
+            choice[slot] = null;
+        }
+    }
+};
+
+fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    var cursor = cli.Args.init(args);
+    errdefer output.deinit();
+    _ = try command.run(allocator, std.testing.io, &cursor, &output.writer, null);
+    return output.toOwnedSlice();
+}
+
+test "[property] - [forms]: rows and counts equal the spans' reference peptidoforms within the window" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+
+    const pool = [_]struct { mods.Kind, []const u8 }{
+        .{ .variable, "[Oxidation]@M" },
+        .{ .variable, "[Phospho]@S,T,Y" },
+        .{ .variable, "[Acetyl]@Protein-N-term" },
+        .{ .variable, "[Gln->pyro-Glu]@N-term:Q" },
+        .{ .variable, "[Deamidated]@N,Q" },
+        .{ .variable, "[Amidated]@Protein-C-term" },
+        .{ .variable, "[Formyl]@K,S" },
+        .{ .fixed, "[Carbamidomethyl]@C" },
+        .{ .fixed, "[TMT6plex]@K,N-term" },
+        .{ .fixed, "[Formula:C2H2O]@Protein-N-term:M" },
+    };
+    var prng = std.Random.DefaultPrng.init(17);
+    const random = prng.random();
+    for (0..60) |_| {
+        // A small database over letters the declarations use, with one ambiguous residue now and then.
+        var text: std.ArrayList(u8) = .empty;
+        const records = random.intRangeAtMost(usize, 1, 4);
+        for (0..records) |index| {
+            try text.print(allocator, ">p{d}\n", .{index});
+            const len = random.intRangeAtMost(usize, 1, 40);
+            for (0..len) |position| {
+                const letters = "MKRSTYQNCAPGEX";
+                const pick = if (position == 0 and random.boolean()) 'M' else letters[random.uintLessThan(usize, letters.len - @intFromBool(random.uintLessThan(u8, 8) != 0))];
+                try text.append(allocator, pick);
+            }
+            try text.append(allocator, '\n');
+        }
+        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = text.items });
+        const path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", allocator);
+
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(allocator, &.{ path, "--digest", "trypsin", "--missed", "2" });
+        const initiator = random.boolean();
+        if (initiator) try args.append(allocator, "--initiator-met");
+        const span_arg_count = args.items.len;
+        var fixed: std.ArrayList(mods.Declaration) = .empty;
+        var variable: std.ArrayList(mods.Declaration) = .empty;
+        var plan = mods.Plan{};
+        for (pool) |entry| {
+            if (random.uintLessThan(u8, 3) == 0) continue;
+            plan.add(entry[0], entry[1]) catch continue;
+            try args.appendSlice(allocator, &.{ if (entry[0] == .fixed) "--fixed" else "--variable", entry[1] });
+            try (if (entry[0] == .fixed) &fixed else &variable).append(allocator, try mods.parseDeclaration(entry[1]));
+        }
+        const limit = random.uintLessThan(usize, 4);
+        if (variable.items.len > 0) try args.appendSlice(allocator, &.{ "--max-variable", try std.fmt.allocPrint(allocator, "{d}", .{limit}) });
+        const effective_limit = if (variable.items.len > 0) limit else 0;
+        var window = mass.Window{};
+        if (random.boolean()) {
+            window.min = random.intRangeAtMost(u64, 0, 1500) * mass.per_dalton;
+            window.max = window.min + random.intRangeAtMost(u64, 0, 1500) * mass.per_dalton;
+            try args.appendSlice(allocator, &.{ "--mass", try std.fmt.allocPrint(allocator, "{d}:{d}", .{ window.min / mass.per_dalton, window.max / mass.per_dalton }) });
+        }
+
+        // The spans, from plain TSV output of the same rule and options.
+        const spans_tsv = try runCommand(allocator, args.items[0..span_arg_count]);
+        const sequences = blk: {
+            var list: std.ArrayList([]const u8) = .empty;
+            var lines = std.mem.splitScalar(u8, text.items, '\n');
+            while (lines.next()) |line| {
+                if (line.len > 0 and line[0] != '>') try list.append(allocator, line);
+            }
+            break :blk list.items;
+        };
+
+        var expected: std.Io.Writer.Allocating = .init(allocator);
+        var expected_forms: usize = 0;
+        var expected_peptides: usize = 0;
+        var rows = std.mem.splitScalar(u8, spans_tsv, '\n');
+        _ = rows.next();
+        while (rows.next()) |row| {
+            if (row.len == 0) continue;
+            var fields = std.mem.splitScalar(u8, row, '\t');
+            const record = try std.fmt.parseInt(usize, fields.next().?, 10);
+            const identifier = fields.next().?;
+            const start = try std.fmt.parseInt(usize, fields.next().?, 10);
+            const end = try std.fmt.parseInt(usize, fields.next().?, 10);
+            const missed = fields.next().?;
+            const sequence = sequences[record];
+            const peptide = sequence[start..end];
+            if (std.mem.indexOfScalar(u8, peptide, 'X') != null) continue;
+            const protein_n = start == 0 or (initiator and start == 1 and sequence[0] == 'M');
+            const forms = try Reference.forms(allocator, fixed.items, variable.items, effective_limit, peptide, protein_n, end == sequence.len);
+            var kept: usize = 0;
+            for (forms) |form| {
+                if (form.mass <= 0 or form.mass < window.min or form.mass > window.max) continue;
+                kept += 1;
+                try expected.writer.print("{d}\t{s}\t{d}\t{d}\t{s}\t{s}\t", .{ record, identifier, start, end, missed, form.text });
+                try mass.formatDaltons(@intCast(form.mass), &expected.writer);
+                try expected.writer.writeByte('\n');
+            }
+            expected_forms += kept;
+            expected_peptides += @intFromBool(kept > 0);
+        }
+        try args.appendSlice(allocator, &.{ "--format", "forms" });
+        const got = try runCommand(allocator, args.items);
+        const header = "record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n";
+        if (expected_forms == 0) {
+            try std.testing.expectEqualStrings("", got);
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, got, header));
+            try std.testing.expectEqualStrings(expected.written(), got[header.len..]);
+        }
+
+        // Counting, with or without the window, agrees.
+        args.items[args.items.len - 1] = "count";
+        const count_line = try runCommand(allocator, args.items);
+        if (!plan.onlyResidueFixed()) {
+            const forms_field = try std.fmt.allocPrint(allocator, "\tpeptides={d}\tskipped=", .{expected_peptides});
+            try std.testing.expect(std.mem.indexOf(u8, count_line, forms_field) != null);
+            const peptidoforms = try std.fmt.allocPrint(allocator, "\tpeptidoforms={d}\t", .{expected_forms});
+            try std.testing.expect(std.mem.indexOf(u8, count_line, peptidoforms) != null);
+        }
+    }
+}
+
+test "[integration] - [forms]: a definition file declares the same modifications as the options" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{
+        .sub_path = "forms.json",
+        .data =
+        \\{"schema":"zpx.definition.v2","rule":"trypsin","missed":1,"mass":{"min":200,"max":2000},
+        \\ "fixed":["[Carbamidomethyl]@C"],"variable":["[Oxidation]@M","[Acetyl]@Protein-N-term"],"max_variable":2}
+        ,
+    });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "forms.json", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const from_file = try runCommand(std.testing.allocator, &.{ "tests/data/mods.fa", "--definition", path, "--format", "forms" });
+    defer std.testing.allocator.free(from_file);
+    const from_options = try runCommand(std.testing.allocator, &.{
+        "tests/data/mods.fa", "--digest",            "trypsin",    "--missed",      "1",          "--mass",                  "200:2000",
+        "--fixed",            "[Carbamidomethyl]@C", "--variable", "[Oxidation]@M", "--variable", "[Acetyl]@Protein-N-term", "--max-variable",
+        "2",                  "--format",            "forms",
+    });
+    defer std.testing.allocator.free(from_options);
+    try std.testing.expectEqualStrings(from_options, from_file);
+    try std.testing.expect(from_file.len > 0);
+}
+
+test "[failure] - [forms]: a definition file names the field of each invalid modification" {
+    const prefix = "{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",";
+    const cases = [_]struct { document: []const u8, field: []const u8, message: []const u8 }{
+        .{ .document = prefix ++ "\"fixed\":\"[Carbamidomethyl]@C\"}", .field = "fixed", .message = "expected an array of [TERM]@POSITIONS strings" },
+        .{ .document = prefix ++ "\"fixed\":[1]}", .field = "fixed", .message = "expected an array of [TERM]@POSITIONS strings" },
+        .{ .document = prefix ++ "\"fixed\":[\"[Oxidised]@M\"]}", .field = "fixed", .message = "names no Unimod record" },
+        .{ .document = prefix ++ "\"fixed\":[\"[Oxidation]@m\"]}", .field = "fixed", .message = "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini" },
+        .{ .document = prefix ++ "\"fixed\":[\"[Carbamidomethyl]@C\",\"[Acetyl]@C\"]}", .field = "fixed", .message = "two fixed modifications on one position" },
+        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"]}", .field = "max_variable", .message = "required with variable modifications" },
+        .{ .document = prefix ++ "\"max_variable\":1}", .field = "max_variable", .message = "requires variable modifications" },
+        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"],\"max_variable\":4}", .field = "max_variable", .message = "expected 0 to 3" },
+        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\",\"[Oxidation]@M\"],\"max_variable\":1}", .field = "variable", .message = "declared twice" },
+        .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "unknown field" },
+        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed\":[]}", .field = "fixed", .message = "unknown field" },
+    };
+    const definition = @import("definition");
+    for (cases) |case| {
+        var detail: rules.RuleFileDiagnostic = .{};
+        try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, case.document, &detail));
+        try std.testing.expectEqualStrings(case.field, detail.field().?);
+        try std.testing.expectEqualStrings(case.message, detail.message.?);
+    }
+}
+
+test "[integration] - [forms]: the fixture's peptidoforms and counts equal their reviewed goldens" {
+    const forms = try runCommand(std.testing.allocator, &.{
+        "tests/data/mods.fa", "--digest",            "trypsin",                 "--missed",      "1",
+        "--fixed",            "[Carbamidomethyl]@C", "--variable",              "[Oxidation]@M", "--variable",
+        "[Phospho]@S,T,Y",    "--variable",          "[Acetyl]@Protein-N-term", "--variable",    "[Gln->pyro-Glu]@N-term:Q",
+        "--max-variable",     "2",                   "--format",                "forms",
+    });
+    defer std.testing.allocator.free(forms);
+    try std.testing.expectEqualStrings(@embedFile("golden/mods/forms.tsv"), forms);
+}

@@ -76,8 +76,9 @@ cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 "$binary" digest --help >"$check_dir/digest-help.out" 2>"$check_dir/digest-help.err"
 printf '%s\n' \
-    'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX [--fixed-mods MODS]] [--format tsv|fasta|count]' \
-    '       zpx digest INPUT --definition PATH [--format tsv|fasta|count]' \
+    'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]' \
+    '                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--format tsv|fasta|count|forms]' \
+    '       zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]' \
     '' \
     'INPUT is a FASTA path or - for standard input.' \
     'Defaults: --specificity full --missed 0 --length 1: --format tsv' \
@@ -87,26 +88,41 @@ printf '%s\n' \
     '--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.' \
     '--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded.' \
     'With --mass, peptides containing B, J, X, or Z have no mass and are left out.' \
-    '--fixed-mods RESIDUES:DELTA[,RESIDUES:DELTA...] adds DELTA daltons to each listed residue for --mass, for example C:57.021464; a residue takes at most one.' \
     'Masses are exact decimals with at most nine places; residue masses sum AME2020 monoisotopic element masses.' \
+    '' \
+    'MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS.' \
+    'TERM is a Unimod name (Oxidation, optionally U:Oxidation), a Unimod accession (UNIMOD:35), a formula (Formula:C2H3NO, isotopes as [13C2]), or a signed mass in daltons (+15.994915).' \
+    "POSITIONS lists residues and termini: M, S,T,Y, N-term, C-term, N-term:Q (a Q at the peptide's start), Protein-N-term, Protein-C-term, Protein-N-term:M." \
+    '--fixed MOD places the modification on every position it matches; --variable MOD makes it optional there. Each repeats.' \
+    'A position takes at most one modification; a fixed one leaves no room for a variable one.' \
+    '--max-variable N (0 to 3) is the most variable modifications one peptidoform carries; it is required with --variable.' \
+    'Unimod is the snapshot of 2026-02-17; modification masses sum AME2020 element masses over each composition.' \
+    '--format forms writes one row per peptidoform: record, identifier, start, end, missed, the ProForma 2.1 peptidoform with every modification inline, and its mass with nine decimals; --mass applies to that mass.' \
+    'With modifications that are not fixed on residues anywhere, --format count adds peptidoforms, the peptides a variable modification may take, and the most forms of one peptide; tsv and fasta take only fixed modifications on residues, which then apply to --mass.' \
     'No empty peptides are emitted.' \
     'Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.' \
     'TSV preserves duplicate occurrences in input, start, then end order.' \
     'FASTA emits one record per accepted occurrence using the input identifier token as its header.' \
     'FASTA preserves duplicate occurrences in input, start, then end order.' \
     'Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.' \
-    'Count output reports records, residues, internal sites, and accepted occurrences; with --mass, also the occurrences skipped for holding B, J, X, or Z.' \
+    'Count output reports records, residues, internal sites, and accepted occurrences; with --mass or forms, also the occurrences skipped for holding B, J, X, or Z.' \
     'Output from a failed command may be partial and must be discarded.' \
     '' \
     'Profile names are case-sensitive canonical identities. Use zpx rules --list for the catalog or zpx rules --explain NAME for one rule.' \
     'Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.' \
     'Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.' \
-    '--definition PATH reads the rule and every digestion setting from one zpx.definition.v1 JSON file; only --format may accompany it.' \
+    '--definition PATH reads the rule and every digestion setting from one zpx.definition.v2 (or v1) JSON file; only --format may accompany it.' \
     'For --cut-after, --restrict excludes the next residue; for --cut-before, it excludes the cut residue.' \
     'Custom rules are bounded residue sets or fixed-width contexts; arbitrary regular expressions are not accepted.' \
     >"$check_dir/digest-help.expected"
 cmp -- "$check_dir/digest-help.expected" "$check_dir/digest-help.out"
 [[ ! -s $check_dir/digest-help.err ]]
+
+"$binary" digest tests/data/mods.fa --digest trypsin --missed 1 --fixed '[Carbamidomethyl]@C' \
+    --variable '[Oxidation]@M' --variable '[Phospho]@S,T,Y' --variable '[Acetyl]@Protein-N-term' \
+    --variable '[Gln->pyro-Glu]@N-term:Q' --max-variable 2 --format forms >"$check_dir/forms.out" 2>"$check_dir/forms.err"
+cmp -- tests/golden/mods/forms.tsv "$check_dir/forms.out"
+[[ ! -s $check_dir/forms.err ]]
 
 "$binary" rules --help >"$check_dir/rules-help.out" 2>"$check_dir/rules-help.err"
 printf '%s\n' \

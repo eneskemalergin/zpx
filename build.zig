@@ -88,6 +88,7 @@ pub fn build(b: *std.Build) void {
     digest_module.addImport("rules", rules_module);
     digest_module.addImport("cleavage", cleavage_module);
     digest_module.addImport("mass", mass_module);
+    digest_module.addImport("mods", mods_module);
 
     const compare_module = b.createModule(.{
         .root_source_file = b.path("src/digest/compare.zig"),
@@ -116,6 +117,7 @@ pub fn build(b: *std.Build) void {
     definition_module.addImport("cleavage", cleavage_module);
     definition_module.addImport("rules", rules_module);
     definition_module.addImport("mass", mass_module);
+    definition_module.addImport("mods", mods_module);
     package_module.addImport("definition", definition_module);
 
     const command_module = b.createModule(.{
@@ -129,6 +131,7 @@ pub fn build(b: *std.Build) void {
     command_module.addImport("digest", digest_module);
     command_module.addImport("fasta", fasta_module);
     command_module.addImport("mass", mass_module);
+    command_module.addImport("mods", mods_module);
     command_module.addImport("rules", rules_module);
 
     const rules_command_module = b.createModule(.{
@@ -375,6 +378,23 @@ pub fn build(b: *std.Build) void {
     run_unimod_generator.addArg(b.pathFromRoot("src/unimod.zig"));
     const unimod_step = b.step("unimod", "Regenerate src/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
     unimod_step.dependOn(&run_unimod_generator.step);
+
+    const mods_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/test_mods.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    mods_test_module.addImport("cli", cli_module);
+    mods_test_module.addImport("command", command_module);
+    mods_test_module.addImport("definition", definition_module);
+    mods_test_module.addImport("digest", digest_module);
+    mods_test_module.addImport("fasta", fasta_module);
+    mods_test_module.addImport("mass", mass_module);
+    mods_test_module.addImport("mods", mods_module);
+    mods_test_module.addImport("rules", rules_module);
+    const mods_integration_tests = b.addTest(.{ .root_module = mods_test_module });
+    const run_mods_integration_tests = b.addRunArtifact(mods_integration_tests);
+    test_step.dependOn(&run_mods_integration_tests.step);
 
     const example = b.addExecutable(.{
         .name = "digest_count",
