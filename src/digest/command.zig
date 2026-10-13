@@ -150,6 +150,35 @@ pub fn loadRuleFile(
     return owned.*.?.profile();
 }
 
+/// Reads and parses a `zpx.definition.v1` file into `owned`, which the result borrows.
+pub fn loadDefinition(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    owned: *?definition.Definition,
+    diagnostic: ?*Diagnostic,
+) !*const definition.Definition {
+    errdefer if (diagnostic) |detail| {
+        detail.source = path;
+    };
+    const bytes = readBoundedFile(allocator, io, path, definition.MAX_BYTES, diagnostic) catch |err| return switch (err) {
+        error.FileOpenFailed => error.DefinitionFileOpenFailed,
+        error.FileReadFailed => error.DefinitionFileReadFailed,
+        error.FileTooLarge => error.DefinitionFileTooLarge,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    defer allocator.free(bytes);
+    owned.* = definition.parse(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
+        if (diagnostic) |detail| {
+            detail.line = detail.rule.line;
+            detail.column = detail.rule.column;
+            detail.cause = detail.rule.cause;
+        }
+        return err;
+    };
+    return &owned.*.?;
+}
+
 // --- Option parsing ---
 
 const MAX_RULE_FILE_BYTES: usize = 1 << 20;
@@ -270,25 +299,7 @@ fn parseOptions(
         if (profile_name != null or rule_file != null or has_custom or missed_seen or length_seen or specificity_seen or initiator_met or mass_seen) {
             return error.ConflictingDefinition;
         }
-        errdefer if (diagnostic) |detail| {
-            detail.source = path;
-        };
-        const bytes = readBoundedFile(allocator, io, path, definition.MAX_BYTES, diagnostic) catch |err| return switch (err) {
-            error.FileOpenFailed => error.DefinitionFileOpenFailed,
-            error.FileReadFailed => error.DefinitionFileReadFailed,
-            error.FileTooLarge => error.DefinitionFileTooLarge,
-            error.OutOfMemory => error.OutOfMemory,
-        };
-        defer allocator.free(bytes);
-        owned_definition.* = definition.parse(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
-            if (diagnostic) |detail| {
-                detail.line = detail.rule.line;
-                detail.column = detail.rule.column;
-                detail.cause = detail.rule.cause;
-            }
-            return err;
-        };
-        const parsed = &owned_definition.*.?;
+        const parsed = try loadDefinition(allocator, io, path, owned_definition, diagnostic);
         return .{
             .input = input_value,
             .profile = parsed.profile,

@@ -154,6 +154,95 @@ pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize,
     }
 }
 
+/// Letters grouped by a rule: two letters share a class when every residue set the rule names
+/// holds both or neither. Moving residues only within their class keeps every set membership at
+/// every position, so every site of the rule, and every bond it does not cut, stays as it was.
+/// Bytes that are not letters are `fixed`.
+pub const Classes = struct {
+    of: [256]u8,
+
+    pub const fixed: u8 = 0xff;
+
+    pub fn init(rule: rules.CompiledRule) Classes {
+        var signatures: [26]u128 = @splat(0);
+        var bit: u8 = 0;
+        var exact = true;
+        const Add = struct {
+            fn set(sig: *[26]u128, index: *u8, ok: *bool, members: residue.Set) void {
+                if (index.* == 128) {
+                    ok.* = false;
+                    return;
+                }
+                for (0..26) |letter| {
+                    if (members.contains(@intCast('A' + letter))) sig[letter] |= @as(u128, 1) << @intCast(index.*);
+                }
+                index.* += 1;
+            }
+            fn pattern(sig: *[26]u128, index: *u8, ok: *bool, value: rules.Pattern) void {
+                for (value.before) |members| set(sig, index, ok, members);
+                for (value.after) |members| set(sig, index, ok, members);
+            }
+        };
+        switch (rule) {
+            .residue => |set_rule| {
+                Add.set(&signatures, &bit, &exact, set_rule.cut);
+                Add.set(&signatures, &bit, &exact, set_rule.restrict);
+            },
+            .context => |context| {
+                for (context.alternatives) |alternative| {
+                    Add.pattern(&signatures, &bit, &exact, alternative.match);
+                    for (alternative.reject) |pattern| Add.pattern(&signatures, &bit, &exact, pattern);
+                }
+                for (context.reject) |pattern| Add.pattern(&signatures, &bit, &exact, pattern);
+            },
+            .no_cleavage => {},
+        }
+        var classes: Classes = .{ .of = @splat(fixed) };
+        var count: u8 = 0;
+        for (0..26) |letter| {
+            // With more than 128 sets, each letter keeps a class of its own: nothing moves.
+            const class = if (!exact) null else for (0..letter) |earlier| {
+                if (signatures[earlier] == signatures[letter]) break classes.of['A' + earlier];
+            } else null;
+            classes.of['A' + letter] = class orelse blk: {
+                count += 1;
+                break :blk count - 1;
+            };
+        }
+        return classes;
+    }
+};
+
+/// Shuffles `piece` in place within each class: for each class, Fisher-Yates over the positions
+/// holding it, from the last down, each swapping with a draw among the positions before it.
+/// `positions` must hold at least `piece.len` entries.
+pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, generator: *random.Generator, positions: []u32) void {
+    // The classes present, then, class by class in increasing order, one scan collecting that
+    // class's positions: pieces hold few classes, and scans carry no chains of counters.
+    // Shuffling within a class keeps every position's class, so later scans see the same classes.
+    var present: u32 = 0;
+    for (piece) |byte| {
+        const class = classes.of[byte];
+        if (class != Classes.fixed) present |= @as(u32, 1) << @intCast(class);
+    }
+    var rest = present;
+    while (rest != 0) : (rest &= rest - 1) {
+        const class: u8 = @ctz(rest);
+        var len: usize = 0;
+        for (piece, 0..) |byte, position| {
+            positions[len] = @intCast(position);
+            len += @intFromBool(classes.of[byte] == class);
+        }
+        const group = positions[0..len];
+        var i = group.len;
+        while (i > 1) {
+            i -= 1;
+            const j = generator.below(i + 1);
+            std.mem.swap(u8, &piece[group[i]], &piece[group[j]]);
+        }
+    }
+}
+
 fn initiatorKept(sequence: []const u8, keep_initiator: bool) usize {
     return @intFromBool(keep_initiator and sequence.len > 0 and sequence[0] == 'M');
 }

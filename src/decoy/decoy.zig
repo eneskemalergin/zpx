@@ -5,6 +5,8 @@ const std = @import("std");
 
 const cleavage = @import("cleavage");
 const fasta = @import("fasta");
+const identity = @import("identity");
+pub const overlap = @import("overlap.zig");
 const random = @import("random");
 const residue = @import("residue");
 const rules = @import("rules");
@@ -58,13 +60,66 @@ pub const Options = struct {
     keep_initiator: bool = false,
     tag: []const u8 = "rev_",
     tagged: Tagged = .fail,
+    /// Whether contaminant records get decoys.
+    contaminant_decoys: bool = true,
+    /// Entrapment proteins generated per target record; 0 generates none. Needs `profile`.
+    entrapment_copies: u8 = 0,
+    entrapment_tag: []const u8 = "entrap_",
+};
+
+/// The most entrapment copies per target.
+pub const max_entrapment_copies = 16;
+
+/// The role an input is declared with.
+pub const InputRole = enum {
+    target,
+    contaminant,
+    /// A foreign proteome known to be absent from the sample.
+    entrapment,
+    /// A database that already holds decoys: written as decoys, never transformed.
+    decoy,
+
+    /// Where the role's records are counted.
+    pub fn counted(self: InputRole) Role {
+        return switch (self) {
+            .target => .targets,
+            .contaminant => .contaminants,
+            .entrapment => .entrapment,
+            .decoy => .decoy_inputs,
+        };
+    }
+};
+
+/// The report's record groups.
+pub const Role = enum { targets, contaminants, entrapment, generated_entrapment, decoy_inputs };
+
+pub const RoleCounts = struct {
+    records: usize = 0,
+    residues: usize = 0,
+    /// Decoys written for the role's records.
+    decoys: usize = 0,
+};
+
+pub const EntrapmentCounts = struct {
+    /// Pieces of generated entrapment proteins.
+    pieces: usize = 0,
+    /// Pieces shuffled again because a shuffle equaled a target-side piece.
+    pieces_reshuffled: usize = 0,
+    /// Pieces left as the target's because every shuffle did.
+    pieces_kept: usize = 0,
 };
 
 pub const Counts = struct {
-    records: usize = 0,
-    residues: usize = 0,
-    decoys: usize = 0,
+    roles: std.enums.EnumArray(Role, RoleCounts) = .initFill(.{}),
+    /// Already-tagged target-side records passed through with `Tagged.pass`.
     tagged: usize = 0,
+    entrapment: EntrapmentCounts = .{},
+
+    fn add(self: *Counts, role: Role, residues: usize) error{CountOverflow}!void {
+        const counts = self.roles.getPtr(role);
+        counts.records += 1;
+        counts.residues = std.math.add(usize, counts.residues, residues) catch return error.CountOverflow;
+    }
 };
 
 /// Which records one pass over the input writes.
@@ -173,63 +228,266 @@ pub const Decoyer = struct {
     }
 };
 
-/// A tag must be nonempty and fit in an identifier: no space, tab, or control byte.
+/// Generates shuffled-peptide entrapment proteins: each target is cut at the rule's sites, and each
+/// piece is shuffled within the rule's letter classes (`transform.Classes`), so the entrapment
+/// protein keeps the target's sites, piece lengths, and composition. A piece of at least
+/// `checked_len` residues whose shuffle equals a target-side piece under I = L is shuffled again,
+/// up to `attempts` times, and then left as the target's piece.
+pub const Entrapper = struct {
+    allocator: std.mem.Allocator,
+    finder: cleavage.SiteFinder,
+    classes: transform.Classes,
+    seed: u64,
+    /// Target-side pieces of at least `checked_len` residues, for the collision check.
+    store: identity.Store,
+    pieces: std.ArrayList(identity.Span) = .empty,
+    index: ?identity.Index = null,
+    sites: std.ArrayList(usize) = .empty,
+    positions: std.ArrayList(u32) = .empty,
+    out: std.ArrayList(u8) = .empty,
+
+    pub const checked_len = 5;
+    pub const attempts = 20;
+
+    pub fn init(allocator: std.mem.Allocator, rule: rules.CompiledRule, seed: u64) Entrapper {
+        return .{
+            .allocator = allocator,
+            .finder = .init(rule),
+            .classes = .init(rule),
+            .seed = seed,
+            .store = .init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *Entrapper) void {
+        if (self.index) |*index| index.deinit();
+        self.store.deinit();
+        self.pieces.deinit(self.allocator);
+        self.sites.deinit(self.allocator);
+        self.positions.deinit(self.allocator);
+        self.out.deinit(self.allocator);
+    }
+
+    /// Adds a target-side protein's pieces to the collision index; call before `finishIndex`.
+    pub fn addTargetSide(self: *Entrapper, sequence: []const u8) !void {
+        const sites = try self.findSites(sequence);
+        const offset = try self.store.append(sequence);
+        var start: usize = 0;
+        for (sites) |end| {
+            if (end - start >= checked_len) {
+                try self.pieces.append(self.allocator, .{ .offset = @intCast(offset + start), .len = @intCast(end - start) });
+            }
+            start = end;
+        }
+    }
+
+    pub fn finishIndex(self: *Entrapper) !void {
+        var set = try identity.PeptideSet.init(self.allocator, self.store.residues.items, self.pieces.items, .il);
+        defer set.deinit();
+        self.pieces.clearAndFree(self.allocator);
+        self.index = try identity.Index.init(self.allocator, &set);
+    }
+
+    /// The entrapment protein of copy `copy` (1 based) of `record`, valid until the next call.
+    pub fn make(self: *Entrapper, record: fasta.ProteinRecord, copy: u8, counts: *EntrapmentCounts) ![]const u8 {
+        const sequence = record.sequence;
+        const sites = try self.findSites(sequence);
+        try self.out.resize(self.allocator, sequence.len);
+        try self.positions.resize(self.allocator, sequence.len);
+        const out = self.out.items;
+        @memcpy(out, sequence);
+        const copy_part = [_]u8{copy};
+        var generator = random.Generator.init(random.contentSeed(self.seed, &.{ "entrapment", &copy_part, record.identifier, sequence }));
+        var start: usize = 0;
+        for (sites) |end| {
+            const piece = out[start..end];
+            counts.pieces += 1;
+            var tries: usize = 0;
+            while (true) {
+                transform.shuffleWithinClasses(piece, &self.classes, &generator, self.positions.items);
+                if (piece.len < checked_len or !self.index.?.contains(piece)) break;
+                tries += 1;
+                if (tries == attempts) {
+                    @memcpy(piece, sequence[start..end]);
+                    counts.pieces_kept += 1;
+                    break;
+                }
+            }
+            if (tries > 0) counts.pieces_reshuffled += 1;
+            start = end;
+        }
+        return out;
+    }
+
+    /// The ends of `sequence`'s pieces: its sites, then its length (none for an empty protein).
+    fn findSites(self: *Entrapper, sequence: []const u8) ![]const usize {
+        try self.sites.resize(self.allocator, sequence.len + 1);
+        const count = if (sequence.len == 0) 0 else self.finder.find(sequence, self.sites.items);
+        if (sequence.len == 0) return self.sites.items[0..0];
+        self.sites.items[count] = sequence.len;
+        return self.sites.items[0 .. count + 1];
+    }
+};
+
+/// The longest tag.
+pub const max_tag_len = 64;
+
+/// A tag must be nonempty, at most `max_tag_len` bytes, and fit in an identifier: no space, tab,
+/// or control byte.
 pub fn checkTag(tag: []const u8) error{InvalidTag}!void {
-    if (tag.len == 0) return error.InvalidTag;
+    if (tag.len == 0 or tag.len > max_tag_len) return error.InvalidTag;
     for (tag) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidTag;
     }
 }
 
-/// Reads every record of `reader` and writes what `pass` asks for. `failed_record` receives the
-/// zero-based number of a record that stops the job.
+/// Where a pass writes: the records, their counts, and, with an overlap request, the analysis.
+pub const Output = struct {
+    writer: *std.Io.Writer,
+    counts: *Counts,
+    analysis: ?*overlap.Analysis = null,
+
+    fn analyze(self: Output, group: overlap.Group, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
+        if (self.analysis) |analysis| try analysis.add(group, prefix, identifier, sequence);
+    }
+};
+
+/// Reads every record of a target, contaminant, or entrapment input and writes what `pass` asks
+/// for. Counts and the analysis are kept by the passes that write decoys, which read every
+/// record. `failed_record` receives the zero-based number of a record that stops the job.
 pub fn writeReader(
     decoyer: *Decoyer,
+    entrapper: ?*Entrapper,
     reader: *fasta.Reader,
+    role: InputRole,
     pass: Pass,
-    writer: *std.Io.Writer,
+    output: Output,
     failed_record: ?*usize,
-) !Counts {
+) !void {
+    std.debug.assert(role != .decoy);
     const options = decoyer.options;
-    var counts: Counts = .{};
+    const writer = output.writer;
+    const counts = output.counts;
+    const counting = pass != .targets;
+    const decoyed = role != .contaminant or options.contaminant_decoys;
+    const group: overlap.Group = switch (role) {
+        .target => .targets,
+        .contaminant => .contaminants,
+        .entrapment => .entrapment,
+        .decoy => unreachable,
+    };
     while (try reader.next()) |record| {
-        counts.records += 1;
-        counts.residues = std.math.add(usize, counts.residues, record.sequence.len) catch return error.CountOverflow;
+        if (counting) try counts.add(role.counted(), record.sequence.len);
         if (std.mem.startsWith(u8, record.identifier, options.tag)) {
             if (options.tagged == .fail) {
                 if (failed_record) |slot| slot.* = record.ordinal;
                 return error.TaggedInput;
             }
-            counts.tagged += 1;
+            // Its tag makes it a decoy to an engine.
+            if (counting) {
+                counts.tagged += 1;
+                try output.analyze(.decoys, "", record.identifier, record.sequence);
+            }
             if (pass != .decoys) try fasta.writeRecord(writer, "", record, record.sequence);
             continue;
         }
         if (pass != .decoys) try fasta.writeRecord(writer, "", record, record.sequence);
-        if (pass != .targets) {
-            try fasta.writeRecord(writer, options.tag, record, try decoyer.apply(record));
-            counts.decoys += 1;
+        if (counting) try output.analyze(group, "", record.identifier, record.sequence);
+        if (counting and decoyed) {
+            const decoy = try decoyer.apply(record);
+            try fasta.writeRecord(writer, options.tag, record, decoy);
+            try output.analyze(.decoys, options.tag, record.identifier, decoy);
+            counts.roles.getPtr(role.counted()).decoys += 1;
+        }
+        if (role == .target) {
+            if (entrapper) |generator| try writeEntrapment(decoyer, generator, record, pass, output);
         }
     }
-    return counts;
 }
 
-/// The `zpx.decoy-report.v1` document: the request and the counts of the pass that read every
+/// Writes the entrapment copies of one target record and their decoys, after the target.
+fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.ProteinRecord, pass: Pass, output: Output) !void {
+    const options = decoyer.options;
+    const counts = output.counts;
+    const counting = pass != .targets;
+    // Every pass makes the same proteins; only the counting pass counts their pieces.
+    var discarded: EntrapmentCounts = .{};
+    for (1..@as(usize, options.entrapment_copies) + 1) |copy| {
+        var name_buffer: [2 * max_tag_len + 8]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buffer, "{s}{d}_", .{ options.entrapment_tag, copy }) catch unreachable;
+        const sequence = try entrapper.make(record, @intCast(copy), if (counting) &counts.entrapment else &discarded);
+        const entrapment = fasta.ProteinRecord{
+            .source_id = record.source_id,
+            .ordinal = record.ordinal,
+            .identifier = record.identifier,
+            .description = record.description,
+            .sequence = sequence,
+        };
+        if (pass != .decoys) try fasta.writeRecord(output.writer, name, entrapment, sequence);
+        if (counting) {
+            try counts.add(.generated_entrapment, sequence.len);
+            try output.analyze(.entrapment, name, record.identifier, sequence);
+            const decoy_name = std.fmt.bufPrint(name_buffer[name.len..], "{s}{s}", .{ options.tag, name }) catch unreachable;
+            const decoy = try decoyer.apply(entrapment);
+            try fasta.writeRecord(output.writer, decoy_name, entrapment, decoy);
+            try output.analyze(.decoys, decoy_name, record.identifier, decoy);
+            counts.roles.getPtr(.generated_entrapment).decoys += 1;
+        }
+    }
+}
+
+/// Writes every record of a decoy input as a decoy: unchanged when its identifier starts with
+/// `tag`, else with `tag` in front.
+pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !void {
+    while (try reader.next()) |record| {
+        try output.counts.add(.decoy_inputs, record.sequence.len);
+        const prefix = if (std.mem.startsWith(u8, record.identifier, tag)) "" else tag;
+        try fasta.writeRecord(output.writer, prefix, record, record.sequence);
+        try output.analyze(.decoys, prefix, record.identifier, record.sequence);
+    }
+}
+
+/// One input file and its role.
+pub const Input = struct {
+    path: []const u8,
+    role: InputRole,
+};
+
+/// The `zpx.decoy-report.v2` document: the request and the counts of the passes that read every
 /// record. It holds nothing about time or host, so equal runs give equal reports.
-pub fn writeReport(writer: *std.Io.Writer, input: []const u8, options: Options, order: Order, counts: Counts) std.Io.Writer.Error!void {
+pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Options, order: Order, counts: Counts, overlap_definition: ?[]const u8, found: ?overlap.Overlap) std.Io.Writer.Error!void {
+    const ReportInput = struct { path: []const u8, role: []const u8 };
+    var listed: [max_report_inputs]ReportInput = undefined;
+    for (inputs[0..@min(inputs.len, max_report_inputs)], 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
-        .schema = "zpx.decoy-report.v1",
-        .input = input,
-        .method = @tagName(options.method),
-        .rule = if (options.method.usesRule()) options.profile.?.canonical_id else null,
-        .seed = if (options.method.usesSeed()) options.seed else null,
-        .keep_initiator = options.method.usesInitiator() and options.keep_initiator,
-        .tag = options.tag,
-        .order = @tagName(order),
-        .tagged = @tagName(options.tagged),
-        .records = counts.records,
-        .residues = counts.residues,
-        .decoys = counts.decoys,
+        .schema = "zpx.decoy-report.v2",
+        .settings = .{
+            .inputs = listed[0..@min(inputs.len, max_report_inputs)],
+            .method = @tagName(options.method),
+            .rule = if (options.method.usesRule()) options.profile.?.canonical_id else null,
+            .seed = if (options.method.usesSeed() or options.entrapment_copies > 0) options.seed else null,
+            .keep_initiator = options.method.usesInitiator() and options.keep_initiator,
+            .tag = options.tag,
+            .tagged = @tagName(options.tagged),
+            .order = @tagName(order),
+            .contaminant_decoys = options.contaminant_decoys,
+            .entrapment_copies = options.entrapment_copies,
+            .entrapment_tag = if (options.entrapment_copies > 0) options.entrapment_tag else null,
+            .overlap = overlap_definition,
+        },
+        .roles = .{
+            .targets = counts.roles.get(.targets),
+            .contaminants = counts.roles.get(.contaminants),
+            .entrapment = counts.roles.get(.entrapment),
+            .generated_entrapment = counts.roles.get(.generated_entrapment),
+            .decoy_inputs = counts.roles.get(.decoy_inputs),
+        },
         .tagged_records = counts.tagged,
+        .entrapment = if (options.entrapment_copies > 0) counts.entrapment else null,
+        .overlap = found,
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
 }
+
+/// The most inputs a report lists; the command accepts no more.
+pub const max_report_inputs = 64;
