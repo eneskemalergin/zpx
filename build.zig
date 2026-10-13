@@ -128,6 +128,13 @@ pub fn build(b: *std.Build) void {
     rules_command_module.addImport("definition", definition_module);
     rules_command_module.addImport("rules", rules_module);
 
+    const identity_module = b.createModule(.{
+        .root_source_file = b.path("src/identity.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    package_module.addImport("identity", identity_module);
+
     const random_module = b.createModule(.{
         .root_source_file = b.path("src/random.zig"),
         .target = target,
@@ -229,6 +236,10 @@ pub fn build(b: *std.Build) void {
     const compare_tests = b.addTest(.{ .root_module = compare_module });
     const run_compare_tests = b.addRunArtifact(compare_tests);
     test_step.dependOn(&run_compare_tests.step);
+
+    const identity_tests = b.addTest(.{ .root_module = identity_module });
+    const run_identity_tests = b.addRunArtifact(identity_tests);
+    test_step.dependOn(&run_identity_tests.step);
 
     const random_tests = b.addTest(.{ .root_module = random_module });
     const run_random_tests = b.addRunArtifact(random_tests);
