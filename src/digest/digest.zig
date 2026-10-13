@@ -172,60 +172,67 @@ pub const Spans = struct {
         return self.boundaries[self.boundaries.len - 1];
     }
 
-    /// Full spans without the initiator start come from the window kernels, which step from
-    /// boundary to boundary; every other set from the span cursors, which step through every start.
+    /// Full spans come from the window kernels, which step from boundary to boundary; semi and
+    /// non-specific spans from the span cursors, which step through the starts.
     pub fn fullWindows(self: *const Spans) bool {
-        return self.options.specificity == .full and !self.options.initiator_start;
+        return self.options.specificity == .full;
     }
 
     /// The number of spans, without building them.
     pub fn count(self: *const Spans) !usize {
         if (self.sequenceLen() == 0) return 0;
-        if (self.fullWindows()) {
-            if (self.options.mass) |bounds| return cleavage.countMassWindows(self.boundaries, self.set.missed, self.set.min_len, self.set.max_len, bounds);
-            return cleavage.countBoundaryWindows(self.boundaries, self.set.missed, self.set.min_len, self.set.max_len);
+        const set = self.set;
+        if (self.options.mass) |bounds| {
+            if (self.fullWindows()) return cleavage.countMassWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start, bounds);
+            return cleavage.countMassSpans(self.boundaries, self.options);
         }
+        if (self.fullWindows()) return cleavage.countBoundaryWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start);
         return cleavage.countSpans(self.sites(), self.sequenceLen(), self.options);
     }
 
-    /// Valid only when `fullWindows()` and without a mass window.
+    /// Valid only when `fullWindows()`, without a mass window or the initiator start.
     pub fn windowCursor(self: *const Spans) !cleavage.WindowCursor {
-        std.debug.assert(self.fullWindows() and self.options.mass == null);
+        std.debug.assert(self.fullWindows() and self.options.mass == null and !self.options.initiator_start);
         return cleavage.WindowCursor.init(self.sites(), self.sequenceLen(), self.set.missed, self.set.min_len, self.set.max_len);
+    }
+
+    /// Valid only when `fullWindows()`, without a mass window and with the initiator start.
+    pub fn initiatorWindowCursor(self: *const Spans) !cleavage.InitiatorWindowCursor {
+        std.debug.assert(self.fullWindows() and self.options.mass == null and self.options.initiator_start);
+        return cleavage.InitiatorWindowCursor.init(self.sites(), self.sequenceLen(), self.set.missed, self.set.min_len, self.set.max_len);
     }
 
     /// Valid only when `fullWindows()` and with a mass window.
     pub fn massWindowCursor(self: *const Spans) !cleavage.MassWindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass != null);
-        return cleavage.MassWindowCursor.init(self.boundaries, self.set.missed, self.set.min_len, self.set.max_len, self.options.mass.?);
+        return cleavage.MassWindowCursor.init(self.boundaries, self.set.missed, self.set.min_len, self.set.max_len, self.options.initiator_start, self.options.mass.?);
     }
 
-    /// Valid for every set without a mass window; `windowCursor` is faster for full spans
-    /// without the initiator start.
+    /// Valid for every set without a mass window; `windowCursor` is faster for full spans.
     pub fn spanCursor(self: *const Spans) !cleavage.SpanCursor {
         return cleavage.SpanCursor.init(self.sites(), self.sequenceLen(), self.options);
     }
 
-    /// Valid for every set with a mass window; `massWindowCursor` is faster for full spans
-    /// without the initiator start.
+    /// Valid for every set with a mass window; `massWindowCursor` is faster for full spans.
     pub fn massSpanCursor(self: *const Spans) !cleavage.MassSpanCursor {
-        return cleavage.MassSpanCursor.init(self.sites(), self.sequenceLen(), self.options);
+        return cleavage.MassSpanCursor.init(self.boundaries, self.options);
     }
 
     /// The protein's spans in output order: increasing start, then increasing end.
     pub fn cursor(self: *const Spans) !Cursor {
         if (self.options.mass != null) {
-            if (self.sequenceLen() > 0 and self.fullWindows()) return .{ .mass_windows = try self.massWindowCursor() };
-            return .{ .mass_spans = try self.massSpanCursor() };
+            return if (self.fullWindows()) .{ .mass_windows = try self.massWindowCursor() } else .{ .mass_spans = try self.massSpanCursor() };
         }
         if (self.sequenceLen() == 0) return .{ .spans = try cleavage.SpanCursor.init(&.{}, 0, self.options) };
-        return if (self.fullWindows()) .{ .windows = try self.windowCursor() } else .{ .spans = try self.spanCursor() };
+        if (!self.fullWindows()) return .{ .spans = try self.spanCursor() };
+        return if (self.options.initiator_start) .{ .initiator_windows = try self.initiatorWindowCursor() } else .{ .windows = try self.windowCursor() };
     }
 };
 
 /// Either cursor behind one `next`; callers that loop over many spans can switch once instead.
 pub const Cursor = union(enum) {
     windows: cleavage.WindowCursor,
+    initiator_windows: cleavage.InitiatorWindowCursor,
     spans: cleavage.SpanCursor,
     mass_windows: cleavage.MassWindowCursor,
     mass_spans: cleavage.MassSpanCursor,
@@ -282,9 +289,12 @@ pub fn runReader(
                 var mass_windows = try spans.massWindowCursor();
                 try emitter.writeRecord(record, &mass_windows);
             } else {
-                var mass_spans = try cleavage.MassSpanCursor.init(spans.sites(), record.sequence.len, spans.options);
+                var mass_spans = try spans.massSpanCursor();
                 try emitter.writeRecord(record, &mass_spans);
             }
+        } else if (spans.fullWindows() and spans.options.initiator_start) {
+            var windows = try cleavage.InitiatorWindowCursor.init(spans.sites(), record.sequence.len, set.missed, set.min_len, set.max_len);
+            try emitter.writeRecord(record, &windows);
         } else if (spans.fullWindows()) {
             var windows = try cleavage.WindowCursor.init(spans.sites(), record.sequence.len, set.missed, set.min_len, set.max_len);
             try emitter.writeRecord(record, &windows);

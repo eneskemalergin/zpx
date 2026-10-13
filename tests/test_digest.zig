@@ -325,7 +325,7 @@ test "[integration] - [no-cleavage]: emits records without allocating site scrat
 
 test "[property] - [windows]: every short site layout matches independent spans" {
     var sites: [8]usize = undefined;
-    var expected: [36]cleavage.Window = undefined;
+    var expected: [64]cleavage.Window = undefined;
     for (0..9) |length| {
         const layouts = @as(usize, 1) << @intCast(length -| 1);
         for (0..layouts) |layout| {
@@ -341,17 +341,31 @@ test "[property] - [windows]: every short site layout matches independent spans"
             boundaries[0] = 0;
             @memcpy(boundaries[1..][0..site_count], internal_sites);
             boundaries[site_count + 1] = length;
-            for ([_]usize{ 0, 1, 2, 6, 7, 8, std.math.maxInt(usize) }) |missed| {
+            for ([_]bool{ false, true }) |initiator| for ([_]usize{ 0, 1, 2, 6, 7, 8, std.math.maxInt(usize) }) |missed| {
                 for (1..10) |min_len| {
                     for (min_len..10) |max_len| {
-                        const count = scalarWindows(internal_sites, length, missed, min_len, max_len, &expected);
-                        var cursor = try cleavage.WindowCursor.init(internal_sites, length, missed, min_len, max_len);
-                        for (expected[0..count]) |window| {
-                            try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
+                        // The initiator start adds bond 1 as a start boundary; without it the
+                        // windows' own reference applies.
+                        const count = if (initiator)
+                            scalarSpans(.full, true, internal_sites, length, missed, min_len, max_len, &expected)
+                        else
+                            scalarWindows(internal_sites, length, missed, min_len, max_len, &expected);
+                        if (initiator) {
+                            var cursor = try cleavage.InitiatorWindowCursor.init(internal_sites, length, missed, min_len, max_len);
+                            for (expected[0..count]) |window| {
+                                try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
+                            }
+                            try std.testing.expect(cursor.next() == null);
+                            try std.testing.expect(cursor.next() == null);
+                        } else {
+                            var cursor = try cleavage.WindowCursor.init(internal_sites, length, missed, min_len, max_len);
+                            for (expected[0..count]) |window| {
+                                try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
+                            }
+                            try std.testing.expect(cursor.next() == null);
+                            try std.testing.expect(cursor.next() == null);
                         }
-                        try std.testing.expect(cursor.next() == null);
-                        try std.testing.expect(cursor.next() == null);
-                        try std.testing.expectEqual(count, try cleavage.countAcceptedWindows(
+                        if (!initiator) try std.testing.expectEqual(count, try cleavage.countAcceptedWindows(
                             internal_sites,
                             length,
                             missed,
@@ -363,10 +377,11 @@ test "[property] - [windows]: every short site layout matches independent spans"
                             missed,
                             min_len,
                             max_len,
+                            initiator,
                         ));
                     }
                 }
-            }
+            };
         }
     }
 }
@@ -2497,5 +2512,89 @@ test "[failure] - [mass window]: rejects malformed mass options" {
         var writer = std.Io.Writer.fixed(&buffer);
         try std.testing.expectError(case.err, command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
         try std.testing.expectEqualStrings("", writer.buffered());
+    }
+}
+
+test "[property] - [mass spans]: every mass kernel matches the reference on long proteins with equal masses" {
+    // Small random residue masses make equal sums common; mass 0 marks a residue without one.
+    var prng = std.Random.DefaultPrng.init(0x6a11);
+    const random = prng.random();
+    var masses: [61]u64 = undefined;
+    var running: [62]u64 = undefined;
+    var unknown: [61]usize = undefined;
+    var boundaries: [62]usize = undefined;
+    var reference: [2048]cleavage.Window = undefined;
+    var expected: [2048]cleavage.Window = undefined;
+    const specificities = [_]cleavage.Specificity{ .full, .semi, .none };
+    const missed_limits = [_]usize{ 0, 1, 2, std.math.maxInt(usize) };
+    for (0..20000) |round| {
+        const length = 1 + random.uintLessThan(usize, 60);
+        const with_unknown = round % 4 == 0;
+        var unknown_count: usize = 0;
+        running[0] = 0;
+        for (masses[0..length], 0..) |*residue, position| {
+            residue.* = if (with_unknown and random.uintLessThan(u8, 12) == 0) 0 else 1 + random.uintLessThan(u64, 4);
+            if (residue.* == 0) {
+                unknown[unknown_count] = position;
+                unknown_count += 1;
+            }
+            running[position + 1] = running[position] + residue.*;
+        }
+        // Sites from dense to sparse.
+        const density = 1 + random.uintLessThan(usize, 8);
+        var site_count: usize = 0;
+        boundaries[0] = 0;
+        for (1..length) |bond| {
+            if (random.uintLessThan(usize, density) == 0) {
+                site_count += 1;
+                boundaries[site_count] = bond;
+            }
+        }
+        boundaries[site_count + 1] = length;
+        const sites = boundaries[1 .. site_count + 1];
+        const protein = boundaries[0 .. site_count + 2];
+
+        const specificity = specificities[round % 3];
+        const initiator = random.boolean();
+        const missed = missed_limits[random.uintLessThan(usize, missed_limits.len)];
+        const min_len = 1 + random.uintLessThan(usize, 4);
+        const max_len = if (random.uintLessThan(u8, 3) == 0) std.math.maxInt(usize) else min_len + random.uintLessThan(usize, 20);
+        const total = running[length];
+        const low: u64 = if (random.uintLessThan(u8, 4) == 0) 0 else random.uintLessThan(u64, total + 2);
+        const high: u64 = switch (random.uintLessThan(u8, 4)) {
+            0 => std.math.maxInt(u64),
+            1 => low,
+            else => low + random.uintLessThan(u64, 12),
+        };
+        const bounds = cleavage.MassBounds{ .running = running[0 .. length + 1], .unknown = unknown[0..unknown_count], .min = low, .max = high };
+        const options = cleavage.SpanOptions{ .specificity = specificity, .missed = missed, .min_len = min_len, .max_len = max_len, .initiator_start = initiator, .mass = bounds };
+
+        const reference_count = scalarSpans(specificity, initiator, sites, length, missed, min_len, max_len, &reference);
+        var count: usize = 0;
+        for (reference[0..reference_count]) |span| {
+            if (std.mem.indexOfScalar(u64, masses[span.start..span.end], 0) != null) continue;
+            const span_mass = running[span.end] - running[span.start];
+            if (span_mass < low or span_mass > high) continue;
+            expected[count] = span;
+            count += 1;
+        }
+
+        var cursor = try cleavage.MassSpanCursor.init(protein, options);
+        for (expected[0..count]) |span| {
+            const got = cursor.next() orelse return error.MissingSpan;
+            std.testing.expectEqual(span, got) catch |err| {
+                std.debug.print("round {d}: {s} initiator {} missed {d} length {d}:{d} mass {d}:{d} residues {d} sites {any} masses {any}\n", .{ round, @tagName(specificity), initiator, missed, min_len, max_len, low, high, length, sites, masses[0..length] });
+                return err;
+            };
+        }
+        try std.testing.expect(cursor.next() == null);
+        try std.testing.expect(cursor.next() == null);
+        try std.testing.expectEqual(count, try cleavage.countMassSpans(protein, options));
+        if (specificity == .full) {
+            var windows = try cleavage.MassWindowCursor.init(protein, missed, min_len, max_len, initiator, bounds);
+            for (expected[0..count]) |span| try std.testing.expectEqual(span, windows.next() orelse return error.MissingSpan);
+            try std.testing.expect(windows.next() == null);
+            try std.testing.expectEqual(count, try cleavage.countMassWindows(protein, missed, min_len, max_len, initiator, bounds));
+        }
     }
 }
