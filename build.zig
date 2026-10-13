@@ -157,6 +157,8 @@ pub fn build(b: *std.Build) void {
     decoy_module.addImport("cleavage", cleavage_module);
     decoy_module.addImport("fasta", fasta_module);
     decoy_module.addImport("identity", identity_module);
+    decoy_module.addImport("digest", digest_module);
+    decoy_module.addImport("mass", mass_module);
     decoy_module.addImport("random", random_module);
     decoy_module.addImport("residue", residue_module);
     decoy_module.addImport("rules", rules_module);
@@ -174,6 +176,8 @@ pub fn build(b: *std.Build) void {
     decoy_command_module.addImport("cli", cli_module);
     decoy_command_module.addImport("command", command_module);
     decoy_command_module.addImport("decoy", decoy_module);
+    decoy_command_module.addImport("definition", definition_module);
+    decoy_command_module.addImport("digest", digest_module);
     decoy_command_module.addImport("rules", rules_module);
 
     const executable_module = b.createModule(.{
@@ -285,6 +289,8 @@ pub fn build(b: *std.Build) void {
     decoy_test_module.addImport("command", command_module);
     decoy_test_module.addImport("decoy", decoy_module);
     decoy_test_module.addImport("decoy_command", decoy_command_module);
+    decoy_test_module.addImport("digest", digest_module);
+    decoy_test_module.addImport("mass", mass_module);
     decoy_test_module.addImport("fasta", fasta_module);
     decoy_test_module.addImport("random", random_module);
     decoy_test_module.addImport("residue", residue_module);

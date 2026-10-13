@@ -6,6 +6,7 @@ const std = @import("std");
 const cleavage = @import("cleavage");
 const fasta = @import("fasta");
 const identity = @import("identity");
+pub const overlap = @import("overlap.zig");
 const random = @import("random");
 const residue = @import("residue");
 const rules = @import("rules");
@@ -338,23 +339,41 @@ pub fn checkTag(tag: []const u8) error{InvalidTag}!void {
     }
 }
 
+/// Where a pass writes: the records, their counts, and, with an overlap request, the analysis.
+pub const Output = struct {
+    writer: *std.Io.Writer,
+    counts: *Counts,
+    analysis: ?*overlap.Analysis = null,
+
+    fn analyze(self: Output, group: overlap.Group, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
+        if (self.analysis) |analysis| try analysis.add(group, prefix, identifier, sequence);
+    }
+};
+
 /// Reads every record of a target, contaminant, or entrapment input and writes what `pass` asks
-/// for. Counts are kept by the passes that write decoys, which read every record. `failed_record`
-/// receives the zero-based number of a record that stops the job.
+/// for. Counts and the analysis are kept by the passes that write decoys, which read every
+/// record. `failed_record` receives the zero-based number of a record that stops the job.
 pub fn writeReader(
     decoyer: *Decoyer,
     entrapper: ?*Entrapper,
     reader: *fasta.Reader,
     role: InputRole,
     pass: Pass,
-    writer: *std.Io.Writer,
-    counts: *Counts,
+    output: Output,
     failed_record: ?*usize,
 ) !void {
     std.debug.assert(role != .decoy);
     const options = decoyer.options;
+    const writer = output.writer;
+    const counts = output.counts;
     const counting = pass != .targets;
     const decoyed = role != .contaminant or options.contaminant_decoys;
+    const group: overlap.Group = switch (role) {
+        .target => .targets,
+        .contaminant => .contaminants,
+        .entrapment => .entrapment,
+        .decoy => unreachable,
+    };
     while (try reader.next()) |record| {
         if (counting) try counts.add(role.counted(), record.sequence.len);
         if (std.mem.startsWith(u8, record.identifier, options.tag)) {
@@ -362,24 +381,32 @@ pub fn writeReader(
                 if (failed_record) |slot| slot.* = record.ordinal;
                 return error.TaggedInput;
             }
-            if (counting) counts.tagged += 1;
+            // Its tag makes it a decoy to an engine.
+            if (counting) {
+                counts.tagged += 1;
+                try output.analyze(.decoys, "", record.identifier, record.sequence);
+            }
             if (pass != .decoys) try fasta.writeRecord(writer, "", record, record.sequence);
             continue;
         }
         if (pass != .decoys) try fasta.writeRecord(writer, "", record, record.sequence);
+        if (counting) try output.analyze(group, "", record.identifier, record.sequence);
         if (counting and decoyed) {
-            try fasta.writeRecord(writer, options.tag, record, try decoyer.apply(record));
+            const decoy = try decoyer.apply(record);
+            try fasta.writeRecord(writer, options.tag, record, decoy);
+            try output.analyze(.decoys, options.tag, record.identifier, decoy);
             counts.roles.getPtr(role.counted()).decoys += 1;
         }
         if (role == .target) {
-            if (entrapper) |generator| try writeEntrapment(decoyer, generator, record, pass, writer, counts);
+            if (entrapper) |generator| try writeEntrapment(decoyer, generator, record, pass, output);
         }
     }
 }
 
 /// Writes the entrapment copies of one target record and their decoys, after the target.
-fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.ProteinRecord, pass: Pass, writer: *std.Io.Writer, counts: *Counts) !void {
+fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.ProteinRecord, pass: Pass, output: Output) !void {
     const options = decoyer.options;
+    const counts = output.counts;
     const counting = pass != .targets;
     // Every pass makes the same proteins; only the counting pass counts their pieces.
     var discarded: EntrapmentCounts = .{};
@@ -394,11 +421,14 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Prote
             .description = record.description,
             .sequence = sequence,
         };
-        if (pass != .decoys) try fasta.writeRecord(writer, name, entrapment, sequence);
+        if (pass != .decoys) try fasta.writeRecord(output.writer, name, entrapment, sequence);
         if (counting) {
             try counts.add(.generated_entrapment, sequence.len);
+            try output.analyze(.entrapment, name, record.identifier, sequence);
             const decoy_name = std.fmt.bufPrint(name_buffer[name.len..], "{s}{s}", .{ options.tag, name }) catch unreachable;
-            try fasta.writeRecord(writer, decoy_name, entrapment, try decoyer.apply(entrapment));
+            const decoy = try decoyer.apply(entrapment);
+            try fasta.writeRecord(output.writer, decoy_name, entrapment, decoy);
+            try output.analyze(.decoys, decoy_name, record.identifier, decoy);
             counts.roles.getPtr(.generated_entrapment).decoys += 1;
         }
     }
@@ -406,11 +436,12 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Prote
 
 /// Writes every record of a decoy input as a decoy: unchanged when its identifier starts with
 /// `tag`, else with `tag` in front.
-pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, writer: *std.Io.Writer, counts: *Counts) !void {
+pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !void {
     while (try reader.next()) |record| {
-        try counts.add(.decoy_inputs, record.sequence.len);
+        try output.counts.add(.decoy_inputs, record.sequence.len);
         const prefix = if (std.mem.startsWith(u8, record.identifier, tag)) "" else tag;
-        try fasta.writeRecord(writer, prefix, record, record.sequence);
+        try fasta.writeRecord(output.writer, prefix, record, record.sequence);
+        try output.analyze(.decoys, prefix, record.identifier, record.sequence);
     }
 }
 
@@ -422,7 +453,7 @@ pub const Input = struct {
 
 /// The `zpx.decoy-report.v2` document: the request and the counts of the passes that read every
 /// record. It holds nothing about time or host, so equal runs give equal reports.
-pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Options, order: Order, counts: Counts) std.Io.Writer.Error!void {
+pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Options, order: Order, counts: Counts, overlap_definition: ?[]const u8, found: ?overlap.Overlap) std.Io.Writer.Error!void {
     const ReportInput = struct { path: []const u8, role: []const u8 };
     var listed: [max_report_inputs]ReportInput = undefined;
     for (inputs[0..@min(inputs.len, max_report_inputs)], 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
@@ -440,6 +471,7 @@ pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Optio
             .contaminant_decoys = options.contaminant_decoys,
             .entrapment_copies = options.entrapment_copies,
             .entrapment_tag = if (options.entrapment_copies > 0) options.entrapment_tag else null,
+            .overlap = overlap_definition,
         },
         .roles = .{
             .targets = counts.roles.get(.targets),
@@ -450,6 +482,7 @@ pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Optio
         },
         .tagged_records = counts.tagged,
         .entrapment = if (options.entrapment_copies > 0) counts.entrapment else null,
+        .overlap = found,
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
 }

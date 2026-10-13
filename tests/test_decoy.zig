@@ -7,6 +7,8 @@ const cleavage = @import("cleavage");
 const command = @import("command");
 const decoy = @import("decoy");
 const decoy_command = @import("decoy_command");
+const digest = @import("digest");
+const mass = @import("mass");
 const fasta = @import("fasta");
 const random = @import("random");
 const residue = @import("residue");
@@ -437,6 +439,187 @@ test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies 
     try std.testing.expect(!std.mem.eql(u8, &first, try entrapper.make(record, 2, &again)));
 }
 
+// --- Overlap ---
+
+const NaiveSet = struct {
+    items: std.ArrayList([]const u8) = .empty,
+
+    fn deinit(self: *NaiveSet, allocator: std.mem.Allocator) void {
+        for (self.items.items) |item| allocator.free(item);
+        self.items.deinit(allocator);
+    }
+
+    /// Adds a copy, folded when `il`; `finish` sorts and removes repeats.
+    fn add(self: *NaiveSet, allocator: std.mem.Allocator, bytes: []const u8, il: bool) !void {
+        const copy = try allocator.dupe(u8, bytes);
+        if (il) for (copy) |*byte| {
+            if (byte.* == 'I') byte.* = 'L';
+        };
+        try self.items.append(allocator, copy);
+    }
+
+    fn finish(self: *NaiveSet, allocator: std.mem.Allocator) void {
+        std.mem.sort([]const u8, self.items.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        var kept: usize = 0;
+        for (self.items.items) |item| {
+            if (kept > 0 and std.mem.eql(u8, self.items.items[kept - 1], item)) {
+                allocator.free(item);
+                continue;
+            }
+            self.items.items[kept] = item;
+            kept += 1;
+        }
+        self.items.shrinkRetainingCapacity(kept);
+    }
+
+    fn has(self: *const NaiveSet, bytes: []const u8) bool {
+        for (self.items.items) |item| {
+            if (std.mem.eql(u8, item, bytes)) return true;
+        }
+        return false;
+    }
+
+    fn shared(self: *const NaiveSet, other: *const NaiveSet) usize {
+        var count: usize = 0;
+        for (self.items.items) |item| count += @intFromBool(other.has(item));
+        return count;
+    }
+};
+
+fn naiveMasses(allocator: std.mem.Allocator, set: *const NaiveSet) ![]u64 {
+    const table = mass.Residues.standard();
+    var masses: std.ArrayList(u64) = .empty;
+    for (set.items.items) |item| {
+        var total: u64 = mass.water;
+        var known = true;
+        for (item) |byte| {
+            known = known and table.masses[byte - 'A'] != 0;
+            total += table.masses[byte - 'A'];
+        }
+        if (known) try masses.append(allocator, total);
+    }
+    return masses.toOwnedSlice(allocator);
+}
+
+/// The largest gap between the two empirical distribution functions, checked at every mass.
+fn naiveKs(a: []const u64, b: []const u64) f64 {
+    if (a.len == 0 or b.len == 0) return 0;
+    var largest: f64 = 0;
+    for ([_][]const u64{ a, b }) |points| {
+        for (points) |point| {
+            var below_a: usize = 0;
+            var below_b: usize = 0;
+            for (a) |value| below_a += @intFromBool(value <= point);
+            for (b) |value| below_b += @intFromBool(value <= point);
+            const gap = @abs(@as(f64, @floatFromInt(below_a)) / @as(f64, @floatFromInt(a.len)) - @as(f64, @floatFromInt(below_b)) / @as(f64, @floatFromInt(b.len)));
+            largest = @max(largest, gap);
+        }
+    }
+    return largest;
+}
+
+test "[property] - [decoy overlap]: every count, ratio, and distance equals a naive recount" {
+    const allocator = std.testing.allocator;
+    var generator = random.Generator.init(31);
+    const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .missed = 1, .min_len = 2, .max_len = 12 };
+    for (0..25) |_| {
+        var analysis = try decoy.overlap.Analysis.init(allocator, set);
+        defer analysis.deinit();
+        var naive: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
+        var naive_il: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
+        var names: NaiveSet = .{};
+        var sequences: NaiveSet = .{};
+        defer for ([_]*[4]NaiveSet{ &naive, &naive_il }) |group| {
+            for (group) |*item| item.deinit(allocator);
+        };
+        defer names.deinit(allocator);
+        defer sequences.deinit(allocator);
+        var name_count: usize = 0;
+        var spans = try digest.Spans.init(allocator, set);
+        defer spans.deinit();
+        for (0..@as(usize, @intCast(generator.below(30)))) |_| {
+            var sequence: [40]u8 = undefined;
+            const len: usize = @intCast(generator.below(sequence.len));
+            // Few letters, so groups share peptides, I/L pairs, and whole sequences; X has no mass.
+            for (sequence[0..len]) |*byte| byte.* = "AKRILGX"[@intCast(generator.below(7))];
+            const group: decoy.overlap.Group = @enumFromInt(generator.below(4));
+            var name: [3]u8 = .{ 'P', 'A' + @as(u8, @intCast(generator.below(4))), 'A' + @as(u8, @intCast(generator.below(4))) };
+            try analysis.add(group, "", &name, sequence[0..len]);
+            try names.add(allocator, &name, false);
+            try sequences.add(allocator, sequence[0..len], false);
+            name_count += 1;
+            try spans.prepare(sequence[0..len]);
+            var cursor = try spans.cursor();
+            while (cursor.next()) |window| {
+                const peptide = sequence[window.start..window.end];
+                try naive[@intFromEnum(group)].add(allocator, peptide, false);
+                try naive_il[@intFromEnum(group)].add(allocator, peptide, true);
+            }
+        }
+        const found = try analysis.finish();
+
+        var target_side: NaiveSet = .{};
+        defer target_side.deinit(allocator);
+        var target_side_il: NaiveSet = .{};
+        defer target_side_il.deinit(allocator);
+        var known_il: NaiveSet = .{};
+        defer known_il.deinit(allocator);
+        for (0..3) |group| {
+            for (naive[group].items.items) |item| try target_side.add(allocator, item, false);
+            for (naive_il[group].items.items) |item| try target_side_il.add(allocator, item, false);
+            if (group < 2) for (naive_il[group].items.items) |item| try known_il.add(allocator, item, false);
+        }
+        for (&naive) |*item| item.finish(allocator);
+        for (&naive_il) |*item| item.finish(allocator);
+        target_side.finish(allocator);
+        target_side_il.finish(allocator);
+        known_il.finish(allocator);
+        names.finish(allocator);
+        sequences.finish(allocator);
+
+        try std.testing.expectEqual(naive[0].items.items.len, found.peptides.targets);
+        try std.testing.expectEqual(naive[1].items.items.len, found.peptides.contaminants);
+        try std.testing.expectEqual(naive[2].items.items.len, found.peptides.entrapment);
+        try std.testing.expectEqual(naive[3].items.items.len, found.peptides.decoys);
+        try std.testing.expectEqual(target_side.items.items.len, found.target_side);
+        try std.testing.expectEqual(target_side.shared(&naive[3]), found.shared_exact);
+        try std.testing.expectEqual(target_side_il.shared(&naive_il[3]), found.shared_il);
+        const ratio = if (target_side.items.items.len == 0) 0 else @as(f64, @floatFromInt(naive[3].items.items.len)) / @as(f64, @floatFromInt(target_side.items.items.len));
+        try std.testing.expectApproxEqAbs(ratio, found.unique_ratio.value, 1e-12);
+
+        // Length distance, by direct sums over every length.
+        var tvd: f64 = 0;
+        if (target_side.items.items.len > 0 and naive[3].items.items.len > 0) {
+            for (0..13) |len| {
+                var in_a: f64 = 0;
+                var in_b: f64 = 0;
+                for (target_side.items.items) |item| in_a += @floatFromInt(@intFromBool(item.len == len));
+                for (naive[3].items.items) |item| in_b += @floatFromInt(@intFromBool(item.len == len));
+                tvd += @abs(in_a / @as(f64, @floatFromInt(target_side.items.items.len)) - in_b / @as(f64, @floatFromInt(naive[3].items.items.len)));
+            }
+        }
+        try std.testing.expectApproxEqAbs(tvd / 2, found.length_distance.value, 1e-12);
+        const masses_a = try naiveMasses(allocator, &target_side);
+        defer allocator.free(masses_a);
+        const masses_b = try naiveMasses(allocator, &naive[3]);
+        defer allocator.free(masses_b);
+        try std.testing.expectApproxEqAbs(naiveKs(masses_a, masses_b), found.mass_distance.value, 1e-12);
+
+        if (naive[2].items.items.len > 0 or found.entrapment_shared_il != null) {
+            const shared = naive_il[2].shared(&known_il);
+            try std.testing.expectEqual(shared, found.entrapment_shared_il.?);
+            const r = if (known_il.items.items.len == 0) 0 else @as(f64, @floatFromInt(naive_il[2].items.items.len - shared)) / @as(f64, @floatFromInt(known_il.items.items.len));
+            try std.testing.expectApproxEqAbs(r, found.entrapment_ratio.?.value, 1e-12);
+        }
+        try std.testing.expectEqual(name_count - names.items.items.len, found.duplicates.identifiers);
+        try std.testing.expectEqual(name_count - sequences.items.items.len, found.duplicates.sequences);
+    }
+}
+
 // --- Job ---
 
 const JobRun = struct {
@@ -456,10 +639,11 @@ fn runRole(input: []const u8, role: decoy.InputRole, options: decoy.Options, pas
     defer decoyer.deinit();
     var writer = std.Io.Writer.fixed(buffer);
     var counts: decoy.Counts = .{};
+    const output = decoy.Output{ .writer = &writer, .counts = &counts };
     if (role == .decoy) {
-        try decoy.writeDecoyInput(&reader, options.tag, &writer, &counts);
+        try decoy.writeDecoyInput(&reader, options.tag, output);
     } else {
-        try decoy.writeReader(&decoyer, null, &reader, role, pass, &writer, &counts, null);
+        try decoy.writeReader(&decoyer, null, &reader, role, pass, output, null);
     }
     return .{ .counts = counts, .output = writer.buffered() };
 }
@@ -492,7 +676,7 @@ test "[integration] - [decoy job]: stops at tagged records unless told to pass t
     var writer = std.Io.Writer.fixed(&buffer);
     var failed: usize = 99;
     var counts: decoy.Counts = .{};
-    try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, null, &reader, .target, .interleaved, &writer, &counts, &failed));
+    try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, null, &reader, .target, .interleaved, .{ .writer = &writer, .counts = &counts }, &failed));
     try std.testing.expectEqual(@as(usize, 1), failed);
 
     const passed = try runJob(input, .{ .tagged = .pass }, .interleaved, &buffer);
@@ -558,7 +742,7 @@ test "[unit] - [decoy job]: the report names every setting and count" {
     counts.roles.set(.targets, .{ .records = 4, .residues = 9, .decoys = 3 });
     counts.roles.set(.contaminants, .{ .records = 1, .residues = 2 });
     const inputs = [_]decoy.Input{ .{ .path = "in\"put.fa", .role = .target }, .{ .path = "crap.fa", .role = .contaminant } };
-    try decoy.writeReport(&writer, &inputs, options, .@"targets-first", counts);
+    try decoy.writeReport(&writer, &inputs, options, .@"targets-first", counts, null, null);
     try std.testing.expectEqualStrings(
         \\{
         \\  "schema": "zpx.decoy-report.v2",
@@ -582,7 +766,8 @@ test "[unit] - [decoy job]: the report names every setting and count" {
         \\    "order": "targets-first",
         \\    "contaminant_decoys": false,
         \\    "entrapment_copies": 0,
-        \\    "entrapment_tag": null
+        \\    "entrapment_tag": null,
+        \\    "overlap": null
         \\  },
         \\  "roles": {
         \\    "targets": {
@@ -612,7 +797,8 @@ test "[unit] - [decoy job]: the report names every setting and count" {
         \\    }
         \\  },
         \\  "tagged_records": 1,
-        \\  "entrapment": null
+        \\  "entrapment": null,
+        \\  "overlap": null
         \\}
         \\
     , writer.buffered());
@@ -675,12 +861,53 @@ test "[failure] - [decoy command]: rejects requests that do not fit the method" 
         .{ .args = &.{ FIXTURE_PATH, "--entrapment-tag", "e_" }, .err = error.EntrapmentTagWithoutCopies },
         .{ .args = &.{ "-", "--digest", "trypsin", "--entrapment-copies", "1" }, .err = error.EntrapmentFromStdin },
         .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "1", "--entrapment-tag", "e e" }, .err = error.InvalidTag },
+        .{ .args = &.{ FIXTURE_PATH, "--overlap", "tests/data/decoy-overlap.json" }, .err = error.OverlapWithoutReport },
     };
     for (cases) |case| {
         var buffer: [256]u8 = undefined;
         var diagnostic: command.Diagnostic = .{};
         try std.testing.expectError(case.err, runCommand(case.args, &buffer, &diagnostic));
     }
+}
+
+test "[integration] - [decoy command]: the overlap section counts every role's peptides" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "report.json", .data = "" });
+    const report_path = try directory.dir.realPathFileAlloc(std.testing.io, "report.json", std.testing.allocator);
+    defer std.testing.allocator.free(report_path);
+    var buffer: [8192]u8 = undefined;
+    var diagnostic: command.Diagnostic = .{};
+    _ = try runCommand(&.{ FIXTURE_PATH, "--contaminants", "tests/data/decoy-contaminants.fa", "--digest", "trypsin-low", "--entrapment-copies", "1", "--overlap", "tests/data/decoy-overlap.json", "--report", report_path }, &buffer, &diagnostic);
+    var report_buffer: [8192]u8 = undefined;
+    const report = try directory.dir.readFile(std.testing.io, "report.json", &report_buffer);
+    const expected =
+        \\  "overlap": {
+        \\    "peptides": {
+        \\      "targets": 25,
+        \\      "contaminants": 3,
+        \\      "entrapment": 25,
+        \\      "decoys": 54
+        \\    },
+        \\    "target_side": 50,
+        \\    "decoys": 54,
+        \\    "shared_exact": 0,
+        \\    "shared_il": 0,
+        \\    "unique_ratio": 1.080000,
+        \\    "length_distance": 0.213333,
+        \\    "mass_distance": 0.086667,
+        \\    "entrapment_shared_il": 3,
+        \\    "entrapment_ratio": 0.785714,
+        \\    "duplicates": {
+        \\      "identifiers": 0,
+        \\      "sequences": 6
+        \\    }
+        \\  }
+        \\}
+        \\
+    ;
+    try std.testing.expect(std.mem.endsWith(u8, report, expected));
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"overlap\": \"tests/data/decoy-overlap.json\"") != null);
 }
 
 test "[integration] - [decoy command]: writes the report next to the records" {

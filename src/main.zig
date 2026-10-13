@@ -170,6 +170,7 @@ fn isUsageError(err: anyerror) bool {
         error.InvalidEntrapmentCopies,
         error.EntrapmentTagWithoutCopies,
         error.EntrapmentFromStdin,
+        error.OverlapWithoutReport,
         => true,
         else => false,
     };
@@ -213,6 +214,7 @@ fn errorText(err: anyerror) []const u8 {
         error.InvalidEntrapmentCopies => "entrapment copies must be 1 to 16",
         error.EntrapmentTagWithoutCopies => "--entrapment-tag needs --entrapment-copies",
         error.EntrapmentFromStdin => "entrapment generation reads its inputs twice and needs paths",
+        error.OverlapWithoutReport => "--overlap needs --report",
         error.TaggedInput => "input record already carries the decoy tag",
         error.ReportWriteFailed => "cannot write report",
         error.InputOpenFailed => "cannot open FASTA input",

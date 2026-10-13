@@ -5,12 +5,14 @@ const std = @import("std");
 const cli = @import("cli");
 const command = @import("command");
 const decoy = @import("decoy");
+const definition = @import("definition");
+const digest = @import("digest");
 const rules = @import("rules");
 
 pub const HELP_TEXT =
     "Usage: zpx decoy INPUT [--method reverse|reverse-switch|pseudo-reverse|shuffle] [RULE] [--keep-initiator] [--seed N] [--tag TEXT] [--tagged fail|pass] [--order interleaved|targets-first|decoys-only] [--report PATH]\n" ++
     "                 [--contaminants PATH]... [--contaminant-decoys yes|no] [--entrapment PATH]... [--decoy-input PATH]...\n" ++
-    "                 [--entrapment-copies N [--entrapment-tag TEXT]]\n" ++
+    "                 [--entrapment-copies N [--entrapment-tag TEXT]] [--overlap DEFINITION]\n" ++
     "\n" ++
     "Writes a target-decoy protein FASTA: each target record, and a decoy of it whose identifier starts with the tag.\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
@@ -25,6 +27,7 @@ pub const HELP_TEXT =
     "--tagged fail stops at an input record whose identifier already starts with the tag; pass writes such records as targets and never decoys them again.\n" ++
     "INPUT holds the targets. --contaminants and --entrapment add target-side inputs (an entrapment input is a proteome absent from the sample); --decoy-input adds a database of decoys. Each may repeat.\n" ++
     "--entrapment-copies N (1 to 16) writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag, default entrap_), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 times, else left as the target's. It reads the inputs twice and needs paths.\n" ++
+    "--overlap DEFINITION digests every written record under a zpx.definition.v1 file and adds an overlap section to the report (it needs --report): distinct peptides per role, target-side peptides also among the decoys (exact and I = L), the decoy-to-target peptide ratio, length and mass distances, the entrapment ratio, and duplicate identifiers and sequences. It holds every written residue and one key per peptide.\n" ++
     "Contaminants get decoys unless --contaminant-decoys no. Decoy-input records are written as decoys, with the tag in front when they lack it, and never transformed.\n" ++
     "--order targets-first writes every target-side record, then every decoy, reading the inputs twice; it needs paths. Decoy-input records come last in every order.\n" ++
     "Records are written as > identifier, a space and the description when there is one, then the uppercase sequence on one line.\n" ++
@@ -51,6 +54,23 @@ pub fn run(
     var owned_rule: ?rules.OwnedRule = null;
     defer if (owned_rule) |*rule| rule.deinit();
     const request = try parse(allocator, io, args, &owned_rule, diagnostic);
+
+    var owned_definition: ?definition.Definition = null;
+    defer if (owned_definition) |*parsed| parsed.deinit();
+    var analysis: ?decoy.overlap.Analysis = null;
+    defer if (analysis) |*found| found.deinit();
+    if (request.overlap) |path| {
+        const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
+        analysis = try decoy.overlap.Analysis.init(allocator, .{
+            .profile = parsed.profile,
+            .specificity = parsed.specificity,
+            .missed = parsed.missed,
+            .min_len = parsed.min_len,
+            .max_len = parsed.max_len,
+            .initiator_met = parsed.initiator_met,
+            .mass = parsed.mass,
+        });
+    }
 
     var decoyer = decoy.Decoyer.init(allocator, request.options) catch |err| {
         if (err == error.InvalidTag) if (diagnostic) |detail| {
@@ -87,22 +107,24 @@ pub fn run(
     }
 
     var counts: decoy.Counts = .{};
+    const output = decoy.Output{ .writer = writer, .counts = &counts, .analysis = if (analysis) |*found| found else null };
     for (passes) |pass| {
         for (request.inputs()) |input| {
             if (input.role == .decoy) continue;
-            try writeInput(allocator, io, &decoyer, if (entrapper) |*generator| generator else null, input, pass, writer, &counts, diagnostic);
+            try writeInput(allocator, io, &decoyer, if (entrapper) |*generator| generator else null, input, pass, output, diagnostic);
         }
     }
     for (request.inputs()) |input| {
         if (input.role != .decoy) continue;
         var reader = try command.openInput(allocator, io, input.path, diagnostic);
         defer reader.deinit();
-        decoy.writeDecoyInput(&reader, request.options.tag, writer, &counts) catch |err| {
+        decoy.writeDecoyInput(&reader, request.options.tag, output) catch |err| {
             command.recordInputFailure(&reader, input.path, diagnostic);
             return err;
         };
     }
-    if (request.report) |path| try writeReportFile(io, path, &request, counts, diagnostic);
+    const found = if (analysis) |*pending| try pending.finish() else null;
+    if (request.report) |path| try writeReportFile(io, path, &request, counts, found, diagnostic);
 }
 
 const Request = struct {
@@ -111,6 +133,8 @@ const Request = struct {
     options: decoy.Options,
     order: decoy.Order,
     report: ?[]const u8,
+    /// A `zpx.definition.v1` path for the overlap sections.
+    overlap: ?[]const u8 = null,
 
     /// The inputs in reading order: the target, then contaminants, entrapment, and decoy inputs,
     /// each role's in argument order.
@@ -126,14 +150,13 @@ fn writeInput(
     entrapper: ?*decoy.Entrapper,
     input: decoy.Input,
     pass: decoy.Pass,
-    writer: *std.Io.Writer,
-    counts: *decoy.Counts,
+    output: decoy.Output,
     diagnostic: ?*command.Diagnostic,
 ) !void {
     var reader = try command.openInput(allocator, io, input.path, diagnostic);
     defer reader.deinit();
     var failed_record: usize = 0;
-    decoy.writeReader(decoyer, entrapper, &reader, input.role, pass, writer, counts, &failed_record) catch |err| {
+    decoy.writeReader(decoyer, entrapper, &reader, input.role, pass, output, &failed_record) catch |err| {
         command.recordInputFailure(&reader, input.path, diagnostic);
         if (err == error.TaggedInput) if (diagnostic) |detail| {
             detail.source = input.path;
@@ -144,7 +167,7 @@ fn writeInput(
     };
 }
 
-fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts: decoy.Counts, diagnostic: ?*command.Diagnostic) !void {
+fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts: decoy.Counts, found: ?decoy.overlap.Overlap, diagnostic: ?*command.Diagnostic) !void {
     errdefer if (diagnostic) |detail| {
         detail.source = path;
     };
@@ -155,7 +178,7 @@ fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
-    decoy.writeReport(&file_writer.interface, request.inputs(), request.options, request.order, counts) catch {
+    decoy.writeReport(&file_writer.interface, request.inputs(), request.options, request.order, counts, request.overlap, found) catch {
         if (diagnostic) |detail| detail.cause = file_writer.err;
         return error.ReportWriteFailed;
     };
@@ -188,6 +211,7 @@ fn parse(
     var contaminant_decoys: ?bool = null;
     var entrapment_copies: ?u8 = null;
     var entrapment_tag: ?[]const u8 = null;
+    var overlap_path: ?[]const u8 = null;
     var role_inputs: [3][decoy.max_report_inputs][]const u8 = undefined;
     var role_counts: [3]usize = .{ 0, 0, 0 };
     const role_options = [3][]const u8{ "--contaminants", "--entrapment", "--decoy-input" };
@@ -206,6 +230,11 @@ fn parse(
             const copies = std.fmt.parseUnsigned(u8, try args.requireValue(), 10) catch return error.InvalidEntrapmentCopies;
             if (copies == 0 or copies > decoy.max_entrapment_copies) return error.InvalidEntrapmentCopies;
             entrapment_copies = copies;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--overlap")) {
+            if (overlap_path != null) return error.RepeatedOption;
+            overlap_path = try args.requireValue();
             continue;
         }
         if (std.mem.eql(u8, arg, "--entrapment-tag")) {
@@ -275,7 +304,8 @@ fn parse(
     const input_value = input orelse return error.MissingInput;
     const chosen_order = order orelse .interleaved;
 
-    var request: Request = .{ .options = undefined, .order = chosen_order, .report = report };
+    if (overlap_path != null and report == null) return error.OverlapWithoutReport;
+    var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path };
     request.input_list[0] = .{ .path = input_value, .role = .target };
     request.input_count = 1;
     for (role_inputs, role_counts, [3]decoy.InputRole{ .contaminant, .entrapment, .decoy }) |paths, count, role| {

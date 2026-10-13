@@ -67,8 +67,7 @@ pub const PeptideSet = struct {
         const keys = try allocator.alloc(Key, spans.len);
         errdefer allocator.free(keys);
         for (keys, spans) |*key, span| key.* = .{ .prefix = prefixOf(residues[span.offset..][0..span.len], policy), .span = span };
-        const context = SortContext{ .residues = residues, .policy = policy };
-        std.sort.pdq(Key, keys, context, SortContext.lessThan);
+        try sortKeys(allocator, keys, residues, policy);
         var kept: usize = 0;
         for (keys) |key| {
             if (kept > 0 and compareKeys(residues, policy, keys[kept - 1], key) == .eq) continue;
@@ -81,6 +80,44 @@ pub const PeptideSet = struct {
 
     pub fn deinit(self: *PeptideSet) void {
         self.allocator.free(self.keys);
+    }
+
+    /// The peptides of several sets over one store, under one policy, as one set: a merge of
+    /// sorted sets, with no new sort.
+    pub fn merge(allocator: std.mem.Allocator, sets: []const *const PeptideSet) error{OutOfMemory}!PeptideSet {
+        std.debug.assert(sets.len > 0);
+        var total: usize = 0;
+        for (sets) |set| total += set.keys.len;
+        var merged = try allocator.alloc(Key, total);
+        errdefer allocator.free(merged);
+        const first = sets[0];
+        var len: usize = 0;
+        var cursors: [8]usize = @splat(0);
+        std.debug.assert(sets.len <= cursors.len);
+        while (true) {
+            // The smallest next key among the sets.
+            var best: ?usize = null;
+            for (sets, 0..) |set, index| {
+                std.debug.assert(set.residues.ptr == first.residues.ptr and set.policy == first.policy);
+                if (cursors[index] == set.keys.len) continue;
+                if (best == null or compareKeys(first.residues, first.policy, set.keys[cursors[index]], sets[best.?].keys[cursors[best.?]]) == .lt) best = index;
+            }
+            const chosen = best orelse break;
+            const key = sets[chosen].keys[cursors[chosen]];
+            cursors[chosen] += 1;
+            if (len > 0 and compareKeys(first.residues, first.policy, merged[len - 1], key) == .eq) continue;
+            merged[len] = key;
+            len += 1;
+        }
+        merged = allocator.realloc(merged, len) catch merged[0..len];
+        return .{ .allocator = allocator, .residues = first.residues, .policy = first.policy, .keys = merged };
+    }
+
+    /// The spans of the set's peptides, one per peptide; the caller frees them.
+    pub fn distinctSpans(self: *const PeptideSet, allocator: std.mem.Allocator) error{OutOfMemory}![]Span {
+        const result = try allocator.alloc(Span, self.keys.len);
+        for (result, self.keys) |*span, key| span.* = key.span;
+        return result;
     }
 
     pub fn count(self: *const PeptideSet) usize {
@@ -130,6 +167,45 @@ pub const PeptideSet = struct {
         return shared;
     }
 };
+
+/// Byte order under the policy: a least-significant-digit radix sort on the prefixes, skipping
+/// digits every key shares, then a comparison sort inside each run of equal prefixes where a
+/// peptide is longer than its prefix.
+fn sortKeys(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, policy: Policy) error{OutOfMemory}!void {
+    const context = SortContext{ .residues = residues, .policy = policy };
+    if (keys.len < 256) return std.sort.pdq(Key, keys, context, SortContext.lessThan);
+    const scratch = try allocator.alloc(Key, keys.len);
+    defer allocator.free(scratch);
+    var from = keys;
+    var to = scratch;
+    for (0..8) |digit| {
+        const shift: u6 = @intCast(digit * 8);
+        var counts: [256]usize = @splat(0);
+        for (from) |key| counts[@as(u8, @truncate(key.prefix >> shift))] += 1;
+        if (std.mem.indexOfScalar(usize, &counts, from.len) != null) continue;
+        var total: usize = 0;
+        for (&counts) |*count| {
+            const here = count.*;
+            count.* = total;
+            total += here;
+        }
+        for (from) |key| {
+            const bucket = @as(u8, @truncate(key.prefix >> shift));
+            to[counts[bucket]] = key;
+            counts[bucket] += 1;
+        }
+        std.mem.swap([]Key, &from, &to);
+    }
+    if (from.ptr != keys.ptr) @memcpy(keys, from);
+    var start: usize = 0;
+    while (start < keys.len) {
+        var end = start + 1;
+        var longer = keys[start].span.len > 8;
+        while (end < keys.len and keys[end].prefix == keys[start].prefix) : (end += 1) longer = longer or keys[end].span.len > 8;
+        if (end - start > 1 and longer) std.sort.pdq(Key, keys[start..end], context, SortContext.lessThan);
+        start = end;
+    }
+}
 
 fn prefixOf(bytes: []const u8, policy: Policy) u64 {
     var prefix: u64 = 0;
@@ -232,7 +308,8 @@ test "[property] - [identity]: sets, membership, and overlap equal sorted folded
         // Few letters and short lengths make equal peptides, shared prefixes, and I/L pairs common.
         const alphabet = if (random.boolean()) "ILK" else "ACDEFGHIKLMNPQRSTVWY";
         var spans: [2][]Span = undefined;
-        for (&spans) |*list| list.* = try allocator.alloc(Span, random.uintLessThan(usize, 200));
+        // Up to 700 spans, so both the comparison sort and the radix sort run.
+        for (&spans) |*list| list.* = try allocator.alloc(Span, random.uintLessThan(usize, 700));
         defer for (spans) |list| allocator.free(list);
         for (spans) |list| {
             for (list) |*span| {
@@ -258,6 +335,13 @@ test "[property] - [identity]: sets, membership, and overlap equal sorted folded
                 try std.testing.expectEqual(item.len, got.len);
                 for (item, got) |x, y| try std.testing.expectEqual(x, policy.fold(y));
             }
+            var both = try PeptideSet.merge(allocator, &.{ &a, &b });
+            defer both.deinit();
+            const all_spans = try std.mem.concat(allocator, Span, &.{ spans[0], spans[1] });
+            defer allocator.free(all_spans);
+            var oracle_both = try OracleSet.build(allocator, store.residues.items, all_spans, policy);
+            defer oracle_both.deinit(allocator);
+            try std.testing.expectEqual(oracle_both.items.items.len, both.count());
             var shared: usize = 0;
             for (oracle_a.items.items) |item| shared += @intFromBool(oracle_b.contains(item, policy));
             try std.testing.expectEqual(shared, a.countShared(&b));
