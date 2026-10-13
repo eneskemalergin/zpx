@@ -10,6 +10,7 @@ const digest = @import("digest");
 const fasta = @import("fasta");
 const mass = @import("mass");
 const mods = @import("mods");
+const mods_command = @import("mods_command");
 const rules = @import("rules");
 
 /// The peptidoforms of one peptide from its declarations: each slot's fixed modification, else
@@ -331,4 +332,75 @@ test "[integration] - [forms]: the fixture's peptidoforms and counts equal their
     });
     defer std.testing.allocator.free(forms);
     try std.testing.expectEqualStrings(@embedFile("golden/mods/forms.tsv"), forms);
+}
+
+fn runMods(allocator: std.mem.Allocator, args: []const []const u8) ![]u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    var cursor = cli.Args.init(args);
+    try mods_command.run(allocator, &cursor, &output.writer, null);
+    return output.toOwnedSlice();
+}
+
+test "[integration] - [mods command]: the table, an explanation, and a mass lookup" {
+    const allocator = std.testing.allocator;
+    const list = try runMods(allocator, &.{"--list"});
+    defer allocator.free(list);
+    try std.testing.expect(std.mem.startsWith(u8, list, "accession\tname\tdelta\tunimod_delta\tformula\tsites\n" ++
+        "1\tAcetyl\t42.010564683\t42.010565\tH2C2O\tT;Protein-N-term;S;C;N-term;K;Y;H;R\n" ++
+        "2\tAmidated\t-0.984015583\t-0.984016\tHNO-1\tC-term;Protein-C-term\n"));
+    try std.testing.expectEqual(@as(usize, 1561), std.mem.count(u8, list, "\n"));
+
+    const explained = try runMods(allocator, &.{ "--explain", "[TMTpro]@K,N-term^1" });
+    defer allocator.free(explained);
+    try std.testing.expectEqualStrings(
+        \\term: TMTpro
+        \\accession: UNIMOD:2016
+        \\name: TMTpro
+        \\delta: 304.207145303
+        \\unimod_delta: 304.207146
+        \\formula: H25C8[13C7]N[15N2]O3
+        \\unimod_sites: T, S, H, Protein-N-term, N-term, K, Y
+        \\positions: K,N-term
+        \\cap: 1
+        \\within_unimod_sites: true
+        \\
+    , explained);
+    const custom = try runMods(allocator, &.{ "--explain", "-18.010565" });
+    defer allocator.free(custom);
+    try std.testing.expectEqualStrings("term: -18.010565\ndelta: -18.010565000\n", custom);
+
+    // Phospho and Oxidation within a microdalton: alone, and as a pair.
+    const single = try runMods(allocator, &.{ "--mass", "79.966331", "--tolerance", "0.000001" });
+    defer allocator.free(single);
+    try std.testing.expectEqualStrings("error\tdelta\taccessions\tnames\n-0.000000113\t79.966330887\t21\tPhospho\n", single);
+    const pairs = try runMods(allocator, &.{ "--mass", "95.961245506", "--tolerance", "0", "--combinations", "2" });
+    defer allocator.free(pairs);
+    try std.testing.expect(std.mem.indexOf(u8, pairs, "0.000000000\t95.961245506\t21+35\tPhospho+Oxidation\n") != null);
+    const none = try runMods(allocator, &.{ "--mass", "100000" });
+    defer allocator.free(none);
+    try std.testing.expectEqualStrings("error\tdelta\taccessions\tnames\n", none);
+}
+
+test "[failure] - [mods command]: rejects missing, conflicting, and invalid requests" {
+    const cases = [_]struct { args: []const []const u8, err: anyerror }{
+        .{ .args = &.{}, .err = error.MissingMode },
+        .{ .args = &.{ "--list", "--mass", "1" }, .err = error.ConflictingModes },
+        .{ .args = &.{ "--list", "--tolerance", "1" }, .err = error.UnexpectedArgument },
+        .{ .args = &.{ "--mass", "1e3" }, .err = error.InvalidMass },
+        .{ .args = &.{ "--mass", "1", "--tolerance", "-1" }, .err = error.InvalidMass },
+        .{ .args = &.{ "--mass", "1", "--combinations", "3" }, .err = error.InvalidCombinations },
+        .{ .args = &.{ "--mass", "1", "--combinations", "1", "--combinations", "2" }, .err = error.RepeatedOption },
+        .{ .args = &.{ "--explain", "Oxidised" }, .err = error.UnknownModification },
+        .{ .args = &.{ "--explain", "[Oxidation]@Z" }, .err = error.InvalidModification },
+        .{ .args = &.{"--explain"}, .err = error.MissingOptionValue },
+        .{ .args = &.{ "--list", "extra" }, .err = error.UnexpectedArgument },
+        .{ .args = &.{"--unknown"}, .err = error.UnknownOption },
+    };
+    for (cases) |case| {
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        var cursor = cli.Args.init(case.args);
+        try std.testing.expectError(case.err, mods_command.run(std.testing.allocator, &cursor, &output.writer, null));
+    }
 }

@@ -6,10 +6,11 @@ const cli = @import("cli");
 const command = @import("command");
 const check_command = @import("check_command");
 const decoy_command = @import("decoy_command");
+const mods_command = @import("mods_command");
 const rules_command = @import("rules_command");
 const zpx = @import("zpx");
 
-const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules|decoy|check]\n";
+const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules|decoy|check|mods]\n";
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -113,6 +114,15 @@ fn run(
         return if (valid) .success else .findings;
     }
 
+    if (std.mem.eql(u8, first, "mods")) {
+        var diagnostic: command.Diagnostic = .{};
+        mods_command.run(allocator, args, stdout, &diagnostic) catch |err| {
+            try writeDiagnostic(stderr, err, diagnostic);
+            return if (isUsageError(err)) .usage else .failure;
+        };
+        return .success;
+    }
+
     try stderr.print("error: unknown option: {s}\n{s}", .{ first, HELP_TEXT });
     return .usage;
 }
@@ -170,6 +180,9 @@ fn isUsageError(err: anyerror) bool {
         error.LimitWithoutVariable,
         error.InvalidVariableLimit,
         error.OutsideUnimodSites,
+        error.ConflictingModes,
+        error.MissingMode,
+        error.InvalidCombinations,
         error.InvalidValue,
         error.InvalidMethod,
         error.InvalidOrder,
@@ -221,6 +234,9 @@ fn errorText(err: anyerror) []const u8 {
         error.LimitWithoutVariable => "--max-variable needs variable modifications",
         error.InvalidVariableLimit => "--max-variable must be 0 to 5",
         error.OutsideUnimodSites => "modification declared outside its Unimod sites",
+        error.ConflictingModes => "choose one of --list, --explain, and --mass",
+        error.MissingMode => "missing --list, --explain, or --mass",
+        error.InvalidCombinations => "--combinations must be 1 or 2",
         error.InvalidValue => "invalid numeric value",
         error.InvalidMethod => "invalid decoy method",
         error.InvalidOrder => "invalid output order",
@@ -490,6 +506,26 @@ test "[cli] - [check]: exits 0 for a clean database, 3 for malformed records, 2 
     try std.testing.expectEqual(cli.Status.failure, missing.exit_code);
     try std.testing.expectEqualStrings("", missing.stdout);
     try std.testing.expectEqualStrings("error: cannot open FASTA input\n  source: \"tests/data/missing.fa\"\n  cause: FileNotFound\n", missing.stderr);
+}
+
+test "[cli] - [mods]: explains a modification, and reports usage errors with status 2" {
+    var stdout_buffer: [1024]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const explained = try runForTest(&.{ "mods", "--explain", "UNIMOD:21" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, explained.exit_code);
+    try std.testing.expect(std.mem.startsWith(u8, explained.stdout, "term: UNIMOD:21\naccession: UNIMOD:21\nname: Phospho\ndelta: 79.966330887\n"));
+    try std.testing.expectEqualStrings("", explained.stderr);
+    const cases = [_]struct { args: []const []const u8, message: []const u8 }{
+        .{ .args = &.{"mods"}, .message = "error: missing --list, --explain, or --mass\n" },
+        .{ .args = &.{ "mods", "--mass", "1", "--combinations", "3" }, .message = "error: --combinations must be 1 or 2\n" },
+        .{ .args = &.{ "mods", "--explain", "Oxidised" }, .message = "error: unknown modification: \"Oxidised\"\n" },
+    };
+    for (cases) |case| {
+        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expectEqualStrings(case.message, result.stderr);
+    }
 }
 
 test "[cli] - [profile listing]: writes canonical semantic and source metadata" {
