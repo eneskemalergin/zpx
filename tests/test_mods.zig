@@ -52,7 +52,7 @@ const Reference = struct {
                     if (matches(target, slot, peptide, protein_n, protein_c)) fixed_at[slot] = id;
                 }
             }
-            if (fixed_at[slot] != null) continue;
+            // A variable modification may replace a fixed one on its slot.
             for (variable, 0..) |declaration, id| {
                 for (declaration.targetSlice()) |target| {
                     if (matches(target, slot, peptide, protein_n, protein_c)) {
@@ -66,6 +66,20 @@ const Reference = struct {
         const choice = try allocator.alloc(?usize, slots);
         @memset(choice, null);
         try enumerate(allocator, &result, fixed, variable, limit, peptide, fixed_at, options, choice, 0, 0);
+        // Caps: drop the forms with more of a modification than its cap.
+        var kept: usize = 0;
+        for (result.items) |form| {
+            var counts: [mods.max_declarations]usize = @splat(0);
+            for (form.key) |key| counts[key % 64] += 1;
+            const within = for (variable, 0..) |declaration, id| {
+                if (declaration.cap != 0 and counts[id] > declaration.cap) break false;
+            } else true;
+            if (within) {
+                result.items[kept] = form;
+                kept += 1;
+            }
+        }
+        result.items.len = kept;
         std.mem.sort(Form, result.items, {}, struct {
             fn less(_: void, a: Form, b: Form) bool {
                 return std.mem.order(u32, a.key, b.key) == .lt;
@@ -140,12 +154,14 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
 
     const pool = [_]struct { mods.Kind, []const u8 }{
         .{ .variable, "[Oxidation]@M" },
-        .{ .variable, "[Phospho]@S,T,Y" },
+        .{ .variable, "[Phospho]@S,T,Y^2" },
         .{ .variable, "[Acetyl]@Protein-N-term" },
         .{ .variable, "[Gln->pyro-Glu]@N-term:Q" },
-        .{ .variable, "[Deamidated]@N,Q" },
+        .{ .variable, "[Deamidated]@N,Q^1" },
         .{ .variable, "[Amidated]@Protein-C-term" },
         .{ .variable, "[Formyl]@K,S" },
+        // On a fixed modification's slot, a variable one replaces it.
+        .{ .variable, "[Propionyl]@K" },
         .{ .fixed, "[Carbamidomethyl]@C" },
         .{ .fixed, "[TMT6plex]@K,N-term" },
         .{ .fixed, "[Formula:C2H2O]@Protein-N-term:M" },
@@ -158,7 +174,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
         const records = random.intRangeAtMost(usize, 1, 4);
         for (0..records) |index| {
             try text.print(allocator, ">p{d}\n", .{index});
-            const len = random.intRangeAtMost(usize, 1, 40);
+            const len = random.intRangeAtMost(usize, 1, 30);
             for (0..len) |position| {
                 const letters = "MKRSTYQNCAPGEX";
                 const pick = if (position == 0 and random.boolean()) 'M' else letters[random.uintLessThan(usize, letters.len - @intFromBool(random.uintLessThan(u8, 8) != 0))];
@@ -183,7 +199,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             try args.appendSlice(allocator, &.{ if (entry[0] == .fixed) "--fixed" else "--variable", entry[1] });
             try (if (entry[0] == .fixed) &fixed else &variable).append(allocator, try mods.parseDeclaration(entry[1]));
         }
-        const limit = random.uintLessThan(usize, 4);
+        const limit = random.uintLessThan(usize, 6);
         if (variable.items.len > 0) try args.appendSlice(allocator, &.{ "--max-variable", try std.fmt.allocPrint(allocator, "{d}", .{limit}) });
         const effective_limit = if (variable.items.len > 0) limit else 0;
         var window = mass.Window{};
@@ -289,7 +305,10 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
         .{ .document = prefix ++ "\"fixed\":[\"[Carbamidomethyl]@C\",\"[Acetyl]@C\"]}", .field = "fixed", .message = "two fixed modifications on one position" },
         .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"]}", .field = "max_variable", .message = "required with variable modifications" },
         .{ .document = prefix ++ "\"max_variable\":1}", .field = "max_variable", .message = "requires variable modifications" },
-        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"],\"max_variable\":4}", .field = "max_variable", .message = "expected 0 to 3" },
+        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"],\"max_variable\":6}", .field = "max_variable", .message = "expected 0 to 5" },
+        .{ .document = prefix ++ "\"fixed\":[\"[Oxidation]@M^1\"]}", .field = "fixed", .message = "a fixed modification takes no cap" },
+        .{ .document = prefix ++ "\"variable\":[\"[Phospho]@G\"],\"max_variable\":1,\"strict_sites\":true}", .field = "strict_sites", .message = "a modification is declared outside its Unimod sites" },
+        .{ .document = prefix ++ "\"strict_sites\":1}", .field = "strict_sites", .message = "expected true or false" },
         .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\",\"[Oxidation]@M\"],\"max_variable\":1}", .field = "variable", .message = "declared twice" },
         .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "unknown field" },
         .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed\":[]}", .field = "fixed", .message = "unknown field" },
