@@ -66,24 +66,43 @@ pub const PeptideSet = struct {
     /// Under `il_then_exact`: bit `i` is set when peptide `i` starts a group of peptides equal
     /// under I = L. Empty otherwise.
     groups: []u64 = &.{},
+    /// From `initCounting`: for each peptide, how many spans it merged, or with owners, how many
+    /// distinct owners they came from. Empty otherwise.
+    counts: []u32 = &.{},
 
     /// Sorts `spans` of `residues` and keeps one span per distinct peptide. The set borrows
     /// `residues`, which must not change while it lives.
     pub fn init(allocator: std.mem.Allocator, residues: []const u8, spans: []const Span, policy: Policy) error{OutOfMemory}!PeptideSet {
+        return build(allocator, residues, spans, policy, null, false);
+    }
+
+    /// As `init`, and counts for each peptide the spans it merged; with `owners`, the distinct
+    /// owners of those spans instead. `owners` holds the start offsets of the owners' stretches
+    /// of the store (records, say), ascending: a span belongs to the last owner starting at or
+    /// before it.
+    pub fn initCounting(allocator: std.mem.Allocator, residues: []const u8, spans: []const Span, policy: Policy, owners: ?[]const u32) error{OutOfMemory}!PeptideSet {
+        return build(allocator, residues, spans, policy, owners, true);
+    }
+
+    fn build(allocator: std.mem.Allocator, residues: []const u8, spans: []const Span, policy: Policy, owners: ?[]const u32, counting: bool) error{OutOfMemory}!PeptideSet {
         const keys = try allocator.alloc(Key, spans.len);
         errdefer allocator.free(keys);
         for (keys, spans) |*key, span| key.* = .{ .prefix = storedPrefix(residues, span, policy), .span = span };
         const groups = try allocator.alloc(u64, if (policy == .il_then_exact) (keys.len + 63) / 64 else 0);
         errdefer allocator.free(groups);
         @memset(groups, 0);
-        const kept = try sortUnique(allocator, keys, residues, policy, groups);
+        var counts = try allocator.alloc(u32, if (counting) keys.len else 0);
+        errdefer allocator.free(counts);
+        const kept = try sortUnique(allocator, keys, residues, policy, groups, .{ .counts = counts, .owners = owners });
         const exact = allocator.realloc(keys, kept) catch keys[0..kept];
-        return .{ .allocator = allocator, .residues = residues, .policy = policy, .keys = exact, .groups = groups };
+        if (counting) counts = allocator.realloc(counts, kept) catch counts[0..kept];
+        return .{ .allocator = allocator, .residues = residues, .policy = policy, .keys = exact, .groups = groups, .counts = counts };
     }
 
     pub fn deinit(self: *PeptideSet) void {
         self.allocator.free(self.keys);
         self.allocator.free(self.groups);
+        self.allocator.free(self.counts);
     }
 
     fn startsGroup(self: *const PeptideSet, index: usize) bool {
@@ -222,7 +241,35 @@ pub const PeptideSet = struct {
 /// next 8 bytes once into a run-local array (a run is mostly a site's two or three
 /// missed-cleavage peptides), so ordering and deduplicating the run compares integers and touches
 /// residues again only for peptides longer than 16 that agree on all 16.
-fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, policy: Policy, groups: []u64) error{OutOfMemory}!usize {
+/// Where `sortUnique` counts: `counts[i]` for the `i`th kept key, when `counts` is not empty.
+const Counting = struct {
+    counts: []u32,
+    owners: ?[]const u32,
+
+    fn ownerOf(self: Counting, span: Span) u32 {
+        const starts = self.owners.?;
+        var low: usize = 0;
+        var high = starts.len;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (starts[middle] <= span.offset) low = middle else high = middle;
+        }
+        return @intCast(low);
+    }
+
+    /// The count for equal spans `items`: how many, or how many distinct owners.
+    fn of(self: Counting, allocator: std.mem.Allocator, items: []const RunKey, scratch: *std.ArrayList(u32)) !u32 {
+        if (self.owners == null or items.len == 1) return @intCast(items.len);
+        scratch.clearRetainingCapacity();
+        for (items) |item| try scratch.append(allocator, self.ownerOf(item.key.span));
+        std.sort.pdq(u32, scratch.items, {}, std.sort.asc(u32));
+        var distinct: u32 = 1;
+        for (scratch.items[1..], scratch.items[0 .. scratch.items.len - 1]) |owner, previous| distinct += @intFromBool(owner != previous);
+        return distinct;
+    }
+};
+
+fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, policy: Policy, groups: []u64, counting: Counting) error{OutOfMemory}!usize {
     if (keys.len >= 256) {
         const scratch = try allocator.alloc(Key, keys.len);
         defer allocator.free(scratch);
@@ -260,6 +307,8 @@ fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, p
 
     var run: std.ArrayList(RunKey) = .empty;
     defer run.deinit(allocator);
+    var owners_scratch: std.ArrayList(u32) = .empty;
+    defer owners_scratch.deinit(allocator);
     const context = RunContext{ .residues = residues, .policy = policy };
     var kept: usize = 0;
     var start: usize = 0;
@@ -268,6 +317,7 @@ fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, p
         while (end < keys.len and keys[end].prefix == keys[start].prefix) end += 1;
         if (end - start == 1) {
             if (groups.len > 0) groups[kept / 64] |= @as(u64, 1) << @intCast(kept % 64);
+            if (counting.counts.len > 0) counting.counts[kept] = 1;
             keys[kept] = keys[start];
             kept += 1;
             start = end;
@@ -287,15 +337,20 @@ fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, p
                 run.items[j] = item;
             }
         } else std.sort.pdq(RunKey, run.items, context, RunContext.lessThan);
-        for (run.items, 0..) |item, index| {
-            if (index > 0 and context.order(run.items[index - 1], item) == .eq) continue;
+        var index: usize = 0;
+        while (index < run.items.len) {
+            var equal_end = index + 1;
+            while (equal_end < run.items.len and context.order(run.items[equal_end - 1], run.items[equal_end]) == .eq) equal_end += 1;
+            const item = run.items[index];
             // A run shares its prefix, so a group starts at the run's first peptide and wherever
             // the folded bytes change.
             if (groups.len > 0 and (index == 0 or context.foldedOrder(run.items[index - 1], item) != .eq)) {
                 groups[kept / 64] |= @as(u64, 1) << @intCast(kept % 64);
             }
+            if (counting.counts.len > 0) counting.counts[kept] = try counting.of(allocator, run.items[index..equal_end], &owners_scratch);
             keys[kept] = item.key;
             kept += 1;
+            index = equal_end;
         }
         start = end;
     }
@@ -693,6 +748,58 @@ test "[property] - [identity]: one I/L-then-exact set answers exact and I/L coun
         // The order: under I = L first, then by bytes.
         for (1..a.count()) |index| {
             try std.testing.expect(compareBytes(a.keys[index - 1].prefix, a.peptide(index - 1), a.keys[index].prefix, a.peptide(index), .il_then_exact) == .lt);
+        }
+    }
+}
+
+test "[property] - [identity]: counts are the spans each peptide merged, or their distinct owners" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xc0);
+    const random = prng.random();
+    for (0..80) |_| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        var owners: std.ArrayList(u32) = .empty;
+        defer owners.deinit(allocator);
+        var spans: std.ArrayList(Span) = .empty;
+        defer spans.deinit(allocator);
+        var span_owner: std.ArrayList(u32) = .empty;
+        defer span_owner.deinit(allocator);
+        // Records over few letters, some empty, with substrings as peptides (repeats included).
+        for (0..1 + random.uintLessThan(usize, 30)) |record| {
+            var bytes: [30]u8 = undefined;
+            const len = random.uintLessThan(usize, bytes.len);
+            for (bytes[0..len]) |*byte| byte.* = "ILKA"[random.uintLessThan(usize, 4)];
+            const offset = try store.append(bytes[0..len]);
+            try owners.append(allocator, offset);
+            if (len == 0) continue;
+            for (0..random.uintLessThan(usize, 12)) |_| {
+                const start = random.uintLessThan(usize, len);
+                const end = start + 1 + random.uintLessThan(usize, @min(len - start, 4));
+                try spans.append(allocator, .{ .offset = @intCast(offset + start), .len = @intCast(end - start) });
+                try span_owner.append(allocator, @intCast(record));
+            }
+        }
+        for ([_]Policy{ .exact, .il, .il_then_exact }) |policy| {
+            for ([_]bool{ false, true }) |with_owners| {
+                var set = try PeptideSet.initCounting(allocator, store.residues.items, spans.items, policy, if (with_owners) owners.items else null);
+                defer set.deinit();
+                for (0..set.count()) |index| {
+                    const peptide = set.peptide(index);
+                    // The naive count: matching spans, or the distinct records holding them.
+                    var matched: u32 = 0;
+                    var seen: [32]bool = @splat(false);
+                    var distinct: u32 = 0;
+                    for (spans.items, span_owner.items) |span, owner| {
+                        const other = store.residues.items[span.offset..][0..span.len];
+                        if (compareBytes(prefixOf(peptide, policy), peptide, prefixOf(other, policy), other, policy) != .eq) continue;
+                        matched += 1;
+                        if (!seen[owner]) distinct += 1;
+                        seen[owner] = true;
+                    }
+                    try std.testing.expectEqual(if (with_owners) distinct else matched, set.counts[index]);
+                }
+            }
         }
     }
 }
