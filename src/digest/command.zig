@@ -7,6 +7,7 @@ const cleavage = @import("cleavage");
 const definition = @import("definition");
 const digest = @import("digest");
 const fasta = @import("fasta");
+const mass = @import("mass");
 const rules = @import("rules");
 
 /// Failure details from `run`. Paths and option values borrow the argument slices.
@@ -21,7 +22,7 @@ pub const Diagnostic = struct {
 };
 
 const HELP_TEXT =
-    "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--format tsv|fasta|count]\n" ++
+    "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX [--fixed-mods MODS]] [--format tsv|fasta|count]\n" ++
     "       zpx digest INPUT --definition PATH [--format tsv|fasta|count]\n" ++
     "       zpx digest --list-profiles\n" ++
     "       zpx digest --explain NAME\n" ++
@@ -35,6 +36,10 @@ const HELP_TEXT =
     "--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.\n" ++
     "--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.\n" ++
     "--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.\n" ++
+    "--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded.\n" ++
+    "With --mass, peptides containing B, J, X, or Z have no mass and are left out.\n" ++
+    "--fixed-mods RESIDUES:DELTA[,RESIDUES:DELTA...] adds DELTA daltons to each listed residue for --mass, for example C:57.021464; a residue takes at most one.\n" ++
+    "Masses are exact decimals with at most nine places; residue masses sum NIST monoisotopic element masses.\n" ++
     "No empty peptides are emitted.\n" ++
     "Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.\n" ++
     "TSV preserves duplicate occurrences in input, start, then end order.\n" ++
@@ -156,6 +161,8 @@ fn parseOptions(
     var restrict_seen = false;
     var rule_file_seen = false;
     var definition_path: ?[]const u8 = null;
+    var mass_window: ?mass.Window = null;
+    var fixed_mods: ?mass.Residues = null;
 
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--digest")) {
@@ -175,6 +182,12 @@ fn parseOptions(
             const bounds = try parseLength(try args.requireValue());
             min_len = bounds.min;
             max_len = bounds.max;
+        } else if (std.mem.eql(u8, arg, "--mass")) {
+            if (mass_window != null) return error.RepeatedOption;
+            mass_window = try parseMass(try args.requireValue());
+        } else if (std.mem.eql(u8, arg, "--fixed-mods")) {
+            if (fixed_mods != null) return error.RepeatedOption;
+            fixed_mods = try parseFixedMods(try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--format")) {
             if (format_seen) return error.RepeatedOption;
             format_seen = true;
@@ -219,14 +232,19 @@ fn parseOptions(
         }
     }
 
-    if (inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met)) {
+    const mass_seen = mass_window != null or fixed_mods != null;
+    if (inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen)) {
         return error.UnexpectedArgument;
+    }
+    if (fixed_mods) |residues| {
+        if (mass_window == null) return error.FixedModsWithoutMass;
+        mass_window.?.residues = residues;
     }
     if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
     const input_value = if (inspection) "" else input orelse return error.MissingInput;
     const has_custom = cut_after != null or cut_before != null or restrict != null;
     if (definition_path) |path| {
-        if (profile_name != null or rule_file != null or has_custom or missed_seen or length_seen or specificity_seen or initiator_met) {
+        if (profile_name != null or rule_file != null or has_custom or missed_seen or length_seen or specificity_seen or initiator_met or mass_seen) {
             return error.ConflictingDefinition;
         }
         errdefer if (diagnostic) |detail| {
@@ -256,6 +274,7 @@ fn parseOptions(
             .missed = parsed.missed,
             .min_len = parsed.min_len,
             .max_len = parsed.max_len,
+            .mass = parsed.mass,
             .format = format,
         };
     }
@@ -302,6 +321,7 @@ fn parseOptions(
         .missed = missed,
         .min_len = min_len,
         .max_len = max_len,
+        .mass = mass_window,
         .format = format,
     };
 }
@@ -349,6 +369,47 @@ fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
         try writer.print("  length: {d}:{d}\n", .{ options.min_len, options.max_len });
     }
     try writer.print("  initiator_met: {}\n", .{options.initiator_met});
+    if (options.mass) |window| {
+        try writer.writeAll("  mass: ");
+        try mass.formatDaltons(window.min, writer);
+        try writer.writeAll(":");
+        if (window.max != std.math.maxInt(mass.Mass)) try mass.formatDaltons(window.max, writer);
+        try writer.writeAll("\n");
+        const standard = mass.Residues.standard();
+        for (window.residues.masses, standard.masses, 'A'..) |modified, base, letter| {
+            if (modified == base) continue;
+            try writer.print("  fixed_mod: {c}:{c}", .{ @as(u8, @intCast(letter)), @as(u8, if (modified > base) '+' else '-') });
+            try mass.formatDaltons(if (modified > base) modified - base else base - modified, writer);
+            try writer.writeAll("\n");
+        }
+    }
+}
+
+fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
+    const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidMass;
+    const min = try mass.parseDaltons(text[0..colon]);
+    const max = if (colon + 1 == text.len) std.math.maxInt(mass.Mass) else try mass.parseDaltons(text[colon + 1 ..]);
+    if (min > max) return error.InvalidMass;
+    return .{ .min = min, .max = max };
+}
+
+/// The largest list: each entry names at least one residue, and no residue twice.
+const MAX_FIXED_MODS = 26;
+
+fn parseFixedMods(text: []const u8) error{InvalidModification}!mass.Residues {
+    var list: [MAX_FIXED_MODS]mass.Fixed = undefined;
+    var count: usize = 0;
+    var entries = std.mem.splitScalar(u8, text, ',');
+    while (entries.next()) |entry| {
+        if (count == list.len) return error.InvalidModification;
+        const colon = std.mem.indexOfScalar(u8, entry, ':') orelse return error.InvalidModification;
+        list[count] = .{
+            .residues = entry[0..colon],
+            .delta = mass.parseSignedDaltons(entry[colon + 1 ..]) catch return error.InvalidModification,
+        };
+        count += 1;
+    }
+    return mass.Residues.standard().withFixed(list[0..count]);
 }
 
 const LengthBounds = struct {

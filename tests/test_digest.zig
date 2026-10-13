@@ -9,6 +9,7 @@ const command = @import("command");
 const definition = @import("definition");
 const cleavage = @import("cleavage");
 const rules = @import("rules");
+const mass = @import("mass");
 
 const VALID_FIXTURE = @embedFile("data/digest.fa");
 const PROFILE_FIXTURE = @embedFile("data/digest-profiles.fa");
@@ -546,12 +547,34 @@ test "[unit] - [definition file]: applies every field and the documented default
     try std.testing.expectEqual(cleavage.Specificity.none, inline_rule.specificity);
     try std.testing.expectEqual(@as(usize, 3), inline_rule.min_len);
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), inline_rule.max_len);
+    try std.testing.expect(inline_rule.mass == null);
+
+    var masses = try definition.parse(std.testing.allocator,
+        \\{"schema":"zpx.definition.v1","rule":"trypsin","mass":{"min":500,"max":4999.999999999},"fixed_mods":{"C":57.021464,"ST":-0.5}}
+    , null);
+    defer masses.deinit();
+    const window = masses.mass orelse return error.MissingMass;
+    try std.testing.expectEqual(@as(mass.Mass, 500_000_000_000), window.min);
+    try std.testing.expectEqual(@as(mass.Mass, 4_999_999_999_999), window.max);
+    const standard = mass.Residues.standard();
+    try std.testing.expectEqual(standard.of('C') + 57_021_464_000, window.residues.of('C'));
+    try std.testing.expectEqual(standard.of('S') - 500_000_000, window.residues.of('S'));
+    try std.testing.expectEqual(standard.of('T') - 500_000_000, window.residues.of('T'));
+    try std.testing.expectEqual(standard.of('K'), window.residues.of('K'));
+
+    var open = try definition.parse(std.testing.allocator,
+        \\{"schema":"zpx.definition.v1","rule":"trypsin","mass":{"max":null}}
+    , null);
+    defer open.deinit();
+    try std.testing.expectEqual(mass.Window{}, open.mass.?);
 }
 
 test "[failure] - [definition file]: reports the field path of each invalid document" {
     const prefix =
         \\{"schema":"zpx.definition.v1","rule":"trypsin",
     ;
+    const mass_message = "expected a non-negative number of daltons with at most nine decimal places";
+    const fixed_message = "expected residues A-Z with masses, each modified once, staying positive";
     const cases = [_]struct { document: []const u8, field: ?[]const u8, message: ?[]const u8 }{
         .{ .document = "[]", .field = "$", .message = "expected an object" },
         .{ .document = "{}", .field = "schema", .message = "required field" },
@@ -571,6 +594,23 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
         .{ .document = prefix ++ "\"length\":{\"low\":7}}", .field = "length.low", .message = "unknown field" },
         .{ .document = prefix ++ "\"initiator_met\":1}", .field = "initiator_met", .message = "expected true or false" },
         .{ .document = prefix ++ "\"mods\":[]}", .field = "mods", .message = "unknown field" },
+        .{ .document = prefix ++ "\"missed\":-0}", .field = "missed", .message = "expected a non-negative integer" },
+        .{ .document = prefix ++ "\"missed\":1e0}", .field = "missed", .message = "expected a non-negative integer" },
+        .{ .document = prefix ++ "\"missed\":9223372036854775808}", .field = "missed", .message = "expected a non-negative integer" },
+        .{ .document = prefix ++ "\"mass\":[500,5000]}", .field = "mass", .message = "expected an object" },
+        .{ .document = prefix ++ "\"mass\":{\"min\":5e2}}", .field = "mass.min", .message = mass_message },
+        .{ .document = prefix ++ "\"mass\":{\"min\":0.0000000001}}", .field = "mass.min", .message = mass_message },
+        .{ .document = prefix ++ "\"mass\":{\"min\":-1}}", .field = "mass.min", .message = mass_message },
+        .{ .document = prefix ++ "\"mass\":{\"max\":\"5000\"}}", .field = "mass.max", .message = mass_message },
+        .{ .document = prefix ++ "\"mass\":{\"min\":500.5,\"max\":500.4}}", .field = "mass.max", .message = "expected null or at least min" },
+        .{ .document = prefix ++ "\"mass\":{\"low\":500}}", .field = "mass.low", .message = "unknown field" },
+        .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "requires mass" },
+        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":[]}", .field = "fixed_mods", .message = "expected an object" },
+        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"C\":\"57\"}}", .field = "fixed_mods.C", .message = "expected a number of daltons" },
+        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"C\":57.0000000001}}", .field = "fixed_mods.C", .message = "expected at most nine decimal places" },
+        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"X\":1}}", .field = "fixed_mods", .message = fixed_message },
+        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"ST\":1,\"T\":2}}", .field = "fixed_mods", .message = fixed_message },
+        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"G\":-58}}", .field = "fixed_mods", .message = fixed_message },
         .{ .document = prefix ++ "\"rule\":\"lys-c\"}", .field = null, .message = null },
     };
     for (cases) |case| {
@@ -2140,4 +2180,322 @@ test "[property] - [every profile]: sites match the definition on random sequenc
         checked += 1;
     }
     try std.testing.expectEqual(@as(usize, 73), checked);
+}
+
+test "[property] - [span API]: prepare, sites, count, and cursor match the reference for every sequence" {
+    // After K on every sequence over A, K, and M up to length 6: every site layout, with and without a leading M.
+    const profile = try rules.compileCustom("K", "", "");
+    var sequence: [6]u8 = undefined;
+    var expected_sites: [6]usize = undefined;
+    var expected: [64]cleavage.Window = undefined;
+    for (0..7) |length| {
+        var code: usize = 0;
+        while (code < std.math.pow(usize, 3, length)) : (code += 1) {
+            var rest = code;
+            for (sequence[0..length]) |*residue| {
+                residue.* = "AKM"[rest % 3];
+                rest /= 3;
+            }
+            var site_count: usize = 0;
+            for (1..@max(length, 1)) |bond| {
+                if (sequence[bond - 1] == 'K') {
+                    expected_sites[site_count] = bond;
+                    site_count += 1;
+                }
+            }
+            for ([_]cleavage.Specificity{ .full, .semi, .none }) |specificity| {
+                for ([_]bool{ false, true }) |initiator_met| {
+                    for ([_]usize{ 0, 1, 2 }) |missed| {
+                        for ([_][2]usize{ .{ 1, std.math.maxInt(usize) }, .{ 1, 1 }, .{ 2, 3 }, .{ 3, 6 } }) |window| {
+                            var spans = try digest.Spans.init(std.testing.allocator, .{
+                                .profile = profile,
+                                .specificity = specificity,
+                                .missed = missed,
+                                .min_len = window[0],
+                                .max_len = window[1],
+                                .initiator_met = initiator_met,
+                            });
+                            defer spans.deinit();
+                            try spans.prepare(sequence[0..length]);
+                            try std.testing.expectEqualSlices(usize, expected_sites[0..site_count], spans.sites());
+                            const initiator = cleavage.initiatorStart(initiator_met, sequence[0..length]);
+                            const count = scalarSpans(specificity, initiator, expected_sites[0..site_count], length, missed, window[0], window[1], &expected);
+                            try std.testing.expectEqual(count, try spans.count());
+                            var cursor = try spans.cursor();
+                            for (expected[0..count]) |span| {
+                                try std.testing.expectEqual(span, cursor.next() orelse return error.MissingSpan);
+                            }
+                            try std.testing.expect(cursor.next() == null);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "[failure] - [span API]: rejects invalid lengths and reuses one buffer across proteins" {
+    const profile = try rules.resolve("trypsin");
+    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 0 }));
+    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 5, .max_len = 4 }));
+
+    var spans = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .missed = 1 });
+    defer spans.deinit();
+    try spans.prepare("AAKAAKAAR");
+    try std.testing.expectEqualSlices(usize, &.{ 3, 6 }, spans.sites());
+    try spans.prepare("");
+    try std.testing.expectEqual(@as(usize, 0), try spans.count());
+    var empty = try spans.cursor();
+    try std.testing.expect(empty.next() == null);
+    try spans.prepare("PEPK");
+    try std.testing.expectEqual(@as(usize, 0), spans.sites().len);
+    try std.testing.expectEqual(@as(usize, 1), try spans.count());
+}
+
+test "[property] - [mass window]: spans and counts match the reference filtered by summed masses" {
+    // After K, over residues that include M (the initiator), X (no mass), and C (fixed modification).
+    const profile = try rules.compileCustom("K", "", "");
+    var prng = std.Random.DefaultPrng.init(0x3a55);
+    const random = prng.random();
+    const fixed = try mass.Residues.standard().withFixed(&.{.{ .residues = "C", .delta = 57_021_464_000 }});
+    var sequence: [14]u8 = undefined;
+    var sites: [14]usize = undefined;
+    var reference: [128]cleavage.Window = undefined;
+    var expected: [128]cleavage.Window = undefined;
+    for (0..6000) |round| {
+        const length = random.uintLessThan(usize, sequence.len + 1);
+        // Mostly residues with masses; X in about one sequence in three.
+        const alphabet: []const u8 = if (round % 3 == 0) "GKMCWX" else "GKMCW";
+        for (sequence[0..length]) |*residue| residue.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        var site_count: usize = 0;
+        for (1..@max(length, 1)) |bond| {
+            if (sequence[bond - 1] == 'K') {
+                sites[site_count] = bond;
+                site_count += 1;
+            }
+        }
+        const residues = if (round % 2 == 0) fixed else mass.Residues.standard();
+        const specificities = [_]cleavage.Specificity{ .full, .semi, .none };
+        const specificity = specificities[(round / 3) % 3];
+        const initiator_met = random.boolean();
+        const missed_limits = [_]usize{ 0, 1, 2, std.math.maxInt(usize) };
+        const missed = missed_limits[random.uintLessThan(usize, missed_limits.len)];
+        const min_len = 1 + random.uintLessThan(usize, 3);
+        const max_len = if (random.boolean()) std.math.maxInt(usize) else min_len + random.uintLessThan(usize, 8);
+        const initiator = cleavage.initiatorStart(initiator_met, sequence[0..length]);
+        const reference_count = scalarSpans(specificity, initiator, sites[0..site_count], length, missed, min_len, max_len, &reference);
+
+        // Bounds at, just beside, and between the masses of the sequence's own spans hit every edge.
+        const window = mass_window: {
+            var bounds: [2]mass.Mass = undefined;
+            for (&bounds) |*bound| {
+                const start = random.uintLessThan(usize, length + 1);
+                const end = start + random.uintLessThan(usize, length - start + 1);
+                const nudge: mass.Mass = random.uintLessThan(mass.Mass, 3);
+                bound.* = switch (random.uintLessThan(u8, 6)) {
+                    0 => 0,
+                    1 => std.math.maxInt(mass.Mass),
+                    2 => mass.water - 1,
+                    else => (summedMass(residues, sequence[start..end]) orelse 1_000_000_000_000) + nudge -| 1,
+                };
+            }
+            // `maxInt` means no upper bound; as a lower bound it is out of range.
+            const low = @min(bounds[0], bounds[1]);
+            break :mass_window digest.MassWindow{ .min = if (low == std.math.maxInt(mass.Mass)) 0 else low, .max = @max(bounds[0], bounds[1]), .residues = residues };
+        };
+        var count: usize = 0;
+        for (reference[0..reference_count]) |span| {
+            const peptide = summedMass(residues, sequence[span.start..span.end]) orelse continue;
+            if (peptide < window.min or peptide > window.max) continue;
+            expected[count] = span;
+            count += 1;
+        }
+
+        var spans = try digest.Spans.init(std.testing.allocator, .{
+            .profile = profile,
+            .specificity = specificity,
+            .missed = missed,
+            .min_len = min_len,
+            .max_len = max_len,
+            .initiator_met = initiator_met,
+            .mass = window,
+        });
+        defer spans.deinit();
+        try spans.prepare(sequence[0..length]);
+        std.testing.expectEqual(count, try spans.count()) catch |err| {
+            std.debug.print("{s} {s} missed {d} length {d}:{d} mass {d}:{d}\n", .{ sequence[0..length], @tagName(specificity), missed, min_len, max_len, window.min, window.max });
+            return err;
+        };
+        var cursor = try spans.cursor();
+        for (expected[0..count]) |span| {
+            const got = cursor.next() orelse return error.MissingSpan;
+            try std.testing.expectEqual(span, got);
+            try std.testing.expectEqual(summedMass(residues, sequence[span.start..span.end]).?, spans.peptideMass(got));
+        }
+        try std.testing.expect(cursor.next() == null);
+    }
+}
+
+// The peptide's mass summed residue by residue, or null when a residue has none.
+fn summedMass(residues: mass.Residues, peptide: []const u8) ?mass.Mass {
+    var sum = mass.water;
+    for (peptide) |residue| {
+        const residue_mass = residues.of(residue);
+        if (residue_mass == 0) return null;
+        sum += residue_mass;
+    }
+    return sum;
+}
+
+test "[failure] - [mass window]: rejects inverted windows and proteins too heavy to sum exactly" {
+    const profile = try rules.resolve("trypsin");
+    try std.testing.expectError(error.InvalidMass, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .min = 2, .max = 1 } }));
+    // A protein heavier than 2^64 nDa, from a residue near the limit.
+    var heavy = mass.Residues.standard();
+    heavy.masses['G' - 'A'] = std.math.maxInt(mass.Mass) / 2;
+    var too_heavy = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .residues = heavy } });
+    defer too_heavy.deinit();
+    try too_heavy.prepare("GK");
+    try std.testing.expectError(error.InputTooLarge, too_heavy.prepare("GGK"));
+    // No upper bound, and a window below water that holds nothing.
+    var open = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{} });
+    defer open.deinit();
+    try open.prepare("PEPTIDEKXAK");
+    try std.testing.expectEqual(@as(usize, 1), try open.count());
+    var empty = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .max = mass.water - 1 } });
+    defer empty.deinit();
+    try empty.prepare("PEPTIDEK");
+    try std.testing.expectEqual(@as(usize, 0), try empty.count());
+}
+
+// The rows of `tsv` whose peptide's summed mass is in `window`, header included.
+fn filterRowsByMass(tsv: []const u8, window: mass.Window, out: *std.Io.Writer) !usize {
+    var lines = std.mem.splitScalar(u8, tsv, '\n');
+    try out.print("{s}\n", .{lines.next().?});
+    var rows: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const peptide = line[std.mem.lastIndexOfScalar(u8, line, '\t').? + 1 ..];
+        const peptide_mass = summedMass(window.residues, peptide) orelse continue;
+        if (peptide_mass < window.min or peptide_mass > window.max) continue;
+        try out.print("{s}\n", .{line});
+        rows += 1;
+    }
+    return rows;
+}
+
+test "[integration] - [mass window]: rows are the unfiltered rows whose summed mass is in the window" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{
+        .sub_path = "proteins.fa",
+        .data = ">one\nMCKWGKPCAKXGGRCAKMK\n>two\nGGGGKGXKCCWK\n>three\nX\n>four\nMWWCWGK\n",
+    });
+    const fasta_path = try directory.dir.realPathFileAlloc(std.testing.io, "proteins.fa", std.testing.allocator);
+    defer std.testing.allocator.free(fasta_path);
+
+    const base_args = [_][]const u8{ fasta_path, "--cut-after", "K", "--specificity", "semi", "--missed", "1", "--length", "2:9", "--initiator-met" };
+    var unfiltered_buffer: [16384]u8 = undefined;
+    var unfiltered_writer = std.Io.Writer.fixed(&unfiltered_buffer);
+    var unfiltered_args = cli.Args.init(&base_args);
+    _ = try command.run(std.testing.allocator, std.testing.io, &unfiltered_args, &unfiltered_writer, null);
+
+    const fixed = try mass.Residues.standard().withFixed(&.{.{ .residues = "C", .delta = 57_021_464_000 }});
+    const cases = [_]struct { mass: []const u8, fixed: ?[]const u8, window: mass.Window }{
+        .{ .mass = "400:800", .fixed = null, .window = .{ .min = 400_000_000_000, .max = 800_000_000_000 } },
+        .{ .mass = "400:800", .fixed = "C:57.021464", .window = .{ .min = 400_000_000_000, .max = 800_000_000_000, .residues = fixed } },
+        .{ .mass = "0:", .fixed = null, .window = .{} },
+        .{ .mass = "700.5:", .fixed = "C:57.021464", .window = .{ .min = 700_500_000_000, .residues = fixed } },
+    };
+    for (cases) |case| {
+        var expected_buffer: [16384]u8 = undefined;
+        var expected_writer = std.Io.Writer.fixed(&expected_buffer);
+        const rows = try filterRowsByMass(unfiltered_writer.buffered(), case.window, &expected_writer);
+        try std.testing.expect(rows > 0);
+
+        var arg_values: [16][]const u8 = undefined;
+        @memcpy(arg_values[0..base_args.len], &base_args);
+        var len = base_args.len;
+        arg_values[len] = "--mass";
+        arg_values[len + 1] = case.mass;
+        len += 2;
+        if (case.fixed) |mods| {
+            arg_values[len] = "--fixed-mods";
+            arg_values[len + 1] = mods;
+            len += 2;
+        }
+        var buffer: [16384]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        var args = cli.Args.init(arg_values[0..len]);
+        const counts = try command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
+        try std.testing.expectEqualStrings(expected_writer.buffered(), writer.buffered());
+        try std.testing.expectEqual(rows, counts.peptides);
+
+        arg_values[len] = "--format";
+        arg_values[len + 1] = "count";
+        var count_args = cli.Args.init(arg_values[0 .. len + 2]);
+        var count_buffer: [128]u8 = undefined;
+        var count_writer = std.Io.Writer.fixed(&count_buffer);
+        const count_only = try command.run(std.testing.allocator, std.testing.io, &count_args, &count_writer, null);
+        try std.testing.expectEqual(rows, count_only.peptides);
+    }
+}
+
+test "[integration] - [mass window]: a definition file with masses matches the options and explains them" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{
+        .sub_path = "mass.json",
+        .data =
+        \\{"schema":"zpx.definition.v1","rule":"trypsin","missed":2,"mass":{"min":200,"max":900.25},"fixed_mods":{"C":57.021464}}
+        ,
+    });
+    const definition_path = try directory.dir.realPathFileAlloc(std.testing.io, "mass.json", std.testing.allocator);
+    defer std.testing.allocator.free(definition_path);
+
+    var from_file_buffer: [4096]u8 = undefined;
+    var from_file = std.Io.Writer.fixed(&from_file_buffer);
+    var file_args = cli.Args.init(&.{ "tests/data/digest.fa", "--definition", definition_path });
+    _ = try command.run(std.testing.allocator, std.testing.io, &file_args, &from_file, null);
+
+    var from_options_buffer: [4096]u8 = undefined;
+    var from_options = std.Io.Writer.fixed(&from_options_buffer);
+    var option_args = cli.Args.init(&.{ "tests/data/digest.fa", "--digest", "trypsin", "--missed", "2", "--mass", "200:900.25", "--fixed-mods", "C:57.021464" });
+    _ = try command.run(std.testing.allocator, std.testing.io, &option_args, &from_options, null);
+    try std.testing.expectEqualStrings(from_options.buffered(), from_file.buffered());
+
+    var explain_buffer: [4096]u8 = undefined;
+    var explain = std.Io.Writer.fixed(&explain_buffer);
+    var explain_args = cli.Args.init(&.{ "--explain", "--definition", definition_path });
+    _ = try command.run(std.testing.allocator, std.testing.io, &explain_args, &explain, null);
+    try std.testing.expect(std.mem.indexOf(u8, explain.buffered(), "  mass: 200.000000000:900.250000000\n  fixed_mod: C:+57.021464000\n") != null);
+
+    var conflict_args = cli.Args.init(&.{ "tests/data/digest.fa", "--definition", definition_path, "--mass", "1:2" });
+    var conflict = std.Io.Writer.fixed(&explain_buffer);
+    try std.testing.expectError(error.ConflictingDefinition, command.run(std.testing.allocator, std.testing.io, &conflict_args, &conflict, null));
+}
+
+test "[failure] - [mass window]: rejects malformed mass options" {
+    const cases = [_]struct { args: []const []const u8, err: anyerror }{
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--fixed-mods", "C:57.021464" }, .err = error.FixedModsWithoutMass },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "5:1" }, .err = error.InvalidMass },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "500" }, .err = error.InvalidMass },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", ":500" }, .err = error.InvalidMass },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1.0000000001:" }, .err = error.InvalidMass },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "18446744073.709551615:" }, .err = error.InvalidMass },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--mass", "2:" }, .err = error.RepeatedOption },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "C" }, .err = error.InvalidModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "C:1,C:2" }, .err = error.InvalidModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "c:1" }, .err = error.InvalidModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "C:1," }, .err = error.InvalidModification },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1:", "--fixed-mods", "B:1" }, .err = error.InvalidModification },
+        .{ .args = &.{ "--explain", "--digest", "trypsin", "--mass", "1:" }, .err = error.UnexpectedArgument },
+    };
+    for (cases) |case| {
+        var args = cli.Args.init(case.args);
+        var buffer: [256]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try std.testing.expectError(case.err, command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
+        try std.testing.expectEqualStrings("", writer.buffered());
+    }
 }

@@ -76,7 +76,7 @@ cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 "$binary" digest --help >"$check_dir/digest-help.out" 2>"$check_dir/digest-help.err"
 printf '%s\n' \
-    'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--format tsv|fasta|count]' \
+    'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX [--fixed-mods MODS]] [--format tsv|fasta|count]' \
     '       zpx digest INPUT --definition PATH [--format tsv|fasta|count]' \
     '       zpx digest --list-profiles' \
     '       zpx digest --explain NAME' \
@@ -90,6 +90,10 @@ printf '%s\n' \
     '--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.' \
     '--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.' \
     '--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.' \
+    '--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded.' \
+    'With --mass, peptides containing B, J, X, or Z have no mass and are left out.' \
+    '--fixed-mods RESIDUES:DELTA[,RESIDUES:DELTA...] adds DELTA daltons to each listed residue for --mass, for example C:57.021464; a residue takes at most one.' \
+    'Masses are exact decimals with at most nine places; residue masses sum NIST monoisotopic element masses.' \
     'No empty peptides are emitted.' \
     'Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.' \
     'TSV preserves duplicate occurrences in input, start, then end order.' \

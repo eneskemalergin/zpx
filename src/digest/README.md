@@ -1,6 +1,6 @@
 # Custom digest rules
 
-Status: **Active** (last updated: 2026-10-11)
+Status: **Active** (last updated: 2026-10-12)
 
 The private `digest` command reads bounded JSON rules with `--rule-file PATH`. Run these examples from the repository root after building `zig-out/bin/zpx` with Zig 0.16.0. The command and `zpx.rule.v1` format remain private and may change.
 
@@ -18,7 +18,7 @@ Use it to digest a file:
     --missed 1 --length 2:40 --format tsv
 ```
 
-Choose one of `--digest NAME`, `--rule-file PATH`, `--cut-after RESIDUES`, or `--cut-before RESIDUES`. `--restrict` belongs to the last two forms. `--missed`, `--length`, and `--format` control digestion and output independently of the selected rule. The examples below are also [test fixtures](../../tests/data/).
+Choose one of `--digest NAME`, `--rule-file PATH`, `--cut-after RESIDUES`, or `--cut-before RESIDUES`. `--restrict` belongs to the last two forms. `--missed`, `--length`, `--mass`, and `--format` control digestion and output independently of the selected rule. The examples below are also [test fixtures](../../tests/data/).
 
 ## Shared fields and behavior
 
@@ -121,12 +121,40 @@ A `zpx.definition.v1` file holds the rule and every digestion setting, so one fi
 }
 ```
 
+A definition can also hold a mass window and fixed modifications, with the same meaning as the options:
+
+```json
+{
+  "schema": "zpx.definition.v1",
+  "rule": "trypsin",
+  "missed": 2,
+  "mass": {"min": 500, "max": 5000},
+  "fixed_mods": {"C": 57.021464}
+}
+```
+
 ```bash
 ./zig-out/bin/zpx digest tests/data/digest.fa --definition tests/data/digest-definition.json
 ./zig-out/bin/zpx digest --explain --definition tests/data/digest-definition.json
 ```
 
-`schema` and `rule` are required. `rule` is a profile name or an inline rule object in the `zpx.rule.v1` format above; there are no file references. The other fields are optional and default like the options: `specificity` is `full`, `semi`, or `none` (default `full`); `missed` defaults to 0 and is rejected with `none`; `length` has `min` (default 1) and `max` (default `null`, unbounded); `initiator_met` defaults to `false`. `--definition` excludes every rule and digestion option; only `--format` may accompany it. Errors inside an inline rule report paths such as `rule.accept[0].before`.
+`schema` and `rule` are required. `rule` is a profile name or an inline rule object in the `zpx.rule.v1` format above; there are no file references. The other fields are optional and default like the options: `specificity` is `full`, `semi`, or `none` (default `full`); `missed` defaults to 0 and is rejected with `none`; `length` has `min` (default 1) and `max` (default `null`, unbounded); `initiator_met` defaults to `false`; `mass` has `min` (default 0) and `max` (default `null`, unbounded) in daltons; `fixed_mods` maps residue letters to signed deltas in daltons and requires `mass`. Masses are read from the JSON text exactly, with at most nine decimal places. `--definition` excludes every rule and digestion option; only `--format` may accompany it. Errors inside an inline rule report paths such as `rule.accept[0].before`.
+
+## Mass windows
+
+`--mass MIN:MAX` keeps peptides whose neutral monoisotopic mass, the residues plus one water, lies in MIN to MAX daltons inclusive; an empty MAX is unbounded. Spans outside the window are never generated: for each start, the ends whose mass fits form one range, found by pointers that only move forward, so a narrow window costs little more than reading the input.
+
+```bash
+./zig-out/bin/zpx digest tests/data/digest.fa --digest trypsin --missed 2 \
+    --mass 500:5000 --fixed-mods C:57.021464
+```
+
+Masses are integers in nanodaltons (1e-9 Da), so sums are exact and a peptide at a window's edge is always on the same side of it. Residue masses are summed from NIST monoisotopic element masses (H 1.00782503207, C 12, N 14.0030740048, O 15.99491461956, S 31.972071, Se 79.9165213) and rounded once; water is 18.010564684 Da. Decimal inputs are exact with at most nine places; more places are rejected rather than rounded.
+
+- B, J, X, and Z have no mass. With `--mass`, a peptide containing one is left out.
+- `--fixed-mods RESIDUES:DELTA[,RESIDUES:DELTA...]` adds DELTA daltons (signed) to each listed residue, for example `C:57.021464` or `ST:79.966331`. A residue takes at most one modification and must stay above zero. It requires `--mass`.
+- Variable and terminal modifications are not applied. A search that adds them must widen the window by their largest and smallest total delta.
+- A protein's total mass must stay below 2^64 nDa (about 1.8e10 Da); a heavier one fails as too large.
 
 ## Limits and errors
 
