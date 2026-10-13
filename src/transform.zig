@@ -13,14 +13,42 @@ const rules = @import("rules");
 /// their residue (trypsin), so it ends a peptide; `before` for rules that cut before it (Asp-N).
 pub const Side = rules.Direction;
 
-/// A byte-indexed membership table of cleavage residues.
-pub const CutTable = [256]bool;
+/// Cleavage residues: a byte-indexed table, and the letters themselves when there are at most
+/// `max_letters`, which `reverseSwitch` compares 32 residues at a time.
+pub const Cut = struct {
+    table: [256]bool,
+    letters: [max_letters]u8,
+    letter_count: u8,
+    /// Whether `letters` holds every cleavage residue.
+    vector: bool,
 
-pub fn cutTable(set: residue.Set) CutTable {
-    var table: CutTable = @splat(false);
-    for (&table, 0..) |*slot, byte| slot.* = set.contains(@intCast(byte));
-    return table;
-}
+    pub const max_letters = 8;
+
+    pub fn init(set: residue.Set) Cut {
+        var cut: Cut = .{ .table = @splat(false), .letters = @splat(0), .letter_count = 0, .vector = true };
+        for (&cut.table, 0..) |*slot, byte| {
+            slot.* = set.contains(@intCast(byte));
+            if (!slot.*) continue;
+            if (cut.letter_count == max_letters) {
+                cut.vector = false;
+                continue;
+            }
+            cut.letters[cut.letter_count] = @intCast(byte);
+            cut.letter_count += 1;
+        }
+        return cut;
+    }
+
+    /// Bit `k` is set when `chunk[k]` is a cleavage residue. Requires `vector`.
+    inline fn mask(self: *const Cut, chunk: *const [32]u8) u32 {
+        const bytes: Chunk = chunk.*;
+        var hits: @Vector(32, u1) = @splat(0);
+        for (self.letters[0..self.letter_count]) |letter| {
+            hits |= @as(@Vector(32, u1), @bitCast(bytes == @as(Chunk, @splat(letter))));
+        }
+        return @bitCast(hits);
+    }
+};
 
 /// The protein read backwards; with `keep_initiator`, a leading M stays first.
 pub fn reverse(out: []u8, sequence: []const u8, keep_initiator: bool) void {
@@ -47,28 +75,52 @@ pub fn shuffle(out: []u8, sequence: []const u8, keep_initiator: bool, seed: u64)
 /// on its rule's side (Wright and Choudhary 2016, extended to rules that cut before): for `after`,
 /// past the residue before the run; for `before`, past the residue after it. A run at the protein
 /// end it would move past stays, so the decoy's cleavage residues again end (or start) peptides.
-pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const CutTable, side: Side) void {
+pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: Side) void {
     const n = sequence.len;
     reverseInto(out[0..n], sequence);
+    // A swap at position p changes only p and its neighbor on the side already passed, so which
+    // later positions hold cleavage residues can be read 32 at a time before swapping.
     switch (side) {
         .after => {
             // Skip a leading run; from then on each cleavage residue swaps with the residue
             // carried along before it, which moves a whole run as a block.
             var i: usize = 0;
-            while (i < n and cut[out[i]]) i += 1;
+            while (i < n and cut.table[out[i]]) i += 1;
             i += 1;
+            if (cut.vector) {
+                while (i + 32 <= n) : (i += 32) {
+                    var bits = cut.mask(out[i..][0..32]);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const p = i + @ctz(bits);
+                        std.mem.swap(u8, &out[p], &out[p - 1]);
+                    }
+                }
+            }
             while (i < n) : (i += 1) {
-                if (cut[out[i]]) std.mem.swap(u8, &out[i], &out[i - 1]);
+                if (cut.table[out[i]]) std.mem.swap(u8, &out[i], &out[i - 1]);
             }
         },
         .before => {
             var i = n;
-            while (i > 0 and cut[out[i - 1]]) i -= 1;
+            while (i > 0 and cut.table[out[i - 1]]) i -= 1;
             if (i < 2) return;
+            // Positions below `i - 1` may swap with the one after them, from the end down.
             i -= 1;
+            if (cut.vector) {
+                while (i >= 32) {
+                    i -= 32;
+                    var bits = cut.mask(out[i..][0..32]);
+                    while (bits != 0) {
+                        const top: u5 = @intCast(31 - @clz(bits));
+                        bits ^= @as(u32, 1) << top;
+                        const p = i + top;
+                        std.mem.swap(u8, &out[p], &out[p + 1]);
+                    }
+                }
+            }
             while (i > 0) {
                 i -= 1;
-                if (cut[out[i]]) std.mem.swap(u8, &out[i], &out[i + 1]);
+                if (cut.table[out[i]]) std.mem.swap(u8, &out[i], &out[i + 1]);
             }
         },
     }
@@ -135,12 +187,12 @@ test "[unit] - [transform]: reverse keeps the initiator only when asked and pres
 
 test "[unit] - [transform]: reverse-switch moves cleavage residues to their rule's side" {
     var out: [10]u8 = undefined;
-    const kr = cutTable(residue.Set.init("KR"));
+    const kr = Cut.init(residue.Set.init("KR"));
     // Reversed: KEDDRCCKAA. The leading K has nothing before it; R and K swap back by one.
     reverseSwitch(&out, "AAKCCRDDEK", &kr, .after);
     try std.testing.expectEqualStrings("KEDRDCKCAA", &out);
 
-    const d = cutTable(residue.Set.init("D"));
+    const d = Cut.init(residue.Set.init("D"));
     // Reversed: GEEDCAAD. The trailing D has nothing after it; the other D swaps forward by one.
     reverseSwitch(out[0..8], "DAACDEEG", &d, .before);
     try std.testing.expectEqualStrings("GEECDAAD", out[0..8]);

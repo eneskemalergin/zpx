@@ -62,15 +62,15 @@ fn oracleReverseSwitch(out: []u8, sequence: []const u8, cut: []const u8, side: t
 /// The positions that move are reversed among themselves; the residue at each site stays.
 fn oraclePseudoReverse(out: []u8, sequence: []const u8, sites: []const usize, side: transform.Side) void {
     const n = sequence.len;
-    var fixed: [64]bool = @splat(false);
+    var fixed: [1024]bool = @splat(false);
     for (sites) |site| fixed[if (side == .after) site - 1 else site] = true;
     var segment_start: usize = 0;
-    var bounds: [65]usize = undefined;
+    var bounds: [1025]usize = undefined;
     bounds[0] = 0;
     @memcpy(bounds[1 .. sites.len + 1], sites);
     bounds[sites.len + 1] = n;
     for (bounds[1 .. sites.len + 2]) |segment_end| {
-        var free: [64]usize = undefined;
+        var free: [1024]usize = undefined;
         var count: usize = 0;
         for (segment_start..segment_end) |position| {
             if (fixed[position]) {
@@ -131,7 +131,7 @@ test "[property] - [decoy transforms]: every rule-free and residue-set method eq
                 try std.testing.expectEqualStrings(want[0..len], got[0..len]);
             }
             for (cases) |case| {
-                const table = transform.cutTable(residue.Set.init(case.cut));
+                const table = transform.Cut.init(residue.Set.init(case.cut));
                 transform.reverseSwitch(&got, s, &table, case.side);
                 oracleReverseSwitch(&want, s, case.cut, case.side);
                 try std.testing.expectEqualStrings(want[0..len], got[0..len]);
@@ -165,7 +165,7 @@ test "[property] - [decoy transforms]: random proteins keep length and compositi
     var sorted_b: [600]u8 = undefined;
     var boundaries: [602]usize = undefined;
     const trypsin = try rules.resolve("trypsin");
-    const table = transform.cutTable(residue.Set.init("KR"));
+    const table = transform.Cut.init(residue.Set.init("KR"));
     for (0..3000) |_| {
         const len: usize = @intCast(generator.below(sequence.len + 1));
         for (sequence[0..len]) |*byte| byte.* = residue.letters[@intCast(generator.below(26))];
@@ -197,6 +197,45 @@ test "[property] - [decoy transforms]: random proteins keep length and compositi
             try std.testing.expectEqualStrings(decoy_bytes[0..len], again[0..len]);
             try std.testing.expectEqualStrings(sortedCopy(&sorted_a, s), sortedCopy(&sorted_b, decoy_bytes[0..len]));
             if (keep and len > 0 and s[0] == 'M') try std.testing.expectEqual(@as(u8, 'M'), decoy_bytes[0]);
+        }
+    }
+}
+
+test "[property] - [decoy transforms]: long random proteins equal the oracles" {
+    // Proteins over few letters, so cleavage residues come in runs and segments are short and long.
+    // Nine cut letters take the table path.
+    var generator = random.Generator.init(77);
+    var sequence: [900]u8 = undefined;
+    var got: [900]u8 = undefined;
+    var want: [900]u8 = undefined;
+    var sites: [900]usize = undefined;
+    var boundaries: [902]usize = undefined;
+    const cases = [_]struct { cut: []const u8, side: transform.Side }{
+        .{ .cut = "KR", .side = .after },
+        .{ .cut = "D", .side = .before },
+        .{ .cut = "DK", .side = .before },
+        .{ .cut = "ACDEFGHIK", .side = .after },
+        .{ .cut = "ACDEFGHIK", .side = .before },
+    };
+    const alphabets = [_][]const u8{ "AKRD", "ACDEFGHIKLMNPQRSTVWY", "KKKKA", "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA" };
+    for (0..4000) |_| {
+        const len: usize = @intCast(generator.below(sequence.len + 1));
+        const alphabet = alphabets[@intCast(generator.below(alphabets.len))];
+        for (sequence[0..len]) |*byte| byte.* = alphabet[@intCast(generator.below(alphabet.len))];
+        const s = sequence[0..len];
+        for (cases) |case| {
+            const cut = transform.Cut.init(residue.Set.init(case.cut));
+            transform.reverseSwitch(&got, s, &cut, case.side);
+            oracleReverseSwitch(&want, s, case.cut, case.side);
+            try std.testing.expectEqualStrings(want[0..len], got[0..len]);
+
+            const count = siteOracle(s, case.cut, case.side, &sites);
+            boundaries[0] = 0;
+            @memcpy(boundaries[1 .. count + 1], sites[0..count]);
+            boundaries[count + 1] = len;
+            transform.pseudoReverse(&got, s, boundaries[0 .. count + 2], case.side);
+            oraclePseudoReverse(&want, s, sites[0..count], case.side);
+            try std.testing.expectEqualStrings(want[0..len], got[0..len]);
         }
     }
 }

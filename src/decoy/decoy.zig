@@ -127,7 +127,7 @@ pub const Decoyer = struct {
     allocator: std.mem.Allocator,
     options: Options,
     cleavage: Cleavage = .{ .side = .after, .residues = .{} },
-    cut: transform.CutTable = @splat(false),
+    cut: transform.Cut = .init(.{}),
     out: std.ArrayList(u8) = .empty,
     boundaries: std.ArrayList(usize) = .empty,
 
@@ -137,7 +137,7 @@ pub const Decoyer = struct {
         if (options.method.usesRule()) {
             const profile = options.profile orelse return error.MissingDecoyRule;
             self.cleavage = cleavageOf(profile.rule) orelse return error.RuleWithoutCleavageSide;
-            self.cut = transform.cutTable(self.cleavage.residues);
+            self.cut = .init(self.cleavage.residues);
         }
         return self;
     }
