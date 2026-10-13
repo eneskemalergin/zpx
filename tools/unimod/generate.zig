@@ -1,5 +1,6 @@
 //! Writes `src/unimod.zig` from a Unimod `unimod.xml` (schema `unimod_2`): every modification's
-//! accession, name, tabulated monoisotopic mass, and elemental composition, sorted by accession.
+//! accession, name, tabulated monoisotopic mass, elemental composition, and sites (each
+//! specificity's residue or terminus and position, once each), sorted by accession.
 //!
 //! usage: generate UNIMOD_XML SNAPSHOT_DATE OUTPUT
 //!
@@ -16,11 +17,19 @@ const scale_digits = 10;
 
 const Atom = struct { element: mass.Element, count: i32 };
 
+/// Unimod's positions, in the order `src/unimod.zig` declares them.
+const positions = [_][]const u8{ "Anywhere", "Any N-term", "Any C-term", "Protein N-term", "Protein C-term" };
+const position_names = [_][]const u8{ "anywhere", "any_n_term", "any_c_term", "protein_n_term", "protein_c_term" };
+
+/// A residue letter, or 'n' and 'c' for the termini.
+const Site = struct { site: u8, position: u8 };
+
 const Record = struct {
     accession: u16,
     name: []const u8,
     tabulated: []const u8,
     atoms: []const Atom,
+    sites: []const Site,
 
     fn lessThan(_: void, a: Record, b: Record) bool {
         return a.accession < b.accession;
@@ -82,7 +91,29 @@ pub fn main(init: std.process.Init) !void {
         const decimals = if (std.mem.indexOfScalar(u8, tabulated, '.')) |dot| tabulated.len - dot - 1 else 0;
         const half_unit = @divExact(std.math.pow(i128, 10, scale_digits - decimals), 2);
         if (@abs(sum - try scaled(tabulated)) > half_unit) return fail(accession, "composition does not give the tabulated mass");
-        try records.append(arena, .{ .accession = accession, .name = name, .tabulated = tabulated, .atoms = atoms.items });
+        var sites: std.ArrayList(Site) = .empty;
+        var specificities = Tags.init(body, "<umod:specificity ");
+        while (specificities.next()) |specificity| {
+            const site_text = try attribute(arena, specificity, "site");
+            const site: u8 = if (std.mem.eql(u8, site_text, "N-term"))
+                'n'
+            else if (std.mem.eql(u8, site_text, "C-term"))
+                'c'
+            else if (site_text.len == 1 and std.ascii.isUpper(site_text[0]))
+                site_text[0]
+            else
+                return fail(accession, site_text);
+            const position_text = try attribute(arena, specificity, "position");
+            const position: u8 = for (positions, 0..) |known, index| {
+                if (std.mem.eql(u8, known, position_text)) break @intCast(index);
+            } else return fail(accession, position_text);
+            const entry = Site{ .site = site, .position = position };
+            // Unimod lists a site once per classification; zpx needs it once.
+            for (sites.items) |seen| {
+                if (seen.site == entry.site and seen.position == entry.position) break;
+            } else try sites.append(arena, entry);
+        }
+        try records.append(arena, .{ .accession = accession, .name = name, .tabulated = tabulated, .atoms = atoms.items, .sites = sites.items });
     }
     std.mem.sort(Record, records.items, {}, Record.lessThan);
     for (records.items[1..], records.items[0 .. records.items.len - 1]) |record, previous| {
@@ -108,8 +139,14 @@ pub fn main(init: std.process.Init) !void {
         \\
         \\pub const snapshot = "{s}";
         \\
-        \\/// Accession, name, tabulated monoisotopic mass in daltons, and composition.
-        \\pub const Record = struct {{ u16, []const u8, []const u8, []const struct {{ mass.Element, i32 }} }};
+        \\/// Where a specificity puts a modification.
+        \\pub const Position = enum {{ anywhere, any_n_term, any_c_term, protein_n_term, protein_c_term }};
+        \\
+        \\/// A residue letter, or 'n' and 'c' for the termini, and where.
+        \\pub const Site = struct {{ u8, Position }};
+        \\
+        \\/// Accession, name, tabulated monoisotopic mass in daltons, composition, and sites.
+        \\pub const Record = struct {{ u16, []const u8, []const u8, []const struct {{ mass.Element, i32 }}, []const Site }};
         \\
         \\pub const records = [_]Record{{
         \\
@@ -123,7 +160,15 @@ pub fn main(init: std.process.Init) !void {
             if (index > 0) try out.writeAll(", ");
             try out.print(".{{ {f}, {d} }}", .{ enumLiteral(atom.element), atom.count });
         }
-        try out.writeAll(if (spaced) " } },\n" else "} },\n");
+        try out.writeAll(if (spaced) " }, &.{" else "}, &.{");
+        // The same layout for the sites.
+        const sites_spaced = record.sites.len > 1;
+        if (sites_spaced) try out.writeAll(" ");
+        for (record.sites, 0..) |site, index| {
+            if (index > 0) try out.writeAll(", ");
+            try out.print(".{{ '{c}', .{s} }}", .{ site.site, position_names[site.position] });
+        }
+        try out.writeAll(if (sites_spaced) " } },\n" else "} },\n");
     }
     try out.writeAll(
         \\};
