@@ -185,6 +185,7 @@ pub const Spans = struct {
             if (self.options.mass) |bounds| return cleavage.countMassWindows(self.boundaries, self.set.missed, self.set.min_len, self.set.max_len, bounds);
             return cleavage.countBoundaryWindows(self.boundaries, self.set.missed, self.set.min_len, self.set.max_len);
         }
+        if (self.options.mass != null) return cleavage.countMassSpans(self.boundaries, self.options);
         return cleavage.countSpans(self.sites(), self.sequenceLen(), self.options);
     }
 
@@ -209,14 +210,13 @@ pub const Spans = struct {
     /// Valid for every set with a mass window; `massWindowCursor` is faster for full spans
     /// without the initiator start.
     pub fn massSpanCursor(self: *const Spans) !cleavage.MassSpanCursor {
-        return cleavage.MassSpanCursor.init(self.sites(), self.sequenceLen(), self.options);
+        return cleavage.MassSpanCursor.init(self.boundaries, self.options);
     }
 
     /// The protein's spans in output order: increasing start, then increasing end.
     pub fn cursor(self: *const Spans) !Cursor {
         if (self.options.mass != null) {
-            if (self.sequenceLen() > 0 and self.fullWindows()) return .{ .mass_windows = try self.massWindowCursor() };
-            return .{ .mass_spans = try self.massSpanCursor() };
+            return if (self.fullWindows()) .{ .mass_windows = try self.massWindowCursor() } else .{ .mass_spans = try self.massSpanCursor() };
         }
         if (self.sequenceLen() == 0) return .{ .spans = try cleavage.SpanCursor.init(&.{}, 0, self.options) };
         return if (self.fullWindows()) .{ .windows = try self.windowCursor() } else .{ .spans = try self.spanCursor() };
@@ -282,7 +282,7 @@ pub fn runReader(
                 var mass_windows = try spans.massWindowCursor();
                 try emitter.writeRecord(record, &mass_windows);
             } else {
-                var mass_spans = try cleavage.MassSpanCursor.init(spans.sites(), record.sequence.len, spans.options);
+                var mass_spans = try spans.massSpanCursor();
                 try emitter.writeRecord(record, &mass_spans);
             }
         } else if (spans.fullWindows()) {
