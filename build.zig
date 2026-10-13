@@ -142,8 +142,31 @@ pub fn build(b: *std.Build) void {
     transform_module.addImport("residue", residue_module);
     transform_module.addImport("rules", rules_module);
 
+    const decoy_module = b.createModule(.{
+        .root_source_file = b.path("src/decoy/decoy.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    decoy_module.addImport("cleavage", cleavage_module);
+    decoy_module.addImport("fasta", fasta_module);
+    decoy_module.addImport("random", random_module);
+    decoy_module.addImport("residue", residue_module);
+    decoy_module.addImport("rules", rules_module);
+    decoy_module.addImport("transform", transform_module);
+
     package_module.addImport("random", random_module);
     package_module.addImport("transform", transform_module);
+    package_module.addImport("decoy", decoy_module);
+
+    const decoy_command_module = b.createModule(.{
+        .root_source_file = b.path("src/decoy/command.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    decoy_command_module.addImport("cli", cli_module);
+    decoy_command_module.addImport("command", command_module);
+    decoy_command_module.addImport("decoy", decoy_module);
+    decoy_command_module.addImport("rules", rules_module);
 
     const executable_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -155,6 +178,7 @@ pub fn build(b: *std.Build) void {
     executable_module.addImport("cli", cli_module);
     executable_module.addImport("command", command_module);
     executable_module.addImport("rules_command", rules_command_module);
+    executable_module.addImport("decoy_command", decoy_command_module);
 
     const executable = b.addExecutable(.{
         .name = "zpx",
@@ -171,6 +195,7 @@ pub fn build(b: *std.Build) void {
     test_module.addImport("cli", cli_module);
     test_module.addImport("command", command_module);
     test_module.addImport("rules_command", rules_command_module);
+    test_module.addImport("decoy_command", decoy_command_module);
 
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
@@ -237,6 +262,26 @@ pub fn build(b: *std.Build) void {
     const digest_tests = b.addTest(.{ .root_module = digest_test_module });
     const run_digest_tests = b.addRunArtifact(digest_tests);
     test_step.dependOn(&run_digest_tests.step);
+
+    const decoy_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/test_decoy.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    decoy_test_module.addImport("cli", cli_module);
+    decoy_test_module.addImport("cleavage", cleavage_module);
+    decoy_test_module.addImport("command", command_module);
+    decoy_test_module.addImport("decoy", decoy_module);
+    decoy_test_module.addImport("decoy_command", decoy_command_module);
+    decoy_test_module.addImport("fasta", fasta_module);
+    decoy_test_module.addImport("random", random_module);
+    decoy_test_module.addImport("residue", residue_module);
+    decoy_test_module.addImport("rules", rules_module);
+    decoy_test_module.addImport("transform", transform_module);
+
+    const decoy_tests = b.addTest(.{ .root_module = decoy_test_module });
+    const run_decoy_tests = b.addRunArtifact(decoy_tests);
+    test_step.dependOn(&run_decoy_tests.step);
 
     const example = b.addExecutable(.{
         .name = "digest_count",

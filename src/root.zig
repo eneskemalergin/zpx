@@ -1,4 +1,4 @@
-//! Package root for zpx: protein FASTA in, exactly defined peptide sets out.
+//! Package root for zpx: protein FASTA in, exactly defined peptide sets and decoys out.
 //!
 //! The API is private and may change without notice until a release promises it.
 
@@ -14,3 +14,4 @@ pub const mass = @import("mass");
 pub const residue = @import("residue");
 pub const random = @import("random");
 pub const transform = @import("transform");
+pub const decoy = @import("decoy");

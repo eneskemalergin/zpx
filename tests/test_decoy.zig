@@ -1,0 +1,435 @@
+//! Tests the decoy transforms against plain oracles, and the decoy job and command end to end.
+
+const std = @import("std");
+
+const cli = @import("cli");
+const cleavage = @import("cleavage");
+const command = @import("command");
+const decoy = @import("decoy");
+const decoy_command = @import("decoy_command");
+const fasta = @import("fasta");
+const random = @import("random");
+const residue = @import("residue");
+const rules = @import("rules");
+const transform = @import("transform");
+
+const FIXTURE_PATH = "tests/data/decoy.fa";
+
+// --- Oracles, written from each method's definition without the transforms' code ---
+
+fn oracleReverse(out: []u8, sequence: []const u8, keep_initiator: bool) void {
+    const kept: usize = if (keep_initiator and sequence.len > 0 and sequence[0] == 'M') 1 else 0;
+    for (0..sequence.len) |i| out[i] = if (i < kept) sequence[i] else sequence[sequence.len - 1 - (i - kept)];
+}
+
+/// Reverse, then for `after`: each maximal run of cleavage residues with a residue before it
+/// trades places with that residue; for `before`: with the residue after it.
+fn oracleReverseSwitch(out: []u8, sequence: []const u8, cut: []const u8, side: transform.Side) void {
+    const n = sequence.len;
+    for (0..n) |i| out[i] = sequence[n - 1 - i];
+    const isCut = struct {
+        fn f(set: []const u8, byte: u8) bool {
+            return std.mem.indexOfScalar(u8, set, byte) != null;
+        }
+    }.f;
+    var i: usize = 0;
+    while (i < n) {
+        if (!isCut(cut, out[i])) {
+            i += 1;
+            continue;
+        }
+        var end = i;
+        while (end < n and isCut(cut, out[end])) end += 1;
+        switch (side) {
+            // Run [i, end) moves before out[i - 1].
+            .after => if (i > 0) {
+                const moved = out[i - 1];
+                std.mem.copyForwards(u8, out[i - 1 .. end - 1], out[i..end]);
+                out[end - 1] = moved;
+            },
+            // Run [i, end) moves after out[end].
+            .before => if (end < n) {
+                const moved = out[end];
+                std.mem.copyBackwards(u8, out[i + 1 .. end + 1], out[i..end]);
+                out[i] = moved;
+                end += 1;
+            },
+        }
+        i = end;
+    }
+}
+
+/// The positions that move are reversed among themselves; the residue at each site stays.
+fn oraclePseudoReverse(out: []u8, sequence: []const u8, sites: []const usize, side: transform.Side) void {
+    const n = sequence.len;
+    var fixed: [64]bool = @splat(false);
+    for (sites) |site| fixed[if (side == .after) site - 1 else site] = true;
+    var segment_start: usize = 0;
+    var bounds: [65]usize = undefined;
+    bounds[0] = 0;
+    @memcpy(bounds[1 .. sites.len + 1], sites);
+    bounds[sites.len + 1] = n;
+    for (bounds[1 .. sites.len + 2]) |segment_end| {
+        var free: [64]usize = undefined;
+        var count: usize = 0;
+        for (segment_start..segment_end) |position| {
+            if (fixed[position]) {
+                out[position] = sequence[position];
+            } else {
+                free[count] = position;
+                count += 1;
+            }
+        }
+        for (0..count) |k| out[free[k]] = sequence[free[count - 1 - k]];
+        segment_start = segment_end;
+    }
+}
+
+fn siteOracle(sequence: []const u8, cut: []const u8, side: transform.Side, out: []usize) usize {
+    var count: usize = 0;
+    if (sequence.len < 2) return 0;
+    for (1..sequence.len) |bond| {
+        const byte = if (side == .after) sequence[bond - 1] else sequence[bond];
+        if (std.mem.indexOfScalar(u8, cut, byte) != null) {
+            out[count] = bond;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn sortedCopy(buffer: []u8, bytes: []const u8) []u8 {
+    @memcpy(buffer[0..bytes.len], bytes);
+    std.mem.sort(u8, buffer[0..bytes.len], {}, std.sort.asc(u8));
+    return buffer[0..bytes.len];
+}
+
+// --- Transforms ---
+
+test "[property] - [decoy transforms]: every rule-free and residue-set method equals its oracle on every short sequence" {
+    const alphabet = "AKRDM";
+    const max_len = 7;
+    var sequence: [max_len]u8 = undefined;
+    var got: [max_len]u8 = undefined;
+    var want: [max_len]u8 = undefined;
+    var sites: [max_len]usize = undefined;
+    var boundaries: [max_len + 2]usize = undefined;
+    const cases = [_]struct { cut: []const u8, side: transform.Side }{
+        .{ .cut = "KR", .side = .after },
+        .{ .cut = "D", .side = .before },
+        .{ .cut = "DK", .side = .before },
+        .{ .cut = "M", .side = .after },
+    };
+    for (0..max_len + 1) |len| {
+        var index: [max_len]usize = @splat(0);
+        while (true) {
+            for (0..len) |i| sequence[i] = alphabet[index[i]];
+            const s = sequence[0..len];
+            for ([_]bool{ false, true }) |keep| {
+                transform.reverse(&got, s, keep);
+                oracleReverse(&want, s, keep);
+                try std.testing.expectEqualStrings(want[0..len], got[0..len]);
+            }
+            for (cases) |case| {
+                const table = transform.cutTable(residue.Set.init(case.cut));
+                transform.reverseSwitch(&got, s, &table, case.side);
+                oracleReverseSwitch(&want, s, case.cut, case.side);
+                try std.testing.expectEqualStrings(want[0..len], got[0..len]);
+
+                const count = siteOracle(s, case.cut, case.side, &sites);
+                boundaries[0] = 0;
+                @memcpy(boundaries[1 .. count + 1], sites[0..count]);
+                boundaries[count + 1] = len;
+                transform.pseudoReverse(&got, s, boundaries[0 .. count + 2], case.side);
+                oraclePseudoReverse(&want, s, sites[0..count], case.side);
+                try std.testing.expectEqualStrings(want[0..len], got[0..len]);
+            }
+            // Next sequence over the alphabet, as an odometer.
+            var digit: usize = 0;
+            while (digit < len) : (digit += 1) {
+                index[digit] += 1;
+                if (index[digit] < alphabet.len) break;
+                index[digit] = 0;
+            }
+            if (digit == len) break;
+        }
+    }
+}
+
+test "[property] - [decoy transforms]: random proteins keep length and composition, and the reverses undo themselves" {
+    var generator = random.Generator.init(2026);
+    var sequence: [600]u8 = undefined;
+    var decoy_bytes: [600]u8 = undefined;
+    var again: [600]u8 = undefined;
+    var sorted_a: [600]u8 = undefined;
+    var sorted_b: [600]u8 = undefined;
+    var boundaries: [602]usize = undefined;
+    const trypsin = try rules.resolve("trypsin");
+    const table = transform.cutTable(residue.Set.init("KR"));
+    for (0..3000) |_| {
+        const len: usize = @intCast(generator.below(sequence.len + 1));
+        for (sequence[0..len]) |*byte| byte.* = residue.letters[@intCast(generator.below(26))];
+        if (len > 0 and generator.below(2) == 0) sequence[0] = 'M';
+        const s = sequence[0..len];
+
+        // Keeping the initiator undoes itself when the target starts with M.
+        for ([_]bool{ false, true }) |keep| {
+            transform.reverse(&decoy_bytes, s, keep);
+            transform.reverse(&again, decoy_bytes[0..len], keep);
+            if (!keep or (len > 0 and s[0] == 'M')) try std.testing.expectEqualStrings(s, again[0..len]);
+        }
+
+        const count = if (len == 0) 0 else cleavage.findSites(trypsin.rule, s, boundaries[1..]);
+        boundaries[0] = 0;
+        boundaries[count + 1] = len;
+        transform.pseudoReverse(&decoy_bytes, s, boundaries[0 .. count + 2], .after);
+        transform.pseudoReverse(&again, decoy_bytes[0..len], boundaries[0 .. count + 2], .after);
+        try std.testing.expectEqualStrings(s, again[0..len]);
+        for (boundaries[1 .. count + 1]) |site| try std.testing.expectEqual(s[site - 1], decoy_bytes[site - 1]);
+
+        transform.reverseSwitch(&decoy_bytes, s, &table, .after);
+        try std.testing.expectEqualStrings(sortedCopy(&sorted_a, s), sortedCopy(&sorted_b, decoy_bytes[0..len]));
+
+        for ([_]bool{ false, true }) |keep| {
+            const seed = random.contentSeed(5, &.{ "id", s });
+            transform.shuffle(&decoy_bytes, s, keep, seed);
+            transform.shuffle(&again, s, keep, seed);
+            try std.testing.expectEqualStrings(decoy_bytes[0..len], again[0..len]);
+            try std.testing.expectEqualStrings(sortedCopy(&sorted_a, s), sortedCopy(&sorted_b, decoy_bytes[0..len]));
+            if (keep and len > 0 and s[0] == 'M') try std.testing.expectEqual(@as(u8, 'M'), decoy_bytes[0]);
+        }
+    }
+}
+
+test "[property] - [decoy transforms]: a shuffle reaches every permutation of a short protein evenly" {
+    // 4! = 24 orders of distinct residues, 24,000 draws: each order within 30% of 1,000.
+    var seen: [24]usize = @splat(0);
+    var out: [4]u8 = undefined;
+    for (0..24_000) |draw| {
+        transform.shuffle(&out, "ACDE", false, random.contentSeed(draw, &.{"ACDE"}));
+        // Lehmer code of the permutation as its index.
+        var code: usize = 0;
+        for (0..4) |i| {
+            var smaller: usize = 0;
+            for (i + 1..4) |j| smaller += @intFromBool(out[j] < out[i]);
+            code = code * (4 - i) + smaller;
+        }
+        seen[code] += 1;
+    }
+    for (seen) |count| try std.testing.expect(count > 700 and count < 1300);
+}
+
+// --- Rules ---
+
+test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narrower side of contexts" {
+    const Expect = struct { name: []const u8, side: transform.Side, residues: []const u8 };
+    for ([_]Expect{
+        .{ .name = "trypsin", .side = .after, .residues = "KR" },
+        .{ .name = "trypsin-no-proline", .side = .after, .residues = "KR" },
+        .{ .name = "lys-c", .side = .after, .residues = "K" },
+        .{ .name = "asp-n", .side = .before, .residues = "BDX" },
+        .{ .name = "asp-n-before-d", .side = .before, .residues = "D" },
+        .{ .name = "lys-n-before-k", .side = .before, .residues = "K" },
+        .{ .name = "no-cleavage", .side = .after, .residues = "" },
+    }) |expected| {
+        const found = decoy.cleavageOf((try rules.resolve(expected.name)).rule).?;
+        try std.testing.expectEqual(expected.side, found.side);
+        try std.testing.expect(found.residues.eql(residue.Set.init(expected.residues)));
+    }
+
+    // Context rules take the narrower side: chymotrypsin after F, W, or Y; thermolysin before a
+    // hydrophobic residue; trypsin's W-K|P and M-R|P alternatives constrain both sides and abstain.
+    for ([_]Expect{
+        .{ .name = "chymotrypsin-high", .side = .after, .residues = "FWY" },
+        .{ .name = "thermolysin", .side = .before, .residues = "AFILMV" },
+        .{ .name = "lysarginase", .side = .before, .residues = "KR" },
+        .{ .name = "caspase-3", .side = .after, .residues = "D" },
+    }) |expected| {
+        const found = decoy.cleavageOf((try rules.resolve(expected.name)).rule).?;
+        try std.testing.expectEqual(expected.side, found.side);
+        try std.testing.expect(found.residues.eql(residue.Set.init(expected.residues)));
+    }
+
+    // Only rules whose every alternative is two-sided, or whose alternatives disagree, have none.
+    var without_side: std.ArrayList([]const u8) = .empty;
+    defer without_side.deinit(std.testing.allocator);
+    for (rules.catalogIds()) |name| {
+        const profile = rules.resolve(name) catch continue;
+        if (decoy.cleavageOf(profile.rule) == null) try without_side.append(std.testing.allocator, name);
+    }
+    const expected_without = [_][]const u8{ "hydroxylamine", "pepsin-ph2", "pepsin-ph2-start-anchored", "pepsin-1-3", "formic-acid" };
+    try std.testing.expectEqual(expected_without.len, without_side.items.len);
+    for (expected_without, without_side.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+// --- Job ---
+
+const JobRun = struct {
+    counts: decoy.Counts,
+    output: []const u8,
+};
+
+fn runJob(input: []const u8, options: decoy.Options, pass: decoy.Pass, buffer: []u8) !JobRun {
+    var source = std.Io.Reader.fixed(input);
+    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    defer reader.deinit();
+    var decoyer = try decoy.Decoyer.init(std.testing.allocator, options);
+    defer decoyer.deinit();
+    var writer = std.Io.Writer.fixed(buffer);
+    const counts = try decoy.writeReader(&decoyer, &reader, pass, &writer, null);
+    return .{ .counts = counts, .output = writer.buffered() };
+}
+
+test "[integration] - [decoy job]: writes each pass in record order with normalized records" {
+    const input = ">P1 first\nmkr\nAA\n>P2\n\n>P3\tthird  one\nDAK\n";
+    var buffer: [512]u8 = undefined;
+
+    const both = try runJob(input, .{}, .interleaved, &buffer);
+    try std.testing.expectEqualStrings(">P1 first\nMKRAA\n>rev_P1 first\nAARKM\n>P2\n\n>rev_P2\n\n>P3 third  one\nDAK\n>rev_P3 third  one\nKAD\n", both.output);
+    try std.testing.expectEqual(decoy.Counts{ .records = 3, .residues = 8, .decoys = 3, .tagged = 0 }, both.counts);
+
+    const targets = try runJob(input, .{}, .targets, &buffer);
+    try std.testing.expectEqualStrings(">P1 first\nMKRAA\n>P2\n\n>P3 third  one\nDAK\n", targets.output);
+    try std.testing.expectEqual(@as(usize, 0), targets.counts.decoys);
+
+    const decoys = try runJob(input, .{ .tag = "DECOY_", .keep_initiator = true }, .decoys, &buffer);
+    try std.testing.expectEqualStrings(">DECOY_P1 first\nMAARK\n>DECOY_P2\n\n>DECOY_P3 third  one\nKAD\n", decoys.output);
+}
+
+test "[integration] - [decoy job]: stops at tagged records unless told to pass them" {
+    const input = ">P1\nAK\n>rev_P0 kept\nKA\n>P2\nCD\n";
+    var buffer: [512]u8 = undefined;
+    var source = std.Io.Reader.fixed(input);
+    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    defer reader.deinit();
+    var decoyer = try decoy.Decoyer.init(std.testing.allocator, .{});
+    defer decoyer.deinit();
+    var writer = std.Io.Writer.fixed(&buffer);
+    var failed: usize = 99;
+    try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, &reader, .interleaved, &writer, &failed));
+    try std.testing.expectEqual(@as(usize, 1), failed);
+
+    const passed = try runJob(input, .{ .tagged = .pass }, .interleaved, &buffer);
+    try std.testing.expectEqualStrings(">P1\nAK\n>rev_P1\nKA\n>rev_P0 kept\nKA\n>P2\nCD\n>rev_P2\nDC\n", passed.output);
+    try std.testing.expectEqual(decoy.Counts{ .records = 3, .residues = 6, .decoys = 2, .tagged = 1 }, passed.counts);
+
+    const only = try runJob(input, .{ .tagged = .pass }, .decoys, &buffer);
+    try std.testing.expectEqualStrings(">rev_P1\nKA\n>rev_P2\nDC\n", only.output);
+}
+
+test "[integration] - [decoy job]: shuffled decoys depend on each record's content, not its position" {
+    const forward = ">A\nMKWVTFISLLFLFSSAYS\n>B\nPEPTIDEKAAAR\n";
+    const backward = ">B\nPEPTIDEKAAAR\n>A\nMKWVTFISLLFLFSSAYS\n";
+    var first_buffer: [256]u8 = undefined;
+    var second_buffer: [256]u8 = undefined;
+    const options: decoy.Options = .{ .method = .shuffle, .seed = 11 };
+    const first = try runJob(forward, options, .decoys, &first_buffer);
+    const second = try runJob(backward, options, .decoys, &second_buffer);
+    const split = std.mem.indexOf(u8, first.output, ">rev_B").?;
+    try std.testing.expectEqualStrings(first.output[0..split], second.output[second.output.len - split ..]);
+    try std.testing.expectEqualStrings(first.output[split..], second.output[0 .. second.output.len - split]);
+
+    var other_buffer: [256]u8 = undefined;
+    const other = try runJob(forward, .{ .method = .shuffle, .seed = 12 }, .decoys, &other_buffer);
+    try std.testing.expect(!std.mem.eql(u8, first.output, other.output));
+}
+
+test "[unit] - [decoy job]: rejects unusable tags and rule-dependent methods without a rule" {
+    for ([_][]const u8{ "", "rev ", "a\tb", "x\x01" }) |tag| {
+        try std.testing.expectError(error.InvalidTag, decoy.Decoyer.init(std.testing.allocator, .{ .tag = tag }));
+    }
+    try std.testing.expectError(error.MissingDecoyRule, decoy.Decoyer.init(std.testing.allocator, .{ .method = .@"pseudo-reverse" }));
+}
+
+test "[unit] - [decoy job]: the report names every setting and count" {
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const options: decoy.Options = .{ .method = .@"reverse-switch", .profile = try rules.resolve("trypsin"), .seed = 3, .keep_initiator = true };
+    try decoy.writeReport(&writer, "in\"put.fa", options, .@"targets-first", .{ .records = 4, .residues = 9, .decoys = 3, .tagged = 1 });
+    try std.testing.expectEqualStrings(
+        \\{
+        \\  "schema": "zpx.decoy-report.v1",
+        \\  "input": "in\"put.fa",
+        \\  "method": "reverse-switch",
+        \\  "rule": "trypsin",
+        \\  "seed": null,
+        \\  "keep_initiator": false,
+        \\  "tag": "rev_",
+        \\  "order": "targets-first",
+        \\  "tagged": "fail",
+        \\  "records": 4,
+        \\  "residues": 9,
+        \\  "decoys": 3,
+        \\  "tagged_records": 1
+        \\}
+        \\
+    , writer.buffered());
+}
+
+// --- Command ---
+
+fn runCommand(args: []const []const u8, buffer: []u8, diagnostic: *command.Diagnostic) ![]const u8 {
+    var cursor = cli.Args.init(args);
+    var writer = std.Io.Writer.fixed(buffer);
+    try decoy_command.run(std.testing.allocator, std.testing.io, &cursor, &writer, diagnostic);
+    return writer.buffered();
+}
+
+test "[integration] - [decoy command]: every method and order matches its reviewed golden" {
+    const cases = [_]struct { args: []const []const u8, golden: []const u8 }{
+        .{ .args = &.{FIXTURE_PATH}, .golden = @embedFile("golden/decoy/reverse.fa") },
+        .{ .args = &.{ FIXTURE_PATH, "--keep-initiator", "--order", "targets-first" }, .golden = @embedFile("golden/decoy/reverse-initiator-targets-first.fa") },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "reverse-switch", "--digest", "trypsin", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/reverse-switch-trypsin.fa") },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "reverse-switch", "--cut-before", "D", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/reverse-switch-asp-n.fa") },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse", "--digest", "trypsin", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/pseudo-reverse-trypsin.fa") },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse", "--digest", "asp-n-before-d", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/pseudo-reverse-asp-n.fa") },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "shuffle", "--seed", "7", "--tag", "shuf_", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/shuffle-seed-7.fa") },
+    };
+    for (cases) |case| {
+        var buffer: [4096]u8 = undefined;
+        var diagnostic: command.Diagnostic = .{};
+        const output = try runCommand(case.args, &buffer, &diagnostic);
+        try std.testing.expectEqualStrings(case.golden, output);
+    }
+}
+
+test "[failure] - [decoy command]: rejects requests that do not fit the method" {
+    const cases = [_]struct { args: []const []const u8, err: anyerror }{
+        .{ .args = &.{}, .err = error.MissingInput },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "decoy" }, .err = error.InvalidMethod },
+        .{ .args = &.{ FIXTURE_PATH, "--order", "random" }, .err = error.InvalidOrder },
+        .{ .args = &.{ FIXTURE_PATH, "--tagged", "skip" }, .err = error.InvalidTaggedPolicy },
+        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin" }, .err = error.UnexpectedDecoyRule },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse" }, .err = error.MissingDecoyRule },
+        .{ .args = &.{ FIXTURE_PATH, "--seed", "1" }, .err = error.SeedWithoutShuffle },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "shuffle", "--seed", "-1" }, .err = error.InvalidValue },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse", "--digest", "trypsin", "--keep-initiator" }, .err = error.InitiatorNotKept },
+        .{ .args = &.{ "-", "--order", "targets-first" }, .err = error.TargetsFirstFromStdin },
+        .{ .args = &.{ FIXTURE_PATH, "--tag", "" }, .err = error.InvalidTag },
+        .{ .args = &.{ FIXTURE_PATH, "--tag", "a", "--tag", "b" }, .err = error.RepeatedOption },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "reverse-switch", "--digest", "trypsin", "--cut-after", "K" }, .err = error.ConflictingProfileRule },
+        .{ .args = &.{ FIXTURE_PATH, FIXTURE_PATH }, .err = error.UnexpectedArgument },
+        .{ .args = &.{ FIXTURE_PATH, "--mass", "1:2" }, .err = error.UnknownOption },
+    };
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        var diagnostic: command.Diagnostic = .{};
+        try std.testing.expectError(case.err, runCommand(case.args, &buffer, &diagnostic));
+    }
+}
+
+test "[integration] - [decoy command]: writes the report next to the records" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "report.json", .data = "" });
+    const report_path = try directory.dir.realPathFileAlloc(std.testing.io, "report.json", std.testing.allocator);
+    defer std.testing.allocator.free(report_path);
+
+    var buffer: [4096]u8 = undefined;
+    var diagnostic: command.Diagnostic = .{};
+    _ = try runCommand(&.{ FIXTURE_PATH, "--method", "shuffle", "--report", report_path }, &buffer, &diagnostic);
+    var report_buffer: [1024]u8 = undefined;
+    const report = try directory.dir.readFile(std.testing.io, "report.json", &report_buffer);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"method\": \"shuffle\",\n  \"rule\": null,\n  \"seed\": 0,") != null);
+    try std.testing.expect(std.mem.endsWith(u8, report, "\"records\": 5,\n  \"residues\": 115,\n  \"decoys\": 5,\n  \"tagged_records\": 0\n}\n"));
+}

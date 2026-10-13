@@ -17,6 +17,8 @@ pub const Diagnostic = struct {
     line: u64 = 0,
     column: u64 = 0,
     byte: ?u8 = null,
+    /// The zero-based number of the input record that stopped the job.
+    record: ?usize = null,
     cause: ?anyerror = null,
     rule: rules.RuleFileDiagnostic = .{},
 };
