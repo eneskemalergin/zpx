@@ -156,6 +156,7 @@ pub fn build(b: *std.Build) void {
     });
     decoy_module.addImport("cleavage", cleavage_module);
     decoy_module.addImport("fasta", fasta_module);
+    decoy_module.addImport("identity", identity_module);
     decoy_module.addImport("random", random_module);
     decoy_module.addImport("residue", residue_module);
     decoy_module.addImport("rules", rules_module);

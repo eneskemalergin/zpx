@@ -301,6 +301,142 @@ test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narr
     for (expected_without, without_side.items) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
+// --- Entrapment ---
+
+test "[property] - [entrapment]: entrapment proteins keep every rule's sites, piece lengths, and composition" {
+    var generator = random.Generator.init(15);
+    var rule_count: usize = 0;
+    for (rules.catalogIds()) |name| {
+        const profile = rules.resolve(name) catch continue;
+        rule_count += 1;
+        try expectEntrapmentKeepsSites(profile.rule, &generator);
+    }
+    try std.testing.expect(rule_count > 60);
+    // A letter named only by a local reject: P after a K.
+    const k_set = [_]residue.Set{residue.Set.init("K")};
+    const p_set = [_]residue.Set{residue.Set.init("P")};
+    const local = rules.CompiledRule{ .context = .{ .alternatives = &.{.{ .match = .{ .before = &k_set }, .reject = &.{.{ .after = &p_set }} }} } };
+    try expectEntrapmentKeepsSites(local, &generator);
+}
+
+fn expectEntrapmentKeepsSites(rule: rules.CompiledRule, generator: *random.Generator) !void {
+    const allocator = std.testing.allocator;
+    var sequence: [400]u8 = undefined;
+    var target_sites: [400]usize = undefined;
+    var entrapment_sites: [400]usize = undefined;
+    // Proteins over the letters the rule names, plus two it does not, so its contexts, its
+    // exceptions, and its rejects all occur.
+    var named: [28]u8 = undefined;
+    const alphabets = [_][]const u8{ residue.letters, namedLetters(rule, &named) };
+    var entrapper = decoy.Entrapper.init(allocator, rule, 9);
+    defer entrapper.deinit();
+    try entrapper.finishIndex();
+    const finder = cleavage.SiteFinder.init(rule);
+    for (0..80) |_| {
+        const len: usize = @intCast(generator.below(sequence.len + 1));
+        const alphabet = alphabets[@intCast(generator.below(alphabets.len))];
+        for (sequence[0..len]) |*byte| byte.* = alphabet[@intCast(generator.below(alphabet.len))];
+        const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = sequence[0..len] };
+        var counts: decoy.EntrapmentCounts = .{};
+        const made = try entrapper.make(record, 1, &counts);
+        try std.testing.expectEqual(len, made.len);
+        const a = if (len == 0) 0 else finder.find(sequence[0..len], &target_sites);
+        const b = if (len == 0) 0 else finder.find(made, &entrapment_sites);
+        try std.testing.expectEqualSlices(usize, target_sites[0..a], entrapment_sites[0..b]);
+        // Each piece holds the same residues.
+        var start: usize = 0;
+        for (0..a + 1) |index| {
+            const end = if (index < a) target_sites[index] else len;
+            var want: [26]u32 = @splat(0);
+            var got: [26]u32 = @splat(0);
+            for (sequence[start..end]) |byte| want[byte - 'A'] += 1;
+            for (made[start..end]) |byte| got[byte - 'A'] += 1;
+            try std.testing.expectEqualSlices(u32, &want, &got);
+            start = end;
+        }
+    }
+}
+
+/// The letters a rule's sets single out: members of sets with at most 13 letters, and the letters
+/// missing from larger ones; then G and A.
+fn namedLetters(rule: rules.CompiledRule, buffer: *[28]u8) []const u8 {
+    var seen: [26]bool = @splat(false);
+    const Visit = struct {
+        fn set(into: *[26]bool, members: residue.Set) void {
+            var count: usize = 0;
+            for (residue.letters) |letter| count += @intFromBool(members.contains(letter));
+            for (residue.letters, 0..) |letter, index| {
+                if (members.contains(letter) == (count <= 13)) into[index] = true;
+            }
+        }
+        fn pattern(into: *[26]bool, value: rules.Pattern) void {
+            for (value.before) |members| set(into, members);
+            for (value.after) |members| set(into, members);
+        }
+    };
+    switch (rule) {
+        .residue => |r| {
+            Visit.set(&seen, r.cut);
+            Visit.set(&seen, r.restrict);
+        },
+        .context => |c| {
+            for (c.alternatives) |alternative| {
+                Visit.pattern(&seen, alternative.match);
+                for (alternative.reject) |pattern| Visit.pattern(&seen, pattern);
+            }
+            for (c.reject) |pattern| Visit.pattern(&seen, pattern);
+        },
+        .no_cleavage => {},
+    }
+    var len: usize = 0;
+    for (residue.letters, seen) |letter, named| {
+        if (!named) continue;
+        buffer[len] = letter;
+        len += 1;
+    }
+    buffer[len] = 'G';
+    buffer[len + 1] = 'A';
+    return buffer[0 .. len + 2];
+}
+
+test "[unit] - [entrapment]: a piece whose every arrangement is a target piece stays the target's" {
+    const allocator = std.testing.allocator;
+    var entrapper = decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4);
+    defer entrapper.deinit();
+    // All ten arrangements of AAGGG before the K.
+    for ([_][]const u8{ "AAGGGK", "AGAGGK", "AGGAGK", "AGGGAK", "GAAGGK", "GAGAGK", "GAGGAK", "GGAAGK", "GGAGAK", "GGGAAK" }) |piece| {
+        try entrapper.addTargetSide(piece);
+    }
+    try entrapper.finishIndex();
+    const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = "GAGGAK" };
+    var counts: decoy.EntrapmentCounts = .{};
+    try std.testing.expectEqualStrings("GAGGAK", try entrapper.make(record, 1, &counts));
+    try std.testing.expectEqual(decoy.EntrapmentCounts{ .pieces = 1, .pieces_reshuffled = 1, .pieces_kept = 1 }, counts);
+}
+
+test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies differ" {
+    const allocator = std.testing.allocator;
+    var entrapper = decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 3);
+    defer entrapper.deinit();
+    // The second target holds PEPTIDEK's I/L twin, so a shuffle landing on either is drawn again;
+    // AAAAAK cannot change and stays the target's piece.
+    try entrapper.addTargetSide("PEPTIDEKAAAAAKGLLR");
+    try entrapper.addTargetSide("PEPTLDEK");
+    try entrapper.finishIndex();
+    const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEKAAAAAKGLLR" };
+    var counts: decoy.EntrapmentCounts = .{};
+    var first: [18]u8 = undefined;
+    @memcpy(&first, try entrapper.make(record, 1, &counts));
+    try std.testing.expectEqualStrings("AAAAAK", first[8..14]);
+    try std.testing.expect(!std.mem.eql(u8, "PEPTIDEK", first[0..8]) and !std.mem.eql(u8, "PEPTLDEK", first[0..8]));
+    try std.testing.expectEqual(@as(usize, 3), counts.pieces);
+    try std.testing.expectEqual(@as(usize, 1), counts.pieces_kept);
+
+    var again: decoy.EntrapmentCounts = .{};
+    try std.testing.expectEqualStrings(&first, try entrapper.make(record, 1, &again));
+    try std.testing.expect(!std.mem.eql(u8, &first, try entrapper.make(record, 2, &again)));
+}
+
 // --- Job ---
 
 const JobRun = struct {
@@ -323,7 +459,7 @@ fn runRole(input: []const u8, role: decoy.InputRole, options: decoy.Options, pas
     if (role == .decoy) {
         try decoy.writeDecoyInput(&reader, options.tag, &writer, &counts);
     } else {
-        try decoy.writeReader(&decoyer, &reader, role, pass, &writer, &counts, null);
+        try decoy.writeReader(&decoyer, null, &reader, role, pass, &writer, &counts, null);
     }
     return .{ .counts = counts, .output = writer.buffered() };
 }
@@ -356,7 +492,7 @@ test "[integration] - [decoy job]: stops at tagged records unless told to pass t
     var writer = std.Io.Writer.fixed(&buffer);
     var failed: usize = 99;
     var counts: decoy.Counts = .{};
-    try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, &reader, .target, .interleaved, &writer, &counts, &failed));
+    try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, null, &reader, .target, .interleaved, &writer, &counts, &failed));
     try std.testing.expectEqual(@as(usize, 1), failed);
 
     const passed = try runJob(input, .{ .tagged = .pass }, .interleaved, &buffer);
@@ -444,7 +580,9 @@ test "[unit] - [decoy job]: the report names every setting and count" {
         \\    "tag": "rev_",
         \\    "tagged": "fail",
         \\    "order": "targets-first",
-        \\    "contaminant_decoys": false
+        \\    "contaminant_decoys": false,
+        \\    "entrapment_copies": 0,
+        \\    "entrapment_tag": null
         \\  },
         \\  "roles": {
         \\    "targets": {
@@ -462,13 +600,19 @@ test "[unit] - [decoy job]: the report names every setting and count" {
         \\      "residues": 0,
         \\      "decoys": 0
         \\    },
+        \\    "generated_entrapment": {
+        \\      "records": 0,
+        \\      "residues": 0,
+        \\      "decoys": 0
+        \\    },
         \\    "decoy_inputs": {
         \\      "records": 0,
         \\      "residues": 0,
         \\      "decoys": 0
         \\    }
         \\  },
-        \\  "tagged_records": 1
+        \\  "tagged_records": 1,
+        \\  "entrapment": null
         \\}
         \\
     , writer.buffered());
@@ -492,6 +636,7 @@ test "[integration] - [decoy command]: every method and order matches its review
         .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse", "--digest", "trypsin", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/pseudo-reverse-trypsin.fa") },
         .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse", "--digest", "asp-n-before-d", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/pseudo-reverse-asp-n.fa") },
         .{ .args = &.{ FIXTURE_PATH, "--method", "shuffle", "--seed", "7", "--tag", "shuf_", "--order", "decoys-only" }, .golden = @embedFile("golden/decoy/shuffle-seed-7.fa") },
+        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "2", "--seed", "5" }, .golden = @embedFile("golden/decoy/entrapment-trypsin-2.fa") },
         .{ .args = &.{ FIXTURE_PATH, "--contaminants", "tests/data/decoy-contaminants.fa", "--entrapment", "tests/data/decoy-entrapment.fa", "--decoy-input", "tests/data/decoy-decoys.fa", "--contaminant-decoys", "no", "--order", "targets-first" }, .golden = @embedFile("golden/decoy/roles-targets-first.fa") },
     };
     for (cases) |case| {
@@ -524,6 +669,12 @@ test "[failure] - [decoy command]: rejects requests that do not fit the method" 
         .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "maybe" }, .err = error.InvalidValue },
         .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "no", "--contaminant-decoys", "yes" }, .err = error.RepeatedOption },
         .{ .args = &.{ FIXTURE_PATH, "--contaminants" }, .err = error.MissingOptionValue },
+        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "0" }, .err = error.InvalidEntrapmentCopies },
+        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "17" }, .err = error.InvalidEntrapmentCopies },
+        .{ .args = &.{ FIXTURE_PATH, "--entrapment-copies", "1" }, .err = error.MissingDecoyRule },
+        .{ .args = &.{ FIXTURE_PATH, "--entrapment-tag", "e_" }, .err = error.EntrapmentTagWithoutCopies },
+        .{ .args = &.{ "-", "--digest", "trypsin", "--entrapment-copies", "1" }, .err = error.EntrapmentFromStdin },
+        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "1", "--entrapment-tag", "e e" }, .err = error.InvalidTag },
     };
     for (cases) |case| {
         var buffer: [256]u8 = undefined;

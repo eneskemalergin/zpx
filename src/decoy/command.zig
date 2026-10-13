@@ -10,6 +10,7 @@ const rules = @import("rules");
 pub const HELP_TEXT =
     "Usage: zpx decoy INPUT [--method reverse|reverse-switch|pseudo-reverse|shuffle] [RULE] [--keep-initiator] [--seed N] [--tag TEXT] [--tagged fail|pass] [--order interleaved|targets-first|decoys-only] [--report PATH]\n" ++
     "                 [--contaminants PATH]... [--contaminant-decoys yes|no] [--entrapment PATH]... [--decoy-input PATH]...\n" ++
+    "                 [--entrapment-copies N [--entrapment-tag TEXT]]\n" ++
     "\n" ++
     "Writes a target-decoy protein FASTA: each target record, and a decoy of it whose identifier starts with the tag.\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
@@ -19,10 +20,11 @@ pub const HELP_TEXT =
     "pseudo-reverse reverses each segment between the rule's cleavage sites, keeping the residue at each site in place.\n" ++
     "shuffle permutes each protein with xoshiro256** seeded from --seed, the identifier, and the residues; it is meant for entrapment and comparisons, not searches.\n" ++
     "RULE is --digest NAME, --rule-file PATH, or --cut-after RESIDUES|--cut-before RESIDUES with optional --restrict RESIDUES.\n" ++
-    "reverse-switch and pseudo-reverse need a RULE whose cleavage residues sit on one side of the bond; restrictions do not change which residues move. The other methods take no RULE.\n" ++
-    "--keep-initiator keeps a leading M first; it applies to reverse and shuffle. --seed applies to shuffle.\n" ++
+    "reverse-switch and pseudo-reverse need a RULE whose cleavage residues sit on one side of the bond; restrictions do not change which residues move. The other methods take a RULE only with --entrapment-copies, which uses the same RULE.\n" ++
+    "--keep-initiator keeps a leading M first; it applies to reverse and shuffle. --seed applies to shuffle and entrapment generation.\n" ++
     "--tagged fail stops at an input record whose identifier already starts with the tag; pass writes such records as targets and never decoys them again.\n" ++
     "INPUT holds the targets. --contaminants and --entrapment add target-side inputs (an entrapment input is a proteome absent from the sample); --decoy-input adds a database of decoys. Each may repeat.\n" ++
+    "--entrapment-copies N (1 to 16) writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag, default entrap_), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 times, else left as the target's. It reads the inputs twice and needs paths.\n" ++
     "Contaminants get decoys unless --contaminant-decoys no. Decoy-input records are written as decoys, with the tag in front when they lack it, and never transformed.\n" ++
     "--order targets-first writes every target-side record, then every decoy, reading the inputs twice; it needs paths. Decoy-input records come last in every order.\n" ++
     "Records are written as > identifier, a space and the description when there is one, then the uppercase sequence on one line.\n" ++
@@ -63,11 +65,32 @@ pub fn run(
         .@"targets-first" => &.{ .targets, .decoys },
         .@"decoys-only" => &.{.decoys},
     };
+    var entrapper: ?decoy.Entrapper = null;
+    defer if (entrapper) |*generator| generator.deinit();
+    if (request.options.entrapment_copies > 0) {
+        decoy.checkTag(request.options.entrapment_tag) catch |err| {
+            if (diagnostic) |detail| detail.value = request.options.entrapment_tag;
+            return err;
+        };
+        entrapper = decoy.Entrapper.init(allocator, request.options.profile.?.rule, request.options.seed);
+        // A first pass indexes every target-side piece, which entrapment pieces must not equal.
+        for (request.inputs()) |input| {
+            if (input.role == .decoy) continue;
+            var reader = try command.openInput(allocator, io, input.path, diagnostic);
+            defer reader.deinit();
+            while (reader.next() catch |err| {
+                command.recordInputFailure(&reader, input.path, diagnostic);
+                return err;
+            }) |record| try entrapper.?.addTargetSide(record.sequence);
+        }
+        try entrapper.?.finishIndex();
+    }
+
     var counts: decoy.Counts = .{};
     for (passes) |pass| {
         for (request.inputs()) |input| {
             if (input.role == .decoy) continue;
-            try writeInput(allocator, io, &decoyer, input, pass, writer, &counts, diagnostic);
+            try writeInput(allocator, io, &decoyer, if (entrapper) |*generator| generator else null, input, pass, writer, &counts, diagnostic);
         }
     }
     for (request.inputs()) |input| {
@@ -100,6 +123,7 @@ fn writeInput(
     allocator: std.mem.Allocator,
     io: std.Io,
     decoyer: *decoy.Decoyer,
+    entrapper: ?*decoy.Entrapper,
     input: decoy.Input,
     pass: decoy.Pass,
     writer: *std.Io.Writer,
@@ -109,7 +133,7 @@ fn writeInput(
     var reader = try command.openInput(allocator, io, input.path, diagnostic);
     defer reader.deinit();
     var failed_record: usize = 0;
-    decoy.writeReader(decoyer, &reader, input.role, pass, writer, counts, &failed_record) catch |err| {
+    decoy.writeReader(decoyer, entrapper, &reader, input.role, pass, writer, counts, &failed_record) catch |err| {
         command.recordInputFailure(&reader, input.path, diagnostic);
         if (err == error.TaggedInput) if (diagnostic) |detail| {
             detail.source = input.path;
@@ -162,6 +186,8 @@ fn parse(
     var cut_before: ?[]const u8 = null;
     var restrict: ?[]const u8 = null;
     var contaminant_decoys: ?bool = null;
+    var entrapment_copies: ?u8 = null;
+    var entrapment_tag: ?[]const u8 = null;
     var role_inputs: [3][decoy.max_report_inputs][]const u8 = undefined;
     var role_counts: [3]usize = .{ 0, 0, 0 };
     const role_options = [3][]const u8{ "--contaminants", "--entrapment", "--decoy-input" };
@@ -173,6 +199,18 @@ fn parse(
             if (role_counts[0] + role_counts[1] + role_counts[2] + 1 >= decoy.max_report_inputs) return error.TooManyInputs;
             role_inputs[index][role_counts[index]] = try args.requireValue();
             role_counts[index] += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--entrapment-copies")) {
+            if (entrapment_copies != null) return error.RepeatedOption;
+            const copies = std.fmt.parseUnsigned(u8, try args.requireValue(), 10) catch return error.InvalidEntrapmentCopies;
+            if (copies == 0 or copies > decoy.max_entrapment_copies) return error.InvalidEntrapmentCopies;
+            entrapment_copies = copies;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--entrapment-tag")) {
+            if (entrapment_tag != null) return error.RepeatedOption;
+            entrapment_tag = try args.requireValue();
             continue;
         }
         if (std.mem.eql(u8, arg, "--contaminant-decoys")) {
@@ -228,9 +266,11 @@ fn parse(
     const chosen = method orelse .reverse;
     const has_custom = cut_after != null or cut_before != null or restrict != null;
     const has_rule = profile_name != null or rule_file != null or has_custom;
-    if (has_rule and !chosen.usesRule()) return error.UnexpectedDecoyRule;
-    if (!has_rule and chosen.usesRule()) return error.MissingDecoyRule;
-    if (seed != null and !chosen.usesSeed()) return error.SeedWithoutShuffle;
+    const generates_entrapment = entrapment_copies != null;
+    if (entrapment_tag != null and !generates_entrapment) return error.EntrapmentTagWithoutCopies;
+    if (has_rule and !chosen.usesRule() and !generates_entrapment) return error.UnexpectedDecoyRule;
+    if (!has_rule and (chosen.usesRule() or generates_entrapment)) return error.MissingDecoyRule;
+    if (seed != null and !chosen.usesSeed() and !generates_entrapment) return error.SeedWithoutShuffle;
     if (keep_initiator and !chosen.usesInitiator()) return error.InitiatorNotKept;
     const input_value = input orelse return error.MissingInput;
     const chosen_order = order orelse .interleaved;
@@ -248,6 +288,7 @@ fn parse(
     var stdin_inputs: usize = 0;
     for (request.inputs()) |item| stdin_inputs += @intFromBool(std.mem.eql(u8, item.path, "-"));
     if (stdin_inputs > 0 and chosen_order == .@"targets-first") return error.TargetsFirstFromStdin;
+    if (stdin_inputs > 0 and generates_entrapment) return error.EntrapmentFromStdin;
     if (stdin_inputs > 1) return error.RepeatedStandardInput;
 
     const profile: ?rules.Profile = if (!has_rule) null else if (rule_file) |path| blk: {
@@ -269,6 +310,8 @@ fn parse(
         .tag = tag orelse "rev_",
         .tagged = tagged orelse .fail,
         .contaminant_decoys = contaminant_decoys orelse true,
+        .entrapment_copies = entrapment_copies orelse 0,
+        .entrapment_tag = entrapment_tag orelse "entrap_",
     };
     return request;
 }
