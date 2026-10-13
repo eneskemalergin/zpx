@@ -29,6 +29,10 @@ pub const Reader = struct {
     line: std.ArrayList(u8) = .empty,
     header: std.ArrayList(u8) = .empty,
     pending_header: std.ArrayList(u8) = .empty,
+    /// Where the identifier and description sit in `header` and `pending_header`, found once
+    /// when each header is validated.
+    header_split: HeaderSplit = .{},
+    pending_split: HeaderSplit = .{},
     sequence: std.ArrayList(u8) = .empty,
     source_id: []const u8,
     ordinal: usize = 0,
@@ -114,6 +118,7 @@ pub const Reader = struct {
 
             if (self.has_pending_header) {
                 std.mem.swap(std.ArrayList(u8), &self.header, &self.pending_header);
+                std.mem.swap(HeaderSplit, &self.header_split, &self.pending_split);
                 self.has_pending_header = false;
                 self.have_record = true;
             } else {
@@ -128,13 +133,13 @@ pub const Reader = struct {
 
             if (line[0] == '>') {
                 if (self.have_record) {
-                    try self.storeHeader(&self.pending_header, line[1..]);
+                    try self.storeHeader(&self.pending_header, &self.pending_split, line[1..]);
                     self.has_pending_header = true;
                     self.returned_record = true;
                     return try self.currentRecord();
                 }
 
-                try self.storeHeader(&self.header, line[1..]);
+                try self.storeHeader(&self.header, &self.header_split, line[1..]);
                 self.have_record = true;
                 continue;
             }
@@ -156,12 +161,13 @@ pub const Reader = struct {
 
     fn currentRecord(self: *Reader) !ProteinRecord {
         if (self.ordinal == std.math.maxInt(usize)) return error.CounterOverflow;
-        const parts = try headerParts(self.header.items, null);
+        const header = self.header.items;
+        const split = self.header_split;
         const record = ProteinRecord{
             .source_id = self.source_id,
             .ordinal = self.ordinal,
-            .identifier = parts.identifier,
-            .description = parts.description,
+            .identifier = header[split.identifier_start..split.identifier_end],
+            .description = header[split.description_start..split.description_end],
             .sequence = self.sequence.items,
         };
         self.ordinal += 1;
@@ -221,11 +227,11 @@ pub const Reader = struct {
         }
     }
 
-    fn storeHeader(self: *Reader, destination: *std.ArrayList(u8), bytes: []const u8) !void {
+    fn storeHeader(self: *Reader, destination: *std.ArrayList(u8), split: *HeaderSplit, bytes: []const u8) !void {
         destination.clearRetainingCapacity();
         try appendChecked(self.allocator, destination, bytes);
         var invalid_offset: usize = 0;
-        _ = headerParts(destination.items, &invalid_offset) catch |err| {
+        split.* = splitHeader(destination.items, &invalid_offset) catch |err| {
             self.failure_column = invalid_offset + 2; // Include the leading `>`.
             if (err == error.InvalidIdentifierByte) self.failure_byte = bytes[invalid_offset];
             return err;
@@ -320,35 +326,44 @@ pub fn writeRecord(writer: *std.Io.Writer, tag: []const u8, record: ProteinRecor
     try writer.writeByte('\n');
 }
 
-const HeaderParts = struct {
-    identifier: []const u8,
-    description: []const u8,
+/// A header's parts as offsets into its bytes.
+const HeaderSplit = struct {
+    identifier_start: usize = 0,
+    identifier_end: usize = 0,
+    description_start: usize = 0,
+    description_end: usize = 0,
 };
 
-fn headerParts(bytes: []const u8, invalid_offset: ?*usize) error{ EmptyIdentifier, InvalidIdentifierByte }!HeaderParts {
-    var begin: usize = 0;
-    while (begin < bytes.len and (bytes[begin] == ' ' or bytes[begin] == '\t')) : (begin += 1) {}
-    if (invalid_offset) |offset| offset.* = begin;
+inline fn isBlank(byte: u8) bool {
+    return byte == ' ' or byte == '\t';
+}
 
+/// Splits a header (without `>`) into its identifier, the first run of non-blank bytes, and its
+/// description, the rest without surrounding spaces and tabs. On failure, `invalid_offset` is
+/// where the identifier starts, or the offending identifier byte.
+fn splitHeader(bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier, InvalidIdentifierByte }!HeaderSplit {
+    var begin: usize = 0;
+    while (begin < bytes.len and isBlank(bytes[begin])) : (begin += 1) {}
+    invalid_offset.* = begin;
     var end = bytes.len;
-    while (end > begin and (bytes[end - 1] == ' ' or bytes[end - 1] == '\t')) : (end -= 1) {}
+    while (end > begin and isBlank(bytes[end - 1])) : (end -= 1) {}
     if (begin == end) return error.EmptyIdentifier;
 
-    const content = bytes[begin..end];
-    const token_end = std.mem.indexOfAny(u8, content, " \t") orelse content.len;
-    if (token_end == 0) return error.EmptyIdentifier;
-
-    const identifier = content[0..token_end];
-    for (identifier, 0..) |byte, index| {
+    var token_end = begin;
+    while (token_end < end and !isBlank(bytes[token_end])) : (token_end += 1) {
+        const byte = bytes[token_end];
         if (byte < 0x20 or byte == 0x7f) {
-            if (invalid_offset) |offset| offset.* = begin + index;
+            invalid_offset.* = token_end;
             return error.InvalidIdentifierByte;
         }
     }
-
+    var description_start = token_end;
+    while (description_start < end and isBlank(bytes[description_start])) : (description_start += 1) {}
     return .{
-        .identifier = identifier,
-        .description = std.mem.trim(u8, content[token_end..], " \t"),
+        .identifier_start = begin,
+        .identifier_end = token_end,
+        .description_start = description_start,
+        .description_end = end,
     };
 }
 
