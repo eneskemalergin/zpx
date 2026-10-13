@@ -46,7 +46,7 @@ const HELP_TEXT =
     "FASTA emits one record per accepted occurrence using the input identifier token as its header.\n" ++
     "FASTA preserves duplicate occurrences in input, start, then end order.\n" ++
     "Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.\n" ++
-    "Count output reports records, residues, internal sites, and accepted occurrences.\n" ++
+    "Count output reports records, residues, internal sites, and accepted occurrences; with --mass, also the occurrences skipped for holding B, J, X, or Z.\n" ++
     "Output from a failed command may be partial and must be discarded.\n" ++
     "\n" ++
     "Profile names are case-sensitive canonical identities. Use --list-profiles for the catalog or --explain NAME for one rule.\n" ++

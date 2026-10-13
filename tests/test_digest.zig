@@ -2319,8 +2319,12 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             break :mass_window digest.MassWindow{ .min = if (low == std.math.maxInt(mass.Mass)) 0 else low, .max = @max(bounds[0], bounds[1]), .residues = residues };
         };
         var count: usize = 0;
+        var skipped: usize = 0;
         for (reference[0..reference_count]) |span| {
-            const peptide = summedMass(residues, sequence[span.start..span.end]) orelse continue;
+            const peptide = summedMass(residues, sequence[span.start..span.end]) orelse {
+                skipped += 1;
+                continue;
+            };
             if (peptide < window.min or peptide > window.max) continue;
             expected[count] = span;
             count += 1;
@@ -2337,6 +2341,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
         });
         defer spans.deinit();
         try spans.prepare(sequence[0..length]);
+        try std.testing.expectEqual(skipped, try spans.skipped());
         std.testing.expectEqual(count, try spans.count()) catch |err| {
             std.debug.print("{s} {s} missed {d} length {d}:{d} mass {d}:{d}\n", .{ sequence[0..length], @tagName(specificity), missed, min_len, max_len, window.min, window.max });
             return err;
@@ -2383,15 +2388,20 @@ test "[failure] - [mass window]: rejects inverted windows and proteins too heavy
     try std.testing.expectEqual(@as(usize, 0), try empty.count());
 }
 
-// The rows of `tsv` whose peptide's summed mass is in `window`, header included.
-fn filterRowsByMass(tsv: []const u8, window: mass.Window, out: *std.Io.Writer) !usize {
+// The rows of `tsv` whose peptide's summed mass is in `window`, header included; counts the
+// rows whose peptide has no mass in `skipped`.
+fn filterRowsByMass(tsv: []const u8, window: mass.Window, out: *std.Io.Writer, skipped: *usize) !usize {
     var lines = std.mem.splitScalar(u8, tsv, '\n');
     try out.print("{s}\n", .{lines.next().?});
     var rows: usize = 0;
+    skipped.* = 0;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         const peptide = line[std.mem.lastIndexOfScalar(u8, line, '\t').? + 1 ..];
-        const peptide_mass = summedMass(window.residues, peptide) orelse continue;
+        const peptide_mass = summedMass(window.residues, peptide) orelse {
+            skipped.* += 1;
+            continue;
+        };
         if (peptide_mass < window.min or peptide_mass > window.max) continue;
         try out.print("{s}\n", .{line});
         rows += 1;
@@ -2425,8 +2435,10 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
     for (cases) |case| {
         var expected_buffer: [16384]u8 = undefined;
         var expected_writer = std.Io.Writer.fixed(&expected_buffer);
-        const rows = try filterRowsByMass(unfiltered_writer.buffered(), case.window, &expected_writer);
+        var skipped: usize = 0;
+        const rows = try filterRowsByMass(unfiltered_writer.buffered(), case.window, &expected_writer, &skipped);
         try std.testing.expect(rows > 0);
+        try std.testing.expect(skipped > 0);
 
         var arg_values: [16][]const u8 = undefined;
         @memcpy(arg_values[0..base_args.len], &base_args);
@@ -2453,6 +2465,11 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
         var count_writer = std.Io.Writer.fixed(&count_buffer);
         const count_only = try command.run(std.testing.allocator, std.testing.io, &count_args, &count_writer, null);
         try std.testing.expectEqual(rows, count_only.peptides);
+        try std.testing.expectEqual(skipped, count_only.skipped);
+        try std.testing.expectEqual(skipped, counts.skipped);
+        var line_buffer: [160]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buffer, "records=4\tresidues={d}\tsites={d}\tpeptides={d}\tskipped={d}\n", .{ count_only.residues, count_only.sites, rows, skipped });
+        try std.testing.expectEqualStrings(line, count_writer.buffered());
     }
 }
 

@@ -34,6 +34,9 @@ pub const Counts = struct {
     residues: usize = 0,
     sites: usize = 0,
     peptides: usize = 0,
+    /// With a mass window: spans of the set left out because they hold a residue without a
+    /// mass (B, J, X, or Z). They pass every other condition; having no mass, they are in no window.
+    skipped: usize = 0,
 };
 
 // --- Record processing ---
@@ -190,6 +193,28 @@ pub const Spans = struct {
         return cleavage.countSpans(self.sites(), self.sequenceLen(), self.options);
     }
 
+    /// With a mass window, the spans of the set left out because they hold a residue without a
+    /// mass; 0 without a window. Costs two counts for a protein with such a residue, none otherwise.
+    pub fn skipped(self: *const Spans) !usize {
+        const bounds = self.options.mass orelse return 0;
+        if (bounds.unknown.len == 0) return 0;
+        // Every span of the set, less those that hold only residues with masses.
+        var any_mass = bounds;
+        any_mass.min = 0;
+        any_mass.max = std.math.maxInt(u64);
+        var known_options = self.options;
+        known_options.mass = any_mass;
+        var all_options = self.options;
+        all_options.mass = null;
+        const set = self.set;
+        if (self.fullWindows()) {
+            const all = try cleavage.countBoundaryWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start);
+            return all - try cleavage.countMassWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start, any_mass);
+        }
+        const all = try cleavage.countSpans(self.sites(), self.sequenceLen(), all_options);
+        return all - try cleavage.countMassSpans(self.boundaries, known_options);
+    }
+
     /// Valid only when `fullWindows()`, without a mass window or the initiator start.
     pub fn windowCursor(self: *const Spans) !cleavage.WindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass == null and !self.options.initiator_start);
@@ -274,6 +299,7 @@ pub fn runReader(
 
         try spans.prepare(record.sequence);
         try addCounter(&counts.sites, spans.sites().len);
+        try addCounter(&counts.skipped, try spans.skipped());
 
         if (options.format == .count) {
             try addCounter(&counts.peptides, try spans.count());
@@ -304,7 +330,7 @@ pub fn runReader(
         }
     }
 
-    if (options.format == .count) try writeCount(writer, counts);
+    if (options.format == .count) try writeCount(writer, counts, options.mass != null);
     return counts;
 }
 
@@ -368,15 +394,17 @@ const Emitter = struct {
     }
 };
 
-fn writeCount(writer: *std.Io.Writer, counts: Counts) !void {
-    var buffer: [128]u8 = undefined;
-    const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\tpeptides={d}\n", .{
+fn writeCount(writer: *std.Io.Writer, counts: Counts, with_mass: bool) !void {
+    var buffer: [160]u8 = undefined;
+    const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\tpeptides={d}", .{
         counts.records,
         counts.residues,
         counts.sites,
         counts.peptides,
     });
     try writer.writeAll(line);
+    if (with_mass) try writer.print("\tskipped={d}", .{counts.skipped});
+    try writer.writeAll("\n");
 }
 
 fn addCounter(target: *usize, amount: usize) error{CounterOverflow}!void {
