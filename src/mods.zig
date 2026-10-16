@@ -767,6 +767,10 @@ pub const Placer = struct {
     marks: std.ArrayList(Mark) = .empty,
     /// Per span: the sum of the fixed modifications that depend on its ends.
     conditional_delta: Delta = 0,
+    /// Per span, after `select`: those fixed modifications as (slot, fixed index), in slot order.
+    /// A variable modification chosen on one of these slots replaces it there.
+    conditional: [4]Conditional = undefined,
+    conditional_count: u8 = 0,
     span: SpanContext = undefined,
     /// Enumeration state: the chosen modifications, and how many of each so far.
     chosen: [max_variable_limit]Choice = undefined,
@@ -790,6 +794,7 @@ pub const Placer = struct {
     variable_deltas: [max_declarations]Delta = @splat(0),
 
     pub const Choice = struct { candidate: u32, id: u8 };
+    pub const Conditional = struct { slot: u32, id: u8 };
     const Mark = struct { slot: u32, term: []const u8 };
 
     pub fn init(allocator: std.mem.Allocator, plan: *const Plan) Placer {
@@ -1058,6 +1063,7 @@ pub const Placer = struct {
         self.candidates.clearRetainingCapacity();
         self.marks.clearRetainingCapacity();
         self.conditional_delta = 0;
+        self.conditional_count = 0;
         const len = span.end - span.start;
 
         // The N-terminal group.
@@ -1066,6 +1072,7 @@ pub const Placer = struct {
         if (n_fixed != 0) {
             displaced = plan.fixed[n_fixed - 1].delta;
             self.conditional_delta += displaced;
+            self.addConditional(0, n_fixed - 1);
             if (self.record_marks) try self.marks.append(self.allocator, .{ .slot = 0, .term = plan.fixedTerm(n_fixed - 1) });
         }
         const n_mask = plan.variable_group[0] | (if (span.protein_n) plan.variable_group[2] else 0);
@@ -1100,6 +1107,7 @@ pub const Placer = struct {
         if (c_fixed != 0) {
             displaced = plan.fixed[c_fixed - 1].delta;
             self.conditional_delta += displaced;
+            self.addConditional(@intCast(len + 1), c_fixed - 1);
             if (self.record_marks) try self.marks.append(self.allocator, .{ .slot = @intCast(len + 1), .term = plan.fixedTerm(c_fixed - 1) });
         }
         const c_mask = plan.variable_group[1] | (if (span.protein_c) plan.variable_group[3] else 0);
@@ -1117,12 +1125,18 @@ pub const Placer = struct {
         const displaced: Delta = if (fixed_id != 0) plan.fixed[fixed_id - 1].delta else 0;
         if (fixed_id != 0 and plan.fixed_residue[0][index] == 0) {
             self.conditional_delta += displaced;
+            self.addConditional(@intCast(offset + 1), fixed_id - 1);
             if (self.record_marks) try self.marks.append(self.allocator, .{ .slot = @intCast(offset + 1), .term = plan.fixedTerm(fixed_id - 1) });
         }
         var mask = plan.variable_residue[0][index];
         if (at_n) mask |= plan.variable_residue[1][index] | (if (self.span.protein_n) plan.variable_residue[3][index] else 0);
         if (at_c) mask |= plan.variable_residue[2][index] | (if (self.span.protein_c) plan.variable_residue[4][index] else 0);
         if (mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(offset + 1), .mask = mask, .displaced = displaced });
+    }
+
+    fn addConditional(self: *Placer, slot: u32, id: u8) void {
+        self.conditional[self.conditional_count] = .{ .slot = slot, .id = id };
+        self.conditional_count += 1;
     }
 
     /// The fixed modification (index plus one) on a residue of the selected span, or 0.
