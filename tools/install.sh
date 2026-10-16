@@ -26,7 +26,7 @@ case $peer in all|python|sage|openms) ;; *) usage >&2; exit 2 ;; esac
 jobs=${TOOL_JOBS:-8}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail 'TOOL_JOBS must be a positive integer'
 
-check_dir=$(mktemp -d "${TMPDIR:-/tmp}/z-peptide-peers.XXXXXX")
+check_dir=$(mktemp -d "${TMPDIR:-/var/tmp}/z-peptide-peers.XXXXXX")
 trap 'rm -rf -- "$check_dir"' EXIT
 printf '>one\nAKAKR\n>rev_two\nAK\n' > "$check_dir/input.fa"
 
