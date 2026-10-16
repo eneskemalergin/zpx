@@ -27,7 +27,7 @@ pub const HELP_TEXT =
     "--tagged fail stops at an input record whose identifier already starts with the tag; pass writes such records as targets and never decoys them again.\n" ++
     "INPUT holds the targets. --contaminants and --entrapment add target-side inputs (an entrapment input is a proteome absent from the sample); --decoy-input adds a database of decoys. Each may repeat.\n" ++
     "--entrapment-copies N (1 to 16) writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag, default entrap_), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 times, else left as the target's. It reads the inputs twice and needs paths.\n" ++
-    "--overlap DEFINITION digests every written record under a zpx.definition.v1 file and adds an overlap section to the report (it needs --report): distinct peptides per role, target-side peptides also among the decoys (exact and I = L), the decoy-to-target peptide ratio, length and mass distances, the entrapment ratio, and duplicate identifiers and sequences. It holds every written residue and one key per peptide.\n" ++
+    "--overlap DEFINITION digests every written record under a zpx.definition.v2 file (v1 is also read) and adds an overlap section to the report (it needs --report): distinct peptides per role, target-side peptides also among the decoys (exact and I = L), the decoy-to-target peptide ratio, length and mass distances, the entrapment ratio, and duplicate identifiers and sequences. It holds every written residue and one key per peptide.\n" ++
     "Contaminants get decoys unless --contaminant-decoys no. Decoy-input records are written as decoys, with the tag in front when they lack it, and never transformed.\n" ++
     "--order targets-first writes every target-side record, then every decoy, reading the inputs twice; it needs paths. Decoy-input records come last in every order.\n" ++
     "Records are written as > identifier, a space and the description when there is one, then the uppercase sequence on one line.\n" ++
@@ -133,7 +133,7 @@ const Request = struct {
     options: decoy.Options,
     order: decoy.Order,
     report: ?[]const u8,
-    /// A `zpx.definition.v1` path for the overlap sections.
+    /// A definition file path for the overlap sections.
     overlap: ?[]const u8 = null,
 
     /// The inputs in reading order: the target, then contaminants, entrapment, and decoy inputs,
