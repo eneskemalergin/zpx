@@ -15,20 +15,20 @@ pub const HELP_TEXT =
     "Usage: zpx space INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
     "                 [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites]\n" ++
     "                 [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
-    "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--memory MIB] [--format tsv|count|plan]\n" ++
-    "       zpx space INPUT --definition PATH [inputs, --decoys, --identity, --memory, --format]\n" ++
+    "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan]\n" ++
+    "       zpx space INPUT --definition PATH [inputs, --decoys, --identity, --format]\n" ++
     "\n" ++
     "Writes the search space of one set definition: every distinct target peptidoform, its decoy, their exact masses, and the proteins each occurs in.\n" ++
     "RULE and the digestion and modification options are those of zpx digest; see zpx digest --help.\n" ++
     "INPUT holds the targets; --contaminants and --entrapment add target-side inputs, and --decoy-input a database that already holds decoys (it needs --decoys none). Each may repeat. One input may be - for standard input.\n" ++
-    "Defaults: --decoys enzyme-reverse --identity il --memory 1024 --format tsv\n" ++
+    "Defaults: --decoys enzyme-reverse --identity il --format tsv\n" ++
     "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side.\n" ++
     "A decoy whose residues equal a target's, I read as L under --identity il, is kept and flagged as a collision; modifications are not compared.\n" ++
-    "--memory MIB bounds what the build holds at once: the inputs, and one slice of peptide masses. A larger space is built in more slices; the output is the same.\n" ++
+    "Memory holds the inputs, one byte per residue, and a fixed working set; a larger space is built in more slices of peptide mass, with the same output.\n" ++
     "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped.\n" ++
     "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
     "--format tsv writes one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
-    "--format count writes the exact counts after the build: records, residues, spans, skipped, forms (peptidoform occurrences), slices, largest (occurrences in the largest slice), targets, decoys, collisions.\n" ++
+    "--format count writes the exact counts after the build: records, residues, spans, skipped, forms (peptidoform occurrences), slices, largest (span occurrences in the largest slice), targets, decoys, collisions.\n" ++
     "--format plan writes the counts known before the build, from one counting pass that builds nothing.\n" ++
     "Record numbers and coordinates are zero-based; spans are [start, end) in normalized proteins.\n" ++
     "Output from a failed command may be partial and must be discarded.\n";
@@ -37,7 +37,7 @@ pub const Format = enum { tsv, count, plan };
 
 const max_inputs = 64;
 
-/// The peptide-mass bin that did not fit the budget, for the diagnostic.
+/// The peptide mass that did not fit one slice, for the diagnostic.
 var overfull_text: [160]u8 = undefined;
 
 /// Runs one `zpx space` request. Resets `diagnostic` and fills it on failure.
@@ -93,7 +93,6 @@ pub fn run(
         .modifications = options.modifications,
         .decoys = request.decoys,
         .identity = request.identity,
-        .memory = request.memory,
     });
     defer built.deinit();
     for (inputs[0..input_count]) |input| {
@@ -106,15 +105,11 @@ pub fn run(
     }
 
     const counts = built.plan() catch |err| {
-        if (err == error.SliceTooLarge) if (diagnostic) |detail| {
-            const bin = built.overfull;
+        if (err == error.PeptideMassTooCrowded) if (diagnostic) |detail| {
             var text = std.Io.Writer.fixed(&overfull_text);
             text.writeAll("peptide mass ") catch {};
-            mass.formatDaltons(bin.min, &text) catch {};
-            text.writeAll(" to ") catch {};
-            mass.formatDaltons(bin.max, &text) catch {};
-            const needed = std.math.divCeil(u64, built.memoryFor(bin.forms), 1 << 20) catch unreachable;
-            text.print(" Da holds {d} peptidoforms; --memory {d} fits it", .{ bin.forms, needed }) catch {};
+            mass.formatDaltons(built.overfull.min, &text) catch {};
+            text.print(" Da occurs {d} times; a slice holds {d}", .{ built.overfull.spans, space.slice_capacity }) catch {};
             detail.rule.message = text.buffered();
         };
         return err;
@@ -142,7 +137,6 @@ const Request = struct {
     roles: std.ArrayList(Input) = .empty,
     decoys: space.Decoys = .@"enzyme-reverse",
     identity: space.Identity = .il,
-    memory: usize = space.default_memory,
     format: Format = .tsv,
 
     fn parse(allocator: std.mem.Allocator, args: *cli.Args) !Request {
@@ -150,7 +144,6 @@ const Request = struct {
         errdefer request.deinit(allocator);
         var decoys_seen = false;
         var identity_seen = false;
-        var memory_seen = false;
         var format_seen = false;
         const role_options = [_]struct { []const u8, space.InputRole }{
             .{ "--contaminants", .contaminant },
@@ -172,12 +165,6 @@ const Request = struct {
                 if (identity_seen) return error.RepeatedOption;
                 identity_seen = true;
                 request.identity = std.meta.stringToEnum(space.Identity, try args.requireValue()) orelse return error.InvalidIdentity;
-            } else if (std.mem.eql(u8, arg, "--memory")) {
-                if (memory_seen) return error.RepeatedOption;
-                memory_seen = true;
-                const mebibytes = std.fmt.parseUnsigned(usize, try args.requireValue(), 10) catch return error.InvalidMemory;
-                if (mebibytes == 0) return error.InvalidMemory;
-                request.memory = std.math.mul(usize, mebibytes, 1 << 20) catch return error.InvalidMemory;
             } else if (std.mem.eql(u8, arg, "--format")) {
                 if (format_seen) return error.RepeatedOption;
                 format_seen = true;
@@ -233,7 +220,7 @@ fn writeRows(built: *space.Space, writer: *std.Io.Writer) !void {
             first_source = false;
             try writer.writeAll(@tagName(role));
         }
-        const first = occurrences.get(0);
+        const first = occurrences.first();
         const record = built.record(first.record);
         try writer.print("\t{d}\t{d}\t{s}\t{d}\t{d}\n", .{ record.input, record.ordinal, record.identifier, first.start, first.end });
     }

@@ -407,10 +407,10 @@ printf '%s\n' $'records=4\tresidues=19\tspans=7\tskipped=0\tforms=7\tslices=1\tl
     > "$check_dir/space-count.expected"
 cmp -- "$check_dir/space-count.expected" "$check_dir/space-count.out"
 
-# A space built in many slices equals the one built in a single slice.
+# A space larger than one slice: the rows agree with the counts.
 awk 'BEGIN {
     srand(7)
-    for (i = 0; i < 600; i++) {
+    for (i = 0; i < 2000; i++) {
         printf ">p%d\n", i
         for (j = 0; j < 400; j++) printf "%s", substr("ACDEFGHIKLMNPQRSTVWY", int(rand() * 20) + 1, 1)
         printf "\n"
@@ -418,16 +418,20 @@ awk 'BEGIN {
 }' > "$check_dir/space.fa"
 space_args=(space "$check_dir/space.fa" --digest trypsin --specificity semi --missed 1
     --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M' --max-variable 2)
-"$binary" "${space_args[@]}" > "$check_dir/space-whole.tsv"
-"$binary" "${space_args[@]}" --memory 4 > "$check_dir/space-sliced.tsv"
-cmp -- "$check_dir/space-whole.tsv" "$check_dir/space-sliced.tsv"
-space_plan=$("$binary" "${space_args[@]}" --memory 4 --format plan)
+space_plan=$("$binary" "${space_args[@]}" --format plan)
 [[ $space_plan =~ slices=([0-9]+) ]]
 (( BASH_REMATCH[1] > 1 ))
+space_count=$("$binary" "${space_args[@]}" --format count)
+[[ $space_count =~ targets=([0-9]+).decoys=([0-9]+) ]]
+space_targets=${BASH_REMATCH[1]}
+space_decoys=${BASH_REMATCH[2]}
+"$binary" "${space_args[@]}" > "$check_dir/space.tsv"
+[[ $(awk -F '\t' '$2 == "target"' "$check_dir/space.tsv" | wc -l) -eq $space_targets ]]
+[[ $(awk -F '\t' '$2 == "decoy"' "$check_dir/space.tsv" | wc -l) -eq $space_decoys ]]
 
-awk 'BEGIN { printf ">r\n"; for (i = 0; i < 20000; i++) printf "A"; printf "\n" }' > "$check_dir/poly-a.fa"
-expect_error 1 $'one peptide mass bin holds more peptidoforms than --memory allows\n  detail: peptide mass 88.046829568 to 89.120571391 Da holds 20000 peptidoforms; --memory 2 fits it' \
-    space "$check_dir/poly-a.fa" --digest no-cleavage --specificity none --memory 1 --format plan
+awk 'BEGIN { printf ">r\n"; for (i = 0; i < 1600000; i++) printf "A"; printf "\n" }' > "$check_dir/poly-a.fa"
+expect_error 1 $'one peptide mass occurs more often than the build holds at once\n  detail: peptide mass 515.270361164 Da occurs 1599994 times; a slice holds 1572864' \
+    space "$check_dir/poly-a.fa" --digest no-cleavage --specificity none --length 7:7 --format plan
 expect_error 2 'rule has no single cleavage side' space tests/data/digest.fa --digest formic-acid
 expect_error 2 'invalid decoy method' space tests/data/digest.fa --digest trypsin --decoys shuffle
 

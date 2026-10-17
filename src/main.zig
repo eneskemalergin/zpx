@@ -212,7 +212,6 @@ fn isUsageError(err: anyerror) bool {
         error.OverlapWithoutReport,
         error.TooManyTags,
         error.InvalidIdentity,
-        error.InvalidMemory,
         error.DecoyInputWithDecoys,
         error.IlMassMismatch,
         => true,
@@ -270,11 +269,9 @@ fn errorText(err: anyerror) []const u8 {
         error.OverlapWithoutReport => "--overlap needs --report",
         error.TooManyTags => "too many tags",
         error.InvalidIdentity => "invalid identity policy",
-        error.InvalidMemory => "--memory must be a positive number of MiB",
         error.DecoyInputWithDecoys => "--decoy-input needs --decoys none",
         error.IlMassMismatch => "--identity il needs I and L to carry the same fixed modifications",
-        error.SliceTooLarge => "one peptide mass bin holds more peptidoforms than --memory allows",
-        error.MemoryTooSmall => "the inputs alone exceed --memory",
+        error.PeptideMassTooCrowded => "one peptide mass occurs more often than the build holds at once",
         error.PeptideTooLong => "a peptide of the space is longer than 65,534 residues",
         error.PlanMismatch => "internal error: the build differs from its plan",
         error.TaggedInput => "input record already carries the decoy tag",
@@ -560,7 +557,6 @@ test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
 
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--identity", "loose" }, .message = "error: invalid identity policy\n" },
-        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--memory", "0" }, .message = "error: --memory must be a positive number of MiB\n" },
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy-decoys.fa" }, .message = "error: --decoy-input needs --decoys none\n" },
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--fixed", "[+1]@L" }, .message = "error: --identity il needs I and L to carry the same fixed modifications\n" },
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "formic-acid" }, .message = "error: rule has no single cleavage side\n" },
