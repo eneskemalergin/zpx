@@ -1,14 +1,11 @@
-//! Residues: the A-Z alphabet, its ambiguity codes, and sets of residues.
+//! Residues: the A-Z alphabet and sets of residues.
 //!
-//! Every letter is literal: an ambiguity code matches only itself and is never expanded.
+//! Every letter is literal: an ambiguity code (B, J, X, Z) matches only itself and is never expanded.
 
 const std = @import("std");
 
 /// The letters a normalized protein holds.
 pub const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
-/// Ambiguity codes: B (D or N), J (I or L), X (any), Z (E or Q). They have no single mass.
-pub const ambiguous_letters = "BJXZ";
 
 /// A set of bytes, one bit each; rules use it for residues.
 pub const Set = struct {
@@ -56,15 +53,11 @@ pub const Set = struct {
 /// Every letter.
 pub const all = Set.init(letters);
 
-/// The ambiguity codes.
-pub const ambiguous = Set.init(ambiguous_letters);
-
-test "[unit] - [residue]: the alphabet is the 26 uppercase letters and holds every ambiguity code" {
+test "[unit] - [residue]: the alphabet is the 26 uppercase letters" {
     for (0..256) |value| {
         const byte: u8 = @intCast(value);
         try std.testing.expectEqual(byte >= 'A' and byte <= 'Z', all.contains(byte));
-        try std.testing.expectEqual(std.mem.indexOfScalar(u8, ambiguous_letters, byte) != null, ambiguous.contains(byte));
     }
-    try std.testing.expect(all.without(ambiguous).without(Set.init("ACDEFGHIKLMNOPQRSTUVWY")).isEmpty());
+    try std.testing.expect(all.without(Set.init(letters)).isEmpty());
     try std.testing.expect(!Set.init("A").eql(Set.init("B")));
 }

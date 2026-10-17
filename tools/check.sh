@@ -157,7 +157,7 @@ printf '%s\n' \
     '       zpx rules --explain --definition PATH' \
     '       zpx rules --compare RULE RULE INPUT [--format tsv|count]' \
     '' \
-    '--list writes the profile catalog: name, status, shape, summary, and evidence.' \
+    '--list writes the profile catalog: name, shape, summary, and evidence.' \
     '--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting.' \
     '--compare reports the bonds of INPUT where exactly one of the two rules cuts.' \
     'RULE is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json.' \
@@ -236,8 +236,8 @@ cmp -- tests/golden/check/malformed.json "$check_dir/check.out"
 "$binary" rules --list >"$check_dir/profiles.out" 2>"$check_dir/profiles.err"
 [[ ! -s $check_dir/profiles.err ]]
 IFS= read -r profile_header <"$check_dir/profiles.out"
-[[ $profile_header == $'name\tstatus\tshape\tsummary\tevidence' ]]
-grep -Fq $'trypsin\tsupported\tfixed_context\t' "$check_dir/profiles.out"
+[[ $profile_header == $'name\tshape\tsummary\tevidence' ]]
+grep -Fq $'trypsin\tfixed_context\t' "$check_dir/profiles.out"
 grep -Fq 'OpenMS Enzymes.xml:Trypsin' "$check_dir/profiles.out"
 
 "$binary" rules --explain trypsin-no-proline >"$check_dir/explain.out" 2>"$check_dir/explain.err"
@@ -389,13 +389,12 @@ for profile in "${core_profiles[@]}"; do
     [[ ! -s $check_dir/max-missed.err ]]
 done
 
-while IFS=$'\t' read -r profile status _; do
+while IFS=$'\t' read -r profile shape _; do
     [[ $profile == name ]] && continue
-    [[ -n $profile && -n $status ]] || {
+    [[ -n $profile && -n $shape ]] || {
         printf 'error: malformed profile listing row\n' >&2
         exit 1
     }
-    [[ $status == supported ]] || continue
     expect_error 1 "empty FASTA identifier
   source: \"$check_dir/empty-id.fa\":3:4" digest "$check_dir/empty-id.fa" --digest "$profile" --format count
 done < "$check_dir/profiles.out"

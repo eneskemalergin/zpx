@@ -3,7 +3,6 @@
 const std = @import("std");
 
 const fasta = @import("fasta");
-const occurrence = @import("occurrence");
 const output = @import("output");
 const rules = @import("rules");
 const cleavage = @import("cleavage");
@@ -624,8 +623,7 @@ const Emitter = struct {
         // The cursor's step is inlined into each row loop: a call per row costs more than the step.
         const Step = @TypeOf(cursor.*);
         while (@call(.always_inline, Step.next, .{cursor})) |window| {
-            const span = occurrence.Span{ .start = window.start, .end = window.end };
-            const peptide = try span.slice(record.sequence);
+            const peptide = record.sequence[window.start..window.end];
             switch (format) {
                 .tsv => {
                     if (!self.wrote_header) {

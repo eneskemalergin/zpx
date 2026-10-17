@@ -166,7 +166,6 @@ fn isUsageError(err: anyerror) bool {
         error.UnexpectedArgument,
         error.UnknownOption,
         error.UnknownProfile,
-        error.ProfileDeferred,
         error.ConflictingProfileRule,
         error.InvalidRuleFile,
         error.InvalidDefinitionFile,
@@ -229,7 +228,6 @@ fn errorText(err: anyerror) []const u8 {
         error.UnexpectedArgument => "unexpected argument",
         error.UnknownOption => "unknown option",
         error.UnknownProfile => "unknown digest profile",
-        error.ProfileDeferred => "profile is catalogued but deferred",
         error.ConflictingProfileRule => "profile and custom rule are both specified",
         error.EmptyCustomRule => "empty custom rule",
         error.ConflictingRuleDirections => "custom rule has conflicting directions",
@@ -583,8 +581,8 @@ test "[cli] - [profile listing]: writes canonical semantic and source metadata" 
     try std.testing.expect(std.mem.startsWith(
         u8,
         result.stdout,
-        "name\tstatus\tshape\tsummary\tevidence\n" ++
-            "trypsin\tsupported\tfixed_context\tafter KR; block P; allow WKP and MRP\t",
+        "name\tshape\tsummary\tevidence\n" ++
+            "trypsin\tfixed_context\tafter KR; block P; allow WKP and MRP\t",
     ));
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -604,7 +602,6 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
     try std.testing.expectEqualStrings("", result.stderr);
     try std.testing.expectEqualStrings(
         "profile: trypsin-no-proline\n" ++
-            "status: supported\n" ++
             "shape: residue_set\n" ++
             "summary: after KR; no next-residue restriction\n" ++
             "rule:\n" ++
@@ -799,7 +796,7 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
         var expected_buffer: [4096]u8 = undefined;
         const expected = try std.fmt.bufPrint(
             &expected_buffer,
-            "profile: inspection\nstatus: supported\nshape: {s}\nsummary: user-supplied bounded rule\nrule:\n  kind: {s}\n{s}{s}{s}",
+            "profile: inspection\nshape: {s}\nsummary: user-supplied bounded rule\nrule:\n  kind: {s}\n{s}{s}{s}",
             .{
                 case.shape,
                 case.shape,
@@ -860,7 +857,7 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
     try std.testing.expect(std.mem.startsWith(
         u8,
         valid.stdout,
-        "profile: custom\nstatus: supported\nshape: residue_set\n" ++
+        "profile: custom\nshape: residue_set\n" ++
             "summary: user-supplied bounded rule\nrule:\n" ++
             "  kind: residue_set\n  direction: after\n  cut: [KR]\n  restrict: [P]\n",
     ));

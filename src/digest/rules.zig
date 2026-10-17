@@ -112,12 +112,6 @@ pub const CompiledRule = union(enum) {
     }
 };
 
-/// The state of a canonical rule definition in the root registry.
-pub const ProfileStatus = enum {
-    supported,
-    deferred,
-};
-
 /// Identifies why a source or peer record is attached to a rule.
 pub const EvidenceClass = enum {
     primary_semantic,
@@ -147,9 +141,8 @@ pub const Evidence = struct {
 /// One catalogued source rule; different definitions may produce the same internal sites.
 pub const RuleDefinition = struct {
     canonical_id: []const u8,
-    display_name: []const u8,
-    status: ProfileStatus,
     summary: []const u8,
+    /// Null only for the custom definition: a custom rule's semantics live in its `OwnedRule`.
     semantic: ?SemanticRule,
     evidence: []const Evidence,
 };
@@ -187,7 +180,6 @@ pub const OwnedRule = struct {
 
 pub const ResolveError = error{
     UnknownProfile,
-    ProfileDeferred,
     EmptyCustomRule,
     ConflictingRuleDirections,
     InvalidRuleResidue,
@@ -199,8 +191,6 @@ pub const ResolveError = error{
 
 const CUSTOM_DEFINITION = RuleDefinition{
     .canonical_id = "custom",
-    .display_name = "Custom bounded rule",
-    .status = .supported,
     .summary = "user-supplied bounded rule",
     .semantic = null,
     .evidence = &.{.{
@@ -678,7 +668,6 @@ const OPENMS_REVISION = "release/3.5.0@c49149d";
 const RULE_CATALOG = [_]RuleDefinition{
     define(
         "trypsin",
-        "Trypsin",
         "after KR; block P; allow WKP and MRP",
         TRYPSIN_SEMANTIC,
         &.{
@@ -698,7 +687,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "trypsin-with-exceptions",
-        "Trypsin with exceptions",
         "after KR; block P; allow WKP and MRP; reject four exception patterns",
         TRYPSIN_EXCEPTION_SEMANTIC,
         &.{
@@ -720,7 +708,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "trypsin-no-proline",
-        "Trypsin without proline restriction",
         "after KR; no next-residue restriction",
         residueSemantic(.after, "KR", ""),
         &.{
@@ -744,7 +731,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "trypsin-simple",
-        "Trypsin simple",
         "after KR; same internal sites as trypsin-no-proline; Cleaver source expression",
         TRYPSIN_SIMPLE_SEMANTIC,
         &.{cleaverEvidence(
@@ -755,21 +741,18 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "trypsin-with-x",
-        "Trypsin with X",
         "after KRX; block P",
         residueSemantic(.after, "KRX", "P"),
         &.{openmsEvidence("Trypsin", "(?<=[KRX])(?!P)", .exact, "")},
     ),
     define(
         "trypsin-with-x-no-proline",
-        "Trypsin with X without proline restriction",
         "after KRX; no next-residue restriction",
         residueSemantic(.after, "KRX", ""),
         &.{openmsEvidence("Trypsin/P", "(?<=[KRX])", .exact, "")},
     ),
     define(
         "lys-c",
-        "Lys-C",
         "after K; no next-residue restriction",
         residueSemantic(.after, "K", ""),
         &.{
@@ -784,7 +767,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "lys-c-proline-blocked",
-        "Lys-C, proline blocked",
         "after K; block P",
         residueSemantic(.after, "K", "P"),
         &.{
@@ -807,7 +789,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "trypsin-lys-c",
-        "Trypsin and Lys-C mix",
         "after K; after R unless P",
         TRYPSIN_LYS_C_SEMANTIC,
         &.{projectEvidence(
@@ -817,7 +798,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "lys-c-followed-by-residue",
-        "Lys-C followed by residue",
         "after K; require a following A-Z residue; same internal sites as lys-c",
         LYS_C_FOLLOWED_SEMANTIC,
         &.{cleaverEvidence(
@@ -828,7 +808,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "arg-c-after-r",
-        "Arg-C after R",
         "after R; no next-residue restriction",
         ARG_C_AFTER_R_SEMANTIC,
         &.{
@@ -838,14 +817,12 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "asp-n-before-d",
-        "Asp-N before D",
         "before D; no residue restriction",
         ASP_N_BEFORE_D_SEMANTIC,
         &.{cleaverEvidence("cleaver:asp-n endopeptidase", "\\w(?=D)", "root internal boundary is explicit")},
     ),
     define(
         "chymotrypsin-high",
-        "Chymotrypsin high specificity",
         "after F or Y unless P; after W unless M or P",
         CHYMOTRYPSIN_HIGH_SEMANTIC,
         &.{
@@ -855,91 +832,78 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "chymotrypsin-low",
-        "Chymotrypsin low specificity",
         "after FLY unless P; after W unless MP; after M unless PY; after H unless DMPW",
         CHYMOTRYPSIN_LOW_SEMANTIC,
         &.{cleaverEvidence("cleaver:chymotrypsin-low", "([FLY](?=[^P]))|(W(?=[^MP]))|(M(?=[^PY]))|(H(?=[^DMPW]))", "fixed-width context normalization")},
     ),
     define(
         "cnbr-after-m",
-        "CNBr after M",
         "after M; no next-residue restriction",
         CNBR_AFTER_M_SEMANTIC,
         &.{cleaverEvidence("cleaver:cnbr", "M(?=\\w)", "root internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "enterokinase",
-        "Enterokinase",
         "after K with DE-DE-DE prefix; require a following residue",
         ENTEROKINASE_SEMANTIC,
         &.{cleaverEvidence("cleaver:enterokinase", "(?<=[DE][DE][DE])K(?=\\w)", "fixed-width context normalization")},
     ),
     define(
         "factor-xa",
-        "Factor Xa",
         "after R with AFGILTVM-DE-G prefix; require a following residue",
         FACTOR_XA_SEMANTIC,
         &.{cleaverEvidence("cleaver:factor xa", "(?<=[AFGILTVM][DE]G)R(?=\\w)", "fixed-width context normalization")},
     ),
     define(
         "formic-acid-after-d",
-        "Formic acid after D",
         "after D; no next-residue restriction",
         FORMIC_ACID_AFTER_D_SEMANTIC,
         &.{cleaverEvidence("cleaver:formic acid", "D(?=\\w)", "distinct from OpenMS Formic_acid adjacency rule")},
     ),
     define(
         "glutamyl-after-e",
-        "Glutamyl endopeptidase after E",
         "after E; no next-residue restriction",
         GLUTAMYL_AFTER_E_SEMANTIC,
         &.{cleaverEvidence("cleaver:glutamyl endopeptidase", "E(?=\\w)", "distinct from OpenMS DBEZX pocket")},
     ),
     define(
         "granzyme-b",
-        "Granzyme B",
         "after D with I-E-P prefix; require a following residue",
         GRANZYME_B_SEMANTIC,
         &.{cleaverEvidence("cleaver:granzyme-b", "(?<=IEP)D(?=\\w)", "fixed-width context normalization")},
     ),
     define(
         "hydroxylamine",
-        "Hydroxylamine",
         "after N only when followed by G",
         HYDROXYLAMINE_SEMANTIC,
         &.{cleaverEvidence("cleaver:hydroxylamine", "N(?=G)", "fixed-width context normalization")},
     ),
     define(
         "lys-n-before-k",
-        "Lys-N before K",
         "before K; no residue restriction",
         LYSN_BEFORE_K_SEMANTIC,
         &.{cleaverEvidence("cleaver:lysn", "\\w(?=K)", "root internal boundary is explicit")},
     ),
     define(
         "lysarginase",
-        "Lysarginase",
         "after any residue when followed by K or R",
         LYSARGINASE_SEMANTIC,
         &.{cleaverEvidence("cleaver:lysarginase", "\\w(?=[KR])", "fixed-width context normalization")},
     ),
     define(
         "neutrophil-elastase-after-av",
-        "Neutrophil elastase after AV",
         "after A or V; no next-residue restriction",
         NEUTROPHIL_ELASTASE_AFTER_AV_SEMANTIC,
         &.{cleaverEvidence("cleaver:neutrophil elastase", "[AV](?=\\w)", "root internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "ntcb-before-c",
-        "NTCB before C",
         "before C with any preceding residue",
         NTCB_SEMANTIC,
         &.{cleaverEvidence("cleaver:ntcb", "\\w(?=C)", "fixed-width context normalization")},
     ),
     define(
         "pepsin-ph2",
-        "Pepsin pH 2",
         "pepsin pH 2 fixed-width context rule",
         PEPSIN_PH2_SEMANTIC,
         &.{
@@ -948,7 +912,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "pepsin-ph2-start-anchored",
-        "Pepsin pH 2 start-anchored",
         "pepsin pH 2 with Cleaver start-of-sequence alternatives",
         PEPSIN_PH2_CLEAVER_SEMANTIC,
         &.{cleaverEvidence(
@@ -959,7 +922,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "pepsin-1-3",
-        "Pepsin pH 1.3",
         "pepsin pH 1.3 with Cleaver start-of-sequence alternatives",
         PEPSIN_13_SEMANTIC,
         &.{cleaverEvidence(
@@ -970,42 +932,36 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "proline-endopeptidase-classic",
-        "Proline endopeptidase classic",
         "after P with HKR prefix; block P after the cut",
         PROLINE_CLASSIC_SEMANTIC,
         &.{cleaverEvidence("cleaver:proline endopeptidase", "(?<=[HKR])P(?=[^P])", "distinct from OpenMS PX/HKR rule")},
     ),
     define(
         "proteinase-k-after-aefiltvwy",
-        "Proteinase K after AEFILTVWY",
         "after AEFILTVWY; no next-residue restriction",
         PROTEINASE_K_AFTER_AEFILTVWY_SEMANTIC,
         &.{cleaverEvidence("cleaver:proteinase k", "[AEFILTVWY](?=\\w)", "root internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "staphylococcal-peptidase-after-non-e",
-        "Staphylococcal peptidase I",
         "after E when preceded by a non-E residue",
         STAPHYLOCOCCAL_PEPTIDASE_I_SEMANTIC,
         &.{cleaverEvidence("cleaver:staphylococcal peptidase i", "(?<=[^E])E(?=\\w)", "fixed-width context normalization")},
     ),
     define(
         "thermolysin",
-        "Thermolysin",
         "after a residue other than DE when followed by AFILMV",
         THERMOLYSIN_SEMANTIC,
         &.{cleaverEvidence("cleaver:thermolysin", "[^DE](?=[AFILMV])", "fixed-width context normalization")},
     ),
     define(
         "trypsin-low",
-        "Trypsin low specificity",
         "after KR; block P",
         TRYPSIN_LOW_SEMANTIC,
         &.{cleaverEvidence("cleaver:trypsin-low", "[KR](?=[^P])", "distinct from classic trypsin positive exceptions")},
     ),
     define(
         "thrombin",
-        "Thrombin",
         "after R in G-R-G or extended thrombin context",
         THROMBIN_SEMANTIC,
         &.{
@@ -1015,112 +971,96 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "caspase-1",
-        "Caspase 1",
         "after D with FWYL-HAT context; block PEDQKR",
         CASPASE_1_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase1", "(?<=[FWYL]\\w[HAT])D(?=[^PEDQKR])", "root internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "caspase-2",
-        "Caspase 2",
         "after D with DVA context; block PEDQKR",
         CASPASE_2_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase2", "(?<=DVA)D(?=[^PEDQKR])", "fixed-width context normalization")},
     ),
     define(
         "caspase-3",
-        "Caspase 3",
         "after D with DMQ context; block PEDQKR",
         CASPASE_3_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase3", "(?<=DMQ)D(?=[^PEDQKR])", "fixed-width context normalization")},
     ),
     define(
         "caspase-4",
-        "Caspase 4",
         "after D with LEV context; block PEDQKR",
         CASPASE_4_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase4", "(?<=LEV)D(?=[^PEDQKR])", "fixed-width context normalization")},
     ),
     define(
         "caspase-5",
-        "Caspase 5",
         "after D with LEH or WEH context",
         CASPASE_5_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase5", "(?<=[LW]EH)D(?=\\w)", "fixed-width context normalization")},
     ),
     define(
         "caspase-6",
-        "Caspase 6",
         "after D with VE[HI] context; block PEDQKR",
         CASPASE_6_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase6", "(?<=VE[HI])D(?=[^PEDQKR])", "fixed-width context normalization")},
     ),
     define(
         "caspase-7",
-        "Caspase 7",
         "after D with DEV context; block PEDQKR",
         CASPASE_7_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase7", "(?<=DEV)D(?=[^PEDQKR])", "fixed-width context normalization")},
     ),
     define(
         "caspase-8",
-        "Caspase 8",
         "after D with [IL]ET context; block PEDQKR",
         CASPASE_8_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase8", "(?<=[IL]ET)D(?=[^PEDQKR])", "fixed-width context normalization")},
     ),
     define(
         "caspase-9",
-        "Caspase 9",
         "after D with LEH context",
         CASPASE_9_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase9", "(?<=LEH)D(?=\\w)", "fixed-width context normalization")},
     ),
     define(
         "caspase-10",
-        "Caspase 10",
         "after D with IEA context",
         CASPASE_10_SEMANTIC,
         &.{cleaverEvidence("cleaver:caspase10", "(?<=IEA)D(?=\\w)", "fixed-width context normalization")},
     ),
     define(
         "lys-c-with-x",
-        "Lys-C with X",
         "after KX; block P",
         residueSemantic(.after, "KX", "P"),
         &.{openmsEvidence("Lys-C", "(?<=[KX])(?!P)", .exact, "")},
     ),
     define(
         "lys-c-with-x-no-proline",
-        "Lys-C with X without proline restriction",
         "after KX; no next-residue restriction",
         residueSemantic(.after, "KX", ""),
         &.{openmsEvidence("Lys-C/P", "(?<=[KX])", .exact, "")},
     ),
     define(
         "iodosobenzoate-with-x",
-        "Iodosobenzoate with X",
         "after WX; no next-residue restriction",
         residueSemantic(.after, "WX", ""),
         &.{openmsEvidence("2-iodobenzoate", "(?<=[WX])", .exact, "")},
     ),
     define(
         "alpha-lytic-protease",
-        "Alpha-lytic protease",
         "after TASVX; no next-residue restriction",
         residueSemantic(.after, "TASVX", ""),
         &.{openmsEvidence("Alpha-lytic protease", "(?<=[TASVX])", .exact, "")},
     ),
     define(
         "arg-c-with-x",
-        "Arg-C with X",
         "after RX; block P",
         residueSemantic(.after, "RX", "P"),
         &.{openmsEvidence("Arg-C", "(?<=[RX])(?!P)", .exact, "")},
     ),
     define(
         "arg-c-with-x-no-proline",
-        "Arg-C with X without proline restriction",
         "after RX; no next-residue restriction",
         residueSemantic(.after, "RX", ""),
         &.{
@@ -1135,28 +1075,24 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "asp-n",
-        "Asp-N",
         "before DBX; no residue restriction",
         residueSemantic(.before, "DBX", ""),
         &.{openmsEvidence("Asp-N", "(?=[DBX])", .exact, "")},
     ),
     define(
         "asp-n-without-b",
-        "Asp-N without B",
         "before DX; no residue restriction",
         residueSemantic(.before, "DX", ""),
         &.{openmsEvidence("Asp-N/B", "(?=[DX])", .exact, "")},
     ),
     define(
         "asp-n-with-e-z-x",
-        "Asp-N with E, Z, and X",
         "before DBEZX; no residue restriction",
         residueSemantic(.before, "DBEZX", ""),
         &.{openmsEvidence("Asp-N_ambic", "(?=[DBEZX])", .exact, "")},
     ),
     define(
         "cnbr-with-x",
-        "CNBr with X",
         "after MX; no next-residue restriction",
         residueSemantic(.after, "MX", ""),
         &.{
@@ -1171,28 +1107,24 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "chymotrypsin-with-x",
-        "Chymotrypsin with X",
         "after FYWLJX; block P",
         residueSemantic(.after, "FYWLJX", "P"),
         &.{openmsEvidence("Chymotrypsin", "(?<=[FYWLJX])(?!P)", .exact, "")},
     ),
     define(
         "chymotrypsin-with-x-no-proline",
-        "Chymotrypsin with X without proline restriction",
         "after FYWLJX; no next-residue restriction",
         residueSemantic(.after, "FYWLJX", ""),
         &.{openmsEvidence("Chymotrypsin/P", "(?<=[FYWLJX])", .exact, "")},
     ),
     define(
         "formic-acid",
-        "Formic acid",
         "after DBX and before DBX",
         FORMIC_ACID_SEMANTIC,
         &.{openmsEvidence("Formic_acid", "(?<=[DBX])(?=[DBX])", .exact, "")},
     ),
     define(
         "acidic-cleavage-with-proline-block",
-        "Acidic cleavage with proline block",
         "after DBEZX; block P",
         residueSemantic(.after, "DBEZX", "P"),
         &.{
@@ -1207,42 +1139,36 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "lys-n-with-x",
-        "Lys-N with X",
         "before KX; no residue restriction",
         residueSemantic(.before, "KX", ""),
         &.{openmsEvidence("Lys-N", "(?=[KX])", .exact, "")},
     ),
     define(
         "pepsin-a-with-x",
-        "Pepsin A with X",
         "after FLJX; no next-residue restriction",
         residueSemantic(.after, "FLJX", ""),
         &.{openmsEvidence("PepsinA", "(?<=[FLJX])", .exact, "")},
     ),
     define(
         "pepsin-a-with-x-proline-blocked",
-        "Pepsin A with X and proline block",
         "after FLJX; block P",
         residueSemantic(.after, "FLJX", "P"),
         &.{openmsEvidence("PepsinA + P", "(?<=[FLJX])(?!P)", .exact, "")},
     ),
     define(
         "trypsin-chymotrypsin-with-x",
-        "Trypsin and chymotrypsin with X",
         "after FYWLJKRX; block P",
         residueSemantic(.after, "FYWLJKRX", "P"),
         &.{openmsEvidence("TrypChymo", "(?<=[FYWLJKRX])(?!P)", .exact, "")},
     ),
     define(
         "v8-e-with-proline-block",
-        "V8-E with proline block",
         "after EZX; block P",
         residueSemantic(.after, "EZX", "P"),
         &.{openmsEvidence("V8-E", "(?<=[EZX])(?!P)", .exact, "")},
     ),
     define(
         "elastase-trypsin-chymotrypsin",
-        "Elastase, trypsin, and chymotrypsin",
         "after ALIVKRWFYX; block P",
         residueSemantic(.after, "ALIVKRWFYX", "P"),
         &.{openmsEvidence(
@@ -1254,21 +1180,18 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "glutamyl-with-x",
-        "Glutamyl endopeptidase with X",
         "after DBEZX; no next-residue restriction",
         residueSemantic(.after, "DBEZX", ""),
         &.{openmsEvidence("glutamyl endopeptidase", "(?<=[DBEZX])", .exact, "")},
     ),
     define(
         "iodosobenzoate",
-        "Iodosobenzoate",
         "after W; no next-residue restriction",
         residueSemantic(.after, "W", ""),
         &.{openmsEvidence("iodosobenzoate", "(?<=W)", .exact, "")},
     ),
     define(
         "iodosobenzoate-followed-by-residue",
-        "Iodosobenzoate followed by residue",
         "after W; require a following A-Z residue; same internal sites as iodosobenzoate",
         IODOSOBENZOATE_FOLLOWED_SEMANTIC,
         &.{
@@ -1286,21 +1209,18 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "leukocyte-elastase-with-x",
-        "Leukocyte elastase with X",
         "after ALIJVX; block P",
         residueSemantic(.after, "ALIJVX", "P"),
         &.{openmsEvidence("leukocyte elastase", "(?<=[ALIJVX])(?!P)", .exact, "")},
     ),
     define(
         "no-cleavage",
-        "No cleavage",
         "no internal cleavage sites",
         .no_cleavage,
         &.{openmsEvidence("no cleavage", "()", .exact, "segmentation rule, not an enzyme")},
     ),
     define(
         "unspecific-cleavage",
-        "Unspecific cleavage",
         "after every internal residue",
         residueSemantic(.after, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", ""),
         &.{openmsEvidence(
@@ -1312,7 +1232,6 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "proline-endopeptidase",
-        "Proline endopeptidase",
         "after PX with HKRX context; block P after the cut",
         PROLINE_ENDOPEPTIDASE_SEMANTIC,
         &.{openmsEvidence(
@@ -1324,14 +1243,12 @@ const RULE_CATALOG = [_]RuleDefinition{
     ),
     define(
         "proline-endopeptidase-with-hkr",
-        "Proline endopeptidase /HKR source rule",
         "after PX; no preceding HKR requirement or next-residue restriction",
         residueSemantic(.after, "PX", ""),
         &.{openmsEvidence("proline-endopeptidase/HKR", "(?<=[PX])", .exact, "HKR is part of the source name, not a preceding-residue condition")},
     ),
     define(
         "staphylococcal-protease-with-x",
-        "Staphylococcal protease with X",
         "after EZX; no next-residue restriction",
         residueSemantic(.after, "EZX", ""),
         &.{openmsEvidence("staphylococcal protease/D", "(?<=[EZX])", .exact, "")},
@@ -1342,15 +1259,12 @@ const RULE_CATALOG = [_]RuleDefinition{
 
 fn define(
     canonical_id: []const u8,
-    display_name: []const u8,
     summary: []const u8,
     semantic: SemanticRule,
     evidence: []const Evidence,
 ) RuleDefinition {
     return .{
         .canonical_id = canonical_id,
-        .display_name = display_name,
-        .status = .supported,
         .summary = summary,
         .semantic = semantic,
         .evidence = evidence,
@@ -1531,7 +1445,7 @@ const catalog_ids = ids: {
     break :ids ids;
 };
 
-/// Every built-in profile's canonical name, in catalog order, deferred ones included.
+/// Every built-in profile's canonical name, in catalog order.
 pub fn catalogIds() []const []const u8 {
     return &catalog_ids;
 }
@@ -1540,12 +1454,10 @@ pub fn catalogIds() []const []const u8 {
 pub fn resolve(name: []const u8) ResolveError!Profile {
     for (RULE_CATALOG[0..]) |*definition| {
         if (!std.mem.eql(u8, name, definition.canonical_id)) continue;
-        if (definition.status == .deferred) return error.ProfileDeferred;
-        const semantic = definition.semantic orelse return error.ProfileDeferred;
         return .{
             .canonical_id = definition.canonical_id,
             .definition = definition,
-            .rule = compileRule(semantic),
+            .rule = compileRule(definition.semantic.?),
         };
     }
     return error.UnknownProfile;
@@ -2029,11 +1941,11 @@ fn validateRuleLabel(label: []const u8) ResolveError!void {
     }
 }
 
-// --- Catalog output and semantic comparison ---
+// --- Catalog output ---
 
 /// Writes the canonical rule catalog and its source or peer evidence.
 pub fn writeCatalog(writer: *std.Io.Writer) !void {
-    try writer.writeAll("name\tstatus\tshape\tsummary\tevidence\n");
+    try writer.writeAll("name\tshape\tsummary\tevidence\n");
     for (RULE_CATALOG) |definition| {
         try writeDefinition(writer, definition);
     }
@@ -2044,7 +1956,6 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile) !void {
     const definition = profile.definition;
 
     try writer.print("profile: {s}\n", .{profile.canonical_id});
-    try writer.print("status: {s}\n", .{@tagName(definition.status)});
     try writer.print("shape: {s}\n", .{@tagName(profile.rule.shape())});
     try writer.print("summary: {s}\n", .{definition.summary});
     try writer.writeAll("rule:\n");
@@ -2071,25 +1982,10 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile) !void {
     }
 }
 
-/// Returns the number of canonical supported rules.
-pub fn supportedCount() usize {
-    var count: usize = 0;
-    for (RULE_CATALOG) |definition| {
-        if (definition.status == .supported) count += 1;
-    }
-    return count;
-}
-
 fn writeDefinition(writer: *std.Io.Writer, definition: RuleDefinition) !void {
     try writer.writeAll(definition.canonical_id);
     try writer.writeAll("\t");
-    try writer.writeAll(@tagName(definition.status));
-    try writer.writeAll("\t");
-    if (definition.semantic) |semantic| {
-        try writer.writeAll(@tagName(semantic.shape()));
-    } else {
-        try writer.writeAll("deferred");
-    }
+    try writer.writeAll(@tagName(definition.semantic.?.shape()));
     try writer.writeAll("\t");
     try writer.writeAll(definition.summary);
     try writer.writeAll("\t");
@@ -2178,19 +2074,21 @@ fn writeByteSet(writer: *std.Io.Writer, set: residue.Set) !void {
     try writer.writeByte(']');
 }
 
+fn validateResidues(bytes: []const u8) ResolveError!void {
+    if (bytes.len > 26) return error.RuleTooLong;
+    for (bytes) |byte| {
+        if (byte < 'A' or byte > 'Z') return error.InvalidRuleResidue;
+    }
+}
+
+// --- Tests ---
+
 fn eqlCanonical(left: []const u8, right: []const u8) bool {
     if (left.len != right.len) return false;
     for (left, right) |left_byte, right_byte| {
         if (std.ascii.toLower(left_byte) != std.ascii.toLower(right_byte)) return false;
     }
     return true;
-}
-
-fn validateResidues(bytes: []const u8) ResolveError!void {
-    if (bytes.len > 26) return error.RuleTooLong;
-    for (bytes) |byte| {
-        if (byte < 'A' or byte > 'Z') return error.InvalidRuleResidue;
-    }
 }
 
 fn patternsEql(left: Pattern, right: Pattern) bool {
@@ -2248,8 +2146,6 @@ fn findDefinition(canonical_id: []const u8) usize {
     }
     unreachable;
 }
-
-// --- Tests ---
 
 test "[failure] - [profile resolver]: rejects source-qualified selectors" {
     for ([_][]const u8{
@@ -2323,8 +2219,8 @@ test "[unit] - [profile catalog]: writes canonical metadata and source evidence"
     try std.testing.expect(std.mem.startsWith(
         u8,
         text,
-        "name\tstatus\tshape\tsummary\tevidence\n" ++
-            "trypsin\tsupported\tfixed_context\tafter KR; block P; allow WKP and MRP\t",
+        "name\tshape\tsummary\tevidence\n" ++
+            "trypsin\tfixed_context\tafter KR; block P; allow WKP and MRP\t",
     ));
     try std.testing.expect(std.mem.indexOf(u8, text, "Pyteomics expasy_rules:pyteomics:trypsin@5.0.1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "OpenMS Enzymes.xml:Trypsin") != null);
@@ -2335,9 +2231,9 @@ test "[unit] - [profile catalog]: writes canonical metadata and source evidence"
         var fields = std.mem.splitScalar(u8, line, '\t');
         var field_count: usize = 0;
         while (fields.next() != null) field_count += 1;
-        try std.testing.expectEqual(@as(usize, 5), field_count);
+        try std.testing.expectEqual(@as(usize, 4), field_count);
     }
-    try std.testing.expectEqual(@as(usize, 73), supportedCount());
+    try std.testing.expectEqual(@as(usize, 73), RULE_CATALOG.len);
 }
 
 test "[property] - [profile catalog]: every source mapping identifies its rule" {

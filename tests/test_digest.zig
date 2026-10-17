@@ -8,6 +8,7 @@ const digest = @import("digest");
 const command = @import("command");
 const definition = @import("definition");
 const cleavage = @import("cleavage");
+const mods = @import("mods");
 const ResidueSet = @import("residue").Set;
 const rules_command = @import("rules_command");
 const rules = @import("rules");
@@ -629,6 +630,8 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
         .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"X\":1}}", .field = "fixed_mods", .message = fixed_message },
         .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"ST\":1,\"T\":2}}", .field = "fixed_mods", .message = fixed_message },
         .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"G\":-58}}", .field = "fixed_mods", .message = fixed_message },
+        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"\":1}}", .field = "fixed_mods", .message = fixed_message },
+        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"c\":1}}", .field = "fixed_mods", .message = fixed_message },
         .{ .document = prefix ++ "\"rule\":\"lys-c\"}", .field = null, .message = null },
     };
     for (cases) |case| {
@@ -2157,10 +2160,7 @@ test "[property] - [every profile]: sites match the definition on random sequenc
     const random = prng.random();
     var checked: usize = 0;
     for (rules.catalogIds()) |name| {
-        const profile = rules.resolve(name) catch |err| switch (err) {
-            error.ProfileDeferred => continue,
-            else => return err,
-        };
+        const profile = try rules.resolve(name);
         var letter_buffer: [26]u8 = undefined;
         const mentioned = ruleLetters(profile.rule, &letter_buffer);
         var sequence: [140]u8 = undefined;
@@ -2262,7 +2262,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
     const profile = try rules.compileCustom("K", "", "");
     var prng = std.Random.DefaultPrng.init(0x3a55);
     const random = prng.random();
-    const fixed = try mass.Residues.standard().withFixed(&.{.{ .residues = "C", .delta = 57_021_464_000 }});
+    const fixed = try residuesWith("[+57.021464]@C");
     var sequence: [14]u8 = undefined;
     var sites: [14]usize = undefined;
     var reference: [128]cleavage.Window = undefined;
@@ -2376,6 +2376,13 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
 }
 
 // The peptide's mass summed residue by residue, or null when a residue has none.
+/// Residue masses with one fixed modification declaration applied.
+fn residuesWith(declaration: []const u8) !mass.Residues {
+    var plan = mods.Plan{};
+    try plan.add(.fixed, declaration);
+    return plan.residues();
+}
+
 fn summedMass(residues: mass.Residues, peptide: []const u8) ?mass.Mass {
     var sum = mass.water;
     for (peptide) |residue| {
@@ -2444,7 +2451,7 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
     var unfiltered_args = cli.Args.init(&base_args);
     _ = try command.run(std.testing.allocator, std.testing.io, &unfiltered_args, &unfiltered_writer, null);
 
-    const fixed = try mass.Residues.standard().withFixed(&.{.{ .residues = "C", .delta = 57_021_464_000 }});
+    const fixed = try residuesWith("[+57.021464]@C");
     const cases = [_]struct { mass: []const u8, fixed: ?[]const u8, window: mass.Window }{
         .{ .mass = "400:800", .fixed = null, .window = .{ .min = 400_000_000_000, .max = 800_000_000_000 } },
         .{ .mass = "400:800", .fixed = "[+57.021464]@C", .window = .{ .min = 400_000_000_000, .max = 800_000_000_000, .residues = fixed } },
@@ -2465,9 +2472,9 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
         arg_values[len] = "--mass";
         arg_values[len + 1] = case.mass;
         len += 2;
-        if (case.fixed) |mods| {
+        if (case.fixed) |declaration| {
             arg_values[len] = "--fixed";
-            arg_values[len + 1] = mods;
+            arg_values[len + 1] = declaration;
             len += 2;
         }
         var buffer: [16384]u8 = undefined;

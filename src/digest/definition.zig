@@ -150,38 +150,28 @@ pub fn parse(
             else => return invalid(diagnostic, "fixed_mods", "expected an object"),
         };
         if (result.mass == null) return invalid(diagnostic, "fixed_mods", "requires mass");
-        var list: [26]mass.Fixed = undefined;
-        if (entries.count() > list.len) return invalid(diagnostic, "fixed_mods", "expected at most one modification per residue");
+        const message = "expected residues A-Z with masses, each modified once, staying positive";
         var iterator = entries.iterator();
-        var count: usize = 0;
-        var delta_texts: [26][]const u8 = undefined;
-        while (iterator.next()) |entry| : (count += 1) {
-            const text = switch (entry.value_ptr.*) {
+        while (iterator.next()) |entry| {
+            const residues = entry.key_ptr.*;
+            const number = switch (entry.value_ptr.*) {
                 .number_string => |text| text,
-                else => return invalidIn(diagnostic, "fixed_mods", entry.key_ptr.*, "expected a number of daltons"),
+                else => return invalidIn(diagnostic, "fixed_mods", residues, "expected a number of daltons"),
             };
-            delta_texts[count] = text;
-            list[count] = .{
-                .residues = entry.key_ptr.*,
-                .delta = mass.parseSignedDaltons(text) catch
-                    return invalidIn(diagnostic, "fixed_mods", entry.key_ptr.*, "expected at most nine decimal places"),
-            };
-        }
-        _ = mass.Residues.standard().withFixed(list[0..count]) catch
-            return invalid(diagnostic, "fixed_mods", "expected residues A-Z with masses, each modified once, staying positive");
-        // Each entry is a fixed mass delta on its residues: `[+DELTA]@R,S`.
-        for (list[0..count], 0..) |fixed, index| {
-            var buffer: [96]u8 = undefined;
+            _ = mass.parseSignedDaltons(number) catch
+                return invalidIn(diagnostic, "fixed_mods", residues, "expected at most nine decimal places");
+            // Each entry is a fixed mass delta on its residues, `[+DELTA]@R,S`, which the plan
+            // checks as it checks any declaration.
+            var buffer: [128]u8 = undefined;
             var text = std.Io.Writer.fixed(&buffer);
-            const number = delta_texts[index];
-            text.print("[{s}{s}]@", .{ if (number[0] == '-') "" else "+", number }) catch unreachable;
-            for (fixed.residues, 0..) |letter, at| {
-                if (at > 0) text.writeByte(',') catch unreachable;
-                text.writeByte(letter) catch unreachable;
+            text.print("[{s}{s}]@", .{ if (number[0] == '-') "" else "+", number }) catch return invalid(diagnostic, "fixed_mods", message);
+            for (residues, 0..) |letter, at| {
+                if (at > 0) text.writeByte(',') catch return invalid(diagnostic, "fixed_mods", message);
+                text.writeByte(letter) catch return invalid(diagnostic, "fixed_mods", message);
             }
-            result.modifications.add(.fixed, text.buffered()) catch
-                return invalid(diagnostic, "fixed_mods", "expected residues A-Z with masses, each modified once, staying positive");
+            result.modifications.add(.fixed, text.buffered()) catch return invalid(diagnostic, "fixed_mods", message);
         }
+        if (result.modifications.residueWithoutMass() != null) return invalid(diagnostic, "fixed_mods", message);
     }
     if (version == 2) try parseModifications(&object, &result.modifications, diagnostic);
     if (result.mass) |*window| window.residues = result.modifications.residues();

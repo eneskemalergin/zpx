@@ -1456,7 +1456,9 @@ test "[property] - [unimod]: every record's AME2020 delta differs from Unimod's 
         for (record[3]) |pair| {
             // Each atom may move the sum by its elements' difference, in picodaltons, rounded up.
             const theirs = unimod_tenths.get(pair[0]).? * 100;
-            const difference: i128 = @intCast(@abs(@as(i128, mass.picodaltons(pair[0])) - theirs));
+            // A thousand atoms weigh, in nanodaltons, what one weighs in picodaltons.
+            const ours = try mass.deltaOf(&.{.{ .element = pair[0], .count = 1000 }});
+            const difference: i128 = @intCast(@abs(@as(i128, ours) - theirs));
             allowed += @as(i128, @abs(pair[1])) * @divFloor(difference + 99, 100);
         }
         // Ours in 1e-10 Da: nanodaltons times ten.

@@ -17,7 +17,7 @@ pub const HELP_TEXT =
     "       zpx rules --explain --definition PATH\n" ++
     "       zpx rules --compare RULE RULE INPUT [--format tsv|count]\n" ++
     "\n" ++
-    "--list writes the profile catalog: name, status, shape, summary, and evidence.\n" ++
+    "--list writes the profile catalog: name, shape, summary, and evidence.\n" ++
     "--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting.\n" ++
     "--compare reports the bonds of INPUT where exactly one of the two rules cuts.\n" ++
     "RULE is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json.\n" ++

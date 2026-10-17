@@ -27,13 +27,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const occurrence_module = b.createModule(.{
-        .root_source_file = b.path("src/occurrence.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    occurrence_module.addImport("fasta", fasta_module);
-
     const output_module = b.createModule(.{
         .root_source_file = b.path("src/output.zig"),
         .target = target,
@@ -49,7 +42,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    mass_module.addImport("residue", residue_module);
     const unimod_module = b.createModule(.{
         .root_source_file = b.path("src/unimod.zig"),
         .target = target,
@@ -83,7 +75,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     digest_module.addImport("fasta", fasta_module);
-    digest_module.addImport("occurrence", occurrence_module);
     digest_module.addImport("output", output_module);
     digest_module.addImport("rules", rules_module);
     digest_module.addImport("cleavage", cleavage_module);
@@ -300,10 +291,6 @@ pub fn build(b: *std.Build) void {
     const run_fasta_tests = b.addRunArtifact(fasta_tests);
     test_step.dependOn(&run_fasta_tests.step);
 
-    const occurrence_tests = b.addTest(.{ .root_module = occurrence_module });
-    const run_occurrence_tests = b.addRunArtifact(occurrence_tests);
-    test_step.dependOn(&run_occurrence_tests.step);
-
     const output_tests = b.addTest(.{ .root_module = output_module });
     const run_output_tests = b.addRunArtifact(output_tests);
     test_step.dependOn(&run_output_tests.step);
@@ -365,6 +352,7 @@ pub fn build(b: *std.Build) void {
     digest_test_module.addImport("cleavage", cleavage_module);
     digest_test_module.addImport("rules", rules_module);
     digest_test_module.addImport("mass", mass_module);
+    digest_test_module.addImport("mods", mods_module);
     digest_test_module.addImport("residue", residue_module);
     digest_test_module.addImport("compare", compare_module);
     digest_test_module.addImport("rules_command", rules_command_module);

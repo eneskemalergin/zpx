@@ -6,8 +6,6 @@
 
 const std = @import("std");
 
-const residue = @import("residue");
-
 /// A mass in nanodaltons. The largest value is about 1.8e10 Da.
 pub const Mass = u64;
 /// A mass difference in nanodaltons, such as a modification that removes atoms.
@@ -106,11 +104,6 @@ const element_picodaltons = std.enums.EnumArray(Element, u64).init(.{
     .Au = 196_966_570_103_000,
     .Hg = 201_970_643_604_000,
 });
-
-/// The mass of one atom of `element` in picodaltons.
-pub fn picodaltons(element: Element) u64 {
-    return element_picodaltons.get(element);
-}
 
 /// A signed number of atoms of one nuclide; a composition is a list of them, repeats allowed.
 pub const Atoms = struct { element: Element, count: i32 };
@@ -289,12 +282,6 @@ pub const Window = struct {
     residues: Residues = .standard(),
 };
 
-/// A fixed modification: every residue in `residues` carries `delta`.
-pub const Fixed = struct {
-    residues: []const u8,
-    delta: Delta,
-};
-
 /// Residue masses for 'A' to 'Z', fixed modifications included; 0 means the residue has no mass.
 pub const Residues = struct {
     masses: [26]Mass,
@@ -310,28 +297,6 @@ pub const Residues = struct {
         for (residue_compositions) |entry| table.masses[entry[0] - 'A'] = fromComposition(entry[1]);
         break :blk table;
     };
-
-    /// Applies fixed modifications, at most one per residue. A residue without a mass cannot carry
-    /// one, and a result must stay positive.
-    pub fn withFixed(base: Residues, fixed: []const Fixed) error{InvalidModification}!Residues {
-        var table = base;
-        var seen: u26 = 0;
-        for (fixed) |modification| {
-            if (modification.residues.len == 0) return error.InvalidModification;
-            for (modification.residues) |letter| {
-                if (letter < 'A' or letter > 'Z') return error.InvalidModification;
-                const bit = @as(u26, 1) << @intCast(letter - 'A');
-                if (seen & bit != 0) return error.InvalidModification;
-                seen |= bit;
-                const current = table.masses[letter - 'A'];
-                if (current == 0) return error.InvalidModification;
-                const shifted = @as(i128, current) + modification.delta;
-                if (shifted <= 0 or shifted > std.math.maxInt(Mass)) return error.InvalidModification;
-                table.masses[letter - 'A'] = @intCast(shifted);
-            }
-        }
-        return table;
-    }
 
     /// The mass of a normalized residue ('A' to 'Z'), or 0 when it has none.
     pub inline fn of(self: *const Residues, letter: u8) Mass {
@@ -419,7 +384,8 @@ test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to na
     for (expected) |entry| try std.testing.expectEqual(entry[1], table.of(entry[0]));
     try std.testing.expectEqual(@as(Mass, 18_010_564_683), water);
     // Exactly the ambiguity codes have no mass.
-    for (residue.letters) |letter| try std.testing.expectEqual(residue.ambiguous.contains(letter), table.of(letter) == 0);
+    // The ambiguity codes, and only they, have no mass.
+    for ('A'..'Z' + 1) |letter| try std.testing.expectEqual(std.mem.indexOfScalar(u8, "BJXZ", @intCast(letter)) != null, table.of(@intCast(letter)) == 0);
 }
 
 test "[unit] - [mass]: residues stay within 6 nanodaltons of Pyteomics' older element table, apart from S and Se" {
@@ -456,17 +422,6 @@ test "[unit] - [mass]: decimal daltons parse exactly" {
         try std.testing.expectError(error.InvalidMass, parseDaltons(bad));
     }
     try std.testing.expectError(error.InvalidMass, parseSignedDaltons("9223372036.854775808"));
-}
-
-test "[unit] - [mass]: fixed modifications shift residues and reject impossible ones" {
-    const table = try Residues.standard().withFixed(&.{.{ .residues = "C", .delta = 57_021_464_000 }});
-    try std.testing.expectEqual(Residues.standard().of('C') + 57_021_464_000, table.of('C'));
-    try std.testing.expectEqual(Residues.standard().of('K'), table.of('K'));
-    try std.testing.expectError(error.InvalidModification, Residues.standard().withFixed(&.{.{ .residues = "X", .delta = 1 }}));
-    try std.testing.expectError(error.InvalidModification, Residues.standard().withFixed(&.{.{ .residues = "G", .delta = -60_000_000_000 }}));
-    try std.testing.expectError(error.InvalidModification, Residues.standard().withFixed(&.{.{ .residues = "", .delta = 1 }}));
-    try std.testing.expectError(error.InvalidModification, Residues.standard().withFixed(&.{ .{ .residues = "ST", .delta = 1 }, .{ .residues = "T", .delta = 1 } }));
-    try std.testing.expectError(error.InvalidModification, Residues.standard().withFixed(&.{.{ .residues = "a", .delta = 1 }}));
 }
 
 test "[unit] - [mass]: daltons format with nine decimals" {
