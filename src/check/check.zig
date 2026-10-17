@@ -9,8 +9,39 @@ const identity = @import("identity");
 
 const overlap = decoy.overlap;
 
-/// Decoy tags looked for besides those the caller adds.
-pub const common_tags = [_][]const u8{ "rev_", "REV_", "DECOY_", "decoy_", "XXX_", "##", "shuffled_", "random_" };
+/// A decoy tag: text at the start or the end of a record's identifier.
+pub const Tag = struct {
+    text: []const u8,
+    position: enum { prefix, suffix } = .prefix,
+
+    pub fn matches(tag: Tag, identifier: []const u8) bool {
+        return switch (tag.position) {
+            .prefix => std.mem.startsWith(u8, identifier, tag.text),
+            .suffix => std.mem.endsWith(u8, identifier, tag.text),
+        };
+    }
+};
+
+/// Decoy tags looked for besides those the caller adds. The suffixes are the long ones decoy
+/// tools append (SearchGUI's `-REVERSED`, OpenMS's affixes): a short one such as `_REV` could be
+/// the species code that ends a UniProt entry name.
+pub const common_tags = [_]Tag{
+    .{ .text = "rev_" },
+    .{ .text = "REV_" },
+    .{ .text = "DECOY_" },
+    .{ .text = "decoy_" },
+    .{ .text = "XXX_" },
+    .{ .text = "##" },
+    .{ .text = "shuffled_" },
+    .{ .text = "random_" },
+    .{ .text = "_REVERSED", .position = .suffix },
+    .{ .text = "-REVERSED", .position = .suffix },
+    .{ .text = "_reversed", .position = .suffix },
+    .{ .text = "_DECOY", .position = .suffix },
+    .{ .text = "_decoy", .position = .suffix },
+    .{ .text = "_shuffled", .position = .suffix },
+    .{ .text = "_random", .position = .suffix },
+};
 
 /// The most tags looked for.
 pub const max_tags = common_tags.len + 16;
@@ -34,7 +65,7 @@ pub const InputCounts = struct {
 pub const Checker = struct {
     allocator: std.mem.Allocator,
     issues: fasta.IssueLog = .{},
-    tags: [max_tags][]const u8 = undefined,
+    tags: [max_tags]Tag = undefined,
     tag_count: usize = 0,
     tag_records: [max_tags]usize = @splat(0),
     residues: [26]u64 = @splat(0),
@@ -49,20 +80,21 @@ pub const Checker = struct {
     sequence_spans: std.ArrayList(identity.Span) = .empty,
     analysis: ?*overlap.Analysis,
 
+    /// `extra_tags` are prefixes.
     pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, analysis: ?*overlap.Analysis) error{TooManyTags}!Checker {
         var checker = Checker{ .allocator = allocator, .names = .init(allocator), .sequences = .init(allocator), .analysis = analysis };
         for (common_tags) |tag| checker.addTag(tag);
         for (extra_tags) |tag| {
             if (checker.tag_count == max_tags) return error.TooManyTags;
-            checker.addTag(tag);
+            checker.addTag(.{ .text = tag });
         }
         if (analysis) |found| found.records = .{};
         return checker;
     }
 
-    fn addTag(self: *Checker, tag: []const u8) void {
+    fn addTag(self: *Checker, tag: Tag) void {
         for (self.tags[0..self.tag_count]) |existing| {
-            if (std.mem.eql(u8, existing, tag)) return;
+            if (existing.position == tag.position and std.mem.eql(u8, existing.text, tag.text)) return;
         }
         self.tags[self.tag_count] = tag;
         self.tag_count += 1;
@@ -96,7 +128,7 @@ pub const Checker = struct {
 
             var tagged = false;
             for (self.tags[0..self.tag_count], self.tag_records[0..self.tag_count]) |tag, *records| {
-                if (!std.mem.startsWith(u8, record.identifier, tag)) continue;
+                if (!tag.matches(record.identifier)) continue;
                 records.* += 1;
                 tagged = true;
             }
@@ -231,7 +263,7 @@ const PerRole = struct {
     }
 };
 
-/// Writes the `zpx.check-report.v1` document.
+/// Writes the `zpx.check-report.v2` document.
 pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     const checker = report.checker;
     const ReportInput = struct { path: []const u8, role: []const u8, records: usize, residues: usize, empty_records: usize, shortest: ?usize, longest: usize };
@@ -256,12 +288,12 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
         .byte = issue.byte,
     };
     const counts = checker.issues.counts;
-    const Tag = struct { tag: []const u8, records: usize };
-    var tags: [max_tags]Tag = undefined;
+    const TagCount = struct { tag: []const u8, position: []const u8, records: usize };
+    var tags: [max_tags]TagCount = undefined;
     var tag_len: usize = 0;
     for (checker.tags[0..checker.tag_count], checker.tag_records[0..checker.tag_count]) |tag, records| {
         if (records == 0) continue;
-        tags[tag_len] = .{ .tag = tag, .records = records };
+        tags[tag_len] = .{ .tag = tag.text, .position = @tagName(tag.position), .records = records };
         tag_len += 1;
     }
 
@@ -296,7 +328,7 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
     } else null;
 
     try std.json.Stringify.value(.{
-        .schema = "zpx.check-report.v1",
+        .schema = "zpx.check-report.v2",
         .inputs = inputs[0..report.inputs.len],
         .roles = .{
             .targets = RoleCounts{ .records = checker.role_records.get(.targets), .residues = checker.role_residues.get(.targets) },

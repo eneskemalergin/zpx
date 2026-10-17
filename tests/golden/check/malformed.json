@@ -1,5 +1,5 @@
 {
-  "schema": "zpx.check-report.v1",
+  "schema": "zpx.check-report.v2",
   "inputs": [
     {
       "path": "tests/data/check-malformed.fa",
@@ -131,10 +131,12 @@
   "decoy_tags": [
     {
       "tag": "rev_",
+      "position": "prefix",
       "records": 1
     },
     {
       "tag": "good",
+      "position": "prefix",
       "records": 2
     }
   ],

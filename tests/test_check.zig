@@ -50,7 +50,11 @@ test "[property] - [check]: every count equals a naive recount of the records" {
             const len: usize = @intCast(generator.below(30));
             const sequence = try scratch.alloc(u8, len);
             for (sequence) |*byte| byte.* = "AKRPGBXU"[@intCast(generator.below(8))];
-            const identifier = try std.fmt.allocPrint(scratch, "{s}p{d}", .{ ([_][]const u8{ "", "", "rev_", "DECOY_" })[@intCast(generator.below(4))], generator.below(8) });
+            const identifier = try std.fmt.allocPrint(scratch, "{s}p{d}{s}", .{
+                ([_][]const u8{ "", "", "rev_", "DECOY_" })[@intCast(generator.below(4))],
+                generator.below(8),
+                ([_][]const u8{ "", "", "_REVERSED" })[@intCast(generator.below(3))],
+            });
             const role: decoy.InputRole = @enumFromInt(generator.below(4));
             try records.append(scratch, .{ .identifier = identifier, .sequence = sequence, .role = role });
         }
@@ -86,16 +90,19 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         var letters: [26]u64 = @splat(0);
         var with_x: usize = 0;
         var rev_tagged: usize = 0;
+        var reversed_tagged: usize = 0;
         for (ordered.items) |record| {
             try names.append(scratch, record.identifier);
             try sequences.append(scratch, record.sequence);
             for (record.sequence) |byte| letters[byte - 'A'] += 1;
             with_x += @intFromBool(std.mem.indexOfScalar(u8, record.sequence, 'X') != null);
             rev_tagged += @intFromBool(std.mem.startsWith(u8, record.identifier, "rev_"));
+            reversed_tagged += @intFromBool(std.mem.endsWith(u8, record.identifier, "_REVERSED"));
         }
         try std.testing.expectEqualSlices(u64, &letters, &checker.residues);
         try std.testing.expectEqual(with_x, checker.records_with[std.mem.indexOfScalar(u8, check.rare_letters, 'X').?]);
         try std.testing.expectEqual(rev_tagged, checker.tag_records[0]);
+        try std.testing.expectEqual(reversed_tagged, checker.tag_records[8]);
         try std.testing.expectEqual(naiveDuplicates(names.items), report.duplicate_identifiers);
         try std.testing.expectEqual(naiveDuplicates(sequences.items), report.duplicate_sequences);
         for (report.identifier_examples) |example| try std.testing.expectEqual(naiveCount(names.items, example.identifier), example.records);
@@ -115,7 +122,8 @@ test "[property] - [check]: every count equals a naive recount of the records" {
             var peptides: std.ArrayList([]const u8) = .empty;
             var owners: std.ArrayList(usize) = .empty;
             for (ordered.items, 0..) |record, owner| {
-                const tagged = std.mem.startsWith(u8, record.identifier, "rev_") or std.mem.startsWith(u8, record.identifier, "DECOY_");
+                const tagged = std.mem.startsWith(u8, record.identifier, "rev_") or std.mem.startsWith(u8, record.identifier, "DECOY_") or
+                    std.mem.endsWith(u8, record.identifier, "_REVERSED");
                 const record_group: usize = if (tagged or record.role == .decoy) 3 else @intFromEnum(record.role);
                 if (record_group != group) continue;
                 try spans.prepare(record.sequence);

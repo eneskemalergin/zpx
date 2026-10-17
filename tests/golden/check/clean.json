@@ -1,5 +1,5 @@
 {
-  "schema": "zpx.check-report.v1",
+  "schema": "zpx.check-report.v2",
   "inputs": [
     {
       "path": "tests/data/decoy.fa",
@@ -103,6 +103,7 @@
   "decoy_tags": [
     {
       "tag": "rev_",
+      "position": "prefix",
       "records": 1
     }
   ],
