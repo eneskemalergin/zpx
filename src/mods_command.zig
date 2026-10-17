@@ -19,8 +19,10 @@ pub const HELP_TEXT =
     "--mass DELTA writes TSV of every record whose delta is within --tolerance daltons of DELTA (default 0.01), and with --combinations 2 every unordered pair whose summed delta is: error (delta minus DELTA), delta, accessions, and names, a pair's joined by +, closest first.\n" ++
     "Masses are exact decimals with at most nine places.\n";
 
+/// Runs one `zpx mods` request; it reads no files, so `io` goes unused.
 pub fn run(
     allocator: std.mem.Allocator,
+    _: std.Io,
     args: *cli.Args,
     writer: *std.Io.Writer,
     diagnostic: ?*command.Diagnostic,

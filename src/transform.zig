@@ -163,7 +163,7 @@ pub const Classes = struct {
 
     pub const fixed: u8 = 0xff;
 
-    pub fn init(rule: rules.CompiledRule) Classes {
+    pub fn init(rule: rules.Rule) Classes {
         var signatures: [26]u128 = @splat(0);
         var bit: u8 = 0;
         var exact = true;

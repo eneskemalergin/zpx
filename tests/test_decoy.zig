@@ -317,11 +317,11 @@ test "[property] - [entrapment]: entrapment proteins keep every rule's sites, pi
     // A letter named only by a local reject: P after a K.
     const k_set = [_]residue.Set{residue.Set.init("K")};
     const p_set = [_]residue.Set{residue.Set.init("P")};
-    const local = rules.CompiledRule{ .context = .{ .alternatives = &.{.{ .match = .{ .before = &k_set }, .reject = &.{.{ .after = &p_set }} }} } };
+    const local = rules.Rule{ .context = .{ .alternatives = &.{.{ .match = .{ .before = &k_set }, .reject = &.{.{ .after = &p_set }} }} } };
     try expectEntrapmentKeepsSites(local, &generator);
 }
 
-fn expectEntrapmentKeepsSites(rule: rules.CompiledRule, generator: *random.Generator) !void {
+fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !void {
     const allocator = std.testing.allocator;
     var sequence: [400]u8 = undefined;
     var target_sites: [400]usize = undefined;
@@ -361,7 +361,7 @@ fn expectEntrapmentKeepsSites(rule: rules.CompiledRule, generator: *random.Gener
 
 /// The letters a rule's sets single out: members of sets with at most 13 letters, and the letters
 /// missing from larger ones; then G and A.
-fn namedLetters(rule: rules.CompiledRule, buffer: *[28]u8) []const u8 {
+fn namedLetters(rule: rules.Rule, buffer: *[28]u8) []const u8 {
     var seen: [26]bool = @splat(false);
     const Visit = struct {
         fn set(into: *[26]bool, members: residue.Set) void {

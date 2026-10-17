@@ -17,26 +17,12 @@ pub const RuleShape = enum {
     no_cleavage,
 };
 
-/// Fast kernels available for recognized residue-set shapes.
-pub const ResidueKernel = enum {
-    generic,
-    after_single,
-    after_pair,
-};
-
-/// A residue-set rule before execution-kernel selection.
-pub const ResidueSpec = struct {
-    direction: Direction,
-    cut: residue.Set,
-    restrict: residue.Set = .{},
-};
-
-/// A residue-set rule with its selected execution kernel.
+/// A residue-set rule: a cut after (or before) each residue in `cut`, unless the residue on the
+/// bond's other side is in `restrict`.
 pub const ResidueRule = struct {
     direction: Direction,
     cut: residue.Set,
     restrict: residue.Set = .{},
-    kernel: ResidueKernel = .generic,
 };
 
 /// Boundary anchor applied to a fixed-width context pattern.
@@ -61,49 +47,21 @@ pub const ContextAlternative = struct {
     reject: []const Pattern = &.{},
 };
 
-/// A bounded context rule before execution-kernel selection.
-pub const ContextSpec = struct {
-    alternatives: []const ContextAlternative,
-    reject: []const Pattern = &.{},
-};
-
-/// Shape-based kernels available for fixed-context rules.
-pub const ContextKernel = enum {
-    generic,
-    single_and_pair_alternatives,
-};
-
-/// A fixed-width context rule with its selected execution data.
+/// A fixed-width context rule: a cut where some alternative matches and no rejection does.
 pub const ContextRule = struct {
     alternatives: []const ContextAlternative,
     reject: []const Pattern = &.{},
-    kernel: ContextKernel = .generic,
 };
 
-/// A semantic rule independent of source identity and execution strategy.
-pub const SemanticRule = union(enum) {
-    residue: ResidueSpec,
-    context: ContextSpec,
-    no_cleavage,
-
-    /// Returns the semantic shape selected for this rule.
-    pub fn shape(self: SemanticRule) RuleShape {
-        return switch (self) {
-            .residue => .residue_set,
-            .context => .fixed_context,
-            .no_cleavage => .no_cleavage,
-        };
-    }
-};
-
-/// A compiled execution rule independent of profile identity and provenance.
-pub const CompiledRule = union(enum) {
+/// A cleavage rule, independent of profile identity and provenance. `cleavage.SiteFinder` chooses
+/// how to find its sites.
+pub const Rule = union(enum) {
     residue: ResidueRule,
     context: ContextRule,
     no_cleavage,
 
-    /// Returns the execution shape selected for this rule.
-    pub fn shape(self: CompiledRule) RuleShape {
+    /// The rule's shape.
+    pub fn shape(self: Rule) RuleShape {
         return switch (self) {
             .residue => .residue_set,
             .context => .fixed_context,
@@ -142,8 +100,8 @@ pub const Evidence = struct {
 pub const RuleDefinition = struct {
     canonical_id: []const u8,
     summary: []const u8,
-    /// Null only for the custom definition: a custom rule's semantics live in its `OwnedRule`.
-    semantic: ?SemanticRule,
+    /// Null only for the custom definition: a custom rule lives in its `OwnedRule`.
+    rule: ?Rule,
     evidence: []const Evidence,
 };
 
@@ -152,15 +110,14 @@ pub const RuleDefinition = struct {
 pub const Profile = struct {
     canonical_id: []const u8,
     definition: *const RuleDefinition,
-    rule: CompiledRule,
+    rule: Rule,
 };
 
-/// Owns one parsed custom rule file and its compiled execution rule.
+/// Owns one parsed custom rule file and its rule.
 pub const OwnedRule = struct {
     arena: std.heap.ArenaAllocator,
     label: []const u8,
-    semantic: SemanticRule,
-    rule: CompiledRule,
+    rule: Rule,
 
     /// Returns a borrowed profile valid until `deinit` is called.
     pub fn profile(self: *const OwnedRule) Profile {
@@ -192,7 +149,7 @@ pub const ResolveError = error{
 const CUSTOM_DEFINITION = RuleDefinition{
     .canonical_id = "custom",
     .summary = "user-supplied bounded rule",
-    .semantic = null,
+    .rule = null,
     .evidence = &.{.{
         .class = .project_owned,
         .relation = .exact,
@@ -278,20 +235,20 @@ const PROLINE_ENDOPEPTIDASE_ALTERNATIVES = [_]ContextAlternative{
     },
 };
 
-const TRYPSIN_SEMANTIC = SemanticRule{ .context = .{
+const TRYPSIN_SEMANTIC = Rule{ .context = .{
     .alternatives = TRYPSIN_ALTERNATIVES[0..],
 } };
 
-const TRYPSIN_EXCEPTION_SEMANTIC = SemanticRule{ .context = .{
+const TRYPSIN_EXCEPTION_SEMANTIC = Rule{ .context = .{
     .alternatives = TRYPSIN_ALTERNATIVES[0..],
     .reject = TRYPSIN_EXCEPTIONS[0..],
 } };
 
-const FORMIC_ACID_SEMANTIC = SemanticRule{ .context = .{
+const FORMIC_ACID_SEMANTIC = Rule{ .context = .{
     .alternatives = FORMIC_ACID_ALTERNATIVES[0..],
 } };
 
-const PROLINE_ENDOPEPTIDASE_SEMANTIC = SemanticRule{ .context = .{
+const PROLINE_ENDOPEPTIDASE_SEMANTIC = Rule{ .context = .{
     .alternatives = PROLINE_ENDOPEPTIDASE_ALTERNATIVES[0..],
 } };
 
@@ -1260,13 +1217,13 @@ const RULE_CATALOG = [_]RuleDefinition{
 fn define(
     canonical_id: []const u8,
     summary: []const u8,
-    semantic: SemanticRule,
+    rule: Rule,
     evidence: []const Evidence,
 ) RuleDefinition {
     return .{
         .canonical_id = canonical_id,
         .summary = summary,
-        .semantic = semantic,
+        .rule = rule,
         .evidence = evidence,
     };
 }
@@ -1382,7 +1339,7 @@ fn sageEvidence(
     );
 }
 
-fn residueSemantic(direction: Direction, cut: []const u8, restrict: []const u8) SemanticRule {
+fn residueSemantic(direction: Direction, cut: []const u8, restrict: []const u8) Rule {
     return .{ .residue = .{
         .direction = direction,
         .cut = residue.Set.init(cut),
@@ -1393,50 +1350,11 @@ fn residueSemantic(direction: Direction, cut: []const u8, restrict: []const u8) 
 fn contextSemantic(
     comptime alternatives: []const ContextAlternative,
     comptime reject: []const Pattern,
-) SemanticRule {
+) Rule {
     return .{ .context = .{
         .alternatives = alternatives,
         .reject = reject,
     } };
-}
-
-fn compileRule(semantic: SemanticRule) CompiledRule {
-    return switch (semantic) {
-        .residue => |spec| .{ .residue = .{
-            .direction = spec.direction,
-            .cut = spec.cut,
-            .restrict = spec.restrict,
-            .kernel = selectResidueKernel(spec),
-        } },
-        .context => |spec| .{ .context = .{
-            .alternatives = spec.alternatives,
-            .reject = spec.reject,
-            .kernel = selectContextKernel(spec),
-        } },
-        .no_cleavage => .no_cleavage,
-    };
-}
-
-fn selectResidueKernel(spec: ResidueSpec) ResidueKernel {
-    if (spec.direction != .after or !spec.restrict.isEmpty()) return .generic;
-    if (spec.cut.eql(residue.Set.init("K"))) return .after_single;
-    if (spec.cut.eql(residue.Set.init("KR"))) return .after_pair;
-    return .generic;
-}
-
-fn selectContextKernel(spec: ContextSpec) ContextKernel {
-    if (spec.alternatives.len != 3) return .generic;
-    const first = spec.alternatives[0];
-    if (first.match.before.len != 1 or first.match.after.len != 0 or
-        first.match.anchor != .none) return .generic;
-    for (spec.alternatives[1..]) |alternative| {
-        if (alternative.match.before.len != 2 or alternative.match.after.len != 1) {
-            return .generic;
-        }
-        if (alternative.match.anchor != .none) return .generic;
-        if (alternative.reject.len != 0) return .generic;
-    }
-    return .single_and_pair_alternatives;
 }
 
 const catalog_ids = ids: {
@@ -1457,7 +1375,7 @@ pub fn resolve(name: []const u8) ResolveError!Profile {
         return .{
             .canonical_id = definition.canonical_id,
             .definition = definition,
-            .rule = compileRule(definition.semantic.?),
+            .rule = definition.rule.?,
         };
     }
     return error.UnknownProfile;
@@ -1476,11 +1394,10 @@ pub fn compileCustom(
     try validateResidues(restrict);
     const direction: Direction = if (cut_after.len > 0) .after else .before;
     const cut = if (cut_after.len > 0) cut_after else cut_before;
-    const semantic = residueSemantic(direction, cut, restrict);
     return .{
         .canonical_id = CUSTOM_DEFINITION.canonical_id,
         .definition = &CUSTOM_DEFINITION,
-        .rule = compileRule(semantic),
+        .rule = residueSemantic(direction, cut, restrict),
     };
 }
 
@@ -1491,6 +1408,9 @@ const RULE_FILE_ALPHABET = residue.letters;
 const MAX_RULE_FILE_ALTERNATIVES: usize = 64;
 const MAX_RULE_FILE_PATTERNS: usize = 128;
 const MAX_RULE_FILE_WIDTH: usize = 8;
+
+/// The rule shapes a `zpx.rule.v1` file declares in `kind`.
+const RuleFileKind = enum { pockets, context, no_cleavage };
 
 const RULE_FILE_POCKET_KEYS = [_][]const u8{
     "schema",
@@ -1572,8 +1492,7 @@ pub fn compileRuleFile(
     return .{
         .arena = arena,
         .label = document.label,
-        .semantic = document.semantic,
-        .rule = compileRule(document.semantic),
+        .rule = document.rule,
     };
 }
 
@@ -1594,8 +1513,7 @@ pub fn compileRuleValue(
     return .{
         .arena = arena,
         .label = label,
-        .semantic = document.semantic,
-        .rule = compileRule(document.semantic),
+        .rule = document.rule,
     };
 }
 
@@ -1620,7 +1538,7 @@ pub fn prependRuleKey(diagnostic: ?*RuleFileDiagnostic, key: []const u8, index: 
 
 const RuleDocument = struct {
     label: []const u8,
-    semantic: SemanticRule,
+    rule: Rule,
 };
 
 // Validates one rule object. Context patterns are allocated with `rule_allocator`;
@@ -1644,18 +1562,20 @@ fn compileRuleDocument(
     const boundary = try ruleFileString(&object, "boundary", diagnostic);
     if (!std.mem.eql(u8, boundary, "internal")) return invalidRuleField(diagnostic, "boundary", "expected internal");
 
-    const kind = try ruleFileString(&object, "kind", diagnostic);
-    try validateRuleFileKeysForKind(&object, kind, diagnostic);
-    const semantic = if (std.mem.eql(u8, kind, "pockets"))
-        try parsePocketRule(&object, diagnostic)
-    else if (std.mem.eql(u8, kind, "context"))
-        try parseContextRule(rule_allocator, &object, diagnostic)
-    else if (std.mem.eql(u8, kind, "no_cleavage"))
-        SemanticRule.no_cleavage
-    else
+    const kind = std.meta.stringToEnum(RuleFileKind, try ruleFileString(&object, "kind", diagnostic)) orelse
         return invalidRuleField(diagnostic, "kind", "expected pockets, context, or no_cleavage");
+    try validateRuleFileKeys(&object, switch (kind) {
+        .pockets => &RULE_FILE_POCKET_KEYS,
+        .context => &RULE_FILE_CONTEXT_KEYS,
+        .no_cleavage => &RULE_FILE_NO_CLEAVAGE_KEYS,
+    }, diagnostic);
+    const rule: Rule = switch (kind) {
+        .pockets => try parsePocketRule(&object, diagnostic),
+        .context => try parseContextRule(rule_allocator, &object, diagnostic),
+        .no_cleavage => .no_cleavage,
+    };
 
-    return .{ .label = label, .semantic = semantic };
+    return .{ .label = label, .rule = rule };
 }
 
 fn invalidRuleField(diagnostic: ?*RuleFileDiagnostic, key: ?[]const u8, message: []const u8) error{InvalidRuleFile} {
@@ -1759,26 +1679,10 @@ fn validateRuleFileKeys(
     }
 }
 
-fn validateRuleFileKeysForKind(
-    object: *const std.json.ObjectMap,
-    kind: []const u8,
-    diagnostic: ?*RuleFileDiagnostic,
-) ResolveError!void {
-    const allowed: []const []const u8 = if (std.mem.eql(u8, kind, "pockets"))
-        RULE_FILE_POCKET_KEYS[0..]
-    else if (std.mem.eql(u8, kind, "context"))
-        RULE_FILE_CONTEXT_KEYS[0..]
-    else if (std.mem.eql(u8, kind, "no_cleavage"))
-        RULE_FILE_NO_CLEAVAGE_KEYS[0..]
-    else
-        return invalidRuleField(diagnostic, "kind", "expected pockets, context, or no_cleavage");
-    try validateRuleFileKeys(object, allowed, diagnostic);
-}
-
 fn parsePocketRule(
     object: *const std.json.ObjectMap,
     diagnostic: ?*RuleFileDiagnostic,
-) (ResolveError || std.mem.Allocator.Error)!SemanticRule {
+) (ResolveError || std.mem.Allocator.Error)!Rule {
     const direction_name = try ruleFileString(object, "direction", diagnostic);
     const direction = if (std.mem.eql(u8, direction_name, "after"))
         Direction.after
@@ -1798,7 +1702,7 @@ fn parseContextRule(
     allocator: std.mem.Allocator,
     object: *const std.json.ObjectMap,
     diagnostic: ?*RuleFileDiagnostic,
-) (ResolveError || std.mem.Allocator.Error)!SemanticRule {
+) (ResolveError || std.mem.Allocator.Error)!Rule {
     const alternatives = try ruleFileArray(object, "accept", true, diagnostic);
     if (alternatives.len == 0 or alternatives.len > MAX_RULE_FILE_ALTERNATIVES) {
         return invalidRuleField(diagnostic, "accept", "expected 1 through 64 alternatives");
@@ -1978,7 +1882,7 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile) !void {
 fn writeDefinition(writer: *std.Io.Writer, definition: RuleDefinition) !void {
     try writer.writeAll(definition.canonical_id);
     try writer.writeAll("\t");
-    try writer.writeAll(@tagName(definition.semantic.?.shape()));
+    try writer.writeAll(@tagName(definition.rule.?.shape()));
     try writer.writeAll("\t");
     try writer.writeAll(definition.summary);
     try writer.writeAll("\t");
@@ -1997,7 +1901,7 @@ fn writeDefinition(writer: *std.Io.Writer, definition: RuleDefinition) !void {
     try writer.writeAll("\n");
 }
 
-fn writeRuleExplanation(writer: *std.Io.Writer, compiled: CompiledRule) !void {
+fn writeRuleExplanation(writer: *std.Io.Writer, compiled: Rule) !void {
     switch (compiled) {
         .residue => |rule| {
             try writer.writeAll("  kind: residue_set\n");
@@ -2109,7 +2013,7 @@ fn alternativesEql(left: []const ContextAlternative, right: []const ContextAlter
     return true;
 }
 
-fn representationEql(left: SemanticRule, right: SemanticRule) bool {
+fn representationEql(left: Rule, right: Rule) bool {
     return switch (left) {
         .no_cleavage => right == .no_cleavage,
         .residue => |left_rule| switch (right) {
@@ -2167,38 +2071,19 @@ test "[failure] - [custom rule]: rejects empty, conflicting, oversized, and non-
     try std.testing.expectEqualStrings("custom", maximum.canonical_id);
 }
 
-test "[unit] - [rule compiler]: separates semantic shape from compiled kernel" {
-    const lysc = try resolve("lys-c");
-    const trypsin_context = try resolve("trypsin");
-    const trypsin_permissive = try resolve("trypsin-no-proline");
-    const formic = try resolve("formic-acid");
-    const no_cleavage = try resolve("no-cleavage");
-
-    try std.testing.expectEqual(RuleShape.residue_set, lysc.definition.semantic.?.shape());
-    try std.testing.expectEqual(RuleShape.fixed_context, trypsin_context.rule.shape());
-    try std.testing.expectEqual(RuleShape.residue_set, trypsin_permissive.rule.shape());
-    try std.testing.expectEqual(RuleShape.fixed_context, formic.rule.shape());
-    try std.testing.expectEqual(RuleShape.no_cleavage, no_cleavage.rule.shape());
-
-    switch (lysc.rule) {
-        .residue => |rule| try std.testing.expectEqual(ResidueKernel.after_single, rule.kernel),
-        else => try std.testing.expect(false),
-    }
-    switch (trypsin_permissive.rule) {
-        .residue => |rule| try std.testing.expectEqual(ResidueKernel.after_pair, rule.kernel),
-        else => try std.testing.expect(false),
-    }
-    switch (trypsin_context.rule) {
-        .context => |rule| try std.testing.expectEqual(ContextKernel.single_and_pair_alternatives, rule.kernel),
-        else => try std.testing.expect(false),
-    }
+test "[unit] - [profile resolver]: each profile has its rule's shape" {
+    try std.testing.expectEqual(RuleShape.residue_set, (try resolve("lys-c")).definition.rule.?.shape());
+    try std.testing.expectEqual(RuleShape.fixed_context, (try resolve("trypsin")).rule.shape());
+    try std.testing.expectEqual(RuleShape.residue_set, (try resolve("trypsin-no-proline")).rule.shape());
+    try std.testing.expectEqual(RuleShape.fixed_context, (try resolve("formic-acid")).rule.shape());
+    try std.testing.expectEqual(RuleShape.no_cleavage, (try resolve("no-cleavage")).rule.shape());
 }
 
 test "[property] - [rule catalog]: canonical definitions do not duplicate rule representations" {
     for (RULE_CATALOG, 0..) |left, left_index| {
-        const left_semantic = left.semantic orelse unreachable;
+        const left_semantic = left.rule orelse unreachable;
         for (RULE_CATALOG[left_index + 1 ..]) |right| {
-            const right_semantic = right.semantic orelse unreachable;
+            const right_semantic = right.rule orelse unreachable;
             try std.testing.expect(!representationEql(left_semantic, right_semantic));
         }
     }
@@ -2232,7 +2117,7 @@ test "[unit] - [profile catalog]: writes canonical metadata and source evidence"
 test "[property] - [profile catalog]: every source mapping identifies its rule" {
     for (RULE_CATALOG, 0..) |definition, index| {
         try std.testing.expect(std.mem.indexOfScalar(u8, definition.canonical_id, ':') == null);
-        try std.testing.expect(definition.semantic != null);
+        try std.testing.expect(definition.rule != null);
         try std.testing.expect(definition.evidence.len > 0);
         for (RULE_CATALOG[index + 1 ..]) |other| {
             try std.testing.expect(!eqlCanonical(definition.canonical_id, other.canonical_id));
@@ -2255,26 +2140,26 @@ test "[unit] - [profile catalog]: records equivalences and intentional differenc
     try std.testing.expectEqual(@as(usize, 2), arg_c.evidence.len);
     try std.testing.expectEqual(EvidenceRelation.equivalent, arg_c.evidence[1].relation);
 
-    const trypsin = RULE_CATALOG[findDefinition("trypsin")].semantic orelse unreachable;
+    const trypsin = RULE_CATALOG[findDefinition("trypsin")].rule orelse unreachable;
     const trypsin_exceptions =
-        RULE_CATALOG[findDefinition("trypsin-with-exceptions")].semantic orelse unreachable;
-    const trypsin_x = RULE_CATALOG[findDefinition("trypsin-with-x")].semantic orelse unreachable;
+        RULE_CATALOG[findDefinition("trypsin-with-exceptions")].rule orelse unreachable;
+    const trypsin_x = RULE_CATALOG[findDefinition("trypsin-with-x")].rule orelse unreachable;
     const trypsin_x_permissive =
-        RULE_CATALOG[findDefinition("trypsin-with-x-no-proline")].semantic orelse unreachable;
+        RULE_CATALOG[findDefinition("trypsin-with-x-no-proline")].rule orelse unreachable;
     try std.testing.expect(!representationEql(trypsin, trypsin_exceptions));
     try std.testing.expect(!representationEql(trypsin_x, trypsin_x_permissive));
 }
 
 test "[unit] - [profile catalog]: keeps source rule representations separate" {
-    const pyteomics_lysc = RULE_CATALOG[findDefinition("lys-c")].semantic orelse unreachable;
+    const pyteomics_lysc = RULE_CATALOG[findDefinition("lys-c")].rule orelse unreachable;
     const cleaver_lysc =
-        RULE_CATALOG[findDefinition("lys-c-followed-by-residue")].semantic orelse unreachable;
-    const openms_iodo = RULE_CATALOG[findDefinition("iodosobenzoate")].semantic orelse unreachable;
+        RULE_CATALOG[findDefinition("lys-c-followed-by-residue")].rule orelse unreachable;
+    const openms_iodo = RULE_CATALOG[findDefinition("iodosobenzoate")].rule orelse unreachable;
     const cleaver_iodo =
-        RULE_CATALOG[findDefinition("iodosobenzoate-followed-by-residue")].semantic orelse unreachable;
-    const pyteomics_pepsin = RULE_CATALOG[findDefinition("pepsin-ph2")].semantic orelse unreachable;
+        RULE_CATALOG[findDefinition("iodosobenzoate-followed-by-residue")].rule orelse unreachable;
+    const pyteomics_pepsin = RULE_CATALOG[findDefinition("pepsin-ph2")].rule orelse unreachable;
     const cleaver_pepsin =
-        RULE_CATALOG[findDefinition("pepsin-ph2-start-anchored")].semantic orelse unreachable;
+        RULE_CATALOG[findDefinition("pepsin-ph2-start-anchored")].rule orelse unreachable;
 
     try std.testing.expect(!representationEql(pyteomics_lysc, cleaver_lysc));
     try std.testing.expect(!representationEql(openms_iodo, cleaver_iodo));
@@ -2304,7 +2189,7 @@ test "[unit] - [custom rule file]: compiles pockets into the canonical semantic 
 
     try std.testing.expectEqualStrings("openms-trypsin", owned.profile().canonical_id);
     try std.testing.expect(representationEql(
-        owned.semantic,
+        owned.rule,
         residueSemantic(.after, "KRX", "P"),
     ));
 }
@@ -2334,7 +2219,7 @@ test "[unit] - [custom rule file]: compiles fixed-width alternatives and exclusi
     var owned = try compileRuleFile(std.testing.allocator, document, null);
     defer owned.deinit();
 
-    switch (owned.semantic) {
+    switch (owned.rule) {
         .context => |context| {
             try std.testing.expectEqual(@as(usize, 1), context.alternatives.len);
             try std.testing.expectEqual(@as(usize, 3), context.alternatives[0].match.before.len);
@@ -2369,7 +2254,7 @@ test "[unit] - [custom rule file]: preserves explicit start anchors" {
     var owned = try compileRuleFile(std.testing.allocator, document, null);
     defer owned.deinit();
 
-    switch (owned.semantic) {
+    switch (owned.rule) {
         .context => |context| {
             try std.testing.expectEqual(@as(usize, 1), context.alternatives.len);
             try std.testing.expectEqual(PatternAnchor.start, context.alternatives[0].match.anchor);

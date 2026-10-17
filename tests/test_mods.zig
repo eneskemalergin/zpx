@@ -455,7 +455,7 @@ fn runMods(allocator: std.mem.Allocator, args: []const []const u8) ![]u8 {
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
     var cursor = cli.Args.init(args);
-    try mods_command.run(allocator, &cursor, &output.writer, null);
+    try mods_command.run(allocator, std.testing.io, &cursor, &output.writer, null);
     return output.toOwnedSlice();
 }
 
@@ -518,6 +518,6 @@ test "[failure] - [mods command]: rejects missing, conflicting, and invalid requ
         var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer output.deinit();
         var cursor = cli.Args.init(case.args);
-        try std.testing.expectError(case.err, mods_command.run(std.testing.allocator, &cursor, &output.writer, null));
+        try std.testing.expectError(case.err, mods_command.run(std.testing.allocator, std.testing.io, &cursor, &output.writer, null));
     }
 }

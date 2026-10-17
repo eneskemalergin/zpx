@@ -59,83 +59,42 @@ fn run(
         return .success;
     };
 
-    if (std.mem.eql(u8, first, "--help")) {
+    const help = std.mem.eql(u8, first, "--help");
+    if (help or std.mem.eql(u8, first, "--version")) {
         if (args.next()) |extra| {
             try stderr.print("error: unexpected argument: {s}\n{s}", .{ extra, HELP_TEXT });
             return .usage;
         }
-
-        try stdout.writeAll(HELP_TEXT);
+        if (help) try stdout.writeAll(HELP_TEXT) else try stdout.print("{s}\n", .{zpx.PRIVATE_VERSION});
         return .success;
     }
 
-    if (std.mem.eql(u8, first, "--version")) {
-        if (args.next()) |extra| {
-            try stderr.print("error: unexpected argument: {s}\n{s}", .{ extra, HELP_TEXT });
-            return .usage;
+    inline for (commands) |entry| {
+        if (std.mem.eql(u8, first, entry[0])) {
+            var diagnostic: command.Diagnostic = .{};
+            const outcome = entry[1](allocator, io, args, stdout, &diagnostic) catch |err| {
+                try writeDiagnostic(stderr, err, diagnostic);
+                return if (isUsageError(err)) .usage else .failure;
+            };
+            // `check` tells whether the database is free of malformed records.
+            return if (@TypeOf(outcome) == bool and !outcome) .findings else .success;
         }
-
-        try stdout.print("{s}\n", .{zpx.PRIVATE_VERSION});
-        return .success;
-    }
-
-    if (std.mem.eql(u8, first, "digest")) {
-        var diagnostic: command.Diagnostic = .{};
-        _ = command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
-            try writeDiagnostic(stderr, err, diagnostic);
-            return if (isUsageError(err)) .usage else .failure;
-        };
-        return .success;
-    }
-
-    if (std.mem.eql(u8, first, "rules")) {
-        var diagnostic: command.Diagnostic = .{};
-        rules_command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
-            try writeDiagnostic(stderr, err, diagnostic);
-            return if (isUsageError(err)) .usage else .failure;
-        };
-        return .success;
-    }
-
-    if (std.mem.eql(u8, first, "decoy")) {
-        var diagnostic: command.Diagnostic = .{};
-        decoy_command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
-            try writeDiagnostic(stderr, err, diagnostic);
-            return if (isUsageError(err)) .usage else .failure;
-        };
-        return .success;
-    }
-
-    if (std.mem.eql(u8, first, "check")) {
-        var diagnostic: command.Diagnostic = .{};
-        const valid = check_command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
-            try writeDiagnostic(stderr, err, diagnostic);
-            return if (isUsageError(err)) .usage else .failure;
-        };
-        return if (valid) .success else .findings;
-    }
-
-    if (std.mem.eql(u8, first, "mods")) {
-        var diagnostic: command.Diagnostic = .{};
-        mods_command.run(allocator, args, stdout, &diagnostic) catch |err| {
-            try writeDiagnostic(stderr, err, diagnostic);
-            return if (isUsageError(err)) .usage else .failure;
-        };
-        return .success;
-    }
-
-    if (std.mem.eql(u8, first, "space")) {
-        var diagnostic: command.Diagnostic = .{};
-        space_command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
-            try writeDiagnostic(stderr, err, diagnostic);
-            return if (isUsageError(err)) .usage else .failure;
-        };
-        return .success;
     }
 
     try stderr.print("error: unknown option: {s}\n{s}", .{ first, HELP_TEXT });
     return .usage;
 }
+
+/// The commands by name. Each takes the allocator, I/O, its arguments, standard output, and a
+/// diagnostic to fill on failure.
+const commands = .{
+    .{ "digest", command.run },
+    .{ "rules", rules_command.run },
+    .{ "decoy", decoy_command.run },
+    .{ "check", check_command.run },
+    .{ "mods", mods_command.run },
+    .{ "space", space_command.run },
+};
 
 // --- Diagnostics ---
 
@@ -157,147 +116,98 @@ fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: command.Diagno
     if (detail.cause) |cause| try writer.print("  cause: {s}\n", .{@errorName(cause)});
 }
 
+/// What each error says, and whether it is a usage error (status 2) or the job's failure
+/// (status 1). An error not listed fails with its name.
+const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
+    .{ error.MissingInput, .usage, "missing FASTA input" },
+    .{ error.MissingDigest, .usage, "missing --digest profile" },
+    .{ error.MissingOptionValue, .usage, "missing option value" },
+    .{ error.RepeatedOption, .usage, "repeated option" },
+    .{ error.UnexpectedArgument, .usage, "unexpected argument" },
+    .{ error.UnknownOption, .usage, "unknown option" },
+    .{ error.UnknownProfile, .usage, "unknown digest profile" },
+    .{ error.ConflictingProfileRule, .usage, "profile and custom rule are both specified" },
+    .{ error.EmptyCustomRule, .usage, "empty custom rule" },
+    .{ error.ConflictingRuleDirections, .usage, "custom rule has conflicting directions" },
+    .{ error.InvalidRuleResidue, .usage, "custom rule has invalid residue set" },
+    .{ error.RuleTooLong, .usage, "custom rule residue set is too long" },
+    .{ error.InvalidFormat, .usage, "invalid output format" },
+    .{ error.InvalidSpecificity, .usage, "invalid specificity" },
+    .{ error.MissedWithNonSpecific, .usage, "missed cleavages do not apply to non-specific digestion" },
+    .{ error.InvalidLength, .usage, "invalid length range" },
+    .{ error.InvalidMass, .usage, "invalid mass range" },
+    .{ error.InvalidModification, .usage, "invalid modification" },
+    .{ error.ResidueWithoutMass, .usage, "fixed modification leaves a residue weighing zero or less" },
+    .{ error.UnknownModification, .usage, "unknown modification" },
+    .{ error.FixedModsWithoutMass, .usage, "fixed modifications change span output only with a mass range" },
+    .{ error.ModificationsNeedForms, .usage, "variable and terminal modifications need --format forms or count" },
+    .{ error.VariableWithoutLimit, .usage, "variable modifications need --max-variable" },
+    .{ error.LimitWithoutVariable, .usage, "--max-variable needs variable modifications" },
+    .{ error.InvalidVariableLimit, .usage, "--max-variable must be 0 to 5" },
+    .{ error.OutsideUnimodSites, .usage, "modification declared outside its Unimod sites" },
+    .{ error.ConflictingModes, .usage, "choose one of --list, --explain, and --mass" },
+    .{ error.MissingMode, .usage, "missing --list, --explain, or --mass" },
+    .{ error.InvalidCombinations, .usage, "--combinations must be 1 or 2" },
+    .{ error.InvalidValue, .usage, "invalid numeric value" },
+    .{ error.InvalidMethod, .usage, "invalid decoy method" },
+    .{ error.InvalidOrder, .usage, "invalid output order" },
+    .{ error.InvalidTaggedPolicy, .usage, "invalid tagged-record policy" },
+    .{ error.InvalidTag, .usage, "invalid decoy tag" },
+    .{ error.MissingDecoyRule, .usage, "decoy method needs a rule" },
+    .{ error.UnexpectedDecoyRule, .usage, "decoy method takes no rule" },
+    .{ error.RuleWithoutCleavageSide, .usage, "rule has no single cleavage side" },
+    .{ error.SeedWithoutShuffle, .usage, "--seed applies only to shuffle and entrapment generation" },
+    .{ error.InitiatorNotKept, .usage, "--keep-initiator applies only to reverse and shuffle" },
+    .{ error.TargetsFirstFromStdin, .usage, "targets-first reads its input twice and needs a path" },
+    .{ error.RepeatedStandardInput, .usage, "standard input given for more than one input" },
+    .{ error.TooManyInputs, .usage, "too many inputs" },
+    .{ error.InvalidEntrapmentCopies, .usage, "entrapment copies must be 1 to 16" },
+    .{ error.EntrapmentTagWithoutCopies, .usage, "--entrapment-tag needs --entrapment-copies" },
+    .{ error.EntrapmentFromStdin, .usage, "entrapment generation reads its inputs twice and needs paths" },
+    .{ error.OverlapWithoutReport, .usage, "--overlap needs --report" },
+    .{ error.TooManyTags, .usage, "too many tags" },
+    .{ error.InvalidIdentity, .usage, "invalid identity policy" },
+    .{ error.DecoyInputWithDecoys, .usage, "--decoy-input needs --decoys none" },
+    .{ error.IlMassMismatch, .usage, "--identity il needs I and L to carry the same fixed modifications" },
+    .{ error.PeptideMassTooCrowded, .failure, "one peptide mass occurs more often than the build holds at once" },
+    .{ error.PeptideTooLong, .failure, "a peptide of the space is longer than 65,534 residues" },
+    .{ error.PlanMismatch, .failure, "internal error: the build differs from its plan" },
+    .{ error.TaggedInput, .failure, "input record already carries the decoy tag" },
+    .{ error.ReportWriteFailed, .failure, "cannot write report" },
+    .{ error.InputOpenFailed, .failure, "cannot open FASTA input" },
+    .{ error.RuleFileOpenFailed, .failure, "cannot open rule file" },
+    .{ error.RuleFileReadFailed, .failure, "rule file read failed" },
+    .{ error.RuleFileTooLarge, .usage, "rule file is too large" },
+    .{ error.InvalidRuleFile, .usage, "invalid rule file" },
+    .{ error.InvalidDefinitionFile, .usage, "invalid definition file" },
+    .{ error.DefinitionFileOpenFailed, .failure, "cannot open definition file" },
+    .{ error.DefinitionFileReadFailed, .failure, "definition file read failed" },
+    .{ error.DefinitionFileTooLarge, .usage, "definition file is too large" },
+    .{ error.ConflictingDefinition, .usage, "definition file and digest options are both specified" },
+    .{ error.ReadFailed, .failure, "FASTA read failed" },
+    .{ error.SequenceBeforeHeader, .failure, "sequence before FASTA header" },
+    .{ error.EmptyIdentifier, .failure, "empty FASTA identifier" },
+    .{ error.InvalidIdentifierByte, .failure, "invalid FASTA identifier byte" },
+    .{ error.InvalidSequenceByte, .failure, "invalid FASTA sequence byte" },
+    .{ error.InputTooLarge, .failure, "input too large" },
+    .{ error.CountOverflow, .failure, "digest count overflow" },
+    .{ error.CounterOverflow, .failure, "digest counter overflow" },
+    .{ error.InvalidField, .failure, "invalid tabular output field" },
+    .{ error.WriteFailed, .failure, "output write failed" },
+};
+
 fn isUsageError(err: anyerror) bool {
-    return switch (err) {
-        error.MissingInput,
-        error.MissingDigest,
-        error.MissingOptionValue,
-        error.RepeatedOption,
-        error.UnexpectedArgument,
-        error.UnknownOption,
-        error.UnknownProfile,
-        error.ConflictingProfileRule,
-        error.InvalidRuleFile,
-        error.InvalidDefinitionFile,
-        error.DefinitionFileTooLarge,
-        error.ConflictingDefinition,
-        error.RuleFileTooLarge,
-        error.EmptyCustomRule,
-        error.ConflictingRuleDirections,
-        error.InvalidRuleResidue,
-        error.RuleTooLong,
-        error.InvalidFormat,
-        error.InvalidSpecificity,
-        error.MissedWithNonSpecific,
-        error.InvalidLength,
-        error.InvalidMass,
-        error.InvalidModification,
-        error.ResidueWithoutMass,
-        error.FixedModsWithoutMass,
-        error.UnknownModification,
-        error.ModificationsNeedForms,
-        error.VariableWithoutLimit,
-        error.LimitWithoutVariable,
-        error.InvalidVariableLimit,
-        error.OutsideUnimodSites,
-        error.ConflictingModes,
-        error.MissingMode,
-        error.InvalidCombinations,
-        error.InvalidValue,
-        error.InvalidMethod,
-        error.InvalidOrder,
-        error.InvalidTaggedPolicy,
-        error.InvalidTag,
-        error.MissingDecoyRule,
-        error.UnexpectedDecoyRule,
-        error.RuleWithoutCleavageSide,
-        error.SeedWithoutShuffle,
-        error.InitiatorNotKept,
-        error.TargetsFirstFromStdin,
-        error.RepeatedStandardInput,
-        error.TooManyInputs,
-        error.InvalidEntrapmentCopies,
-        error.EntrapmentTagWithoutCopies,
-        error.EntrapmentFromStdin,
-        error.OverlapWithoutReport,
-        error.TooManyTags,
-        error.InvalidIdentity,
-        error.DecoyInputWithDecoys,
-        error.IlMassMismatch,
-        => true,
-        else => false,
-    };
+    inline for (failures) |entry| {
+        if (err == entry[0]) return entry[1] == .usage;
+    }
+    return false;
 }
 
 fn errorText(err: anyerror) []const u8 {
-    return switch (err) {
-        error.MissingInput => "missing FASTA input",
-        error.MissingDigest => "missing --digest profile",
-        error.MissingOptionValue => "missing option value",
-        error.RepeatedOption => "repeated option",
-        error.UnexpectedArgument => "unexpected argument",
-        error.UnknownOption => "unknown option",
-        error.UnknownProfile => "unknown digest profile",
-        error.ConflictingProfileRule => "profile and custom rule are both specified",
-        error.EmptyCustomRule => "empty custom rule",
-        error.ConflictingRuleDirections => "custom rule has conflicting directions",
-        error.InvalidRuleResidue => "custom rule has invalid residue set",
-        error.RuleTooLong => "custom rule residue set is too long",
-        error.InvalidFormat => "invalid output format",
-        error.InvalidSpecificity => "invalid specificity",
-        error.MissedWithNonSpecific => "missed cleavages do not apply to non-specific digestion",
-        error.InvalidLength => "invalid length range",
-        error.InvalidMass => "invalid mass range",
-        error.InvalidModification => "invalid modification",
-        error.ResidueWithoutMass => "fixed modification leaves a residue weighing zero or less",
-        error.UnknownModification => "unknown modification",
-        error.FixedModsWithoutMass => "fixed modifications change span output only with a mass range",
-        error.ModificationsNeedForms => "variable and terminal modifications need --format forms or count",
-        error.VariableWithoutLimit => "variable modifications need --max-variable",
-        error.LimitWithoutVariable => "--max-variable needs variable modifications",
-        error.InvalidVariableLimit => "--max-variable must be 0 to 5",
-        error.OutsideUnimodSites => "modification declared outside its Unimod sites",
-        error.ConflictingModes => "choose one of --list, --explain, and --mass",
-        error.MissingMode => "missing --list, --explain, or --mass",
-        error.InvalidCombinations => "--combinations must be 1 or 2",
-        error.InvalidValue => "invalid numeric value",
-        error.InvalidMethod => "invalid decoy method",
-        error.InvalidOrder => "invalid output order",
-        error.InvalidTaggedPolicy => "invalid tagged-record policy",
-        error.InvalidTag => "invalid decoy tag",
-        error.MissingDecoyRule => "decoy method needs a rule",
-        error.UnexpectedDecoyRule => "decoy method takes no rule",
-        error.RuleWithoutCleavageSide => "rule has no single cleavage side",
-        error.SeedWithoutShuffle => "--seed applies only to shuffle and entrapment generation",
-        error.InitiatorNotKept => "--keep-initiator applies only to reverse and shuffle",
-        error.TargetsFirstFromStdin => "targets-first reads its input twice and needs a path",
-        error.RepeatedStandardInput => "standard input given for more than one input",
-        error.TooManyInputs => "too many inputs",
-        error.InvalidEntrapmentCopies => "entrapment copies must be 1 to 16",
-        error.EntrapmentTagWithoutCopies => "--entrapment-tag needs --entrapment-copies",
-        error.EntrapmentFromStdin => "entrapment generation reads its inputs twice and needs paths",
-        error.OverlapWithoutReport => "--overlap needs --report",
-        error.TooManyTags => "too many tags",
-        error.InvalidIdentity => "invalid identity policy",
-        error.DecoyInputWithDecoys => "--decoy-input needs --decoys none",
-        error.IlMassMismatch => "--identity il needs I and L to carry the same fixed modifications",
-        error.PeptideMassTooCrowded => "one peptide mass occurs more often than the build holds at once",
-        error.PeptideTooLong => "a peptide of the space is longer than 65,534 residues",
-        error.PlanMismatch => "internal error: the build differs from its plan",
-        error.TaggedInput => "input record already carries the decoy tag",
-        error.ReportWriteFailed => "cannot write report",
-        error.InputOpenFailed => "cannot open FASTA input",
-        error.RuleFileOpenFailed => "cannot open rule file",
-        error.RuleFileReadFailed => "rule file read failed",
-        error.RuleFileTooLarge => "rule file is too large",
-        error.InvalidRuleFile => "invalid rule file",
-        error.InvalidDefinitionFile => "invalid definition file",
-        error.DefinitionFileOpenFailed => "cannot open definition file",
-        error.DefinitionFileReadFailed => "definition file read failed",
-        error.DefinitionFileTooLarge => "definition file is too large",
-        error.ConflictingDefinition => "definition file and digest options are both specified",
-        error.ReadFailed => "FASTA read failed",
-        error.SequenceBeforeHeader => "sequence before FASTA header",
-        error.EmptyIdentifier => "empty FASTA identifier",
-        error.InvalidIdentifierByte => "invalid FASTA identifier byte",
-        error.InvalidSequenceByte => "invalid FASTA sequence byte",
-        error.InputTooLarge => "input too large",
-        error.CountOverflow => "digest count overflow",
-        error.CounterOverflow => "digest counter overflow",
-        error.InvalidField => "invalid tabular output field",
-        error.WriteFailed => "output write failed",
-        else => @errorName(err),
-    };
+    inline for (failures) |entry| {
+        if (err == entry[0]) return entry[2];
+    }
+    return @errorName(err);
 }
 
 const TestRun = struct {

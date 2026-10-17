@@ -48,13 +48,7 @@ pub fn run(
     diagnostic: ?*command.Diagnostic,
 ) !void {
     if (diagnostic) |detail| detail.* = .{};
-    if (args.peek()) |first| {
-        if (std.mem.eql(u8, first, "--help")) {
-            _ = args.next();
-            try args.requireEnd();
-            return writer.writeAll(HELP_TEXT);
-        }
-    }
+    if (try args.help(writer, HELP_TEXT)) return;
 
     var request = try Request.parse(allocator, args);
     defer request.deinit(allocator);

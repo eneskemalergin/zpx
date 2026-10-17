@@ -1,5 +1,7 @@
 //! Command-line argument handling and process statuses.
 
+const std = @import("std");
+
 pub const Status = enum(u8) {
     success = 0,
     failure = 1,
@@ -38,6 +40,17 @@ pub const Args = struct {
     /// Returns the value following an option, or a missing-value error.
     pub fn requireValue(self: *Args) Error![]const u8 {
         return self.next() orelse error.MissingOptionValue;
+    }
+
+    /// Writes `text` when the arguments start with `--help`, which must come alone; true when it
+    /// did, and the command has nothing more to do.
+    pub fn help(self: *Args, writer: *std.Io.Writer, text: []const u8) !bool {
+        const first = self.peek() orelse return false;
+        if (!std.mem.eql(u8, first, "--help")) return false;
+        _ = self.next();
+        try self.requireEnd();
+        try writer.writeAll(text);
+        return true;
     }
 
     /// Rejects any argument left after a command has parsed its grammar.

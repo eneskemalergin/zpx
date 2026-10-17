@@ -175,13 +175,13 @@ pub const Spans = struct {
         return self.boundaries[1 .. self.boundaries.len - 1];
     }
 
-    pub fn sequenceLen(self: *const Spans) usize {
+    fn sequenceLen(self: *const Spans) usize {
         return self.boundaries[self.boundaries.len - 1];
     }
 
     /// Full spans come from the window kernels, which step from boundary to boundary; semi and
     /// non-specific spans from the span cursors, which step through the starts.
-    pub fn fullWindows(self: *const Spans) bool {
+    fn fullWindows(self: *const Spans) bool {
         return self.options.specificity == .full;
     }
 
@@ -220,13 +220,13 @@ pub const Spans = struct {
     }
 
     /// Valid only when `fullWindows()`, without a mass window or the initiator start.
-    pub fn windowCursor(self: *const Spans) !cleavage.WindowCursor {
+    fn windowCursor(self: *const Spans) !cleavage.WindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass == null and !self.options.initiator_start);
         return cleavage.WindowCursor.init(self.sites(), self.sequenceLen(), self.set.missed, self.set.min_len, self.set.max_len);
     }
 
     /// Valid only when `fullWindows()`, without a mass window and with the initiator start.
-    pub fn initiatorWindowCursor(self: *const Spans) !cleavage.InitiatorWindowCursor {
+    fn initiatorWindowCursor(self: *const Spans) !cleavage.InitiatorWindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass == null and self.options.initiator_start);
         return cleavage.InitiatorWindowCursor.init(self.sites(), self.sequenceLen(), self.set.missed, self.set.min_len, self.set.max_len);
     }
@@ -238,12 +238,12 @@ pub const Spans = struct {
     }
 
     /// Valid for every set without a mass window; `windowCursor` is faster for full spans.
-    pub fn spanCursor(self: *const Spans) !cleavage.SpanCursor {
+    fn spanCursor(self: *const Spans) !cleavage.SpanCursor {
         return cleavage.SpanCursor.init(self.sites(), self.sequenceLen(), self.options);
     }
 
     /// Valid for every set with a mass window; `massWindowCursor` is faster for full spans.
-    pub fn massSpanCursor(self: *const Spans) !cleavage.MassSpanCursor {
+    fn massSpanCursor(self: *const Spans) !cleavage.MassSpanCursor {
         return cleavage.MassSpanCursor.init(self.boundaries, self.options);
     }
 

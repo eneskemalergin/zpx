@@ -28,14 +28,7 @@ pub fn run(
     diagnostic: ?*command.Diagnostic,
 ) !bool {
     if (diagnostic) |detail| detail.* = .{};
-    if (args.peek()) |first| {
-        if (std.mem.eql(u8, first, "--help")) {
-            _ = args.next();
-            try args.requireEnd();
-            try writer.writeAll(HELP_TEXT);
-            return true;
-        }
-    }
+    if (try args.help(writer, HELP_TEXT)) return true;
 
     var inputs: command.Inputs = .{};
     // The checker refuses more tags than it looks for.

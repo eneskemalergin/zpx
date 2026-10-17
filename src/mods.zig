@@ -146,7 +146,7 @@ pub const unimod_snapshot = unimod.snapshot;
 pub const unimod_count = unimod_len;
 
 /// A Unimod record by its accession.
-pub fn unimodByAccession(accession: u16) ?usize {
+fn unimodByAccession(accession: u16) ?usize {
     return std.sort.binarySearch(u16, &unimod_accessions, accession, struct {
         fn order(key: u16, item: u16) std.math.Order {
             return std.math.order(key, item);
@@ -155,7 +155,7 @@ pub fn unimodByAccession(accession: u16) ?usize {
 }
 
 /// A Unimod record by its name: exact first, then ignoring case (no two names differ only in case).
-pub fn unimodByName(name: []const u8) ?usize {
+fn unimodByName(name: []const u8) ?usize {
     for (0..unimod_len) |index| {
         if (std.mem.eql(u8, unimodName(index), name)) return index;
     }

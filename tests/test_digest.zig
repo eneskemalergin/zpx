@@ -1441,7 +1441,7 @@ fn generateContextPattern(random: std.Random, sets: *[16]ContextSet) ContextPatt
 }
 
 fn expectGeneratedContext(
-    compiled: rules.CompiledRule,
+    compiled: rules.Rule,
     alternatives: []const ContextPattern,
     rejected: []const ContextPattern,
     sequence: []const u8,
@@ -1506,10 +1506,6 @@ test "[integration] - [custom rule file]: generated contexts match independent p
         errdefer std.debug.print("seed={d}, iteration={d}, rule={s}\n", .{ std.testing.random_seed, iteration, document });
         var owned = try rules.compileRuleFile(std.testing.allocator, document, null);
         defer owned.deinit();
-        try std.testing.expectEqual(
-            if (specialized) rules.ContextKernel.single_and_pair_alternatives else .generic,
-            owned.rule.context.kernel,
-        );
 
         var sequence: [64]u8 = undefined;
         for (0..24) |_| {
@@ -1860,7 +1856,7 @@ test "[edge] - [custom rule file]: enforces alternative, pattern, width, and nam
         };
         defer owned.deinit();
         try std.testing.expect(case.valid);
-        try std.testing.expectEqual(case.alternatives, owned.semantic.context.alternatives.len);
+        try std.testing.expectEqual(case.alternatives, owned.rule.context.alternatives.len);
         try std.testing.expectEqualStrings(name[0..case.name_bytes], owned.label);
     }
 }
@@ -2081,7 +2077,7 @@ test "[integration] - [custom rule]: compiles after and before residue programs"
 }
 
 /// Sites by the rule's definition, one bond at a time, sharing no code with the kernels.
-fn oracleSites(rule: rules.CompiledRule, sequence: []const u8, out: []usize) usize {
+fn oracleSites(rule: rules.Rule, sequence: []const u8, out: []usize) usize {
     var count: usize = 0;
     var bond: usize = 1;
     while (bond < sequence.len) : (bond += 1) {
@@ -2132,7 +2128,7 @@ fn setHas(set: ResidueSet, byte: u8) bool {
 }
 
 /// The letters a rule mentions, so random sequences can be dense in them.
-fn ruleLetters(rule: rules.CompiledRule, letters: *[26]u8) []const u8 {
+fn ruleLetters(rule: rules.Rule, letters: *[26]u8) []const u8 {
     var seen = ResidueSet{};
     const Collect = struct {
         fn set(into: *ResidueSet, from: ResidueSet) void {

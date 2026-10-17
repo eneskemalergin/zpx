@@ -27,43 +27,76 @@ const kernel_alignment = 64;
 /// A no-cleavage rule needs no output capacity.
 /// Every site is a bond strictly inside the protein: `0 < site < sequence.len`.
 /// Prepares the rule on every call; a caller scanning many proteins keeps a `SiteFinder`.
-pub fn findSites(compiled: rules.CompiledRule, sequence: []const u8, out: []usize) usize {
-    const finder = SiteFinder.init(compiled);
+pub fn findSites(rule: rules.Rule, sequence: []const u8, out: []usize) usize {
+    const finder = SiteFinder.init(rule);
     return finder.find(sequence, out);
 }
 
-/// A rule prepared once for finding the sites of many proteins: a context rule's chunked
-/// evaluation or anchor residues are built here, not per protein.
+/// A rule prepared once for finding the sites of many proteins: how to scan is chosen here, and
+/// a context rule's chunked evaluation or anchor residues are built here, not per protein.
 pub const SiteFinder = struct {
-    rule: rules.CompiledRule,
-    context: ContextPlan = .generic,
+    rule: rules.Rule,
+    plan: Plan,
 
-    const ContextPlan = union(enum) {
-        vector: VectorContext,
-        anchored: ContextAnchor,
-        generic,
+    /// How `find` scans. Residue rules: one SIMD comparison for cutting after K or after K and R,
+    /// chunked comparisons with a few letters per set, or the per-bond scan. Context rules:
+    /// chunked evaluation, a search from anchor residues, the one-residue-and-pairs form many
+    /// trypsin variants take, or the per-bond evaluation.
+    pub const Plan = union(enum) {
+        none,
+        after_k,
+        after_kr,
+        residue_sets: struct { cut: ResidueList, restrict: ResidueList },
+        residue,
+        context_vector: VectorContext,
+        context_anchored: ContextAnchor,
+        context_pairs,
+        context,
     };
 
-    pub fn init(compiled: rules.CompiledRule) SiteFinder {
-        var finder: SiteFinder = .{ .rule = compiled };
-        if (compiled != .context) return finder;
-        const rule = compiled.context;
+    pub fn init(rule: rules.Rule) SiteFinder {
+        return .{ .rule = rule, .plan = switch (rule) {
+            .no_cleavage => .none,
+            .residue => |residue_rule| residuePlan(residue_rule),
+            .context => |context_rule| contextPlan(context_rule),
+        } };
+    }
+
+    fn residuePlan(rule: rules.ResidueRule) Plan {
+        if (rule.direction == .after and rule.restrict.isEmpty()) {
+            if (rule.cut.eql(K_SET)) return .after_k;
+            if (rule.cut.eql(KR_SET)) return .after_kr;
+        }
+        const cut = ResidueList.of(rule.cut) orelse return .residue;
+        const restrict = ResidueList.of(rule.restrict) orelse return .residue;
+        return .{ .residue_sets = .{ .cut = cut, .restrict = restrict } };
+    }
+
+    fn contextPlan(rule: rules.ContextRule) Plan {
         const vector = VectorContext.of(rule);
         const anchor = ContextAnchor.of(rule);
-        if (vector != null and (anchor == null or vector.?.cost() < anchor.?.cost(rule))) {
-            finder.context = .{ .vector = vector.? };
-        } else if (anchor) |found| {
-            finder.context = .{ .anchored = found };
-        }
-        return finder;
+        if (vector != null and (anchor == null or vector.?.cost() < anchor.?.cost(rule))) return .{ .context_vector = vector.? };
+        if (anchor) |found| return .{ .context_anchored = found };
+        return if (singleAndPairs(rule)) .context_pairs else .context;
     }
 
     /// Writes the sites of `sequence` as `findSites` does.
     pub fn find(self: *const SiteFinder, sequence: []const u8, out: []usize) usize {
-        return switch (self.rule) {
-            .residue => |residue_rule| @call(.never_inline, findSitesResidue, .{ residue_rule, sequence, out }),
-            .context => |context_rule| @call(.never_inline, findSitesContext, .{ context_rule, &self.context, sequence, out }),
-            .no_cleavage => 0,
+        if (self.plan == .none) return 0;
+        return @call(.never_inline, findPlanned, .{ self, sequence, out });
+    }
+
+    fn findPlanned(self: *const SiteFinder, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
+        return switch (self.plan) {
+            .none => 0,
+            .after_k => findSitesAfterLetters("K", sequence, out),
+            .after_kr => findSitesAfterLetters("KR", sequence, out),
+            .residue_sets => |sets| findSitesSimdSets(self.rule.residue, sets.cut, sets.restrict, sequence, out),
+            .residue => findSitesResidueGeneric(self.rule.residue, sequence, out, 0, 0),
+            .context_vector => |*vector| findSitesVectorContext(self.rule.context, vector, sequence, out),
+            .context_anchored => |anchor| findSitesAnchoredContext(self.rule.context, anchor, sequence, out),
+            .context_pairs => findSitesSingleAndPairContext(self.rule.context, sequence, out),
+            .context => findSitesGenericContext(self.rule.context, sequence, out, 1, 0),
         };
     }
 
@@ -1144,15 +1177,18 @@ pub noinline fn countMassWindows(boundaries: []const usize, missed: usize, min_l
 
 // --- Site scans ---
 
-fn findSitesSimdResidue(sequence: []const u8, needle: u8, out: []usize) usize {
+/// The sites of a rule that cuts after any of `letters` with no restriction: one comparison per
+/// letter for 32 residues at a time.
+fn findSitesAfterLetters(comptime letters: []const u8, sequence: []const u8, out: []usize) usize {
     var count: usize = 0;
     var pos: usize = 0;
-    const splat: SimdBytes = @splat(needle);
     while (sequence.len - pos >= SIMD_CHUNK) {
         const chunk: SimdBytes = sequence[pos..][0..SIMD_CHUNK].*;
+        var hits: @Vector(SIMD_CHUNK, bool) = @splat(false);
+        inline for (letters) |letter| hits = hits | (chunk == @as(SimdBytes, @splat(letter)));
         const lanes: @Vector(SIMD_CHUNK, u1) = @select(
             u1,
-            chunk == splat,
+            hits,
             @as(@Vector(SIMD_CHUNK, u1), @splat(1)),
             @as(@Vector(SIMD_CHUNK, u1), @splat(0)),
         );
@@ -1169,7 +1205,9 @@ fn findSitesSimdResidue(sequence: []const u8, needle: u8, out: []usize) usize {
         pos += SIMD_CHUNK;
     }
     while (pos < sequence.len) : (pos += 1) {
-        if (sequence[pos] != needle) continue;
+        var hit = false;
+        inline for (letters) |letter| hit = hit or sequence[pos] == letter;
+        if (!hit) continue;
         const site = pos + 1;
         if (site < sequence.len) {
             out[count] = site;
@@ -1179,52 +1217,18 @@ fn findSitesSimdResidue(sequence: []const u8, needle: u8, out: []usize) usize {
     return count;
 }
 
-fn findSitesSimdKr(sequence: []const u8, out: []usize) usize {
-    var count: usize = 0;
-    var pos: usize = 0;
-    const k_splat: SimdBytes = @splat('K');
-    const r_splat: SimdBytes = @splat('R');
-    while (sequence.len - pos >= SIMD_CHUNK) {
-        const chunk: SimdBytes = sequence[pos..][0..SIMD_CHUNK].*;
-        const lanes: @Vector(SIMD_CHUNK, u1) = @select(
-            u1,
-            (chunk == k_splat) | (chunk == r_splat),
-            @as(@Vector(SIMD_CHUNK, u1), @splat(1)),
-            @as(@Vector(SIMD_CHUNK, u1), @splat(0)),
-        );
-        var mask: u32 = @bitCast(lanes);
-        while (mask != 0) {
-            const offset: usize = @intCast(@ctz(mask));
-            const site = pos + offset + 1;
-            if (site < sequence.len) {
-                out[count] = site;
-                count += 1;
-            }
-            mask &= mask - 1;
-        }
-        pos += SIMD_CHUNK;
+/// Whether a context rule has the form `findSitesSingleAndPairContext` evaluates: a first
+/// alternative of one residue before the bond, then alternatives of two residues before it and
+/// one after, without rejections of their own.
+fn singleAndPairs(rule: rules.ContextRule) bool {
+    if (rule.alternatives.len != 3) return false;
+    const first = rule.alternatives[0];
+    if (first.match.before.len != 1 or first.match.after.len != 0 or first.match.anchor != .none) return false;
+    for (rule.alternatives[1..]) |alternative| {
+        if (alternative.match.before.len != 2 or alternative.match.after.len != 1) return false;
+        if (alternative.match.anchor != .none or alternative.reject.len != 0) return false;
     }
-    while (pos < sequence.len) : (pos += 1) {
-        if (sequence[pos] != 'K' and sequence[pos] != 'R') continue;
-        const site = pos + 1;
-        if (site < sequence.len) {
-            out[count] = site;
-            count += 1;
-        }
-    }
-    return count;
-}
-
-fn findSitesContext(rule: rules.ContextRule, plan: *const SiteFinder.ContextPlan, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
-    switch (plan.*) {
-        .vector => |*vector| return findSitesVectorContext(rule, vector, sequence, out),
-        .anchored => |anchor| return findSitesAnchoredContext(rule, anchor, sequence, out),
-        .generic => {},
-    }
-    return switch (rule.kernel) {
-        .generic => findSitesGenericContext(rule, sequence, out, 1, 0),
-        .single_and_pair_alternatives => findSitesSingleAndPairContext(rule, sequence, out),
-    };
+    return true;
 }
 
 fn findSitesSingleAndPairContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) usize {
@@ -1594,23 +1598,6 @@ fn patternMatches(pattern: rules.Pattern, sequence: []const u8, bond: usize) boo
     return true;
 }
 
-fn findSitesResidue(rule: rules.ResidueRule, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
-    if (rule.direction == .after and rule.restrict.isEmpty()) {
-        if (rule.kernel == .after_single and rule.cut.eql(K_SET)) {
-            return findSitesSimdResidue(sequence, 'K', out);
-        }
-        if (rule.kernel == .after_pair and rule.cut.eql(KR_SET)) {
-            return findSitesSimdKr(sequence, out);
-        }
-    }
-    if (ResidueList.of(rule.cut)) |cut| {
-        if (ResidueList.of(rule.restrict)) |restrict| {
-            return findSitesSimdSets(rule, cut, restrict, sequence, out);
-        }
-    }
-    return findSitesResidueGeneric(rule, sequence, out, 0, 0);
-}
-
 /// Scans from `from`, with `count` sites already in `out`.
 fn findSitesResidueGeneric(rule: rules.ResidueRule, sequence: []const u8, out: []usize, from: usize, count: usize) usize {
     if (LetterMask.of(rule.cut)) |cut| {
@@ -1734,6 +1721,14 @@ fn scanResidueSets(direction: rules.Direction, cut: anytype, restrict: @TypeOf(c
 }
 
 // --- Tests ---
+
+test "[unit] - [site finder]: plans a fixed scan for K and KR, and evaluates trypsin's pairs form" {
+    try std.testing.expect((SiteFinder.init((try rules.resolve("lys-c")).rule)).plan == .after_k);
+    try std.testing.expect((SiteFinder.init((try rules.resolve("trypsin-no-proline")).rule)).plan == .after_kr);
+    try std.testing.expect((SiteFinder.init((try rules.resolve("no-cleavage")).rule)).plan == .none);
+    try std.testing.expect(singleAndPairs((try rules.resolve("trypsin")).rule.context));
+    try std.testing.expect(!singleAndPairs((try rules.resolve("formic-acid")).rule.context));
+}
 
 test "[unit] - [context kernel]: applies local rejection before alternatives" {
     const blocked = [_]rules.Pattern{
@@ -1868,7 +1863,7 @@ test "[property] - [context sites]: the chunked, anchored, and per-bond paths ag
     for (complements) |rule| try std.testing.expect(try expectContextPathsAgree(rule, random));
 }
 
-/// Checks the chunked and anchored paths, where the rule has them, against the per-bond path on
+/// Checks the chunked, anchored, and one-residue-and-pairs paths, where the rule has them, against the per-bond path on
 /// random proteins; returns whether the chunked path applies.
 fn expectContextPathsAgree(rule: rules.ContextRule, random: std.Random) !bool {
     var sequence: [300]u8 = undefined;
@@ -1890,6 +1885,10 @@ fn expectContextPathsAgree(rule: rules.ContextRule, random: std.Random) !bool {
         }
         if (anchor) |found| {
             const got = findSitesAnchoredContext(rule, found, s, &actual);
+            try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..got]);
+        }
+        if (singleAndPairs(rule)) {
+            const got = findSitesSingleAndPairContext(rule, s, &actual);
             try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..got]);
         }
     }

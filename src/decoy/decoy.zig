@@ -143,7 +143,7 @@ pub const Cleavage = struct {
 /// W-K|P) do not point. Every other alternative must point to the same side, at least one must,
 /// and every alternative must constrain that side; the residues are the union of those sets. A
 /// rule that never cuts has no residues.
-pub fn cleavageOf(rule: rules.CompiledRule) ?Cleavage {
+pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
     return switch (rule) {
         .residue => |set_rule| .{ .side = set_rule.direction, .residues = set_rule.cut },
         .no_cleavage => .{ .side = .after, .residues = .{} },
@@ -241,7 +241,7 @@ pub const Entrapper = struct {
     pub const checked_len = 5;
     pub const attempts = 20;
 
-    pub fn init(allocator: std.mem.Allocator, rule: rules.CompiledRule, seed: u64) Entrapper {
+    pub fn init(allocator: std.mem.Allocator, rule: rules.Rule, seed: u64) Entrapper {
         return .{
             .allocator = allocator,
             .finder = .init(rule),

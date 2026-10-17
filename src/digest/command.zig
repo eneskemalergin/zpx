@@ -83,14 +83,7 @@ pub fn run(
     defer if (owned_definition) |*parsed| parsed.deinit();
     var plan: mods.Plan = .{};
 
-    if (args.peek()) |first| {
-        if (std.mem.eql(u8, first, "--help")) {
-            _ = args.next();
-            try args.requireEnd();
-            try writer.writeAll(HELP_TEXT);
-            return .{};
-        }
-    }
+    if (try args.help(writer, HELP_TEXT)) return .{};
 
     const request = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, &plan, .digest, diagnostic);
     var reader = try openInput(allocator, io, request.input, diagnostic);
