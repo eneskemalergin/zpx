@@ -378,6 +378,28 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
     }
 }
 
+test "[property] - [search space]: the tier 1 proteome of the goldens equals a plain construction" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.setMaxVariable(2);
+    const targets = [_]Input{.{ .role = .target, .text = @embedFile("data/space.fa") }};
+    const settings = space.Settings{ .profile = try rules.resolve("trypsin"), .modifications = &plan };
+    try expectMatchesOracle(allocator, settings, &targets, try build(allocator, settings, &targets));
+
+    var none = mods.Plan{};
+    const roles = [_]Input{
+        .{ .role = .target, .text = @embedFile("data/space.fa") },
+        .{ .role = .contaminant, .text = @embedFile("data/digest.fa") },
+        .{ .role = .decoy, .text = @embedFile("data/decoy-decoys.fa") },
+    };
+    const exact = space.Settings{ .profile = try rules.resolve("trypsin"), .modifications = &none, .decoys = .none, .identity = .exact };
+    try expectMatchesOracle(allocator, exact, &roles, try build(allocator, exact, &roles));
+}
+
 test "[property] - [search space]: every memory budget gives the same entries" {
     var prng = std.Random.DefaultPrng.init(0xb0d9);
     const random = prng.random();
