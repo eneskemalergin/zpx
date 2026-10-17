@@ -25,7 +25,7 @@ pub const HELP_TEXT =
     "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side.\n" ++
     "A decoy whose residues equal a target's, I read as L under --identity il, is kept and flagged as a collision; modifications are not compared.\n" ++
     "Memory holds the inputs, one byte per residue, and a fixed working set; a larger space is built in more slices of peptide mass, with the same output.\n" ++
-    "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped.\n" ++
+    "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped. A peptide longer than 65,534 residues fails the build; bound --length to avoid one.\n" ++
     "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
     "--format tsv writes one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
     "--format count writes the exact counts after the build: records, residues, spans, skipped, forms (peptidoform occurrences), slices, largest (span occurrences in the largest slice), targets, decoys, collisions.\n" ++

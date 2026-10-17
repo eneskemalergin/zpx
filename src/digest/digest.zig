@@ -376,9 +376,10 @@ fn runForms(
 ) !Counts {
     const unmodified = mods.Plan{};
     const plan = options.modifications orelse &unmodified;
-    // Without a window every form counts, so counting needs neither masses nor forms.
-    // Caps need the forms themselves; every other plan counts from prefix sums.
-    if (options.format == .count and options.mass == null and !plan.capped) return countForms(allocator, reader, options, plan, writer);
+    // Without a window, and when no form can weigh zero or less, every form counts, so counting
+    // needs neither masses nor forms. Caps need the forms themselves; every other plan counts
+    // from prefix sums.
+    if (options.format == .count and options.mass == null and !plan.capped and plan.formsHaveMass(options.min_len)) return countForms(allocator, reader, options, plan, writer);
     const unbounded = std.math.maxInt(mass.Mass);
     const window = options.mass orelse MassWindow{};
     const bounds = plan.deltaBounds();

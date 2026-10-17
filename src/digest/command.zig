@@ -344,7 +344,10 @@ fn parseOptions(
     } else if (plan.hasVariable()) {
         return error.VariableWithoutLimit;
     }
-    plan.checkResidues() catch return error.InvalidModification;
+    if (plan.residueWithoutMass()) |declaration| {
+        if (diagnostic) |detail| detail.value = declaration;
+        return error.ResidueWithoutMass;
+    }
     if (strict_sites) {
         if (plan.outsideUnimodSites()) |declaration| {
             if (diagnostic) |detail| detail.value = declaration;

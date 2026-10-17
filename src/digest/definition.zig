@@ -206,7 +206,7 @@ fn parseModifications(object: *const std.json.ObjectMap, plan: *mods.Plan, diagn
             plan.add(field[1], text) catch |err| return invalid(diagnostic, field[0], modificationMessage(err));
         }
     }
-    plan.checkResidues() catch return invalid(diagnostic, "fixed", modificationMessage(error.InvalidModification));
+    if (plan.residueWithoutMass() != null) return invalid(diagnostic, "fixed", "leaves a residue weighing zero or less");
     if (object.get("max_variable")) |field| {
         if (!plan.hasVariable()) return invalid(diagnostic, "max_variable", "requires variable modifications");
         const limit = try unsigned(field, null, "max_variable", 0, diagnostic);

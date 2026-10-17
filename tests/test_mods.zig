@@ -163,9 +163,13 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
         .{ .variable, "[Formyl]@K,S" },
         // On a fixed modification's slot, a variable one replaces it.
         .{ .variable, "[Propionyl]@K" },
+        // Takes a lone K below zero: such a form has no mass and is no peptidoform.
+        .{ .variable, "[-150]@C-term" },
         .{ .fixed, "[Carbamidomethyl]@C" },
         .{ .fixed, "[TMT6plex]@K,N-term" },
         .{ .fixed, "[Formula:C2H2O]@Protein-N-term:M" },
+        // One declaration on three end positions of a span.
+        .{ .fixed, "[Dimethyl]@N-term:Q,C-term,C-term:R" },
     };
     var prng = std.Random.DefaultPrng.init(17);
     const random = prng.random();
@@ -272,6 +276,22 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
     }
 }
 
+test "[edge] - [forms]: a declaration on several end positions keeps its forms in a mass window" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">q\nQAK\n" });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", allocator);
+    // QAK weighs 345.2 Da; the declaration sits on all four end positions, 745.2 Da in all.
+    const declaration = "[+100]@N-term,N-term:Q,C-term,C-term:K";
+    const forms = try runCommand(allocator, &.{ path, "--digest", "trypsin", "--fixed", declaration, "--mass", "740:750", "--format", "forms" });
+    try std.testing.expectEqualStrings("record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n0\tq\t0\t3\t0\t[+100]-Q[+100]AK[+100]-[+100]\t745.201218979\n", forms);
+    const count = try runCommand(allocator, &.{ path, "--digest", "trypsin", "--fixed", declaration, "--mass", "740:750", "--format", "count" });
+    try std.testing.expect(std.mem.indexOf(u8, count, "\tpeptidoforms=1\t") != null);
+}
+
 test "[integration] - [forms]: a definition file declares the same modifications as the options" {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
@@ -304,6 +324,7 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
         .{ .document = prefix ++ "\"fixed\":[\"[Oxidised]@M\"]}", .field = "fixed", .message = "names no Unimod record" },
         .{ .document = prefix ++ "\"fixed\":[\"[Oxidation]@m\"]}", .field = "fixed", .message = "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini" },
         .{ .document = prefix ++ "\"fixed\":[\"[Carbamidomethyl]@C\",\"[Acetyl]@C\"]}", .field = "fixed", .message = "two fixed modifications on one position" },
+        .{ .document = prefix ++ "\"fixed\":[\"[-200]@M\"]}", .field = "fixed", .message = "leaves a residue weighing zero or less" },
         .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"]}", .field = "max_variable", .message = "required with variable modifications" },
         .{ .document = prefix ++ "\"max_variable\":1}", .field = "max_variable", .message = "requires variable modifications" },
         .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"],\"max_variable\":6}", .field = "max_variable", .message = "expected 0 to 5" },

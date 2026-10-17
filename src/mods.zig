@@ -620,14 +620,32 @@ pub const Plan = struct {
     }
 
     /// Fails when a fixed modification would leave a residue without a positive mass.
-    pub fn checkResidues(self: *const Plan) error{InvalidModification}!void {
+    pub fn checkResidues(self: *const Plan) error{ResidueWithoutMass}!void {
+        if (self.residueWithoutMass() != null) return error.ResidueWithoutMass;
+    }
+
+    /// The declaration of a fixed modification that leaves a residue weighing zero or less, or
+    /// null when every modified residue keeps a positive mass.
+    pub fn residueWithoutMass(self: *const Plan) ?[]const u8 {
         const standard = mass.Residues.standard();
         for (self.fixed_residue) |row| {
             for (row, 0..) |id, letter| {
                 if (id == 0) continue;
-                if (@as(i128, standard.masses[letter]) + self.fixed[id - 1].delta <= 0) return error.InvalidModification;
+                if (@as(i128, standard.masses[letter]) + self.fixed[id - 1].delta <= 0) return self.fixedDeclaration(id - 1);
             }
         }
+        return null;
+    }
+
+    /// The declaration text of fixed modification `id`: fixed ids follow the order added.
+    fn fixedDeclaration(self: *const Plan, id: usize) []const u8 {
+        var seen: usize = 0;
+        for (self.declarations[0..self.declaration_count]) |entry| {
+            if (entry.kind != .fixed) continue;
+            if (seen == id) return self.text[entry.start..][0..entry.len];
+            seen += 1;
+        }
+        unreachable;
     }
 
     /// The term of fixed modification `id`, as declared.
@@ -652,44 +670,79 @@ pub const Plan = struct {
         return out[0..len];
     }
 
-    /// How far modifications can move a span's mass from its residues plus water: every
-    /// conditional fixed modification, and up to `max_variable` variable ones, each of which may
-    /// also take a fixed one's place.
+    /// How far modifications can move a span's mass from its residues plus water: the
+    /// conditional fixed modifications on the span's end positions, and up to `max_variable`
+    /// variable ones, each of which may also take a fixed one's place.
     pub fn deltaBounds(self: *const Plan) struct { up: u64, down: u64 } {
         var up: u64 = 0;
         var down: u64 = 0;
         var largest_fixed: u64 = 0;
         var smallest_fixed: u64 = 0;
-        const conditional = self.conditionalFixed();
-        for (conditional[0..self.fixed_count], self.fixed[0..self.fixed_count]) |is_conditional, entry| {
+        for (self.fixed[0..self.fixed_count]) |entry| {
             if (entry.delta > 0) largest_fixed = @max(largest_fixed, @as(u64, @intCast(entry.delta))) else smallest_fixed = @max(smallest_fixed, @abs(entry.delta));
-            if (!is_conditional) continue;
-            // A conditional fixed modification applies at most once per end of a span.
-            if (entry.delta > 0) up +|= 2 * @as(u64, @intCast(entry.delta)) else down +|= 2 * @abs(entry.delta);
         }
-        var largest_up: u64 = 0;
-        var largest_down: u64 = 0;
-        for (self.variable[0..self.variable_count]) |entry| {
-            if (entry.delta > 0) largest_up = @max(largest_up, @as(u64, @intCast(entry.delta))) else largest_down = @max(largest_down, @abs(entry.delta));
-        }
+        const ends = self.endBounds();
+        up +|= ends.up;
+        down +|= ends.down;
+        const variable = self.variableBounds();
         // A variable modification replacing a fixed one also removes the fixed one's delta.
-        up +|= (largest_up +| smallest_fixed) *| self.max_variable;
-        down +|= (largest_down +| largest_fixed) *| self.max_variable;
+        up +|= (variable.up +| smallest_fixed) *| self.max_variable;
+        down +|= (variable.down +| largest_fixed) *| self.max_variable;
         return .{ .up = up, .down = down };
     }
 
-    /// Fixed modifications not on a residue anywhere: they depend on the span's ends.
-    fn conditionalFixed(self: *const Plan) [max_declarations]bool {
-        var conditional: [max_declarations]bool = @splat(false);
-        for (self.fixed_group) |id| {
-            if (id != 0) conditional[id - 1] = true;
+    /// Whether every form of a span of at least `min_len` residues weighs more than zero. Each
+    /// residue weighs at least the lightest residue, with or without its fixed modification on
+    /// residues anywhere, and a variable modification there replaces that one; so a form weighs
+    /// at least water and `min_len` lightest residues, less what the fixed modifications on the
+    /// end positions and `max_variable` variable ones can take away.
+    pub fn formsHaveMass(self: *const Plan, min_len: usize) bool {
+        const standard = mass.Residues.standard();
+        const modified = self.residues();
+        var lightest: u64 = std.math.maxInt(u64);
+        for (standard.masses, modified.masses) |plain, fixed| {
+            // Letters without a mass give no span.
+            if (plain == 0) continue;
+            lightest = @min(lightest, plain, fixed);
         }
-        for (self.fixed_residue[1..]) |row| {
-            for (row) |id| if (id != 0) {
-                conditional[id - 1] = true;
-            };
+        const least = @as(u128, mass.water) + @as(u128, min_len) * lightest;
+        const lowered = @as(u128, self.endBounds().down) + @as(u128, self.variableBounds().down) * self.max_variable;
+        return least > lowered;
+    }
+
+    /// The most the fixed modifications on a span's end positions add and take away. They sit on
+    /// four positions, at most one on each: the N-terminal group and residue, the C-terminal
+    /// residue and group. One declaration may take several of them.
+    fn endBounds(self: *const Plan) struct { up: u64, down: u64 } {
+        const group = self.fixed_group;
+        const residue = self.fixed_residue;
+        const n_residue = [_][26]u8{ residue[@intFromEnum(Where.n_term)], residue[@intFromEnum(Where.protein_n_term)] };
+        const c_residue = [_][26]u8{ residue[@intFromEnum(Where.c_term)], residue[@intFromEnum(Where.protein_c_term)] };
+        const positions = [_][]const u8{ &.{ group[0], group[2] }, std.mem.sliceAsBytes(&n_residue), std.mem.sliceAsBytes(&c_residue), &.{ group[1], group[3] } };
+        var up: u64 = 0;
+        var down: u64 = 0;
+        for (positions) |ids| {
+            var most_up: u64 = 0;
+            var most_down: u64 = 0;
+            for (ids) |id| {
+                if (id == 0) continue;
+                const delta = self.fixed[id - 1].delta;
+                if (delta > 0) most_up = @max(most_up, @as(u64, @intCast(delta))) else most_down = @max(most_down, @abs(delta));
+            }
+            up +|= most_up;
+            down +|= most_down;
         }
-        return conditional;
+        return .{ .up = up, .down = down };
+    }
+
+    /// The largest delta of one variable modification up, and down.
+    fn variableBounds(self: *const Plan) struct { up: u64, down: u64 } {
+        var up: u64 = 0;
+        var down: u64 = 0;
+        for (self.variable[0..self.variable_count]) |entry| {
+            if (entry.delta > 0) up = @max(up, @as(u64, @intCast(entry.delta))) else down = @max(down, @abs(entry.delta));
+        }
+        return .{ .up = up, .down = down };
     }
 };
 
@@ -1492,7 +1545,8 @@ test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications
     try std.testing.expect(residue_only.onlyResidueFixed());
     var heavy = Plan{};
     try heavy.add(.fixed, "[-100]@G");
-    try std.testing.expectError(error.InvalidModification, heavy.checkResidues());
+    try std.testing.expectError(error.ResidueWithoutMass, heavy.checkResidues());
+    try std.testing.expectEqualStrings("[-100]@G", heavy.residueWithoutMass().?);
 }
 
 /// The reference: every slot's options from the declarations alone, every combination within
@@ -1712,6 +1766,25 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 try std.testing.expectEqual(within, placer.countWithin(base, low, high));
             }
         }
+    }
+}
+
+test "[unit] - [declarations]: forms have a mass unless the modifications can take it all away" {
+    const cases = [_]struct { declarations: []const struct { Kind, []const u8 }, max_variable: u8, min_len: usize, has_mass: bool }{
+        .{ .declarations = &.{.{ .variable, "[Oxidation]@M" }}, .max_variable = 3, .min_len = 1, .has_mass = true },
+        // Water and glycine are 75 Da; two pyro-Glu forms take 34 Da.
+        .{ .declarations = &.{.{ .variable, "[Gln->pyro-Glu]@N-term:Q" }}, .max_variable = 2, .min_len = 1, .has_mass = true },
+        .{ .declarations = &.{.{ .variable, "[-150]@C-term" }}, .max_variable = 1, .min_len = 1, .has_mass = false },
+        .{ .declarations = &.{.{ .variable, "[-150]@C-term" }}, .max_variable = 1, .min_len = 3, .has_mass = true },
+        // A fixed modification on four end positions takes 4 x 40 Da; two residues weigh at least 114.
+        .{ .declarations = &.{.{ .fixed, "[-40]@N-term,N-term:G,C-term,C-term:A" }}, .max_variable = 0, .min_len = 2, .has_mass = false },
+        .{ .declarations = &.{.{ .fixed, "[-40]@N-term,N-term:G,C-term,C-term:A" }}, .max_variable = 0, .min_len = 3, .has_mass = true },
+    };
+    for (cases) |case| {
+        var plan = Plan{};
+        for (case.declarations) |declaration| try plan.add(declaration[0], declaration[1]);
+        if (case.max_variable > 0) try plan.setMaxVariable(case.max_variable);
+        try std.testing.expectEqual(case.has_mass, plan.formsHaveMass(case.min_len));
     }
 }
 

@@ -389,7 +389,7 @@ pub const Space = struct {
     ends_used: u8,
     /// Every span has one form: no variable modification, no fixed one that depends on the ends.
     single_form: bool,
-    /// Every form of every span is in the space: no mass bounds, no cap, no negative delta.
+    /// Every form of every span is in the space: no mass bounds, no cap, and every form has a mass.
     every_form: bool,
     /// Every modification sits on a residue anywhere, so a peptide without a residue some
     /// variable one takes has one form.
@@ -435,7 +435,7 @@ pub const Space = struct {
             .entry_max = window.max,
             .ends_used = endsUsed(modifications),
             .single_form = modifications.onlyResidueFixed(),
-            .every_form = settings.mass == null and !modifications.capped and bounds.down == 0,
+            .every_form = settings.mass == null and !modifications.capped and modifications.formsHaveMass(settings.min_len),
             .anywhere_only = modifications.anywhereOnly(),
         };
     }
