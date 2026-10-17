@@ -7,6 +7,7 @@ const std = @import("std");
 const digest = @import("digest");
 const identity = @import("identity");
 const mass = @import("mass");
+const sort = @import("sort");
 
 /// Peptide groups: the target side by role, and every decoy (generated, decoy inputs, and
 /// tagged records passed through).
@@ -201,16 +202,20 @@ pub const Analysis = struct {
             result.entrapment_shared_il = entrapment_shared;
             result.entrapment_ratio = .of(ratio(entrapment_all - entrapment_shared, entrapment_known));
         }
+        return result;
+    }
 
-        var sequences = try identity.PeptideSet.init(allocator, residues, self.sequences.items, .exact);
+    /// How many records repeat an earlier record's identifier, and its sequence.
+    pub fn duplicates(self: *const Analysis) !Duplicates {
+        const allocator = self.allocator;
+        var sequences = try identity.PeptideSet.init(allocator, self.residues.residues.items, self.sequences.items, .exact);
         defer sequences.deinit();
         var names = try identity.PeptideSet.init(allocator, self.names.residues.items, self.name_spans.items, .exact);
         defer names.deinit();
-        result.duplicates = .{
+        return .{
             .identifiers = self.name_spans.items.len - names.count(),
             .sequences = self.sequences.items.len - sequences.count(),
         };
-        return result;
     }
 };
 
@@ -273,8 +278,11 @@ pub const Overlap = struct {
     mass_distance: Fixed = .of(0),
     entrapment_shared_il: ?usize = null,
     entrapment_ratio: ?Fixed = null,
-    duplicates: struct { identifiers: usize = 0, sequences: usize = 0 } = .{},
+    /// Filled by `Analysis.duplicates`, which `finish` leaves to the caller that reports it.
+    duplicates: Duplicates = .{},
 };
+
+pub const Duplicates = struct { identifiers: usize = 0, sequences: usize = 0 };
 
 fn ratio(numerator: usize, denominator: usize) f64 {
     if (denominator == 0) return 0;
@@ -402,63 +410,31 @@ fn massesOf(allocator: std.mem.Allocator, set: *const identity.PeptideSet) ![]ma
         }
         masses.appendAssumeCapacity(total);
     }
-    try radixSort(allocator, masses.items);
+    try sortMasses(allocator, masses.items);
     return masses.toOwnedSlice(allocator);
 }
 
-/// Spans by increasing offset: a least-significant-digit radix sort on the 32-bit offset.
+/// Spans by increasing offset, a byte of it at a time.
 fn sortByOffset(allocator: std.mem.Allocator, spans: []identity.Span) !void {
     const scratch = try allocator.alloc(identity.Span, spans.len);
     defer allocator.free(scratch);
-    var from = spans;
-    var to = scratch;
-    for (0..4) |digit| {
-        const shift: u5 = @intCast(digit * 8);
-        var counts: [256]usize = @splat(0);
-        for (from) |span| counts[@as(u8, @truncate(span.offset >> shift))] += 1;
-        if (std.mem.indexOfScalar(usize, &counts, from.len) != null) continue;
-        var total: usize = 0;
-        for (&counts) |*count| {
-            const here = count.*;
-            count.* = total;
-            total += here;
+    var counts: [256]u32 = undefined;
+    sort.radix(identity.Span, 8, spans, scratch, &counts, struct {
+        fn of(span: identity.Span) u32 {
+            return span.offset;
         }
-        for (from) |span| {
-            const bucket = @as(u8, @truncate(span.offset >> shift));
-            to[counts[bucket]] = span;
-            counts[bucket] += 1;
-        }
-        std.mem.swap([]identity.Span, &from, &to);
-    }
-    if (from.ptr != spans.ptr) @memcpy(spans, from);
+    }.of);
 }
 
-/// Ascending, by 16-bit digits from the least significant, skipping digits every value shares.
-fn radixSort(allocator: std.mem.Allocator, values: []u64) !void {
+/// Ascending, sixteen bits at a time.
+fn sortMasses(allocator: std.mem.Allocator, values: []u64) !void {
     const scratch = try allocator.alloc(u64, values.len);
     defer allocator.free(scratch);
-    if (values.len == 0) return;
     const counts = try allocator.alloc(u32, 1 << 16);
     defer allocator.free(counts);
-    var from = values;
-    var to = scratch;
-    for (0..4) |digit| {
-        const shift: u6 = @intCast(digit * 16);
-        @memset(counts, 0);
-        for (from) |value| counts[@as(u16, @truncate(value >> shift))] += 1;
-        if (counts[@as(u16, @truncate(from[0] >> shift))] == from.len) continue;
-        var total: u32 = 0;
-        for (counts) |*count| {
-            const here = count.*;
-            count.* = total;
-            total += here;
+    sort.radix(u64, 16, values, scratch, counts, struct {
+        fn of(value: u64) u64 {
+            return value;
         }
-        for (from) |value| {
-            const bucket = @as(u16, @truncate(value >> shift));
-            to[counts[bucket]] = value;
-            counts[bucket] += 1;
-        }
-        std.mem.swap([]u64, &from, &to);
-    }
-    if (from.ptr != values.ptr) @memcpy(values, from);
+    }.of);
 }

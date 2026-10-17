@@ -24,6 +24,7 @@ const digest = @import("digest");
 const fasta = @import("fasta");
 const mass = @import("mass");
 const mods = @import("mods");
+const residue = @import("residue");
 const rules = @import("rules");
 
 pub const InputRole = decoy.InputRole;
@@ -52,16 +53,10 @@ pub const max_peptide_len = std.math.maxInt(u16) - 1;
 
 /// The set definition of one search space.
 pub const Settings = struct {
-    profile: rules.Profile,
-    specificity: cleavage.Specificity = .full,
-    /// Ignored when `specificity` is `.none`.
-    missed: usize = 0,
-    min_len: usize = 1,
-    max_len: usize = std.math.maxInt(usize),
-    initiator_met: bool = false,
-    /// Bounds on each entry's mass; null keeps every mass. Its `residues` table is not used: the
-    /// modifications decide the residue masses.
-    mass: ?mass.Window = null,
+    /// The rule and every digestion setting. `set.mass` bounds each entry's mass, null keeping
+    /// every mass; its `residues` table is not used, as the modifications decide residue masses.
+    /// `set.nonspecific_sites` is not used either: the space reads no missed counts.
+    set: digest.SpanSet,
     modifications: ?*const mods.Plan = null,
     decoys: Decoys = .@"enzyme-reverse",
     identity: Identity = .il,
@@ -334,10 +329,10 @@ fn bucketOf(slice: Slice, value: u64) usize {
 
 /// The first four residues, I read as L, big-endian, zero past the end.
 fn prefixOf(residues: []const u8) u32 {
-    if (residues.len >= 4) return @truncate(foldWord(std.mem.readInt(u32, residues[0..4], .big)));
+    if (residues.len >= 4) return @truncate(residue.foldWord(std.mem.readInt(u32, residues[0..4], .big)));
     var prefix: u32 = 0;
     for (0..4) |index| {
-        const letter: u32 = if (index < residues.len) foldLetter(residues[index]) else 0;
+        const letter: u32 = if (index < residues.len) residue.foldLetter(residues[index]) else 0;
         prefix = prefix << 8 | letter;
     }
     return prefix;
@@ -348,14 +343,10 @@ fn decoyPrefix(side: rules.Direction, residues: []const u8) u32 {
     var prefix: u32 = 0;
     for (0..4) |index| {
         // The reversal is its own inverse: the decoy's residue at `index` comes from there.
-        const letter: u32 = if (index < residues.len) foldLetter(residues[Space.decoyPosition(side, index, residues.len)]) else 0;
+        const letter: u32 = if (index < residues.len) residue.foldLetter(residues[Space.decoyPosition(side, index, residues.len)]) else 0;
         prefix = prefix << 8 | letter;
     }
     return prefix;
-}
-
-fn foldLetter(letter: u8) u8 {
-    return if (letter == 'I') 'L' else letter;
 }
 
 /// A range of peptide masses built at once, in buckets sorted one by one: whole bins `first` to
@@ -414,13 +405,13 @@ pub const Space = struct {
     overfull: Slice = .{ .min = 0, .max = 0, .spans = 0 },
 
     pub fn init(allocator: std.mem.Allocator, settings: Settings) !Space {
-        if (settings.min_len == 0 or settings.min_len > settings.max_len) return error.InvalidLength;
+        if (settings.set.min_len == 0 or settings.set.min_len > settings.set.max_len) return error.InvalidLength;
         const modifications = settings.modifications orelse &empty_plan;
         try modifications.checkResidues();
         const table = modifications.residues();
         if (settings.identity == .il and table.of('I') != table.of('L')) return error.IlMassMismatch;
-        const side: rules.Direction = if (settings.decoys == .none) .after else (decoy.cleavageOf(settings.profile.rule) orelse return error.RuleWithoutCleavageSide).side;
-        const window = settings.mass orelse mass.Window{};
+        const side: rules.Direction = if (settings.decoys == .none) .after else (decoy.cleavageOf(settings.set.profile.rule) orelse return error.RuleWithoutCleavageSide).side;
+        const window = settings.set.mass orelse mass.Window{};
         if (window.min > window.max) return error.InvalidMass;
         const bounds = modifications.deltaBounds();
         const unbounded = std.math.maxInt(mass.Mass);
@@ -435,7 +426,7 @@ pub const Space = struct {
             .entry_max = window.max,
             .ends_used = endsUsed(modifications),
             .single_form = modifications.onlyResidueFixed(),
-            .every_form = settings.mass == null and !modifications.capped and modifications.formsHaveMass(settings.min_len),
+            .every_form = settings.set.mass == null and !modifications.capped and modifications.formsHaveMass(settings.set.min_len),
             .anywhere_only = modifications.anywhereOnly(),
         };
     }
@@ -516,19 +507,13 @@ pub const Space = struct {
         return self.residues.items[self.records.items[index].offset..self.recordEnd(index)];
     }
 
+    /// The settings' spans whose peptide mass is `min` to `max`.
     fn spanSet(self: *const Space, min: u64, max: u64) digest.SpanSet {
-        const settings = self.settings;
-        return .{
-            .profile = settings.profile,
-            .specificity = settings.specificity,
-            .missed = settings.missed,
-            .min_len = settings.min_len,
-            .max_len = settings.max_len,
-            .initiator_met = settings.initiator_met,
-            .mass = .{ .min = min, .max = max, .residues = self.modifications.residues() },
-            // The space reads no missed counts.
-            .nonspecific_sites = false,
-        };
+        var set = self.settings.set;
+        set.mass = .{ .min = min, .max = max, .residues = self.modifications.residues() };
+        // The space reads no missed counts.
+        set.nonspecific_sites = false;
+        return set;
     }
 
     /// Counts every span and peptidoform exactly, without building any, and divides the peptide
@@ -562,23 +547,13 @@ pub const Space = struct {
         for (histogram, 0..) |count, bin| {
             if (count == 0) continue;
             if (count > self.capacity or binHigh(bin) - binLow(bin) >= max_bucket_width) {
-                if (current) |slice| try self.slices.append(allocator, slice);
-                current = null;
+                try self.flush(&current);
                 try self.divide(@max(binLow(bin), self.span_min), @min(binHigh(bin), self.span_max));
                 continue;
             }
-            if (current) |*slice| {
-                if (slice.spans + count <= self.capacity) {
-                    slice.spans += count;
-                    slice.max = binHigh(bin);
-                    slice.last = bin;
-                    continue;
-                }
-                try self.slices.append(allocator, slice.*);
-            }
-            current = .{ .min = binLow(bin), .max = binHigh(bin), .first = bin, .last = bin, .spans = count };
+            try self.pack(&current, .{ .min = binLow(bin), .max = binHigh(bin), .first = bin, .last = bin, .spans = count });
         }
-        if (current) |slice| try self.slices.append(allocator, slice);
+        try self.flush(&current);
         for (self.slices.items) |*slice| {
             slice.min = @max(slice.min, self.span_min);
             slice.max = @min(slice.max, self.span_max);
@@ -608,7 +583,7 @@ pub const Space = struct {
                 if (self.every_form) try placer.prepareCounting(protein) else try placer.prepare(protein);
             }
             var counter = PlanCounter{ .space = self, .spans = &spans, .placer = &placer, .protein_len = protein.len, .histogram = histogram, .count_forms = count_forms };
-            try eachSpan(&spans, self.settings.specificity, &counter);
+            try eachSpan(&spans, self.settings.set.specificity, &counter);
         }
     }
 
@@ -664,7 +639,7 @@ pub const Space = struct {
             if (protein.len == 0) continue;
             try spans.prepare(protein);
             var counter = PartCounter{ .parts = parts, .low = low, .shift = shift };
-            try eachSpan(&spans, self.settings.specificity, &counter);
+            try eachSpan(&spans, self.settings.set.specificity, &counter);
         }
 
         var current: ?Slice = null;
@@ -673,8 +648,7 @@ pub const Space = struct {
             const part_low = low + (@as(u64, part) << shift);
             const part_high = @min(high, part_low + ((@as(u64, 1) << shift) - 1));
             if (count > self.capacity) {
-                if (current) |slice| try self.slices.append(allocator, slice);
-                current = null;
+                try self.flush(&current);
                 if (shift == 0) {
                     self.overfull = .{ .min = part_low, .max = part_high, .spans = count };
                     return error.PeptideMassTooCrowded;
@@ -682,22 +656,40 @@ pub const Space = struct {
                 try self.divide(part_low, part_high);
                 continue;
             }
-            if (current) |*slice| {
-                if (slice.spans + count <= self.capacity) {
-                    // Empty parts between keep their zero counts: buckets are contiguous.
-                    for (slice.last + 1..part) |_| try self.part_counts.append(allocator, 0);
-                    try self.part_counts.append(allocator, count);
-                    slice.spans += count;
-                    slice.max = part_high;
-                    slice.last = part;
-                    continue;
-                }
-                try self.slices.append(allocator, slice.*);
-            }
-            current = .{ .min = part_low, .max = part_high, .first = part, .last = part, .whole = false, .low = low, .shift = shift, .counts = self.part_counts.items.len, .spans = count };
-            try self.part_counts.append(allocator, count);
+            try self.pack(&current, .{ .min = part_low, .max = part_high, .first = part, .last = part, .whole = false, .low = low, .shift = shift, .spans = count });
         }
-        if (current) |slice| try self.slices.append(allocator, slice);
+        try self.flush(&current);
+    }
+
+    /// Adds `unit`, one bin or one part of a divided range, to the slice being packed, or starts
+    /// a new slice with it when the current one cannot hold its span occurrences too.
+    fn pack(self: *Space, current: *?Slice, unit: Slice) !void {
+        const allocator = self.allocator;
+        if (current.*) |*slice| {
+            if (slice.spans + unit.spans <= self.capacity) {
+                if (!slice.whole) {
+                    // Empty parts between keep their zero counts: buckets are contiguous.
+                    for (slice.last + 1..unit.first) |_| try self.part_counts.append(allocator, 0);
+                    try self.part_counts.append(allocator, unit.spans);
+                }
+                slice.spans += unit.spans;
+                slice.max = unit.max;
+                slice.last = unit.last;
+                return;
+            }
+            try self.slices.append(allocator, slice.*);
+        }
+        current.* = unit;
+        if (!unit.whole) {
+            current.*.?.counts = self.part_counts.items.len;
+            try self.part_counts.append(allocator, unit.spans);
+        }
+    }
+
+    /// Ends the slice being packed, if any.
+    fn flush(self: *Space, current: *?Slice) !void {
+        if (current.*) |slice| try self.slices.append(self.allocator, slice);
+        current.* = null;
     }
 
     /// The entries in order. Plans the slices first when `plan` has not run, without counting
@@ -1109,7 +1101,7 @@ pub const Iterator = struct {
                 .role = if (stored.role == .decoy) .decoy else .target,
                 .initiator = spans.options.initiator_start,
             };
-            try eachSpan(spans, space.settings.specificity, &collector);
+            try eachSpan(spans, space.settings.set.specificity, &collector);
         }
         for (0..buckets) |bucket| {
             if (self.cursors[bucket] != self.starts[bucket + 1]) return error.PlanMismatch;
@@ -1719,26 +1711,16 @@ fn orderFolded(a: []const u8, b: []const u8) std.math.Order {
     const n = @min(a.len, b.len);
     var at: usize = 0;
     while (at + 8 <= n) : (at += 8) {
-        const x = foldWord(std.mem.readInt(u64, a[at..][0..8], .big));
-        const y = foldWord(std.mem.readInt(u64, b[at..][0..8], .big));
+        const x = residue.foldWord(std.mem.readInt(u64, a[at..][0..8], .big));
+        const y = residue.foldWord(std.mem.readInt(u64, b[at..][0..8], .big));
         if (x != y) return std.math.order(x, y);
     }
     while (at < n) : (at += 1) {
-        const x = foldLetter(a[at]);
-        const y = foldLetter(b[at]);
+        const x = residue.foldLetter(a[at]);
+        const y = residue.foldLetter(b[at]);
         if (x != y) return std.math.order(x, y);
     }
     return std.math.order(a.len, b.len);
-}
-
-/// Eight residues with every I made L. Residues are below 0x80, so the zero-byte test is exact.
-fn foldWord(word: u64) u64 {
-    const ones: u64 = 0x0101010101010101;
-    const low7 = 0x7f * ones;
-    const differ = word ^ ('I' * ones);
-    const nonzero = ((differ & low7) + low7) | differ;
-    const is_i = ~nonzero & (0x80 * ones);
-    return word ^ ((is_i >> 7) * ('I' ^ 'L'));
 }
 
 /// Peptide mass, then role, then residues (I read as L, then bytes), then the occurrence.
@@ -1759,7 +1741,7 @@ const ItemOrder = struct {
     fn digit(self: ItemOrder, item: Item, depth: usize) usize {
         const role = @as(usize, @intFromEnum(item.role())) * 27;
         if (depth >= item.len) return role;
-        return role + foldLetter(self.residues[item.offset + depth]) - 'A' + 1;
+        return role + residue.foldLetter(self.residues[item.offset + depth]) - 'A' + 1;
     }
 };
 
@@ -1776,7 +1758,7 @@ const DecoyRunOrder = struct {
     fn digit(self: DecoyRunOrder, index: u32, depth: usize) usize {
         const run = self.runs[index];
         if (depth >= run.residues_len) return 0;
-        return foldLetter(self.scratch[run.offset + depth]) - 'A' + 1;
+        return residue.foldLetter(self.scratch[run.offset + depth]) - 'A' + 1;
     }
 
     fn lessThan(self: DecoyRunOrder, a: *const u32, b: *const u32) bool {
@@ -2080,8 +2062,8 @@ test "[unit] - [search space]: folded order reads I as L, by words and by bytes 
     for (cases) |case| {
         var fa: [16]u8 = undefined;
         var fb: [16]u8 = undefined;
-        for (case[0], 0..) |letter, at| fa[at] = foldLetter(letter);
-        for (case[1], 0..) |letter, at| fb[at] = foldLetter(letter);
+        for (case[0], 0..) |letter, at| fa[at] = residue.foldLetter(letter);
+        for (case[1], 0..) |letter, at| fb[at] = residue.foldLetter(letter);
         const want = std.mem.order(u8, fa[0..case[0].len], fb[0..case[1].len]);
         try std.testing.expectEqual(want, orderFolded(case[0], case[1]));
         try std.testing.expectEqual(want.invert(), orderFolded(case[1], case[0]));

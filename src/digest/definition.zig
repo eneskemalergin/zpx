@@ -8,6 +8,7 @@
 const std = @import("std");
 
 const cleavage = @import("cleavage");
+const digest = @import("digest");
 const mass = @import("mass");
 const mods = @import("mods");
 const rules = @import("rules");
@@ -18,16 +19,11 @@ pub const SCHEMA_V1 = "zpx.definition.v1";
 /// The largest document read from a file, in bytes.
 pub const MAX_BYTES: usize = 1 << 20;
 
-/// A parsed definition. `profile` borrows `owned_rule` when the rule is inline; release with `deinit`.
+/// A parsed definition. `set.profile` borrows `owned_rule` when the rule is inline; release with
+/// `deinit`.
 pub const Definition = struct {
     owned_rule: ?rules.OwnedRule = null,
-    profile: rules.Profile,
-    specificity: cleavage.Specificity = .full,
-    missed: usize = 0,
-    min_len: usize = 1,
-    max_len: usize = std.math.maxInt(usize),
-    initiator_met: bool = false,
-    mass: ?mass.Window = null,
+    set: digest.SpanSet,
     modifications: mods.Plan = .{},
 
     pub fn deinit(self: *Definition) void {
@@ -87,32 +83,32 @@ pub fn parse(
 
     const rule_value = object.get("rule") orelse return invalid(diagnostic, "rule", "required field");
     var result: Definition = switch (rule_value) {
-        .string => |name| .{
+        .string => |name| .{ .set = .{
             .profile = rules.resolve(name) catch return invalid(diagnostic, "rule", "expected a supported profile name"),
-        },
+        } },
         .object => blk: {
             const owned = rules.compileRuleValue(allocator, &rule_value, diagnostic) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    rules.prependRuleKey(diagnostic, "rule");
+                    rules.prependRuleKey(diagnostic, "rule", null);
                     return error.InvalidDefinitionFile;
                 },
             };
-            break :blk .{ .owned_rule = owned, .profile = undefined };
+            break :blk .{ .owned_rule = owned, .set = .{ .profile = undefined } };
         },
         else => return invalid(diagnostic, "rule", "expected a profile name or a zpx.rule.v1 object"),
     };
     errdefer if (result.owned_rule) |*rule| rule.deinit();
-    if (result.owned_rule) |*rule| result.profile = rule.profile();
+    if (result.owned_rule) |*rule| result.set.profile = rule.profile();
 
     if (object.get("specificity")) |field| {
         if (field != .string) return invalid(diagnostic, "specificity", "expected full, semi, or none");
-        result.specificity = std.meta.stringToEnum(cleavage.Specificity, field.string) orelse
+        result.set.specificity = std.meta.stringToEnum(cleavage.Specificity, field.string) orelse
             return invalid(diagnostic, "specificity", "expected full, semi, or none");
     }
     if (object.get("missed")) |field| {
-        if (result.specificity == .none) return invalid(diagnostic, "missed", "does not apply to specificity none");
-        result.missed = try unsigned(field, null, "missed", 0, diagnostic);
+        if (result.set.specificity == .none) return invalid(diagnostic, "missed", "does not apply to specificity none");
+        result.set.missed = try unsigned(field, null, "missed", 0, diagnostic);
     }
     if (object.get("length")) |field| {
         const length = switch (field) {
@@ -120,15 +116,15 @@ pub fn parse(
             else => return invalid(diagnostic, "length", "expected an object"),
         };
         try rejectUnknownKeys(&length, LENGTH_KEYS[0..], "length", diagnostic);
-        if (length.get("min")) |min| result.min_len = try unsigned(min, "length", "min", 1, diagnostic);
+        if (length.get("min")) |min| result.set.min_len = try unsigned(min, "length", "min", 1, diagnostic);
         if (length.get("max")) |max| {
-            if (max != .null) result.max_len = try unsigned(max, "length", "max", 1, diagnostic);
+            if (max != .null) result.set.max_len = try unsigned(max, "length", "max", 1, diagnostic);
         }
-        if (result.max_len < result.min_len) return invalidIn(diagnostic, "length", "max", "expected null or at least min");
+        if (result.set.max_len < result.set.min_len) return invalidIn(diagnostic, "length", "max", "expected null or at least min");
     }
     if (object.get("initiator_met")) |field| {
         if (field != .bool) return invalid(diagnostic, "initiator_met", "expected true or false");
-        result.initiator_met = field.bool;
+        result.set.initiator_met = field.bool;
     }
     if (object.get("mass")) |field| {
         const bounds = switch (field) {
@@ -142,14 +138,14 @@ pub fn parse(
             if (max != .null) window.max = try daltons(max, "max", diagnostic);
         }
         if (window.max < window.min) return invalidIn(diagnostic, "mass", "max", "expected null or at least min");
-        result.mass = window;
+        result.set.mass = window;
     }
     if (object.get("fixed_mods")) |field| {
         const entries = switch (field) {
             .object => |entries| entries,
             else => return invalid(diagnostic, "fixed_mods", "expected an object"),
         };
-        if (result.mass == null) return invalid(diagnostic, "fixed_mods", "requires mass");
+        if (result.set.mass == null) return invalid(diagnostic, "fixed_mods", "requires mass");
         const message = "expected residues A-Z with masses, each modified once, staying positive";
         var iterator = entries.iterator();
         while (iterator.next()) |entry| {
@@ -174,7 +170,7 @@ pub fn parse(
         if (result.modifications.residueWithoutMass() != null) return invalid(diagnostic, "fixed_mods", message);
     }
     if (version == 2) try parseModifications(&object, &result.modifications, diagnostic);
-    if (result.mass) |*window| window.residues = result.modifications.residues();
+    if (result.set.mass) |*window| window.residues = result.modifications.residues();
     return result;
 }
 
@@ -282,6 +278,6 @@ fn invalidIn(
     message: []const u8,
 ) error{InvalidDefinitionFile} {
     rules.recordRuleField(diagnostic, key, message);
-    if (parent) |name| rules.prependRuleKey(diagnostic, name);
+    if (parent) |name| rules.prependRuleKey(diagnostic, name, null);
     return error.InvalidDefinitionFile;
 }

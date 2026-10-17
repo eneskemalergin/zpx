@@ -38,10 +38,11 @@ pub const Checker = struct {
     tag_count: usize = 0,
     tag_records: [max_tags]usize = @splat(0),
     residues: [26]u64 = @splat(0),
-    records_with: [rare_letters.len]usize = @splat(0),
+    records_with: [rare_letters.len]u64 = @splat(0),
     role_records: std.enums.EnumArray(decoy.Role, usize) = .initFill(0),
     role_residues: std.enums.EnumArray(decoy.Role, usize) = .initFill(0),
-    /// Every identifier and sequence, for duplicates; sequences are the analysis's when there is one.
+    /// Every identifier and sequence, for duplicates, when there is no analysis; with one, the
+    /// analysis holds them.
     names: identity.Store,
     name_spans: std.ArrayList(identity.Span) = .empty,
     sequences: identity.Store,
@@ -100,8 +101,6 @@ pub const Checker = struct {
                 tagged = true;
             }
 
-            const name = try self.names.append(record.identifier);
-            try self.name_spans.append(self.allocator, .{ .offset = name, .len = @intCast(record.identifier.len) });
             if (self.analysis) |analysis| {
                 const group: overlap.Group = if (tagged or counts.role == .decoy) .decoys else switch (counts.role) {
                     .target => .targets,
@@ -111,6 +110,8 @@ pub const Checker = struct {
                 };
                 try analysis.add(group, "", record.identifier, sequence);
             } else {
+                const name = try self.names.append(record.identifier);
+                try self.name_spans.append(self.allocator, .{ .offset = name, .len = @intCast(record.identifier.len) });
                 const offset = try self.sequences.append(sequence);
                 try self.sequence_spans.append(self.allocator, .{ .offset = offset, .len = @intCast(sequence.len) });
             }
@@ -120,9 +121,11 @@ pub const Checker = struct {
     /// The finished report's contents.
     pub fn finish(self: *Checker, inputs: []const InputCounts) !Report {
         var report = Report{ .checker = self, .inputs = inputs };
-        var names = try identity.PeptideSet.initCounting(self.allocator, self.names.residues.items, self.name_spans.items, .exact, null);
+        const name_residues = if (self.analysis) |analysis| analysis.names.residues.items else self.names.residues.items;
+        const name_spans = if (self.analysis) |analysis| analysis.name_spans.items else self.name_spans.items;
+        var names = try identity.PeptideSet.initCounting(self.allocator, name_residues, name_spans, .exact, null);
         defer names.deinit();
-        report.duplicate_identifiers = self.name_spans.items.len - names.count();
+        report.duplicate_identifiers = name_spans.len - names.count();
         report.identifier_examples = try identifierExamples(self.allocator, &names);
 
         const residues = if (self.analysis) |analysis| analysis.residues.residues.items else self.sequences.residues.items;
@@ -130,7 +133,7 @@ pub const Checker = struct {
         var sequences = try identity.PeptideSet.initCounting(self.allocator, residues, spans, .exact, null);
         defer sequences.deinit();
         report.duplicate_sequences = spans.len - sequences.count();
-        report.sequence_examples = try sequenceExamples(self.allocator, &sequences, spans, self.names.residues.items, self.name_spans.items);
+        report.sequence_examples = try sequenceExamples(self.allocator, &sequences, spans, name_residues, name_spans);
 
         if (self.analysis) |analysis| {
             report.overlap = try analysis.finish();
@@ -261,8 +264,6 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
         tags[tag_len] = .{ .tag = tag, .records = records };
         tag_len += 1;
     }
-    var records_with: [rare_letters.len]u64 = undefined;
-    for (&records_with, checker.records_with) |*out, value| out.* = value;
 
     const Peptides = struct {
         occurrences: PerRole,
@@ -304,7 +305,7 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
             .decoy_inputs = RoleCounts{ .records = checker.role_records.get(.decoy_inputs), .residues = checker.role_residues.get(.decoy_inputs) },
         },
         .residues = LetterCounts("ABCDEFGHIJKLMNOPQRSTUVWXYZ"){ .counts = &checker.residues },
-        .records_with = LetterCounts(rare_letters){ .counts = &records_with },
+        .records_with = LetterCounts(rare_letters){ .counts = &checker.records_with },
         .malformed = .{
             .count = .{
                 .sequence_before_header = counts.get(.sequence_before_header),

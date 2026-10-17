@@ -4,6 +4,7 @@ const std = @import("std");
 
 const cli = @import("cli");
 const cleavage = @import("cleavage");
+const decoy = @import("decoy");
 const definition = @import("definition");
 const digest = @import("digest");
 const fasta = @import("fasta");
@@ -91,11 +92,11 @@ pub fn run(
         }
     }
 
-    const options = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, &plan, .digest, diagnostic);
-    var reader = try openInput(allocator, io, options.input, diagnostic);
+    const request = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, &plan, .digest, diagnostic);
+    var reader = try openInput(allocator, io, request.input, diagnostic);
     defer reader.deinit();
-    return digest.runReader(allocator, &reader, options, writer) catch |err| {
-        recordInputFailure(&reader, options.input, diagnostic);
+    return digest.runReader(allocator, &reader, request.options, writer) catch |err| {
+        recordInputFailure(&reader, request.input, diagnostic);
         return err;
     };
 }
@@ -133,7 +134,7 @@ pub fn parseInspection(
     diagnostic: ?*Diagnostic,
 ) !digest.Options {
     var unused: mods.Plan = .{};
-    return parseOptions(allocator, io, args, owned_rule, owned_definition, &unused, .inspection, diagnostic);
+    return (try parseOptions(allocator, io, args, owned_rule, owned_definition, &unused, .inspection, diagnostic)).options;
 }
 
 /// Parses the rule, digestion, and modification options of a job that builds a whole set, such as
@@ -147,9 +148,115 @@ pub fn parseSetOptions(
     owned_definition: *?definition.Definition,
     plan: *mods.Plan,
     diagnostic: ?*Diagnostic,
-) !digest.Options {
+) !Request {
     return parseOptions(allocator, io, args, owned_rule, owned_definition, plan, .set, diagnostic);
 }
+
+/// The options that name a cleavage rule: a profile, a rule file, or a custom residue rule.
+pub const RuleOptions = struct {
+    profile_name: ?[]const u8 = null,
+    rule_file: ?[]const u8 = null,
+    cut_after: ?[]const u8 = null,
+    cut_before: ?[]const u8 = null,
+    restrict: ?[]const u8 = null,
+
+    /// Takes `arg` and its value when `arg` is one of these options; false when it is not.
+    pub fn take(self: *RuleOptions, arg: []const u8, args: *cli.Args) !bool {
+        const options = [_]struct { []const u8, *?[]const u8 }{
+            .{ "--digest", &self.profile_name },
+            .{ "--rule-file", &self.rule_file },
+            .{ "--cut-after", &self.cut_after },
+            .{ "--cut-before", &self.cut_before },
+            .{ "--restrict", &self.restrict },
+        };
+        for (options) |option| {
+            if (!std.mem.eql(u8, arg, option[0])) continue;
+            if (option[1].* != null) return error.RepeatedOption;
+            option[1].* = try args.requireValue();
+            return true;
+        }
+        return false;
+    }
+
+    /// Whether any rule option was given.
+    pub fn given(self: RuleOptions) bool {
+        return self.profile_name != null or self.rule_file != null or self.custom();
+    }
+
+    fn custom(self: RuleOptions) bool {
+        return self.cut_after != null or self.cut_before != null or self.restrict != null;
+    }
+
+    /// The rule the options name, or null when none was given. One rule file, one custom rule,
+    /// or one profile; `owned` holds a rule file's rule, which the profile borrows.
+    pub fn resolve(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, owned: *?rules.OwnedRule, diagnostic: ?*Diagnostic) !?rules.Profile {
+        if (self.rule_file) |path| {
+            if (self.profile_name != null or self.custom()) return error.ConflictingProfileRule;
+            return try loadRuleFile(allocator, io, path, owned, diagnostic);
+        }
+        if (self.custom()) {
+            if (self.profile_name != null) return error.ConflictingProfileRule;
+            return try rules.compileCustom(self.cut_after orelse "", self.cut_before orelse "", self.restrict orelse "");
+        }
+        const name = self.profile_name orelse return null;
+        return rules.resolve(name) catch |err| {
+            if (diagnostic) |detail| detail.value = name;
+            return err;
+        };
+    }
+};
+
+/// A global job's inputs: the target, and the inputs `--contaminants`, `--entrapment`, and
+/// `--decoy-input` add, each repeatable, `decoy.max_report_inputs` in all.
+pub const Inputs = struct {
+    list: [decoy.max_report_inputs]decoy.Input = undefined,
+    /// The target takes the first slot once it is known.
+    len: usize = 1,
+
+    /// Takes `arg` and its path when `arg` is one of the role options; false when it is not.
+    pub fn take(self: *Inputs, arg: []const u8, args: *cli.Args) !bool {
+        const role: decoy.InputRole = if (std.mem.eql(u8, arg, "--contaminants"))
+            .contaminant
+        else if (std.mem.eql(u8, arg, "--entrapment"))
+            .entrapment
+        else if (std.mem.eql(u8, arg, "--decoy-input"))
+            .decoy
+        else
+            return false;
+        if (self.len == self.list.len) return error.TooManyInputs;
+        self.list[self.len] = .{ .path = try args.requireValue(), .role = role };
+        self.len += 1;
+        return true;
+    }
+
+    /// Sets the target and puts the inputs in reading order: the target, contaminants,
+    /// entrapment, then decoy inputs, each role's in argument order.
+    pub fn finish(self: *Inputs, target: []const u8) void {
+        self.list[0] = .{ .path = target, .role = .target };
+        std.sort.insertion(decoy.Input, self.list[1..self.len], {}, struct {
+            fn less(_: void, a: decoy.Input, b: decoy.Input) bool {
+                return @intFromEnum(a.role) < @intFromEnum(b.role);
+            }
+        }.less);
+    }
+
+    pub fn items(self: *const Inputs) []const decoy.Input {
+        return self.list[0..self.len];
+    }
+
+    /// How many of the inputs are standard input (`-`).
+    pub fn standardInputs(self: *const Inputs) usize {
+        var count: usize = 0;
+        for (self.items()) |input| count += @intFromBool(std.mem.eql(u8, input.path, "-"));
+        return count;
+    }
+};
+
+/// A job's FASTA input, as given, and the digest options that apply to it.
+pub const Request = struct {
+    input: []const u8,
+    options: digest.Options,
+};
 
 /// Reads and compiles a `zpx.rule.v1` file; `owned` holds the rule the profile borrows.
 pub fn loadRuleFile(
@@ -162,19 +269,10 @@ pub fn loadRuleFile(
     errdefer if (diagnostic) |detail| {
         detail.source = path;
     };
-    const bytes = readBoundedFile(allocator, io, path, MAX_RULE_FILE_BYTES, diagnostic) catch |err| return switch (err) {
-        error.FileOpenFailed => error.RuleFileOpenFailed,
-        error.FileReadFailed => error.RuleFileReadFailed,
-        error.FileTooLarge => error.RuleFileTooLarge,
-        error.OutOfMemory => error.OutOfMemory,
-    };
+    const bytes = try readDocument(allocator, io, path, .rule_file, diagnostic);
     defer allocator.free(bytes);
     owned.* = rules.compileRuleFile(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
-        if (diagnostic) |detail| {
-            detail.line = detail.rule.line;
-            detail.column = detail.rule.column;
-            detail.cause = detail.rule.cause;
-        }
+        notePosition(diagnostic);
         return err;
     };
     return owned.*.?.profile();
@@ -191,19 +289,10 @@ pub fn loadDefinition(
     errdefer if (diagnostic) |detail| {
         detail.source = path;
     };
-    const bytes = readBoundedFile(allocator, io, path, definition.MAX_BYTES, diagnostic) catch |err| return switch (err) {
-        error.FileOpenFailed => error.DefinitionFileOpenFailed,
-        error.FileReadFailed => error.DefinitionFileReadFailed,
-        error.FileTooLarge => error.DefinitionFileTooLarge,
-        error.OutOfMemory => error.OutOfMemory,
-    };
+    const bytes = try readDocument(allocator, io, path, .definition, diagnostic);
     defer allocator.free(bytes);
     owned.* = definition.parse(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
-        if (diagnostic) |detail| {
-            detail.line = detail.rule.line;
-            detail.column = detail.rule.column;
-            detail.cause = detail.rule.cause;
-        }
+        notePosition(diagnostic);
         return err;
     };
     return &owned.*.?;
@@ -226,10 +315,9 @@ fn parseOptions(
     plan: *mods.Plan,
     mode: Mode,
     diagnostic: ?*Diagnostic,
-) !digest.Options {
+) !Request {
     var input: ?[]const u8 = null;
-    var profile_name: ?[]const u8 = null;
-    var rule_file: ?[]const u8 = null;
+    var rule: RuleOptions = .{};
     var missed: usize = 0;
     var min_len: usize = 1;
     var max_len: usize = std.math.maxInt(usize);
@@ -237,30 +325,17 @@ fn parseOptions(
     var specificity: cleavage.Specificity = .full;
     var specificity_seen = false;
     var initiator_met = false;
-    var cut_after: ?[]const u8 = null;
-    var cut_before: ?[]const u8 = null;
-    var restrict: ?[]const u8 = null;
     var missed_seen = false;
     var length_seen = false;
     var format_seen = false;
-    var cut_after_seen = false;
-    var cut_before_seen = false;
-    var restrict_seen = false;
-    var rule_file_seen = false;
     var definition_path: ?[]const u8 = null;
     var mass_window: ?mass.Window = null;
     var max_variable: ?usize = null;
     var strict_sites = false;
 
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--digest")) {
-            if (profile_name != null) return error.RepeatedOption;
-            profile_name = try args.requireValue();
-        } else if (std.mem.eql(u8, arg, "--rule-file")) {
-            if (rule_file_seen) return error.RepeatedOption;
-            rule_file_seen = true;
-            rule_file = try args.requireValue();
-        } else if (std.mem.eql(u8, arg, "--missed")) {
+        if (try rule.take(arg, args)) continue;
+        if (std.mem.eql(u8, arg, "--missed")) {
             if (missed_seen) return error.RepeatedOption;
             missed_seen = true;
             missed = try parseDecimal(usize, try args.requireValue());
@@ -291,18 +366,7 @@ fn parseOptions(
         } else if (std.mem.eql(u8, arg, "--format")) {
             if (format_seen) return error.RepeatedOption;
             format_seen = true;
-            const name = try args.requireValue();
-            if (std.mem.eql(u8, name, "tsv")) {
-                format = .tsv;
-            } else if (std.mem.eql(u8, name, "fasta")) {
-                format = .fasta;
-            } else if (std.mem.eql(u8, name, "count")) {
-                format = .count;
-            } else if (std.mem.eql(u8, name, "forms")) {
-                format = .forms;
-            } else {
-                return error.InvalidFormat;
-            }
+            format = std.meta.stringToEnum(digest.Format, try args.requireValue()) orelse return error.InvalidFormat;
         } else if (std.mem.eql(u8, arg, "--specificity")) {
             if (specificity_seen) return error.RepeatedOption;
             specificity_seen = true;
@@ -314,18 +378,6 @@ fn parseOptions(
         } else if (std.mem.eql(u8, arg, "--initiator-met")) {
             if (initiator_met) return error.RepeatedOption;
             initiator_met = true;
-        } else if (std.mem.eql(u8, arg, "--cut-after")) {
-            if (cut_after_seen) return error.RepeatedOption;
-            cut_after_seen = true;
-            cut_after = try args.requireValue();
-        } else if (std.mem.eql(u8, arg, "--cut-before")) {
-            if (cut_before_seen) return error.RepeatedOption;
-            cut_before_seen = true;
-            cut_before = try args.requireValue();
-        } else if (std.mem.eql(u8, arg, "--restrict")) {
-            if (restrict_seen) return error.RepeatedOption;
-            restrict_seen = true;
-            restrict = try args.requireValue();
         } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
             return error.UnknownOption;
         } else {
@@ -356,57 +408,30 @@ fn parseOptions(
     }
     if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
     const input_value = if (mode == .inspection) "" else input orelse return error.MissingInput;
-    const has_custom = cut_after != null or cut_before != null or restrict != null;
     if (definition_path) |path| {
-        if (profile_name != null or rule_file != null or has_custom or missed_seen or length_seen or specificity_seen or initiator_met or mass_seen) {
+        if (rule.given() or missed_seen or length_seen or specificity_seen or initiator_met or mass_seen) {
             return error.ConflictingDefinition;
         }
         const parsed = try loadDefinition(allocator, io, path, owned_definition, diagnostic);
-        if (mode == .digest) try checkModifiedFormat(&parsed.modifications, parsed.mass != null, format);
-        return .{
-            .input = input_value,
-            .profile = parsed.profile,
-            .specificity = parsed.specificity,
-            .initiator_met = parsed.initiator_met,
-            .missed = parsed.missed,
-            .min_len = parsed.min_len,
-            .max_len = parsed.max_len,
-            .mass = parsed.mass,
-            .modifications = &parsed.modifications,
-            .format = format,
-        };
+        if (mode == .digest) try checkModifiedFormat(&parsed.modifications, parsed.set.mass != null, format);
+        return .{ .input = input_value, .options = .{ .set = parsed.set, .modifications = &parsed.modifications, .format = format } };
     }
     if (mode == .digest) try checkModifiedFormat(plan, mass_window != null, format);
     if (mass_window) |*window| window.residues = plan.residues();
-    const profile = if (rule_file) |path| blk: {
-        if (profile_name != null or has_custom) return error.ConflictingProfileRule;
-        break :blk try loadRuleFile(allocator, io, path, owned_rule, diagnostic);
-    } else if (has_custom) blk: {
-        if (profile_name != null) return error.ConflictingProfileRule;
-        break :blk try rules.compileCustom(
-            cut_after orelse "",
-            cut_before orelse "",
-            restrict orelse "",
-        );
-    } else blk: {
-        const profile_value = profile_name orelse return error.MissingDigest;
-        break :blk rules.resolve(profile_value) catch |err| {
-            if (diagnostic) |detail| detail.value = profile_value;
-            return err;
-        };
-    };
-    return .{
-        .input = input_value,
-        .profile = profile,
-        .specificity = specificity,
-        .initiator_met = initiator_met,
-        .missed = missed,
-        .min_len = min_len,
-        .max_len = max_len,
-        .mass = mass_window,
+    const profile = try rule.resolve(allocator, io, owned_rule, diagnostic) orelse return error.MissingDigest;
+    return .{ .input = input_value, .options = .{
+        .set = .{
+            .profile = profile,
+            .specificity = specificity,
+            .missed = missed,
+            .min_len = min_len,
+            .max_len = max_len,
+            .initiator_met = initiator_met,
+            .mass = mass_window,
+        },
         .modifications = if (plan.isEmpty()) null else plan,
         .format = format,
-    };
+    } };
 }
 
 /// Span output (TSV, FASTA) carries no modifications: it takes fixed ones on residues anywhere,
@@ -417,51 +442,77 @@ fn checkModifiedFormat(plan: *const mods.Plan, has_mass: bool, format: digest.Fo
     if (!has_mass) return error.FixedModsWithoutMass;
 }
 
-fn readBoundedFile(
+/// The JSON documents a job reads: a `zpx.rule.v1` rule and a set definition.
+const Document = enum { rule_file, definition };
+
+/// Reads a whole document of `kind`, failing with that kind's error when it cannot be opened or
+/// read or is larger than the kind allows.
+fn readDocument(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-    limit: usize,
+    comptime kind: Document,
     diagnostic: ?*Diagnostic,
-) (error{ FileOpenFailed, FileReadFailed, FileTooLarge } || std.mem.Allocator.Error)![]u8 {
+) (error{
+    RuleFileOpenFailed,
+    RuleFileReadFailed,
+    RuleFileTooLarge,
+    DefinitionFileOpenFailed,
+    DefinitionFileReadFailed,
+    DefinitionFileTooLarge,
+} || std.mem.Allocator.Error)![]u8 {
+    const limit = switch (kind) {
+        .rule_file => MAX_RULE_FILE_BYTES,
+        .definition => definition.MAX_BYTES,
+    };
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
         if (diagnostic) |detail| detail.cause = err;
-        return error.FileOpenFailed;
+        return if (kind == .rule_file) error.RuleFileOpenFailed else error.DefinitionFileOpenFailed;
     };
     defer file.close(io);
 
     var read_buffer: [8192]u8 = undefined;
     var file_reader = std.Io.File.readerStreaming(file, io, &read_buffer);
     // Allow an EOF check after exactly the maximum document size.
+    const too_large = if (kind == .rule_file) error.RuleFileTooLarge else error.DefinitionFileTooLarge;
     const bytes = file_reader.interface.allocRemaining(allocator, .limited(limit + 1)) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.StreamTooLong => error.FileTooLarge,
+        error.StreamTooLong => too_large,
         else => blk: {
             if (diagnostic) |detail| detail.cause = file_reader.err;
-            break :blk error.FileReadFailed;
+            break :blk if (kind == .rule_file) error.RuleFileReadFailed else error.DefinitionFileReadFailed;
         },
     };
     errdefer allocator.free(bytes);
-    if (bytes.len > limit) return error.FileTooLarge;
+    if (bytes.len > limit) return too_large;
     return bytes;
+}
+
+/// Copies where a document's parse failed, and why, from the rule diagnostic to the job's.
+fn notePosition(diagnostic: ?*Diagnostic) void {
+    const detail = diagnostic orelse return;
+    detail.line = detail.rule.line;
+    detail.column = detail.rule.column;
+    detail.cause = detail.rule.cause;
 }
 
 /// Writes the digestion settings a definition sets, every default made explicit.
 pub fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
+    const set = options.set;
     try writer.writeAll("settings:\n");
-    try writer.print("  specificity: {s}\n", .{@tagName(options.specificity)});
-    if (options.specificity == .none) {
+    try writer.print("  specificity: {s}\n", .{@tagName(set.specificity)});
+    if (set.specificity == .none) {
         try writer.writeAll("  missed: not applied\n");
     } else {
-        try writer.print("  missed: {d}\n", .{options.missed});
+        try writer.print("  missed: {d}\n", .{set.missed});
     }
-    if (options.max_len == std.math.maxInt(usize)) {
-        try writer.print("  length: {d}:\n", .{options.min_len});
+    if (set.max_len == std.math.maxInt(usize)) {
+        try writer.print("  length: {d}:\n", .{set.min_len});
     } else {
-        try writer.print("  length: {d}:{d}\n", .{ options.min_len, options.max_len });
+        try writer.print("  length: {d}:{d}\n", .{ set.min_len, set.max_len });
     }
-    try writer.print("  initiator_met: {}\n", .{options.initiator_met});
-    if (options.mass) |window| {
+    try writer.print("  initiator_met: {}\n", .{set.initiator_met});
+    if (set.mass) |window| {
         try writer.writeAll("  mass: ");
         try mass.formatDaltons(window.min, writer);
         try writer.writeAll(":");

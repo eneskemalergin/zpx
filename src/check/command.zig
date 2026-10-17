@@ -37,35 +37,21 @@ pub fn run(
         }
     }
 
-    var inputs: [decoy.max_report_inputs]decoy.Input = undefined;
-    var input_count: usize = 0;
-    var tags: [check.max_tags - check.common_tags.len][]const u8 = undefined;
-    var tag_count: usize = 0;
+    var inputs: command.Inputs = .{};
+    // The checker refuses more tags than it looks for.
+    var tags: std.ArrayList([]const u8) = .empty;
+    defer tags.deinit(allocator);
     var definition_path: ?[]const u8 = null;
     var target: ?[]const u8 = null;
-    const role_options = [_]struct { name: []const u8, role: decoy.InputRole }{
-        .{ .name = "--contaminants", .role = .contaminant },
-        .{ .name = "--entrapment", .role = .entrapment },
-        .{ .name = "--decoy-input", .role = .decoy },
-    };
-    var role_inputs: [decoy.max_report_inputs]decoy.Input = undefined;
-    var role_count: usize = 0;
     while (args.next()) |arg| {
-        if (for (role_options) |option| {
-            if (std.mem.eql(u8, arg, option.name)) break option.role;
-        } else null) |role| {
-            if (role_count + 1 >= decoy.max_report_inputs) return error.TooManyInputs;
-            role_inputs[role_count] = .{ .path = try args.requireValue(), .role = role };
-            role_count += 1;
-        } else if (std.mem.eql(u8, arg, "--tag")) {
-            if (tag_count == tags.len) return error.TooManyTags;
+        if (try inputs.take(arg, args)) continue;
+        if (std.mem.eql(u8, arg, "--tag")) {
             const tag = try args.requireValue();
             decoy.checkTag(tag) catch |err| {
                 if (diagnostic) |detail| detail.value = tag;
                 return err;
             };
-            tags[tag_count] = tag;
-            tag_count += 1;
+            try tags.append(allocator, tag);
         } else if (std.mem.eql(u8, arg, "--definition")) {
             if (definition_path != null) return error.RepeatedOption;
             definition_path = try args.requireValue();
@@ -76,19 +62,8 @@ pub fn run(
             target = arg;
         }
     }
-    inputs[0] = .{ .path = target orelse return error.MissingInput, .role = .target };
-    input_count = 1;
-    // Inputs in role order, each role's in argument order.
-    for ([_]decoy.InputRole{ .contaminant, .entrapment, .decoy }) |role| {
-        for (role_inputs[0..role_count]) |input| {
-            if (input.role != role) continue;
-            inputs[input_count] = input;
-            input_count += 1;
-        }
-    }
-    var stdin_inputs: usize = 0;
-    for (inputs[0..input_count]) |input| stdin_inputs += @intFromBool(std.mem.eql(u8, input.path, "-"));
-    if (stdin_inputs > 1) return error.RepeatedStandardInput;
+    inputs.finish(target orelse return error.MissingInput);
+    if (inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
@@ -96,21 +71,13 @@ pub fn run(
     defer if (analysis) |*found| found.deinit();
     if (definition_path) |path| {
         const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-        analysis = try decoy.overlap.Analysis.init(allocator, .{
-            .profile = parsed.profile,
-            .specificity = parsed.specificity,
-            .missed = parsed.missed,
-            .min_len = parsed.min_len,
-            .max_len = parsed.max_len,
-            .initiator_met = parsed.initiator_met,
-            .mass = parsed.mass,
-        });
+        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set);
     }
 
-    var checker = try check.Checker.init(allocator, tags[0..tag_count], if (analysis) |*found| found else null);
+    var checker = try check.Checker.init(allocator, tags.items, if (analysis) |*found| found else null);
     defer checker.deinit();
     var counts: [decoy.max_report_inputs]check.InputCounts = undefined;
-    for (inputs[0..input_count], 0..) |input, index| {
+    for (inputs.items(), 0..) |input, index| {
         counts[index] = .{ .path = input.path, .role = input.role };
         var reader = try command.openInput(allocator, io, input.path, diagnostic);
         defer reader.deinit();
@@ -119,7 +86,7 @@ pub fn run(
             return err;
         };
     }
-    var report = try checker.finish(counts[0..input_count]);
+    var report = try checker.finish(counts[0..inputs.len]);
     defer report.deinit(allocator);
     try check.writeReport(writer, &report);
     return report.valid();

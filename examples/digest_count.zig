@@ -16,8 +16,7 @@ pub fn main(init: std.process.Init) !void {
     defer reader.deinit();
 
     _ = try zpx.digest.runReader(init.gpa, &reader, .{
-        .input = args[1],
-        .profile = try zpx.rules.resolve(args[2]),
+        .set = .{ .profile = try zpx.rules.resolve(args[2]) },
         .format = .count,
     }, &stdout.interface);
     try stdout.interface.flush();

@@ -66,6 +66,19 @@ pub const SiteFinder = struct {
             .no_cleavage => 0,
         };
     }
+
+    /// The boundaries of `sequence`: 0, its sites in increasing order, then its length (both
+    /// ends for an empty protein). They live in `buffer`, which grows to the longest protein, until
+    /// the next call with it.
+    pub fn boundaries(self: *const SiteFinder, allocator: std.mem.Allocator, buffer: *std.ArrayList(usize), sequence: []const u8) error{ OutOfMemory, InputTooLarge }![]const usize {
+        // Room for the two ends and up to `len - 1` sites.
+        try buffer.resize(allocator, @max(std.math.add(usize, sequence.len, 1) catch return error.InputTooLarge, 2));
+        const slots = buffer.items;
+        const count = if (sequence.len == 0) 0 else self.find(sequence, slots[1..]);
+        slots[0] = 0;
+        slots[count + 1] = sequence.len;
+        return slots[0 .. count + 2];
+    }
 };
 
 // --- Peptide windows ---

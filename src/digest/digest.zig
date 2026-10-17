@@ -18,17 +18,10 @@ pub const Format = enum {
 };
 
 pub const Options = struct {
-    input: []const u8,
-    profile: rules.Profile,
-    specificity: cleavage.Specificity = .full,
-    /// Ignored when `specificity` is `.none`.
-    missed: usize = 0,
-    min_len: usize = 1,
-    max_len: usize = std.math.maxInt(usize),
-    initiator_met: bool = false,
-    mass: ?MassWindow = null,
+    /// The rule and every digestion setting.
+    set: SpanSet,
     /// Modifications. With `forms` or `count` every peptidoform is placed or counted; `tsv` and
-    /// `fasta` take only fixed modifications on residues anywhere, through `mass.residues`.
+    /// `fasta` take only fixed modifications on residues anywhere, through `set.mass.residues`.
     modifications: ?*const mods.Plan = null,
     format: Format = .tsv,
 };
@@ -121,16 +114,12 @@ pub const Spans = struct {
     /// until the next `prepare`, and borrow `sequence` as long.
     pub fn prepare(self: *Spans, sequence: []const u8) !void {
         const without_sites = self.set.profile.rule == .no_cleavage or (self.set.specificity == .none and !self.set.nonspecific_sites);
-        const boundaries: []usize = if (without_sites) &self.end_boundaries else buffer: {
-            // Room for the two ends and up to `len - 1` sites; an empty protein still has both ends.
-            const slots = @max(std.math.add(usize, sequence.len, 1) catch return error.InputTooLarge, 2);
-            try self.boundaries_buffer.resize(self.allocator, slots);
-            break :buffer self.boundaries_buffer.items;
-        };
-        const site_count = if (sequence.len == 0 or without_sites) 0 else self.finder.find(sequence, boundaries[1..]);
-        boundaries[0] = 0;
-        boundaries[site_count + 1] = sequence.len;
-        self.boundaries = boundaries[0 .. site_count + 2];
+        if (without_sites) {
+            self.end_boundaries = .{ 0, sequence.len };
+            self.boundaries = &self.end_boundaries;
+        } else {
+            self.boundaries = try self.finder.boundaries(self.allocator, &self.boundaries_buffer, sequence);
+        }
         self.options = .{
             .specificity = self.set.specificity,
             .missed = self.set.missed,
@@ -307,15 +296,7 @@ pub fn runReader(
     // Fixed modifications on residues anywhere need only the residue table the spans use.
     const modified = if (options.modifications) |plan| !plan.onlyResidueFixed() else false;
     if (options.format == .forms or (options.format == .count and modified)) return runForms(allocator, reader, options, writer);
-    var spans = try Spans.init(allocator, .{
-        .profile = options.profile,
-        .specificity = options.specificity,
-        .missed = options.missed,
-        .min_len = options.min_len,
-        .max_len = options.max_len,
-        .initiator_met = options.initiator_met,
-        .mass = options.mass,
-    });
+    var spans = try Spans.init(allocator, options.set);
     defer spans.deinit();
 
     var counts: Counts = .{};
@@ -360,7 +341,7 @@ pub fn runReader(
         }
     }
 
-    if (options.format == .count) try writeCount(writer, counts, options.mass != null, false);
+    if (options.format == .count) try writeCount(writer, counts, options.set.mass != null, false);
     return counts;
 }
 
@@ -378,23 +359,17 @@ fn runForms(
     // Without a window, and when no form can weigh zero or less, every form counts, so counting
     // needs neither masses nor forms. Caps need the forms themselves; every other plan counts
     // from prefix sums.
-    if (options.format == .count and options.mass == null and !plan.capped and plan.formsHaveMass(options.min_len)) return countForms(allocator, reader, options, plan, writer);
+    if (options.format == .count and options.set.mass == null and !plan.capped and plan.formsHaveMass(options.set.min_len)) return countForms(allocator, reader, options.set, plan, writer);
     const unbounded = std.math.maxInt(mass.Mass);
-    const window = options.mass orelse MassWindow{};
+    const window = options.set.mass orelse MassWindow{};
     const bounds = plan.deltaBounds();
-    var spans = try Spans.init(allocator, .{
-        .profile = options.profile,
-        .specificity = options.specificity,
-        .missed = options.missed,
-        .min_len = options.min_len,
-        .max_len = options.max_len,
-        .initiator_met = options.initiator_met,
-        .mass = .{
-            .min = window.min -| bounds.up,
-            .max = if (window.max == unbounded) unbounded else window.max +| bounds.down,
-            .residues = plan.residues(),
-        },
-    });
+    var span_set = options.set;
+    span_set.mass = .{
+        .min = window.min -| bounds.up,
+        .max = if (window.max == unbounded) unbounded else window.max +| bounds.down,
+        .residues = plan.residues(),
+    };
+    var spans = try Spans.init(allocator, span_set);
     defer spans.deinit();
     var placer = mods.Placer.init(allocator, plan);
     defer placer.deinit();
@@ -442,18 +417,11 @@ fn runForms(
 fn countForms(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
-    options: Options,
+    set: SpanSet,
     plan: *const mods.Plan,
     writer: *std.Io.Writer,
 ) !Counts {
-    var spans = try Spans.init(allocator, .{
-        .profile = options.profile,
-        .specificity = options.specificity,
-        .missed = options.missed,
-        .min_len = options.min_len,
-        .max_len = options.max_len,
-        .initiator_met = options.initiator_met,
-    });
+    var spans = try Spans.init(allocator, set);
     defer spans.deinit();
     var placer = mods.Placer.init(allocator, plan);
     defer placer.deinit();
@@ -657,6 +625,7 @@ fn writeCount(writer: *std.Io.Writer, counts: Counts, with_mass: bool, with_form
     try writer.writeAll("\n");
 }
 
-fn addCounter(target: *usize, amount: usize) error{CounterOverflow}!void {
+/// Adds `amount` to a count, failing instead of wrapping.
+pub fn addCounter(target: *usize, amount: usize) error{CounterOverflow}!void {
     target.* = std.math.add(usize, target.*, amount) catch return error.CounterOverflow;
 }

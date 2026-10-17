@@ -60,7 +60,7 @@ fn explain(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *s
     const next = args.peek() orelse return error.MissingOptionValue;
     if (std.mem.startsWith(u8, next, "--")) {
         const options = try command.parseInspection(allocator, io, args, &owned_rule, &owned_definition, diagnostic);
-        try rules.writeExplanation(writer, options.profile);
+        try rules.writeExplanation(writer, options.set.profile);
         if (owned_definition != null) try command.writeSettings(writer, options);
         return;
     }

@@ -7,6 +7,9 @@
 
 const std = @import("std");
 
+const residue = @import("residue");
+const sort = @import("sort");
+
 /// How two peptides compare.
 pub const Policy = enum {
     /// Equal bytes.
@@ -18,7 +21,7 @@ pub const Policy = enum {
     il_then_exact,
 
     inline fn fold(self: Policy, byte: u8) u8 {
-        return if (self != .exact and byte == 'I') 'L' else byte;
+        return if (self == .exact) byte else residue.foldLetter(byte);
     }
 };
 
@@ -55,6 +58,10 @@ pub const Store = struct {
 const Key = struct {
     prefix: u64,
     span: Span,
+
+    fn prefixOf(key: Key) u64 {
+        return key.prefix;
+    }
 };
 
 /// The distinct peptides among some spans of a store, in byte order under the policy.
@@ -276,27 +283,7 @@ fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, p
         // Sixteen-bit digits: four passes at most, fewer where every key shares a digit.
         const counts = try allocator.alloc(u32, 1 << 16);
         defer allocator.free(counts);
-        var from = keys;
-        var to = scratch;
-        for (0..4) |digit| {
-            const shift: u6 = @intCast(digit * 16);
-            @memset(counts, 0);
-            for (from) |key| counts[@as(u16, @truncate(key.prefix >> shift))] += 1;
-            if (counts[@as(u16, @truncate(from[0].prefix >> shift))] == from.len) continue;
-            var total: u32 = 0;
-            for (counts) |*count| {
-                const here = count.*;
-                count.* = total;
-                total += here;
-            }
-            for (from) |key| {
-                const bucket = @as(u16, @truncate(key.prefix >> shift));
-                to[counts[bucket]] = key;
-                counts[bucket] += 1;
-            }
-            std.mem.swap([]Key, &from, &to);
-        }
-        if (from.ptr != keys.ptr) @memcpy(keys, from);
+        sort.radix(Key, 16, keys, scratch, counts, Key.prefixOf);
     } else {
         std.sort.pdq(Key, keys, {}, struct {
             fn lessThan(_: void, a: Key, b: Key) bool {
@@ -536,9 +523,8 @@ pub const Index = struct {
 /// `prefixOf` for a span of a store, with one 8-byte load where the store has 8 bytes left.
 inline fn storedPrefix(residues: []const u8, span: Span, policy: Policy) u64 {
     if (residues.len - span.offset < 8) return prefixOf(residues[span.offset..][0..span.len], policy);
-    var bytes: @Vector(8, u8) = residues[span.offset..][0..8].*;
-    if (policy != .exact) bytes = @select(u8, bytes == @as(@Vector(8, u8), @splat('I')), @as(@Vector(8, u8), @splat('L')), bytes);
-    const word = std.mem.bigToNative(u64, @bitCast(bytes));
+    const read = std.mem.readInt(u64, residues[span.offset..][0..8], .big);
+    const word = if (policy == .exact) read else residue.foldWord(read);
     // Only the span's own bytes; the rest are zero.
     return if (span.len >= 8) word else word & ~(@as(u64, std.math.maxInt(u64)) >> @intCast(8 * span.len));
 }

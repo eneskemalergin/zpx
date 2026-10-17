@@ -53,6 +53,34 @@ pub const Set = struct {
 /// Every letter.
 pub const all = Set.init(letters);
 
+/// `letter` with I read as L: the two weigh the same, so no mass tells them apart.
+pub inline fn foldLetter(letter: u8) u8 {
+    return if (letter == 'I') 'L' else letter;
+}
+
+/// Eight residues of a word, in either byte order, each folded as `foldLetter` folds it.
+/// Residues are below 0x80, so the zero-byte test is exact.
+pub inline fn foldWord(word: u64) u64 {
+    const ones: u64 = 0x0101010101010101;
+    const low7 = 0x7f * ones;
+    const differ = word ^ ('I' * ones);
+    const nonzero = ((differ & low7) + low7) | differ;
+    const is_i = ~nonzero & (0x80 * ones);
+    return word ^ ((is_i >> 7) * ('I' ^ 'L'));
+}
+
+test "[property] - [residue]: a word folds as its letters do" {
+    var prng = std.Random.DefaultPrng.init(0xf01d);
+    const random = prng.random();
+    for (0..2000) |_| {
+        var bytes: [8]u8 = undefined;
+        for (&bytes) |*byte| byte.* = if (random.boolean()) "IL"[random.uintLessThan(usize, 2)] else random.uintLessThan(u8, 0x80);
+        var folded: [8]u8 = undefined;
+        for (&folded, bytes) |*out, byte| out.* = foldLetter(byte);
+        try std.testing.expectEqual(std.mem.readInt(u64, &folded, .big), foldWord(std.mem.readInt(u64, &bytes, .big)));
+    }
+}
+
 test "[unit] - [residue]: the alphabet is the 26 uppercase letters" {
     for (0..256) |value| {
         const byte: u8 = @intCast(value);

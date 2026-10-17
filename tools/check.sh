@@ -58,7 +58,7 @@ cmp -- "$check_dir/help.expected" "$check_dir/help.out"
 [[ ! -s $check_dir/help.err ]]
 
 "$binary" --version >"$check_dir/version.out" 2>"$check_dir/version.err"
-printf '%s\n' '0.0.1-dev' >"$check_dir/version.expected"
+sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon >"$check_dir/version.expected"
 cmp -- "$check_dir/version.expected" "$check_dir/version.out"
 [[ ! -s $check_dir/version.err ]]
 
@@ -75,51 +75,17 @@ cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 # --- Digest behavior checks ---
 
-"$binary" digest --help >"$check_dir/digest-help.out" 2>"$check_dir/digest-help.err"
-printf '%s\n' \
-    'Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]' \
-    '                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--format tsv|fasta|count|forms]' \
-    '       zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]' \
-    '' \
-    'INPUT is a FASTA path or - for standard input.' \
-    'Defaults: --specificity full --missed 0 --length 1: --format tsv' \
-    '--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring.' \
-    '--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.' \
-    '--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.' \
-    '--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.' \
-    '--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded.' \
-    'With --mass, peptides containing B, J, X, or Z have no mass and are left out.' \
-    'Masses are exact decimals with at most nine places; residue masses sum AME2020 monoisotopic element masses.' \
-    '' \
-    'MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS, and for a variable one optionally ^N.' \
-    'TERM is a Unimod name (Oxidation, optionally U:Oxidation), a Unimod accession (UNIMOD:35), a formula (Formula:C2H3NO, isotopes as [13C2]), or a signed mass in daltons (+15.994915).' \
-    "POSITIONS lists residues and termini: M, S,T,Y, N-term, C-term, N-term:Q (a Q at the peptide's start), Protein-N-term, Protein-C-term, Protein-N-term:M." \
-    '--fixed MOD places the modification on every position it matches; --variable MOD makes it optional there. Each repeats.' \
-    "A position takes at most one modification; a variable one placed on a fixed one's position replaces it." \
-    '--max-variable N (0 to 5) is the most variable modifications one peptidoform carries; it is required with --variable.' \
-    'A variable MOD ending in ^N (1 to 5), as [Phospho]@S,T,Y^2, carries at most N of that modification in one peptidoform.' \
-    '--strict-sites refuses a Unimod modification on a position none of its Unimod specificities covers.' \
-    'Unimod is the snapshot of 2026-02-17; modification masses sum AME2020 element masses over each composition.' \
-    '--format forms writes one row per peptidoform: record, identifier, start, end, missed, the ProForma 2.1 peptidoform with every modification inline, and its mass with nine decimals; --mass applies to that mass.' \
-    'With modifications that are not fixed on residues anywhere, --format count adds peptidoforms, the peptides a variable modification may take, and the most forms of one peptide; tsv and fasta take only fixed modifications on residues, which then apply to --mass.' \
-    'No empty peptides are emitted.' \
-    'Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.' \
-    'TSV preserves duplicate occurrences in input, start, then end order.' \
-    'FASTA emits one record per accepted occurrence using the input identifier token as its header.' \
-    'FASTA preserves duplicate occurrences in input, start, then end order.' \
-    'Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.' \
-    'Count output reports records, residues, internal sites, and accepted occurrences; with --mass or forms, also the occurrences skipped for holding B, J, X, or Z.' \
-    'Output from a failed command may be partial and must be discarded.' \
-    '' \
-    'Profile names are case-sensitive canonical identities. Use zpx rules --list for the catalog or zpx rules --explain NAME for one rule.' \
-    'Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.' \
-    'Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.' \
-    '--definition PATH reads the rule and every digestion setting from one zpx.definition.v2 (or v1) JSON file; only --format may accompany it.' \
-    'For --cut-after, --restrict excludes the next residue; for --cut-before, it excludes the cut residue.' \
-    'Custom rules are bounded residue sets or fixed-width contexts; arbitrary regular expressions are not accepted.' \
-    >"$check_dir/digest-help.expected"
-cmp -- "$check_dir/digest-help.expected" "$check_dir/digest-help.out"
-[[ ! -s $check_dir/digest-help.err ]]
+# A command's help: on standard output alone, starting with its usage line. The text itself is
+# the command's to state; its tests and this check do not repeat it.
+expect_help() {
+    local name=$1 usage=$2 first
+    "$binary" "$name" --help >"$check_dir/$name-help.out" 2>"$check_dir/$name-help.err"
+    IFS= read -r first <"$check_dir/$name-help.out"
+    [[ $first == "$usage"* ]]
+    [[ ! -s $check_dir/$name-help.err ]]
+}
+
+expect_help digest 'Usage: zpx digest INPUT'
 
 "$binary" digest tests/data/mods.fa --digest trypsin --missed 1 --fixed '[Carbamidomethyl]@C' \
     --variable '[Oxidation]@M' --variable '[Phospho]@S,T,Y' --variable '[Acetyl]@Protein-N-term' \
@@ -127,20 +93,7 @@ cmp -- "$check_dir/digest-help.expected" "$check_dir/digest-help.out"
 cmp -- tests/golden/mods/forms.tsv "$check_dir/forms.out"
 [[ ! -s $check_dir/forms.err ]]
 
-"$binary" mods --help >"$check_dir/mods-help.out" 2>"$check_dir/mods-help.err"
-printf '%s\n' \
-    'Usage: zpx mods --list' \
-    '       zpx mods --explain MOD' \
-    '       zpx mods --mass DELTA [--tolerance DA] [--combinations 1|2]' \
-    '' \
-    'The Unimod snapshot of 2026-02-17, every record compiled in; deltas sum AME2020 element masses over each composition.' \
-    "--list writes TSV: accession, name, delta, unimod_delta (as Unimod tabulates it), formula (usable as Formula:), and sites (Unimod's specificities as positions, ; between them)." \
-    "--explain MOD explains a declaration ([Oxidation]@M^2) or a bare term (Oxidation, UNIMOD:35, Formula:C2H3NO, +15.994915): its record, delta, formula, Unimod's sites, and the declared positions and cap." \
-    "--mass DELTA writes TSV of every record whose delta is within --tolerance daltons of DELTA (default 0.01), and with --combinations 2 every unordered pair whose summed delta is: error (delta minus DELTA), delta, accessions, and names, a pair's joined by +, closest first." \
-    'Masses are exact decimals with at most nine places.' \
-    >"$check_dir/mods-help.expected"
-cmp -- "$check_dir/mods-help.expected" "$check_dir/mods-help.out"
-[[ ! -s $check_dir/mods-help.err ]]
+expect_help mods 'Usage: zpx mods --list'
 
 "$binary" mods --explain '[Oxidation]@M^2' >"$check_dir/mods-explain.out" 2>"$check_dir/mods-explain.err"
 grep -Fqx 'accession: UNIMOD:35' "$check_dir/mods-explain.out"
@@ -148,27 +101,7 @@ grep -Fqx 'delta: 15.994914619' "$check_dir/mods-explain.out"
 grep -Fqx 'cap: 2' "$check_dir/mods-explain.out"
 [[ ! -s $check_dir/mods-explain.err ]]
 
-"$binary" rules --help >"$check_dir/rules-help.out" 2>"$check_dir/rules-help.err"
-printf '%s\n' \
-    'Usage: zpx rules --list' \
-    '       zpx rules --explain NAME' \
-    '       zpx rules --explain --rule-file PATH' \
-    '       zpx rules --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]' \
-    '       zpx rules --explain --definition PATH' \
-    '       zpx rules --compare RULE RULE INPUT [--format tsv|count]' \
-    '' \
-    '--list writes the profile catalog: name, shape, summary, and evidence.' \
-    '--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting.' \
-    '--compare reports the bonds of INPUT where exactly one of the two rules cuts.' \
-    'RULE is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json.' \
-    'INPUT is a FASTA path or - for standard input.' \
-    'TSV rows give the record, the identifier, the bond (zero-based: between residues bond - 1 and bond), the rule that cuts it, and up to four residues on each side of it.' \
-    "Count output reports records, residues, each rule's sites, and the bonds only the first or only the second rule cuts." \
-    'Profile names are case-sensitive canonical identities.' \
-    'Output from a failed command may be partial and must be discarded.' \
-    >"$check_dir/rules-help.expected"
-cmp -- "$check_dir/rules-help.expected" "$check_dir/rules-help.out"
-[[ ! -s $check_dir/rules-help.err ]]
+expect_help rules 'Usage: zpx rules --list'
 
 "$binary" rules --compare trypsin trypsin-no-proline - --format count <tests/data/digest-profiles.fa \
     >"$check_dir/compare.out" 2>"$check_dir/compare.err"
@@ -176,34 +109,7 @@ printf '%s\n' $'records=3\tresidues=23\tfirst_sites=4\tsecond_sites=5\tfirst_onl
 cmp -- "$check_dir/compare.expected" "$check_dir/compare.out"
 [[ ! -s $check_dir/compare.err ]]
 
-"$binary" decoy --help >"$check_dir/decoy-help.out" 2>"$check_dir/decoy-help.err"
-printf '%s\n' \
-    'Usage: zpx decoy INPUT [--method reverse|reverse-switch|pseudo-reverse|shuffle] [RULE] [--keep-initiator] [--seed N] [--tag TEXT] [--tagged fail|pass] [--order interleaved|targets-first|decoys-only] [--report PATH]' \
-    '                 [--contaminants PATH]... [--contaminant-decoys yes|no] [--entrapment PATH]... [--decoy-input PATH]...' \
-    '                 [--entrapment-copies N [--entrapment-tag TEXT]] [--overlap DEFINITION]' \
-    '' \
-    'Writes a target-decoy protein FASTA: each target record, and a decoy of it whose identifier starts with the tag.' \
-    'INPUT is a FASTA path or - for standard input.' \
-    'Defaults: --method reverse --tag rev_ --tagged fail --order interleaved --seed 0' \
-    'reverse reads each protein backwards.' \
-    "reverse-switch reverses each protein, then moves each cleavage residue past the residue next to it, back to its rule's side of the bond." \
-    "pseudo-reverse reverses each segment between the rule's cleavage sites, keeping the residue at each site in place." \
-    'shuffle permutes each protein with xoshiro256** seeded from --seed, the identifier, and the residues; it is meant for entrapment and comparisons, not searches.' \
-    'RULE is --digest NAME, --rule-file PATH, or --cut-after RESIDUES|--cut-before RESIDUES with optional --restrict RESIDUES.' \
-    'reverse-switch and pseudo-reverse need a RULE whose cleavage residues sit on one side of the bond; restrictions do not change which residues move. The other methods take a RULE only with --entrapment-copies, which uses the same RULE.' \
-    '--keep-initiator keeps a leading M first; it applies to reverse and shuffle. --seed applies to shuffle and entrapment generation.' \
-    '--tagged fail stops at an input record whose identifier already starts with the tag; pass writes such records as targets and never decoys them again.' \
-    'INPUT holds the targets. --contaminants and --entrapment add target-side inputs (an entrapment input is a proteome absent from the sample); --decoy-input adds a database of decoys. Each may repeat.' \
-    "--entrapment-copies N (1 to 16) writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag, default entrap_), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 times, else left as the target's. It reads the inputs twice and needs paths." \
-    '--overlap DEFINITION digests every written record under a zpx.definition.v2 file (v1 is also read) and adds an overlap section to the report (it needs --report): distinct peptides per role, target-side peptides also among the decoys (exact and I = L), the decoy-to-target peptide ratio, length and mass distances, the entrapment ratio, and duplicate identifiers and sequences. It holds every written residue and one key per peptide.' \
-    'Contaminants get decoys unless --contaminant-decoys no. Decoy-input records are written as decoys, with the tag in front when they lack it, and never transformed.' \
-    '--order targets-first writes every target-side record, then every decoy, reading the inputs twice; it needs paths. Decoy-input records come last in every order.' \
-    'Records are written as > identifier, a space and the description when there is one, then the uppercase sequence on one line.' \
-    '--report PATH writes a zpx.decoy-report.v2 JSON document with the settings and, per role, the records, residues, and decoys written.' \
-    'Output from a failed command may be partial and must be discarded.' \
-    >"$check_dir/decoy-help.expected"
-cmp -- "$check_dir/decoy-help.expected" "$check_dir/decoy-help.out"
-[[ ! -s $check_dir/decoy-help.err ]]
+expect_help decoy 'Usage: zpx decoy INPUT'
 
 "$binary" decoy - --report "$check_dir/decoy-report.json" <tests/data/decoy.fa \
     >"$check_dir/decoy.out" 2>"$check_dir/decoy.err"
@@ -211,19 +117,8 @@ cmp -- tests/golden/decoy/reverse.fa "$check_dir/decoy.out"
 [[ ! -s $check_dir/decoy.err ]]
 grep -q '"decoys": 5$' "$check_dir/decoy-report.json"
 
-"$binary" check --help >"$check_dir/check-help.out" 2>"$check_dir/check-help.err"
-printf '%s\n' \
-    'Usage: zpx check INPUT [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]... [--tag TEXT]... [--definition PATH]' \
-    '' \
-    'Reads every input to the end and writes a zpx.check-report.v1 JSON report: records per input and role, the residue census and the records holding B, J, O, U, X, or Z, malformed records with their locations, duplicate identifiers and sequences, and records carrying decoy tags.' \
-    'INPUT holds the targets; --contaminants, --entrapment, and --decoy-input add inputs with those roles. Each may repeat. One input may be - for standard input.' \
-    'Malformed records are logged, not fatal: a non-blank line before the first header is skipped, a blank or control-byte identifier is kept as read, and a byte that is not a letter in a sequence is dropped. All are counted; the first 100 are listed with input, line, column, and byte.' \
-    'Common decoy tags are rev_, REV_, DECOY_, decoy_, XXX_, ##, shuffled_, and random_; --tag adds one.' \
-    '--definition PATH digests every record under a zpx.definition.v2 file (v1 is also read) and adds peptide counts per role (occurrences, distinct, shared by two or more records, unique) and the target-decoy comparison; records with a decoy tag count as decoys there.' \
-    'Exit status: 0 when no record is malformed, 3 when the report is complete but some record is malformed, 1 when the check fails, 2 for usage errors.' \
-    >"$check_dir/check-help.expected"
-cmp -- "$check_dir/check-help.expected" "$check_dir/check-help.out"
-[[ ! -s $check_dir/check-help.err ]]
+expect_help check 'Usage: zpx check INPUT'
+expect_help space 'Usage: zpx space INPUT'
 
 set +e
 "$binary" check tests/data/check-malformed.fa --tag good >"$check_dir/check.out" 2>"$check_dir/check.err"

@@ -1599,15 +1599,20 @@ pub fn compileRuleValue(
     };
 }
 
-/// Prefixes the recorded field path with `key`, for a rule embedded under that key.
-pub fn prependRuleKey(diagnostic: ?*RuleFileDiagnostic, key: []const u8) void {
+/// Prefixes the recorded field path with `key`, and with element `index` of it when given: for
+/// a rule embedded under that key, or a field of an array element.
+pub fn prependRuleKey(diagnostic: ?*RuleFileDiagnostic, key: []const u8, index: ?usize) void {
     const detail = diagnostic orelse return;
     const previous = detail.*;
     const recorded = previous.field() orelse "";
     const suffix = if (std.mem.eql(u8, recorded, "$")) "" else recorded;
     const separator = if (suffix.len != 0 and suffix[0] != '[') "." else "";
     var writer = std.Io.Writer.fixed(&detail.field_bytes);
-    writer.print("{s}{s}{s}", .{ key, separator, suffix }) catch {
+    const written = if (index) |at|
+        writer.print("{s}[{d}]{s}{s}", .{ key, at, separator, suffix })
+    else
+        writer.print("{s}{s}{s}", .{ key, separator, suffix });
+    written catch {
         detail.field_truncated = true;
     };
     detail.field_len = writer.end;
@@ -1687,18 +1692,6 @@ fn writeRuleField(writer: *std.Io.Writer, key: []const u8) std.Io.Writer.Error!v
     try writer.writeByte('[');
     try std.json.Stringify.value(key, .{}, writer);
     try writer.writeByte(']');
-}
-
-fn prependRuleField(diagnostic: ?*RuleFileDiagnostic, key: []const u8, index: usize) void {
-    const detail = diagnostic orelse return;
-    const previous = detail.*;
-    const suffix = previous.field() orelse "";
-    const separator = if (suffix.len != 0 and suffix[0] != '[') "." else "";
-    var writer = std.Io.Writer.fixed(&detail.field_bytes);
-    writer.print("{s}[{d}]{s}{s}", .{ key, index, separator, suffix }) catch {
-        detail.field_truncated = true;
-    };
-    detail.field_len = writer.end;
 }
 
 fn ruleFileObject(value: *const std.json.Value, key: ?[]const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!std.json.ObjectMap {
@@ -1814,7 +1807,7 @@ fn parseContextRule(
     var parsed_alternatives: std.ArrayList(ContextAlternative) = .empty;
     var pattern_count: usize = 0;
     for (alternatives, 0..) |*alternative_value, index| {
-        errdefer |err| if (err == error.InvalidRuleFile) prependRuleField(diagnostic, "accept", index);
+        errdefer |err| if (err == error.InvalidRuleFile) prependRuleKey(diagnostic, "accept", index);
         const match = try parseRulePattern(allocator, alternative_value, true, diagnostic);
         const alternative_object = try ruleFileObject(alternative_value, null, diagnostic);
         const local_reject = try parseRulePatterns(
@@ -1851,7 +1844,7 @@ fn parseRulePatterns(
 
     var patterns: std.ArrayList(Pattern) = .empty;
     for (values, 0..) |*value, index| {
-        errdefer |err| if (err == error.InvalidRuleFile) prependRuleField(diagnostic, key, index);
+        errdefer |err| if (err == error.InvalidRuleFile) prependRuleKey(diagnostic, key, index);
         const pattern = try parseRulePattern(allocator, value, false, diagnostic);
         try addRulePattern(pattern_count, diagnostic);
         try patterns.append(allocator, pattern);
@@ -1895,7 +1888,7 @@ fn parseRuleSets(
 
     var sets: std.ArrayList(residue.Set) = .empty;
     for (values, 0..) |*value, index| {
-        errdefer |err| if (err == error.InvalidRuleFile) prependRuleField(diagnostic, key, index);
+        errdefer |err| if (err == error.InvalidRuleFile) prependRuleKey(diagnostic, key, index);
         try sets.append(allocator, try parseRuleSet(value, diagnostic));
     }
     return sets.toOwnedSlice(allocator);

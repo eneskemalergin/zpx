@@ -561,6 +561,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
             }
         }
         const found = try analysis.finish();
+        const duplicates = try analysis.duplicates();
 
         var target_side: NaiveSet = .{};
         defer target_side.deinit(allocator);
@@ -615,8 +616,8 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
             const r = if (known_il.items.items.len == 0) 0 else @as(f64, @floatFromInt(naive_il[2].items.items.len - shared)) / @as(f64, @floatFromInt(known_il.items.items.len));
             try std.testing.expectApproxEqAbs(r, found.entrapment_ratio.?.value, 1e-12);
         }
-        try std.testing.expectEqual(name_count - names.items.items.len, found.duplicates.identifiers);
-        try std.testing.expectEqual(name_count - sequences.items.items.len, found.duplicates.sequences);
+        try std.testing.expectEqual(name_count - names.items.items.len, duplicates.identifiers);
+        try std.testing.expectEqual(name_count - sequences.items.items.len, duplicates.sequences);
     }
 }
 

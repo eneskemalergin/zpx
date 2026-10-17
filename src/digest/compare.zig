@@ -6,6 +6,7 @@ const fasta = @import("fasta");
 const output = @import("output");
 const rules = @import("rules");
 const cleavage = @import("cleavage");
+const digest = @import("digest");
 
 pub const Format = enum {
     tsv,
@@ -82,21 +83,21 @@ pub fn compareReader(
     var counts: Counts = .{};
     var wrote_header = false;
     while (try reader.next()) |record| {
-        try addCounter(&counts.records, 1);
-        try addCounter(&counts.residues, record.sequence.len);
+        try digest.addCounter(&counts.records, 1);
+        try digest.addCounter(&counts.residues, record.sequence.len);
         const sequence = record.sequence;
         if (sequence.len == 0) continue;
         try first_sites.resize(allocator, sequence.len);
         try second_sites.resize(allocator, sequence.len);
         const a = first_finder.find(sequence, first_sites.items);
         const b = second_finder.find(sequence, second_sites.items);
-        try addCounter(&counts.first_sites, a);
-        try addCounter(&counts.second_sites, b);
+        try digest.addCounter(&counts.first_sites, a);
+        try digest.addCounter(&counts.second_sites, b);
 
         var differences = Differences{ .first = first_sites.items[0..a], .second = second_sites.items[0..b] };
         if (format == .tsv) try output.checkField(record.identifier);
         while (differences.next()) |difference| {
-            try addCounter(if (difference.first) &counts.first_only else &counts.second_only, 1);
+            try digest.addCounter(if (difference.first) &counts.first_only else &counts.second_only, 1);
             if (format != .tsv) continue;
             if (!wrote_header) {
                 try writer.writeAll("record\tidentifier\tbond\tcut_by\tcontext\n");
@@ -116,10 +117,6 @@ pub fn compareReader(
         });
     }
     return counts;
-}
-
-fn addCounter(target: *usize, amount: usize) error{CounterOverflow}!void {
-    target.* = std.math.add(usize, target.*, amount) catch return error.CounterOverflow;
 }
 
 test "[unit] - [rule comparison]: yields the bonds in one site list only, in order" {

@@ -213,15 +213,7 @@ pub const Decoyer = struct {
         switch (self.options.method) {
             .reverse => transform.reverse(out, sequence, self.options.keep_initiator),
             .@"reverse-switch" => transform.reverseSwitch(out, sequence, &self.cut, self.cleavage.side),
-            .@"pseudo-reverse" => {
-                // Room for both ends and up to `len - 1` sites.
-                try self.boundaries.resize(self.allocator, @max(std.math.add(usize, sequence.len, 1) catch return error.InputTooLarge, 2));
-                const slots = self.boundaries.items;
-                const sites = if (sequence.len == 0) 0 else self.finder.find(sequence, slots[1..]);
-                slots[0] = 0;
-                slots[sites + 1] = sequence.len;
-                transform.pseudoReverse(out, sequence, slots[0 .. sites + 2], self.cleavage.side);
-            },
+            .@"pseudo-reverse" => transform.pseudoReverse(out, sequence, try self.finder.boundaries(self.allocator, &self.boundaries, sequence), self.cleavage.side),
             .shuffle => transform.shuffle(out, sequence, self.options.keep_initiator, random.contentSeed(self.options.seed, &.{ record.identifier, sequence })),
         }
         return out[0..sequence.len];
@@ -321,11 +313,8 @@ pub const Entrapper = struct {
 
     /// The ends of `sequence`'s pieces: its sites, then its length (none for an empty protein).
     fn findSites(self: *Entrapper, sequence: []const u8) ![]const usize {
-        try self.sites.resize(self.allocator, sequence.len + 1);
-        const count = if (sequence.len == 0) 0 else self.finder.find(sequence, self.sites.items);
-        if (sequence.len == 0) return self.sites.items[0..0];
-        self.sites.items[count] = sequence.len;
-        return self.sites.items[0 .. count + 1];
+        const boundaries = try self.finder.boundaries(self.allocator, &self.sites, sequence);
+        return if (sequence.len == 0) boundaries[0..0] else boundaries[1..];
     }
 };
 

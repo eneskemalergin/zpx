@@ -2,7 +2,8 @@
 //!
 //! The API is private and may change without notice until a release promises it.
 
-pub const PRIVATE_VERSION = "0.0.1-dev";
+/// The version `build.zig.zon` declares.
+pub const PRIVATE_VERSION = @import("build_options").version;
 
 pub const fasta = @import("fasta");
 pub const rules = @import("rules");

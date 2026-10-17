@@ -16,6 +16,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // The version the package declares, so it is written once.
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    package_module.addOptions("build_options", build_options);
 
     const cli_module = b.createModule(.{
         .root_source_file = b.path("src/cli.zig"),
@@ -90,6 +94,7 @@ pub fn build(b: *std.Build) void {
     compare_module.addImport("output", output_module);
     compare_module.addImport("rules", rules_module);
     compare_module.addImport("cleavage", cleavage_module);
+    compare_module.addImport("digest", digest_module);
 
     package_module.addImport("fasta", fasta_module);
     package_module.addImport("compare", compare_module);
@@ -106,6 +111,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     definition_module.addImport("cleavage", cleavage_module);
+    definition_module.addImport("digest", digest_module);
     definition_module.addImport("rules", rules_module);
     definition_module.addImport("mass", mass_module);
     definition_module.addImport("mods", mods_module);
@@ -136,11 +142,18 @@ pub fn build(b: *std.Build) void {
     rules_command_module.addImport("definition", definition_module);
     rules_command_module.addImport("rules", rules_module);
 
+    const sort_module = b.createModule(.{
+        .root_source_file = b.path("src/sort.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const identity_module = b.createModule(.{
         .root_source_file = b.path("src/identity.zig"),
         .target = target,
         .optimize = optimize,
     });
+    identity_module.addImport("residue", residue_module);
+    identity_module.addImport("sort", sort_module);
     package_module.addImport("identity", identity_module);
 
     const random_module = b.createModule(.{
@@ -170,7 +183,9 @@ pub fn build(b: *std.Build) void {
     decoy_module.addImport("random", random_module);
     decoy_module.addImport("residue", residue_module);
     decoy_module.addImport("rules", rules_module);
+    decoy_module.addImport("sort", sort_module);
     decoy_module.addImport("transform", transform_module);
+    command_module.addImport("decoy", decoy_module);
 
     package_module.addImport("random", random_module);
     package_module.addImport("transform", transform_module);
@@ -220,6 +235,7 @@ pub fn build(b: *std.Build) void {
     space_module.addImport("fasta", fasta_module);
     space_module.addImport("mass", mass_module);
     space_module.addImport("mods", mods_module);
+    space_module.addImport("residue", residue_module);
     space_module.addImport("rules", rules_module);
     package_module.addImport("space", space_module);
 
@@ -318,6 +334,10 @@ pub fn build(b: *std.Build) void {
     const compare_tests = b.addTest(.{ .root_module = compare_module });
     const run_compare_tests = b.addRunArtifact(compare_tests);
     test_step.dependOn(&run_compare_tests.step);
+
+    const sort_tests = b.addTest(.{ .root_module = sort_module });
+    const run_sort_tests = b.addRunArtifact(sort_tests);
+    test_step.dependOn(&run_sort_tests.step);
 
     const identity_tests = b.addTest(.{ .root_module = identity_module });
     const run_identity_tests = b.addRunArtifact(identity_tests);

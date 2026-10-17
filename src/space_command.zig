@@ -36,8 +36,6 @@ pub const HELP_TEXT =
 
 pub const Format = enum { tsv, count, plan };
 
-const max_inputs = 64;
-
 /// The peptide mass that did not fit one slice, for the diagnostic.
 var overfull_text: [160]u8 = undefined;
 
@@ -66,37 +64,19 @@ pub fn run(
     defer if (owned_definition) |*parsed| parsed.deinit();
     var plan: mods.Plan = .{};
     var rest = cli.Args.init(request.rest.items);
-    const options = try command.parseSetOptions(allocator, io, &rest, &owned_rule, &owned_definition, &plan, diagnostic);
+    const parsed = try command.parseSetOptions(allocator, io, &rest, &owned_rule, &owned_definition, &plan, diagnostic);
 
-    var inputs: [max_inputs]Input = undefined;
-    inputs[0] = .{ .path = options.input, .role = .target };
-    var input_count: usize = 1;
-    for ([_]space.InputRole{ .contaminant, .entrapment, .decoy }) |role| {
-        for (request.roles.items) |input| {
-            if (input.role != role) continue;
-            if (input_count == max_inputs) return error.TooManyInputs;
-            inputs[input_count] = input;
-            input_count += 1;
-        }
-    }
-    var stdin_inputs: usize = 0;
-    for (inputs[0..input_count]) |input| stdin_inputs += @intFromBool(std.mem.eql(u8, input.path, "-"));
-    if (stdin_inputs > 1) return error.RepeatedStandardInput;
+    request.inputs.finish(parsed.input);
+    if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
     var built = try space.Space.init(allocator, .{
-        .profile = options.profile,
-        .specificity = options.specificity,
-        .missed = options.missed,
-        .min_len = options.min_len,
-        .max_len = options.max_len,
-        .initiator_met = options.initiator_met,
-        .mass = options.mass,
-        .modifications = options.modifications,
+        .set = parsed.options.set,
+        .modifications = parsed.options.modifications,
         .decoys = request.decoys,
         .identity = request.identity,
     });
     defer built.deinit();
-    for (inputs[0..input_count]) |input| {
+    for (request.inputs.items()) |input| {
         var reader = try command.openInput(allocator, io, input.path, diagnostic);
         defer reader.deinit();
         built.add(&reader, input.role) catch |err| {
@@ -130,15 +110,10 @@ fn crowded(built: *const space.Space, err: anyerror, diagnostic: ?*command.Diagn
     return err;
 }
 
-const Input = struct {
-    path: []const u8,
-    role: space.InputRole,
-};
-
 /// The options only `zpx space` takes; every other argument goes to the shared set-definition parser.
 const Request = struct {
     rest: std.ArrayList([]const u8) = .empty,
-    roles: std.ArrayList(Input) = .empty,
+    inputs: command.Inputs = .{},
     decoys: space.Decoys = .@"enzyme-reverse",
     identity: space.Identity = .il,
     format: Format = .tsv,
@@ -149,18 +124,8 @@ const Request = struct {
         var decoys_seen = false;
         var identity_seen = false;
         var format_seen = false;
-        const role_options = [_]struct { []const u8, space.InputRole }{
-            .{ "--contaminants", .contaminant },
-            .{ "--entrapment", .entrapment },
-            .{ "--decoy-input", .decoy },
-        };
-        arguments: while (args.next()) |arg| {
-            for (role_options) |option| {
-                if (std.mem.eql(u8, arg, option[0])) {
-                    try request.roles.append(allocator, .{ .path = try args.requireValue(), .role = option[1] });
-                    continue :arguments;
-                }
-            }
+        while (args.next()) |arg| {
+            if (try request.inputs.take(arg, args)) continue;
             if (std.mem.eql(u8, arg, "--decoys")) {
                 if (decoys_seen) return error.RepeatedOption;
                 decoys_seen = true;
@@ -182,7 +147,6 @@ const Request = struct {
 
     fn deinit(self: *Request, allocator: std.mem.Allocator) void {
         self.rest.deinit(allocator);
-        self.roles.deinit(allocator);
     }
 };
 

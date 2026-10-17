@@ -61,15 +61,7 @@ pub fn run(
     defer if (analysis) |*found| found.deinit();
     if (request.overlap) |path| {
         const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-        analysis = try decoy.overlap.Analysis.init(allocator, .{
-            .profile = parsed.profile,
-            .specificity = parsed.specificity,
-            .missed = parsed.missed,
-            .min_len = parsed.min_len,
-            .max_len = parsed.max_len,
-            .initiator_met = parsed.initiator_met,
-            .mass = parsed.mass,
-        });
+        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set);
     }
 
     var decoyer = decoy.Decoyer.init(allocator, request.options) catch |err| {
@@ -94,7 +86,7 @@ pub fn run(
         };
         entrapper = decoy.Entrapper.init(allocator, request.options.profile.?.rule, request.options.seed);
         // A first pass indexes every target-side piece, which entrapment pieces must not equal.
-        for (request.inputs()) |input| {
+        for (request.inputs.items()) |input| {
             if (input.role == .decoy) continue;
             var reader = try command.openInput(allocator, io, input.path, diagnostic);
             defer reader.deinit();
@@ -109,12 +101,12 @@ pub fn run(
     var counts: decoy.Counts = .{};
     const output = decoy.Output{ .writer = writer, .counts = &counts, .analysis = if (analysis) |*found| found else null };
     for (passes) |pass| {
-        for (request.inputs()) |input| {
+        for (request.inputs.items()) |input| {
             if (input.role == .decoy) continue;
             try writeInput(allocator, io, &decoyer, if (entrapper) |*generator| generator else null, input, pass, output, diagnostic);
         }
     }
-    for (request.inputs()) |input| {
+    for (request.inputs.items()) |input| {
         if (input.role != .decoy) continue;
         var reader = try command.openInput(allocator, io, input.path, diagnostic);
         defer reader.deinit();
@@ -123,24 +115,23 @@ pub fn run(
             return err;
         };
     }
-    const found = if (analysis) |*pending| try pending.finish() else null;
+    const found = if (analysis) |*pending| blk: {
+        var overlap = try pending.finish();
+        overlap.duplicates = try pending.duplicates();
+        break :blk overlap;
+    } else null;
     if (request.report) |path| try writeReportFile(io, path, &request, counts, found, diagnostic);
 }
 
 const Request = struct {
-    input_list: [decoy.max_report_inputs]decoy.Input = undefined,
-    input_count: usize = 0,
+    /// The inputs in reading order: the target, then contaminants, entrapment, and decoy inputs,
+    /// each role's in argument order.
+    inputs: command.Inputs = .{},
     options: decoy.Options,
     order: decoy.Order,
     report: ?[]const u8,
     /// A definition file path for the overlap sections.
     overlap: ?[]const u8 = null,
-
-    /// The inputs in reading order: the target, then contaminants, entrapment, and decoy inputs,
-    /// each role's in argument order.
-    fn inputs(self: *const Request) []const decoy.Input {
-        return self.input_list[0..self.input_count];
-    }
 };
 
 fn writeInput(
@@ -178,7 +169,7 @@ fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
-    decoy.writeReport(&file_writer.interface, request.inputs(), request.options, request.order, counts, request.overlap, found) catch {
+    decoy.writeReport(&file_writer.interface, request.inputs.items(), request.options, request.order, counts, request.overlap, found) catch {
         if (diagnostic) |detail| detail.cause = file_writer.err;
         return error.ReportWriteFailed;
     };
@@ -203,28 +194,16 @@ fn parse(
     var seed: ?u64 = null;
     var keep_initiator = false;
     var report: ?[]const u8 = null;
-    var profile_name: ?[]const u8 = null;
-    var rule_file: ?[]const u8 = null;
-    var cut_after: ?[]const u8 = null;
-    var cut_before: ?[]const u8 = null;
-    var restrict: ?[]const u8 = null;
+    var rule: command.RuleOptions = .{};
     var contaminant_decoys: ?bool = null;
     var entrapment_copies: ?u8 = null;
     var entrapment_tag: ?[]const u8 = null;
     var overlap_path: ?[]const u8 = null;
-    var role_inputs: [3][decoy.max_report_inputs][]const u8 = undefined;
-    var role_counts: [3]usize = .{ 0, 0, 0 };
-    const role_options = [3][]const u8{ "--contaminants", "--entrapment", "--decoy-input" };
+    var inputs: command.Inputs = .{};
 
     while (args.next()) |arg| {
-        if (for (role_options, 0..) |name, index| {
-            if (std.mem.eql(u8, arg, name)) break index;
-        } else null) |index| {
-            if (role_counts[0] + role_counts[1] + role_counts[2] + 1 >= decoy.max_report_inputs) return error.TooManyInputs;
-            role_inputs[index][role_counts[index]] = try args.requireValue();
-            role_counts[index] += 1;
-            continue;
-        }
+        if (try rule.take(arg, args)) continue;
+        if (try inputs.take(arg, args)) continue;
         if (std.mem.eql(u8, arg, "--entrapment-copies")) {
             if (entrapment_copies != null) return error.RepeatedOption;
             const copies = command.parseDecimal(u8, try args.requireValue()) catch return error.InvalidEntrapmentCopies;
@@ -269,21 +248,6 @@ fn parse(
         } else if (std.mem.eql(u8, arg, "--report")) {
             if (report != null) return error.RepeatedOption;
             report = try args.requireValue();
-        } else if (std.mem.eql(u8, arg, "--digest")) {
-            if (profile_name != null) return error.RepeatedOption;
-            profile_name = try args.requireValue();
-        } else if (std.mem.eql(u8, arg, "--rule-file")) {
-            if (rule_file != null) return error.RepeatedOption;
-            rule_file = try args.requireValue();
-        } else if (std.mem.eql(u8, arg, "--cut-after")) {
-            if (cut_after != null) return error.RepeatedOption;
-            cut_after = try args.requireValue();
-        } else if (std.mem.eql(u8, arg, "--cut-before")) {
-            if (cut_before != null) return error.RepeatedOption;
-            cut_before = try args.requireValue();
-        } else if (std.mem.eql(u8, arg, "--restrict")) {
-            if (restrict != null) return error.RepeatedOption;
-            restrict = try args.requireValue();
         } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
             return error.UnknownOption;
         } else {
@@ -293,8 +257,7 @@ fn parse(
     }
 
     const chosen = method orelse .reverse;
-    const has_custom = cut_after != null or cut_before != null or restrict != null;
-    const has_rule = profile_name != null or rule_file != null or has_custom;
+    const has_rule = rule.given();
     const generates_entrapment = entrapment_copies != null;
     if (entrapment_tag != null and !generates_entrapment) return error.EntrapmentTagWithoutCopies;
     if (has_rule and !chosen.usesRule() and !generates_entrapment) return error.UnexpectedDecoyRule;
@@ -305,32 +268,15 @@ fn parse(
     const chosen_order = order orelse .interleaved;
 
     if (overlap_path != null and report == null) return error.OverlapWithoutReport;
-    var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path };
-    request.input_list[0] = .{ .path = input_value, .role = .target };
-    request.input_count = 1;
-    for (role_inputs, role_counts, [3]decoy.InputRole{ .contaminant, .entrapment, .decoy }) |paths, count, role| {
-        for (paths[0..count]) |path| {
-            request.input_list[request.input_count] = .{ .path = path, .role = role };
-            request.input_count += 1;
-        }
-    }
+    inputs.finish(input_value);
+    var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = inputs };
     // Standard input can be read once, and only by a single pass.
-    var stdin_inputs: usize = 0;
-    for (request.inputs()) |item| stdin_inputs += @intFromBool(std.mem.eql(u8, item.path, "-"));
+    const stdin_inputs = inputs.standardInputs();
     if (stdin_inputs > 0 and chosen_order == .@"targets-first") return error.TargetsFirstFromStdin;
     if (stdin_inputs > 0 and generates_entrapment) return error.EntrapmentFromStdin;
     if (stdin_inputs > 1) return error.RepeatedStandardInput;
 
-    const profile: ?rules.Profile = if (!has_rule) null else if (rule_file) |path| blk: {
-        if (profile_name != null or has_custom) return error.ConflictingProfileRule;
-        break :blk try command.loadRuleFile(allocator, io, path, owned_rule, diagnostic);
-    } else if (has_custom) blk: {
-        if (profile_name != null) return error.ConflictingProfileRule;
-        break :blk try rules.compileCustom(cut_after orelse "", cut_before orelse "", restrict orelse "");
-    } else rules.resolve(profile_name.?) catch |err| {
-        if (diagnostic) |detail| detail.value = profile_name.?;
-        return err;
-    };
+    const profile = try rule.resolve(allocator, io, owned_rule, diagnostic);
 
     request.options = .{
         .method = chosen,
