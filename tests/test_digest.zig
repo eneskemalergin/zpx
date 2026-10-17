@@ -2876,3 +2876,166 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(len >= parsed.set.min_len and len <= parsed.set.max_len);
     }
 }
+
+/// Digest settings the determinism properties run under: residue and context rules, every
+/// specificity, missed cleavages, length and mass windows, the initiator, and a fixed
+/// modification.
+const determinism_settings = [_][]const []const u8{
+    &.{ "--digest", "trypsin" },
+    &.{ "--cut-after", "K", "--specificity", "semi", "--missed", "1", "--length", "2:9", "--initiator-met" },
+    &.{ "--digest", "trypsin", "--missed", "2", "--mass", "300:1500", "--fixed", "[+57.021464]@C" },
+    &.{ "--digest", "asp-n", "--specificity", "none", "--length", "1:4" },
+};
+
+/// Random protein records: identifiers, descriptions, and sequences over residues, rare
+/// letters, and ambiguity codes, some empty.
+fn randomProteins(allocator: std.mem.Allocator, random: std.Random, count: usize) ![]const [2][]const u8 {
+    const proteins = try allocator.alloc([2][]const u8, count);
+    for (proteins, 0..) |*protein, index| {
+        const sequence = try allocator.alloc(u8, random.uintAtMost(usize, 70));
+        for (sequence) |*letter| letter.* = "ACDEGKKMNPRRSTWXYU"[random.uintLessThan(usize, 18)];
+        protein.* = .{ try std.fmt.allocPrint(allocator, "p{d} protein {d}", .{ index, random.int(u8) }), sequence };
+    }
+    return proteins;
+}
+
+const Layout = enum { wrapped, crlf, lowercase, unwrapped, ragged };
+
+/// `proteins` as FASTA in one layout: lines of 60 residues, CRLF line ends, lowercase
+/// residues, one line per sequence, or lines of random widths with blank lines and spaces.
+fn writeLayout(allocator: std.mem.Allocator, random: std.Random, proteins: []const [2][]const u8, layout: Layout) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    const newline: []const u8 = if (layout == .crlf) "\r\n" else "\n";
+    for (proteins) |protein| {
+        try text.print(allocator, ">{s}{s}", .{ protein[0], newline });
+        var rest = protein[1];
+        while (rest.len > 0) {
+            const width = switch (layout) {
+                .unwrapped => rest.len,
+                .ragged => 1 + random.uintLessThan(usize, 80),
+                else => 60,
+            };
+            const line = rest[0..@min(width, rest.len)];
+            rest = rest[line.len..];
+            if (layout == .ragged and random.uintLessThan(u8, 4) == 0) try text.appendSlice(allocator, " \t");
+            for (line) |letter| try text.append(allocator, if (layout == .lowercase) std.ascii.toLower(letter) else letter);
+            if (layout == .ragged and random.uintLessThan(u8, 4) == 0) try text.append(allocator, ' ');
+            try text.appendSlice(allocator, newline);
+            if (layout == .ragged and random.uintLessThan(u8, 6) == 0) try text.appendSlice(allocator, newline);
+        }
+    }
+    return text.items;
+}
+
+/// Runs `zpx digest` on the file `name` in `directory` with `settings` and `format`.
+fn digestFile(allocator: std.mem.Allocator, directory: std.Io.Dir, name: []const u8, data: []const u8, settings: []const []const u8, format: []const u8) ![]const u8 {
+    try directory.writeFile(std.testing.io, .{ .sub_path = name, .data = data });
+    const path = try directory.realPathFileAlloc(std.testing.io, name, allocator);
+    var values: [16][]const u8 = undefined;
+    values[0] = path;
+    @memcpy(values[1..][0..settings.len], settings);
+    values[settings.len + 1] = "--format";
+    values[settings.len + 2] = format;
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    var args = cli.Args.init(values[0 .. settings.len + 3]);
+    _ = try command.run(allocator, std.testing.io, &args, &output.writer, null);
+    return output.written();
+}
+
+/// Merges the outputs of consecutive shards as one pass over their concatenation writes them:
+/// TSV rows with their record numbers moved past the earlier shards' records, under one header;
+/// FASTA records in order; counts summed.
+fn mergeShards(allocator: std.mem.Allocator, format: []const u8, outputs: []const []const u8, records: []const usize) ![]const u8 {
+    var merged: std.ArrayList(u8) = .empty;
+    if (std.mem.eql(u8, format, "fasta")) {
+        for (outputs) |output| try merged.appendSlice(allocator, output);
+    } else if (std.mem.eql(u8, format, "tsv")) {
+        var offset: usize = 0;
+        for (outputs, records) |output, count| {
+            var lines = std.mem.splitScalar(u8, output, '\n');
+            const header = lines.next().?;
+            if (merged.items.len == 0 and header.len > 0) try merged.print(allocator, "{s}\n", .{header});
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                const tab = std.mem.indexOfScalar(u8, line, '\t').?;
+                try merged.print(allocator, "{d}{s}\n", .{ offset + try std.fmt.parseInt(usize, line[0..tab], 10), line[tab..] });
+            }
+            offset += count;
+        }
+    } else {
+        var keys: [8][]const u8 = undefined;
+        var sums: [8]u64 = @splat(0);
+        var key_count: usize = 0;
+        for (outputs) |output| {
+            var fields = std.mem.tokenizeAny(u8, output, "\t\n");
+            var index: usize = 0;
+            while (fields.next()) |field| : (index += 1) {
+                const equals = std.mem.indexOfScalar(u8, field, '=').?;
+                keys[index] = field[0..equals];
+                sums[index] += try std.fmt.parseInt(u64, field[equals + 1 ..], 10);
+            }
+            key_count = index;
+        }
+        for (keys[0..key_count], sums[0..key_count], 0..) |key, sum, index| {
+            try merged.print(allocator, "{s}{s}={d}", .{ if (index == 0) "" else "\t", key, sum });
+        }
+        try merged.append(allocator, '\n');
+    }
+    return merged.items;
+}
+
+test "[property] - [digest]: shards of an input, merged, give the rows and counts of the whole input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var prng = std.Random.DefaultPrng.init(0x5a4d);
+    const random = prng.random();
+    for (0..40) |trial| {
+        defer _ = arena.reset(.retain_capacity);
+        const allocator = arena.allocator();
+        const proteins = try randomProteins(allocator, random, random.uintAtMost(usize, 24));
+        const whole = try writeLayout(allocator, random, proteins, .wrapped);
+        // Cut the records into one to five shards, some empty.
+        var cuts: [6]usize = .{ 0, 0, 0, 0, 0, proteins.len };
+        const shard_count = 1 + random.uintLessThan(usize, 5);
+        for (cuts[1..shard_count]) |*cut| cut.* = random.uintAtMost(usize, proteins.len);
+        cuts[shard_count] = proteins.len;
+        std.mem.sort(usize, cuts[0 .. shard_count + 1], {}, std.sort.asc(usize));
+        const settings = determinism_settings[trial % determinism_settings.len];
+        for ([_][]const u8{ "tsv", "fasta", "count" }) |format| {
+            var outputs: [5][]const u8 = undefined;
+            var records: [5]usize = undefined;
+            for (0..shard_count) |shard| {
+                const part = proteins[cuts[shard]..cuts[shard + 1]];
+                const name = try std.fmt.allocPrint(allocator, "shard{d}.fa", .{shard});
+                outputs[shard] = try digestFile(allocator, directory.dir, name, try writeLayout(allocator, random, part, .wrapped), settings, format);
+                records[shard] = part.len;
+            }
+            const expected = try digestFile(allocator, directory.dir, "whole.fa", whole, settings, format);
+            try std.testing.expectEqualStrings(expected, try mergeShards(allocator, format, outputs[0..shard_count], records[0..shard_count]));
+        }
+    }
+}
+
+test "[property] - [digest]: CRLF, lowercase, unwrapped, and ragged layouts give the output of the wrapped input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var prng = std.Random.DefaultPrng.init(0x1a70);
+    const random = prng.random();
+    for (0..40) |trial| {
+        defer _ = arena.reset(.retain_capacity);
+        const allocator = arena.allocator();
+        const proteins = try randomProteins(allocator, random, random.uintAtMost(usize, 24));
+        const settings = determinism_settings[trial % determinism_settings.len];
+        for ([_][]const u8{ "tsv", "fasta", "count" }) |format| {
+            const expected = try digestFile(allocator, directory.dir, "wrapped.fa", try writeLayout(allocator, random, proteins, .wrapped), settings, format);
+            for ([_]Layout{ .crlf, .lowercase, .unwrapped, .ragged }) |layout| {
+                const text = try writeLayout(allocator, random, proteins, layout);
+                try std.testing.expectEqualStrings(expected, try digestFile(allocator, directory.dir, "variant.fa", text, settings, format));
+            }
+        }
+    }
+}
