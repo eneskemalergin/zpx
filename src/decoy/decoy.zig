@@ -442,6 +442,86 @@ pub const Input = struct {
     role: InputRole,
 };
 
+/// One decoy job: how to make decoys, the order to write in, and the inputs.
+pub const Job = struct {
+    options: Options,
+    order: Order = .interleaved,
+    /// The inputs in reading order: targets, contaminants, entrapment, then decoy inputs.
+    /// Standard input (`-`) appears at most once, and only in a job that reads it once: not with
+    /// `targets-first` or entrapment generation.
+    inputs: []const Input,
+    /// Takes every written record, for the overlap section, when set.
+    analysis: ?*overlap.Analysis = null,
+};
+
+pub const Result = struct {
+    counts: Counts = .{},
+    /// The overlap section, when the job has an analysis.
+    overlap: ?overlap.Overlap = null,
+};
+
+/// Writes the target-decoy database of `job` to `writer`. Each input is read once per pass: once
+/// for `interleaved` and `decoys-only`, twice for `targets-first`, and once more first to index
+/// target-side pieces for entrapment generation. When the job stops in an input, `failure` says
+/// which and where.
+pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *fasta.Failure) !Result {
+    var decoyer = try Decoyer.init(allocator, job.options);
+    defer decoyer.deinit();
+
+    var entrapper: ?Entrapper = null;
+    defer if (entrapper) |*generator| generator.deinit();
+    if (job.options.entrapment_copies > 0) {
+        try checkTag(job.options.entrapment_tag);
+        entrapper = Entrapper.init(allocator, job.options.profile.?.rule, job.options.seed);
+        // A first pass indexes every target-side piece, which entrapment pieces must not equal.
+        for (job.inputs, 0..) |input, index| {
+            if (input.role == .decoy) continue;
+            var reader = try fasta.openInput(allocator, io, input.path, index, failure);
+            defer reader.deinit();
+            while (reader.next() catch |err| {
+                reader.recordFailure(index, failure);
+                return err;
+            }) |record| try entrapper.?.addTargetSide(record.sequence);
+        }
+        try entrapper.?.finishIndex();
+    }
+
+    var result: Result = .{};
+    const output = Output{ .writer = writer, .counts = &result.counts, .analysis = job.analysis };
+    const passes: []const Pass = switch (job.order) {
+        .interleaved => &.{.interleaved},
+        .@"targets-first" => &.{ .targets, .decoys },
+        .@"decoys-only" => &.{.decoys},
+    };
+    for (passes) |pass| {
+        for (job.inputs, 0..) |input, index| {
+            if (input.role == .decoy) continue;
+            var reader = try fasta.openInput(allocator, io, input.path, index, failure);
+            defer reader.deinit();
+            var failed_record: usize = 0;
+            writeReader(&decoyer, if (entrapper) |*generator| generator else null, &reader, input.role, pass, output, &failed_record) catch |err| {
+                if (err == error.TaggedInput) failure.* = .{ .input = index, .record = failed_record };
+                reader.recordFailure(index, failure);
+                return err;
+            };
+        }
+    }
+    for (job.inputs, 0..) |input, index| {
+        if (input.role != .decoy) continue;
+        var reader = try fasta.openInput(allocator, io, input.path, index, failure);
+        defer reader.deinit();
+        writeDecoyInput(&reader, job.options.tag, output) catch |err| {
+            reader.recordFailure(index, failure);
+            return err;
+        };
+    }
+    if (job.analysis) |analysis| {
+        result.overlap = try analysis.finish();
+        result.overlap.?.duplicates = try analysis.duplicates();
+    }
+    return result;
+}
+
 /// The `zpx.decoy-report.v2` document: the request and the counts of the passes that read every
 /// record. It holds nothing about time or host, so equal runs give equal reports.
 pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Options, order: Order, counts: Counts, overlap_definition: ?[]const u8, found: ?overlap.Overlap) std.Io.Writer.Error!void {

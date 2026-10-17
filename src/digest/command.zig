@@ -105,6 +105,18 @@ pub fn openInput(allocator: std.mem.Allocator, io: std.Io, input: []const u8, di
     };
 }
 
+/// Fills `diagnostic` from where a job stopped in `inputs`, when it stopped in one.
+pub fn describeFailure(failure: fasta.Failure, inputs: []const decoy.Input, diagnostic: ?*Diagnostic) void {
+    const index = failure.input orelse return;
+    const detail = diagnostic orelse return;
+    detail.source = inputs[index].path;
+    detail.line = failure.line;
+    detail.column = failure.column;
+    detail.byte = failure.byte;
+    detail.cause = failure.cause;
+    detail.record = failure.record;
+}
+
 /// Records where `reader` failed, when the failure was in the input.
 pub fn recordInputFailure(reader: *const fasta.Reader, input: []const u8, diagnostic: ?*Diagnostic) void {
     if (reader.failure == null) return;

@@ -175,6 +175,39 @@ pub const Checker = struct {
     }
 };
 
+/// Reads every input to the end, leniently, and writes the `zpx.check-report.v2` document to
+/// `writer`; returns whether no record is malformed. `inputs` are in reading order, at most
+/// `decoy.max_report_inputs`; `extra_tags` are prefixes looked for besides the common tags;
+/// `analysis`, when set, takes every record for the peptide section. When the check stops in an
+/// input, `failure` says which and where.
+pub fn run(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    inputs: []const decoy.Input,
+    extra_tags: []const []const u8,
+    analysis: ?*overlap.Analysis,
+    writer: *std.Io.Writer,
+    failure: *fasta.Failure,
+) !bool {
+    if (inputs.len > decoy.max_report_inputs) return error.TooManyInputs;
+    var checker = try Checker.init(allocator, extra_tags, analysis);
+    defer checker.deinit();
+    var counts: [decoy.max_report_inputs]InputCounts = undefined;
+    for (inputs, 0..) |input, index| {
+        counts[index] = .{ .path = input.path, .role = input.role };
+        var reader = try fasta.openInput(allocator, io, input.path, index, failure);
+        defer reader.deinit();
+        checker.readInput(&reader, &counts[index]) catch |err| {
+            reader.recordFailure(index, failure);
+            return err;
+        };
+    }
+    var report = try checker.finish(counts[0..inputs.len]);
+    defer report.deinit(allocator);
+    try writeReport(writer, &report);
+    return report.valid();
+}
+
 pub const Example = struct {
     /// The duplicated identifier, or an identifier of a record holding the duplicated sequence.
     identifier: []const u8,

@@ -7,6 +7,7 @@ const cli = @import("cli");
 const command = @import("command");
 const decoy = @import("decoy");
 const definition = @import("definition");
+const fasta = @import("fasta");
 
 pub const HELP_TEXT =
     "Usage: zpx check INPUT [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]... [--tag TEXT]... [--definition PATH]\n" ++
@@ -67,20 +68,9 @@ pub fn run(
         analysis = try decoy.overlap.Analysis.init(allocator, parsed.set);
     }
 
-    var checker = try check.Checker.init(allocator, tags.items, if (analysis) |*found| found else null);
-    defer checker.deinit();
-    var counts: [decoy.max_report_inputs]check.InputCounts = undefined;
-    for (inputs.items(), 0..) |input, index| {
-        counts[index] = .{ .path = input.path, .role = input.role };
-        var reader = try command.openInput(allocator, io, input.path, diagnostic);
-        defer reader.deinit();
-        checker.readInput(&reader, &counts[index]) catch |err| {
-            command.recordInputFailure(&reader, input.path, diagnostic);
-            return err;
-        };
-    }
-    var report = try checker.finish(counts[0..inputs.len]);
-    defer report.deinit(allocator);
-    try check.writeReport(writer, &report);
-    return report.valid();
+    var failure: fasta.Failure = .{};
+    return check.run(allocator, io, inputs.items(), tags.items, if (analysis) |*found| found else null, writer, &failure) catch |err| {
+        command.describeFailure(failure, inputs.items(), diagnostic);
+        return err;
+    };
 }

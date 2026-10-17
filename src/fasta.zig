@@ -63,6 +63,30 @@ pub const IssueLog = struct {
     }
 };
 
+/// Where a job stopped in one of its inputs, kept after the input's reader is gone.
+pub const Failure = struct {
+    /// The input's index in the job's list; null while nothing has failed in an input.
+    input: ?usize = null,
+    /// One-based line and byte column, zero when the input could not be opened.
+    line: usize = 0,
+    column: usize = 0,
+    byte: ?u8 = null,
+    /// The error from opening or reading the file, when there was one.
+    cause: ?anyerror = null,
+    /// The zero-based record the job refused, when it refused one.
+    record: ?usize = null,
+};
+
+/// Opens input `index` of a job, one path or `-` for standard input. When it cannot, `failure`
+/// names the input and the cause.
+pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, index: usize, failure: *Failure) error{ OutOfMemory, InputOpenFailed }!Reader {
+    return Reader.open(allocator, io, path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        failure.* = .{ .input = index, .cause = err };
+        return error.InputOpenFailed;
+    };
+}
+
 /// Reads one FASTA input and returns borrowed protein records.
 pub const Reader = struct {
     allocator: std.mem.Allocator,
@@ -147,6 +171,18 @@ pub const Reader = struct {
         self.header.deinit(self.allocator);
         self.pending_header.deinit(self.allocator);
         self.sequence.deinit(self.allocator);
+    }
+
+    /// Records in `failure` where this reader, input `index` of a job, failed, when it did.
+    pub fn recordFailure(self: *const Reader, index: usize, failure: *Failure) void {
+        if (self.failure == null) return;
+        failure.* = .{
+            .input = index,
+            .line = self.line_number,
+            .column = self.failure_column,
+            .byte = self.failure_byte,
+            .cause = if (self.owned_file_reader) |file_reader| file_reader.err else null,
+        };
     }
 
     /// Returns the next record. The record borrows `self` until the next call.

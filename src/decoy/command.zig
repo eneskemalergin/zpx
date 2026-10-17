@@ -6,7 +6,7 @@ const cli = @import("cli");
 const command = @import("command");
 const decoy = @import("decoy");
 const definition = @import("definition");
-const digest = @import("digest");
+const fasta = @import("fasta");
 const rules = @import("rules");
 
 pub const HELP_TEXT =
@@ -58,63 +58,30 @@ pub fn run(
         analysis = try decoy.overlap.Analysis.init(allocator, parsed.set);
     }
 
-    var decoyer = decoy.Decoyer.init(allocator, request.options) catch |err| {
-        if (err == error.InvalidTag) if (diagnostic) |detail| {
+    // The job checks its tags too; here a bad one is named in the diagnostic.
+    const tags = [_][]const u8{ request.options.tag, request.options.entrapment_tag };
+    for (tags[0..if (request.options.entrapment_copies > 0) 2 else 1]) |tag| {
+        decoy.checkTag(tag) catch |err| {
+            if (diagnostic) |detail| detail.value = tag;
+            return err;
+        };
+    }
+
+    var failure: fasta.Failure = .{};
+    const job = decoy.Job{
+        .options = request.options,
+        .order = request.order,
+        .inputs = request.inputs.items(),
+        .analysis = if (analysis) |*found| found else null,
+    };
+    const result = decoy.run(allocator, io, job, writer, &failure) catch |err| {
+        command.describeFailure(failure, job.inputs, diagnostic);
+        if (err == error.TaggedInput) if (diagnostic) |detail| {
             detail.value = request.options.tag;
         };
         return err;
     };
-    defer decoyer.deinit();
-
-    const passes: []const decoy.Pass = switch (request.order) {
-        .interleaved => &.{.interleaved},
-        .@"targets-first" => &.{ .targets, .decoys },
-        .@"decoys-only" => &.{.decoys},
-    };
-    var entrapper: ?decoy.Entrapper = null;
-    defer if (entrapper) |*generator| generator.deinit();
-    if (request.options.entrapment_copies > 0) {
-        decoy.checkTag(request.options.entrapment_tag) catch |err| {
-            if (diagnostic) |detail| detail.value = request.options.entrapment_tag;
-            return err;
-        };
-        entrapper = decoy.Entrapper.init(allocator, request.options.profile.?.rule, request.options.seed);
-        // A first pass indexes every target-side piece, which entrapment pieces must not equal.
-        for (request.inputs.items()) |input| {
-            if (input.role == .decoy) continue;
-            var reader = try command.openInput(allocator, io, input.path, diagnostic);
-            defer reader.deinit();
-            while (reader.next() catch |err| {
-                command.recordInputFailure(&reader, input.path, diagnostic);
-                return err;
-            }) |record| try entrapper.?.addTargetSide(record.sequence);
-        }
-        try entrapper.?.finishIndex();
-    }
-
-    var counts: decoy.Counts = .{};
-    const output = decoy.Output{ .writer = writer, .counts = &counts, .analysis = if (analysis) |*found| found else null };
-    for (passes) |pass| {
-        for (request.inputs.items()) |input| {
-            if (input.role == .decoy) continue;
-            try writeInput(allocator, io, &decoyer, if (entrapper) |*generator| generator else null, input, pass, output, diagnostic);
-        }
-    }
-    for (request.inputs.items()) |input| {
-        if (input.role != .decoy) continue;
-        var reader = try command.openInput(allocator, io, input.path, diagnostic);
-        defer reader.deinit();
-        decoy.writeDecoyInput(&reader, request.options.tag, output) catch |err| {
-            command.recordInputFailure(&reader, input.path, diagnostic);
-            return err;
-        };
-    }
-    const found = if (analysis) |*pending| blk: {
-        var overlap = try pending.finish();
-        overlap.duplicates = try pending.duplicates();
-        break :blk overlap;
-    } else null;
-    if (request.report) |path| try writeReportFile(io, path, &request, counts, found, diagnostic);
+    if (request.report) |path| try writeReportFile(io, path, &request, result.counts, result.overlap, diagnostic);
 }
 
 const Request = struct {
@@ -127,30 +94,6 @@ const Request = struct {
     /// A definition file path for the overlap sections.
     overlap: ?[]const u8 = null,
 };
-
-fn writeInput(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    decoyer: *decoy.Decoyer,
-    entrapper: ?*decoy.Entrapper,
-    input: decoy.Input,
-    pass: decoy.Pass,
-    output: decoy.Output,
-    diagnostic: ?*command.Diagnostic,
-) !void {
-    var reader = try command.openInput(allocator, io, input.path, diagnostic);
-    defer reader.deinit();
-    var failed_record: usize = 0;
-    decoy.writeReader(decoyer, entrapper, &reader, input.role, pass, output, &failed_record) catch |err| {
-        command.recordInputFailure(&reader, input.path, diagnostic);
-        if (err == error.TaggedInput) if (diagnostic) |detail| {
-            detail.source = input.path;
-            detail.value = decoyer.options.tag;
-            detail.record = failed_record;
-        };
-        return err;
-    };
-}
 
 fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts: decoy.Counts, found: ?decoy.overlap.Overlap, diagnostic: ?*command.Diagnostic) !void {
     errdefer if (diagnostic) |detail| {
