@@ -264,6 +264,12 @@ pub const Spans = struct {
         return cleavage.MassRangeCursor(specificity).init(self.boundaries, self.options);
     }
 
+    /// Valid for non-specific sets with a mass window: each end's starts at once, ends increasing.
+    pub fn massEndCursor(self: *const Spans) !cleavage.MassEndCursor {
+        std.debug.assert(self.set.specificity == .none);
+        return cleavage.MassEndCursor.init(self.boundaries, self.options);
+    }
+
     /// The protein's spans in output order: increasing start, then increasing end.
     pub fn cursor(self: *const Spans) !Cursor {
         if (self.options.mass != null) {

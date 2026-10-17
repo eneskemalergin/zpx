@@ -819,6 +819,75 @@ pub fn MassRangeCursor(comptime specificity: Specificity) type {
     };
 }
 
+/// One end's starts within mass bounds: positions `first` to `last`.
+pub const MassStarts = struct {
+    end: usize,
+    first: usize,
+    last: usize,
+};
+
+/// The non-specific spans of `MassSpanCursor`, end by end instead of start by start: for each
+/// end, the starts whose span has a length within the limits, no residue without a mass, and a
+/// mass within the bounds. Masses only grow with the end, so the two edges of each end's starts
+/// only move forward: no search, and constant work per end.
+pub const MassEndCursor = struct {
+    running: []const u64,
+    unknown: []const usize,
+    min_len: usize,
+    max_len: usize,
+    min: u64,
+    max: u64,
+    sequence_len: usize,
+    end: usize,
+    /// The first start whose span to `end` is at most `max`, and the first whose span is below
+    /// `min`.
+    light: usize = 0,
+    short: usize = 0,
+    /// The first unknown residue not yet passed, and the first start after the last passed.
+    unknown_index: usize = 0,
+    after_unknown: usize = 0,
+
+    /// Borrows `boundaries` (0, the sites, then the length) and the mass bounds for the cursor's
+    /// lifetime. Only the length and the masses matter: non-specific spans have no cleavage
+    /// condition.
+    pub fn init(boundaries: []const usize, options: SpanOptions) Error!MassEndCursor {
+        const bounds = try checkMassOptions(boundaries, options);
+        return .{
+            .running = bounds.running,
+            .unknown = bounds.unknown,
+            .min_len = options.min_len,
+            .max_len = options.max_len,
+            .min = bounds.min,
+            .max = bounds.max,
+            .sequence_len = boundaries[boundaries.len - 1],
+            .end = options.min_len,
+        };
+    }
+
+    pub fn next(self: *MassEndCursor) ?MassStarts {
+        const running = self.running;
+        while (self.end <= self.sequence_len) {
+            const end = self.end;
+            self.end += 1;
+            // A span ending here holds residue `end - 1`; one without a mass blocks every start
+            // at or before it.
+            while (self.unknown_index < self.unknown.len and self.unknown[self.unknown_index] < end) : (self.unknown_index += 1) {
+                self.after_unknown = self.unknown[self.unknown_index] + 1;
+            }
+            const top = running[end];
+            while (self.light < end and running[self.light] < top -| self.max) self.light += 1;
+            if (top < self.min) continue;
+            while (self.short < end and running[self.short] <= top - self.min) self.short += 1;
+            const first = @max(self.light, end -| self.max_len, self.after_unknown);
+            if (self.short == 0) continue;
+            const last = @min(self.short - 1, end - self.min_len);
+            if (first > last) continue;
+            return .{ .end = end, .first = first, .last = last };
+        }
+        return null;
+    }
+};
+
 /// Counts the spans `MassSpanCursor` would return, without building them.
 pub fn countMassSpans(boundaries: []const usize, options: SpanOptions) Error!usize {
     const bounds = try checkMassOptions(boundaries, options);

@@ -750,7 +750,14 @@ inline fn eachSpan(spans: *const digest.Spans, specificity: cleavage.Specificity
             var cursor = try spans.massWindowCursor();
             while (cursor.next()) |span| try visitor.span(span.start, span.end, running[span.end] - running[span.start] + mass.water);
         },
-        inline .semi, .none => |kind| {
+        .none => {
+            var cursor = try spans.massEndCursor();
+            while (cursor.next()) |starts| {
+                const top = running[starts.end] + mass.water;
+                for (starts.first..starts.last + 1) |start| try visitor.span(start, starts.end, top - running[start]);
+            }
+        },
+        inline .semi => |kind| {
             var cursor = try spans.massRangeCursor(kind);
             const boundaries = spans.boundaries;
             while (cursor.next()) |ends| {

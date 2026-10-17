@@ -2657,6 +2657,29 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
         try std.testing.expect(cursor.next() == null);
         try std.testing.expect(cursor.next() == null);
         try std.testing.expectEqual(count, try cleavage.countMassSpans(protein, options));
+        // Non-specific spans end by end: the same spans, ordered by end.
+        if (specificity == .none) {
+            var by_end: [4096]cleavage.Window = undefined;
+            var found: usize = 0;
+            var ends = try cleavage.MassEndCursor.init(protein, options);
+            while (ends.next()) |starts| {
+                for (starts.first..starts.last + 1) |start| {
+                    if (found == count) return error.ExtraSpan;
+                    by_end[found] = .{ .start = start, .end = starts.end, .missed = 0 };
+                    found += 1;
+                }
+            }
+            try std.testing.expectEqual(count, found);
+            std.mem.sort(cleavage.Window, by_end[0..found], {}, struct {
+                fn lessThan(_: void, a: cleavage.Window, b: cleavage.Window) bool {
+                    return a.start < b.start or (a.start == b.start and a.end < b.end);
+                }
+            }.lessThan);
+            for (expected[0..count], by_end[0..found]) |want, got| {
+                try std.testing.expectEqual(want.start, got.start);
+                try std.testing.expectEqual(want.end, got.end);
+            }
+        }
         // The range cursor gives the same spans, start by start.
         switch (specificity) {
             inline else => |kind| {
