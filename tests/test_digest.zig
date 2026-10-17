@@ -2380,15 +2380,17 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             try siteless.prepare(sequence[0..length]);
             try std.testing.expectEqual(skipped, try siteless.skipped());
             try std.testing.expectEqual(count, try siteless.count());
-            var ranges = try siteless.massRangeCursor(.none);
-            var at: usize = 0;
-            while (ranges.next()) |ends| {
-                for (ends.first..ends.last + 1) |end| {
-                    try std.testing.expectEqual(expected[at].start, ends.start);
-                    try std.testing.expectEqual(expected[at].end, end);
-                    at += 1;
-                }
+            var spans_cursor = try siteless.cursor();
+            for (expected[0..count]) |span| {
+                const got = spans_cursor.next() orelse return error.MissingSpan;
+                try std.testing.expectEqual(span.start, got.start);
+                try std.testing.expectEqual(span.end, got.end);
+                try std.testing.expectEqual(@as(usize, 0), got.missed);
             }
+            try std.testing.expect(spans_cursor.next() == null);
+            var ends = try siteless.massEndCursor();
+            var at: usize = 0;
+            while (ends.next()) |starts| at += starts.last + 1 - starts.first;
             try std.testing.expectEqual(count, at);
         }
     }
@@ -2657,6 +2659,32 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
         try std.testing.expect(cursor.next() == null);
         try std.testing.expect(cursor.next() == null);
         try std.testing.expectEqual(count, try cleavage.countMassSpans(protein, options));
+        // Semi-specific spans from the sites: the same spans, in another order.
+        if (specificity == .semi) {
+            var by_site: [4096]cleavage.Window = undefined;
+            var found: usize = 0;
+            var runs = try cleavage.MassSiteCursor.init(protein, options);
+            while (runs.next()) |run| {
+                for (run.first..run.last + 1) |other| {
+                    if (found == count) return error.ExtraSpan;
+                    by_site[found] = if (run.by_start) .{ .start = run.anchor, .end = other, .missed = 0 } else .{ .start = other, .end = run.anchor, .missed = 0 };
+                    found += 1;
+                }
+            }
+            try std.testing.expectEqual(count, found);
+            std.mem.sort(cleavage.Window, by_site[0..found], {}, struct {
+                fn lessThan(_: void, a: cleavage.Window, b: cleavage.Window) bool {
+                    return a.start < b.start or (a.start == b.start and a.end < b.end);
+                }
+            }.lessThan);
+            for (expected[0..count], by_site[0..found]) |want, got| {
+                std.testing.expectEqual(want.start, got.start) catch |err| {
+                    std.debug.print("round {d}: initiator {} missed {d} length {d}:{d} mass {d}:{d} sites {any}\n", .{ round, initiator, missed, min_len, max_len, low, high, sites });
+                    return err;
+                };
+                try std.testing.expectEqual(want.end, got.end);
+            }
+        }
         // Non-specific spans end by end: the same spans, ordered by end.
         if (specificity == .none) {
             var by_end: [4096]cleavage.Window = undefined;
@@ -2679,23 +2707,6 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
                 try std.testing.expectEqual(want.start, got.start);
                 try std.testing.expectEqual(want.end, got.end);
             }
-        }
-        // The range cursor gives the same spans, start by start.
-        switch (specificity) {
-            inline else => |kind| {
-                var ranges = try cleavage.MassRangeCursor(kind).init(protein, options);
-                var at: usize = 0;
-                while (ranges.next()) |range| {
-                    for (range.first..range.last + 1) |index| {
-                        const end = if (range.at_boundaries) protein[index] else index;
-                        if (at == count) return error.ExtraSpan;
-                        try std.testing.expectEqual(expected[at].start, range.start);
-                        try std.testing.expectEqual(expected[at].end, end);
-                        at += 1;
-                    }
-                }
-                try std.testing.expectEqual(count, at);
-            },
         }
         if (specificity == .full) {
             var windows = try cleavage.MassWindowCursor.init(protein, missed, min_len, max_len, initiator, bounds);
