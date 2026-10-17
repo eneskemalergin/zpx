@@ -1,0 +1,463 @@
+//! Tests the search space against a plain construction from the definitions, and the slicing
+//! against a single slice.
+
+const std = @import("std");
+
+const cleavage = @import("cleavage");
+const decoy = @import("decoy");
+const fasta = @import("fasta");
+const mass = @import("mass");
+const mods = @import("mods");
+const rules = @import("rules");
+const space = @import("space");
+
+/// One entry as text, so the oracle and the space compare without sharing code.
+const Row = struct {
+    id: u64,
+    role: space.Role,
+    text: []const u8,
+    residues: []const u8,
+    mass: u64,
+    pair: ?u64,
+    collision: bool,
+    /// (record, start, end) per occurrence, in store order.
+    occurrences: []const [3]usize,
+};
+
+const Input = struct {
+    role: space.InputRole,
+    text: []const u8,
+};
+
+const Built = struct {
+    rows: []Row,
+    counts: space.Counts,
+};
+
+fn build(allocator: std.mem.Allocator, settings: space.Settings, inputs: []const Input) !Built {
+    var built = try space.Space.init(allocator, settings);
+    defer built.deinit();
+    for (inputs) |input| {
+        var source = std.Io.Reader.fixed(input.text);
+        var reader = fasta.Reader.init(allocator, &source, "test");
+        defer reader.deinit();
+        try built.add(&reader, input.role);
+    }
+    var entries = try built.iterator();
+    defer entries.deinit();
+    var rows: std.ArrayList(Row) = .empty;
+    while (try entries.next()) |entry| {
+        var text: std.Io.Writer.Allocating = .init(allocator);
+        try built.writePeptidoform(entry, &text.writer);
+        const occurrences = try allocator.alloc([3]usize, entry.occurrences.len());
+        for (occurrences, 0..) |*slot, index| {
+            const occurrence = entry.occurrences.get(index);
+            slot.* = .{ occurrence.record, occurrence.start, occurrence.end };
+        }
+        try rows.append(allocator, .{
+            .id = entry.id,
+            .role = entry.role,
+            .text = text.written(),
+            .residues = try allocator.dupe(u8, entry.residues),
+            .mass = entry.mass,
+            .pair = entry.pair,
+            .collision = entry.collision,
+            .occurrences = occurrences,
+        });
+    }
+    return .{ .rows = rows.items, .counts = built.counts };
+}
+
+// --- The oracle ---
+
+/// A protein as the oracle sees it: role and normalized residues.
+const Protein = struct { role: space.InputRole, sequence: []const u8 };
+
+const Expected = struct {
+    role: space.Role,
+    text: []const u8,
+    residues: []const u8,
+    mass: u64,
+    occurrences: std.ArrayList([3]usize) = .empty,
+    /// For a decoy: its target's text.
+    target: ?[]const u8 = null,
+};
+
+/// Builds the expected space: every span by brute force, every peptidoform through `Placer` and its
+/// own renderer, decoys by literal reversal of the rendered text, duplicates and collisions by
+/// string maps.
+fn oracle(allocator: std.mem.Allocator, settings: space.Settings, proteins: []const Protein) !struct { entries: std.StringArrayHashMapUnmanaged(Expected), forms: u64, collisions: u64 } {
+    const plan = settings.modifications.?;
+    const table = plan.residues();
+    var entries: std.StringArrayHashMapUnmanaged(Expected) = .empty;
+    var forms: u64 = 0;
+    var placer = mods.Placer.init(allocator, plan);
+    const window = settings.mass orelse mass.Window{};
+    for (proteins, 0..) |protein, record| {
+        const sequence = protein.sequence;
+        if (sequence.len == 0) continue;
+        const sites_buffer = try allocator.alloc(usize, sequence.len);
+        const sites = sites_buffer[0..cleavage.findSites(settings.profile.rule, sequence, sites_buffer)];
+        const initiator = settings.initiator_met and sequence.len >= 2 and sequence[0] == 'M';
+        try placer.prepare(sequence);
+        for (0..sequence.len) |start| {
+            for (start + 1..sequence.len + 1) |end| {
+                const len = end - start;
+                if (len < settings.min_len or len > settings.max_len) continue;
+                var inside: usize = 0;
+                var at_start = start == 0 or (initiator and start == 1);
+                var at_end = end == sequence.len;
+                for (sites) |site| {
+                    if (site > start and site < end) inside += 1;
+                    if (site == start) at_start = true;
+                    if (site == end) at_end = true;
+                }
+                const admitted = switch (settings.specificity) {
+                    .full => at_start and at_end and inside <= settings.missed,
+                    .semi => (at_start or at_end) and inside <= settings.missed,
+                    .none => true,
+                };
+                if (!admitted) continue;
+                var base: i128 = mass.water;
+                var known = true;
+                for (sequence[start..end]) |letter| {
+                    if (table.of(letter) == 0) known = false;
+                    base += table.of(letter);
+                }
+                if (!known) continue;
+                try placer.select(.{
+                    .start = start,
+                    .end = end,
+                    .protein_n = start == 0 or (initiator and start == 1),
+                    .protein_c = end == sequence.len,
+                });
+                var visitor = Visitor{ .allocator = allocator, .base = base, .min = window.min, .max = window.max, .forms = .empty };
+                try placer.forEach(&visitor);
+                for (visitor.forms.items) |found| {
+                    forms += 1;
+                    const role: space.Role = if (protein.role == .decoy) .decoy else .target;
+                    const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(role), found.text });
+                    const slot = try entries.getOrPut(allocator, key);
+                    if (!slot.found_existing) slot.value_ptr.* = .{ .role = role, .text = found.text, .residues = sequence[start..end], .mass = found.mass };
+                    try slot.value_ptr.occurrences.append(allocator, .{ record, start, end });
+                }
+            }
+        }
+    }
+
+    var collisions: u64 = 0;
+    if (settings.decoys == .@"enzyme-reverse") {
+        const side = decoy.cleavageOf(settings.profile.rule).?.side;
+        const targets = try allocator.dupe(Expected, entries.values());
+        for (targets) |target| {
+            const reversed = try reverseForm(allocator, target.text, side);
+            const key = try std.fmt.allocPrint(allocator, "decoy:{s}", .{reversed.text});
+            try entries.put(allocator, key, .{ .role = .decoy, .text = reversed.text, .residues = reversed.residues, .mass = target.mass, .occurrences = target.occurrences, .target = target.text });
+        }
+    }
+    // A decoy collides when its residues, I read as L under the I/L policy, equal any target's.
+    var target_residues: std.StringHashMapUnmanaged(void) = .empty;
+    for (entries.values()) |entry| {
+        if (entry.role == .target) try target_residues.put(allocator, try fold(allocator, entry.residues, settings.identity), {});
+    }
+    for (entries.values()) |entry| {
+        if (entry.role == .decoy and target_residues.contains(try fold(allocator, entry.residues, settings.identity))) collisions += 1;
+    }
+    return .{ .entries = entries, .forms = forms, .collisions = collisions };
+}
+
+const Visitor = struct {
+    allocator: std.mem.Allocator,
+    base: i128,
+    min: u64,
+    max: u64,
+    forms: std.ArrayList(struct { text: []const u8, mass: u64 }),
+
+    pub fn form(self: *Visitor, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
+        const total = self.base + delta;
+        if (total <= 0 or total < self.min or total > self.max) return;
+        var text: std.Io.Writer.Allocating = .init(self.allocator);
+        try placer.writeForm(depth, &text.writer);
+        try self.forms.append(self.allocator, .{ .text = text.written(), .mass = @intCast(total) });
+    }
+};
+
+fn fold(allocator: std.mem.Allocator, residues: []const u8, identity: space.Identity) ![]const u8 {
+    const copy = try allocator.dupe(u8, residues);
+    if (identity == .il) for (copy) |*letter| {
+        if (letter.* == 'I') letter.* = 'L';
+    };
+    return copy;
+}
+
+/// Reverses a rendered peptidoform, keeping the cleavage-side residue: each residue carries its
+/// bracketed modification; the terminal groups stay.
+fn reverseForm(allocator: std.mem.Allocator, text: []const u8, side: rules.Direction) !struct { text: []const u8, residues: []const u8 } {
+    var rest = text;
+    var n_group: []const u8 = "";
+    var c_group: []const u8 = "";
+    if (rest[0] == '[') {
+        const close = std.mem.indexOf(u8, rest, "]-").?;
+        n_group = rest[0 .. close + 2];
+        rest = rest[close + 2 ..];
+    }
+    if (std.mem.lastIndexOf(u8, rest, "-[")) |dash| {
+        c_group = rest[dash..];
+        rest = rest[0..dash];
+    }
+    var pieces: std.ArrayList([]const u8) = .empty;
+    var at: usize = 0;
+    while (at < rest.len) {
+        var end = at + 1;
+        if (end < rest.len and rest[end] == '[') end = std.mem.indexOfScalarPos(u8, rest, end, ']').? + 1;
+        try pieces.append(allocator, rest[at..end]);
+        at = end;
+    }
+    const all = pieces.items;
+    var order: std.ArrayList([]const u8) = .empty;
+    switch (side) {
+        .after => {
+            var index = all.len - 1;
+            while (index > 0) {
+                index -= 1;
+                try order.append(allocator, all[index]);
+            }
+            try order.append(allocator, all[all.len - 1]);
+        },
+        .before => {
+            try order.append(allocator, all[0]);
+            var index = all.len;
+            while (index > 1) {
+                index -= 1;
+                try order.append(allocator, all[index]);
+            }
+        },
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var residues: std.ArrayList(u8) = .empty;
+    try out.appendSlice(allocator, n_group);
+    for (order.items) |piece| {
+        try out.appendSlice(allocator, piece);
+        try residues.append(allocator, piece[0]);
+    }
+    try out.appendSlice(allocator, c_group);
+    return .{ .text = out.items, .residues = residues.items };
+}
+
+fn proteinsOf(allocator: std.mem.Allocator, inputs: []const Input) ![]Protein {
+    var proteins: std.ArrayList(Protein) = .empty;
+    for (inputs) |input| {
+        var source = std.Io.Reader.fixed(input.text);
+        var reader = fasta.Reader.init(allocator, &source, "test");
+        while (try reader.next()) |record| try proteins.append(allocator, .{ .role = input.role, .sequence = try allocator.dupe(u8, record.sequence) });
+    }
+    return proteins.items;
+}
+
+fn expectMatchesOracle(allocator: std.mem.Allocator, settings: space.Settings, inputs: []const Input, built: Built) !void {
+    const proteins = try proteinsOf(allocator, inputs);
+    const expected = try oracle(allocator, settings, proteins);
+    const rows = built.rows;
+    try std.testing.expectEqual(expected.entries.count(), rows.len);
+    try std.testing.expectEqual(expected.forms, built.counts.forms);
+    try std.testing.expectEqual(expected.collisions, built.counts.collisions);
+    const table = settings.modifications.?.residues();
+    var previous: ?struct { base: u64, role: space.Role, residues: []const u8 } = null;
+    for (rows, 0..) |row, index| {
+        try std.testing.expectEqual(@as(u64, index), row.id);
+        const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(row.role), row.text });
+        const want = expected.entries.get(key) orelse {
+            std.debug.print("unexpected entry {s}\n", .{key});
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expectEqualStrings(want.residues, row.residues);
+        try std.testing.expectEqual(want.mass, row.mass);
+        try std.testing.expectEqualSlices([3]usize, want.occurrences.items, row.occurrences);
+        // Order: peptide mass, then targets before decoys, then residues.
+        var base: u64 = mass.water;
+        for (row.residues) |letter| base += table.of(letter);
+        if (previous) |before| {
+            try std.testing.expect(before.base <= base);
+            if (before.base == base) {
+                try std.testing.expect(@intFromEnum(before.role) <= @intFromEnum(row.role));
+                if (before.role == row.role) try std.testing.expect(std.mem.order(u8, before.residues, row.residues) != .gt);
+            }
+        }
+        previous = .{ .base = base, .role = row.role, .residues = row.residues };
+        if (row.role == .decoy and want.target != null) {
+            const target = rows[row.pair.?];
+            try std.testing.expectEqualStrings(want.target.?, target.text);
+            try std.testing.expectEqual(@as(?u64, row.id), target.pair);
+        }
+    }
+    var collisions: u64 = 0;
+    for (rows) |row| collisions += @intFromBool(row.collision);
+    try std.testing.expectEqual(expected.collisions, collisions);
+}
+
+const pool = [_]struct { mods.Kind, []const u8 }{
+    .{ .variable, "[Oxidation]@M" },
+    .{ .variable, "[Phospho]@S,T,Y^2" },
+    .{ .variable, "[Acetyl]@Protein-N-term,K" },
+    .{ .variable, "[Gln->pyro-Glu]@N-term:Q" },
+    .{ .variable, "[Deamidated]@N,Q^1" },
+    .{ .variable, "[Amidated]@C-term" },
+    .{ .variable, "[Methylthio]@C" },
+    .{ .fixed, "[Carbamidomethyl]@C" },
+    .{ .fixed, "[TMT6plex]@N-term" },
+    .{ .fixed, "[Dimethyl]@C-term:R" },
+    .{ .fixed, "[Formyl]@Protein-N-term:M" },
+};
+
+const profiles = [_][]const u8{ "trypsin", "lys-c", "asp-n-before-d", "no-cleavage", "trypsin-no-proline" };
+
+test "[property] - [search space]: entries, masses, occurrences, decoys, and collisions equal a plain construction" {
+    var prng = std.Random.DefaultPrng.init(0x5ace);
+    const random = prng.random();
+    const alphabet = "MSTYKRPQNCEDGAIL";
+    for (0..400) |trial| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+
+        var plan = mods.Plan{};
+        for (pool) |entry| {
+            if (random.uintLessThan(u8, 3) != 0) continue;
+            plan.add(entry[0], entry[1]) catch continue;
+        }
+        if (plan.hasVariable()) try plan.setMaxVariable(random.uintLessThan(usize, 4));
+
+        // Targets, sometimes with a contaminant and an entrapment input; a decoy input only
+        // without generated decoys.
+        const decoy_input = trial % 7 == 0;
+        var inputs: std.ArrayList(Input) = .empty;
+        for (0..1 + random.uintLessThan(usize, 3)) |index| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..1 + random.uintLessThan(usize, 3)) |record| {
+                try text.print(allocator, ">p{d}_{d}\n", .{ index, record });
+                const len = random.uintLessThan(usize, 13);
+                for (0..len) |_| {
+                    // Now and then an X, which has no mass.
+                    const letter = if (random.uintLessThan(u8, 40) == 0) 'X' else alphabet[random.uintLessThan(usize, alphabet.len)];
+                    try text.append(allocator, letter);
+                }
+                // A shared peptide now and then.
+                if (random.boolean()) try text.appendSlice(allocator, "AIKSLR");
+                try text.append(allocator, '\n');
+            }
+            const role: space.InputRole = if (index == 0) .target else if (decoy_input and index == 1) .decoy else if (random.boolean()) .contaminant else .entrapment;
+            try inputs.append(allocator, .{ .role = role, .text = text.items });
+        }
+
+        const specificity: cleavage.Specificity = switch (random.uintLessThan(u8, 3)) {
+            0 => .full,
+            1 => .semi,
+            else => .none,
+        };
+        const min_len = 1 + random.uintLessThan(usize, 3);
+        var settings = space.Settings{
+            .profile = try rules.resolve(profiles[random.uintLessThan(usize, profiles.len)]),
+            .specificity = specificity,
+            .missed = random.uintLessThan(usize, 3),
+            .min_len = min_len,
+            .max_len = if (random.boolean()) std.math.maxInt(usize) else min_len + random.uintLessThan(usize, 8),
+            .initiator_met = random.boolean(),
+            .modifications = &plan,
+            .decoys = if (decoy_input) .none else .@"enzyme-reverse",
+            .identity = if (random.boolean()) .il else .exact,
+        };
+        if (random.uintLessThan(u8, 3) == 0) {
+            const low = (300 + random.uintLessThan(u64, 900)) * mass.per_dalton;
+            settings.mass = .{ .min = low, .max = low + random.uintLessThan(u64, 1500) * mass.per_dalton };
+        }
+        const built = try build(allocator, settings, inputs.items);
+        try expectMatchesOracle(allocator, settings, inputs.items, built);
+    }
+}
+
+test "[property] - [search space]: every memory budget gives the same entries" {
+    var prng = std.Random.DefaultPrng.init(0xb0d9);
+    const random = prng.random();
+    var sliced_runs: usize = 0;
+    for (0..12) |_| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[Oxidation]@M");
+        try plan.add(.variable, "[Phospho]@S,T,Y");
+        try plan.add(.fixed, "[Carbamidomethyl]@C");
+        try plan.setMaxVariable(2);
+        var text: std.ArrayList(u8) = .empty;
+        for (0..6) |record| {
+            try text.print(allocator, ">r{d}\n", .{record});
+            for (0..40 + random.uintLessThan(usize, 40)) |_| try text.append(allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
+            try text.append(allocator, '\n');
+        }
+        const inputs = [_]Input{.{ .role = .target, .text = text.items }};
+        var settings = space.Settings{
+            .profile = try rules.resolve("trypsin"),
+            .specificity = if (random.boolean()) .semi else .full,
+            .missed = 2,
+            .modifications = &plan,
+        };
+        const whole = try build(allocator, settings, &inputs);
+        // Budgets that leave room for about a half, a quarter, and a sixteenth of the forms, over a
+        // generous allowance for the protein store.
+        const store = text.items.len + 64 * 6;
+        for ([_]u64{ 2, 4, 16 }) |parts| {
+            settings.memory = store + @as(usize, @intCast(whole.counts.forms / parts * space.bytes_per_form));
+            const sliced = build(allocator, settings, &inputs) catch |err| switch (err) {
+                error.SliceTooLarge => continue,
+                else => return err,
+            };
+            if (sliced.counts.slices > 1) sliced_runs += 1;
+            try std.testing.expectEqual(whole.rows.len, sliced.rows.len);
+            for (whole.rows, sliced.rows) |a, b| {
+                try std.testing.expectEqualStrings(a.text, b.text);
+                try std.testing.expectEqual(a.role, b.role);
+                try std.testing.expectEqual(a.mass, b.mass);
+                try std.testing.expectEqual(a.pair, b.pair);
+                try std.testing.expectEqual(a.collision, b.collision);
+                try std.testing.expectEqualSlices([3]usize, a.occurrences, b.occurrences);
+            }
+            try std.testing.expectEqual(whole.counts.targets, sliced.counts.targets);
+            try std.testing.expectEqual(whole.counts.collisions, sliced.counts.collisions);
+        }
+    }
+    try std.testing.expect(sliced_runs > 24);
+}
+
+test "[failure] - [search space]: refuses definitions it cannot build and budgets that cannot hold a slice" {
+    var plan = mods.Plan{};
+    const formic = space.Settings{ .profile = try rules.resolve("formic-acid"), .modifications = &plan };
+    try std.testing.expectError(error.RuleWithoutCleavageSide, space.Space.init(std.testing.allocator, formic));
+    var fixed_i = mods.Plan{};
+    try fixed_i.add(.fixed, "[+1]@I");
+    try std.testing.expectError(error.IlMassMismatch, space.Space.init(std.testing.allocator, .{ .profile = try rules.resolve("trypsin"), .modifications = &fixed_i }));
+
+    var built = try space.Space.init(std.testing.allocator, .{ .profile = try rules.resolve("trypsin"), .modifications = &plan });
+    defer built.deinit();
+    var source = std.Io.Reader.fixed(">d\nAK\n");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    defer reader.deinit();
+    try std.testing.expectError(error.DecoyInputWithDecoys, built.add(&reader, .decoy));
+
+    // One mass bin with more forms than the budget allows.
+    var tight = try space.Space.init(std.testing.allocator, .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none, .modifications = &plan, .memory = 300 });
+    defer tight.deinit();
+    var many = std.Io.Reader.fixed(">r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+    var many_reader = fasta.Reader.init(std.testing.allocator, &many, "test");
+    defer many_reader.deinit();
+    try tight.add(&many_reader, .target);
+    try std.testing.expectError(error.SliceTooLarge, tight.plan());
+    try std.testing.expectEqual(@as(u64, 64), tight.overfull.forms);
+
+    var tiny = try space.Space.init(std.testing.allocator, .{ .profile = try rules.resolve("trypsin"), .modifications = &plan, .memory = 8 });
+    defer tiny.deinit();
+    var small = std.Io.Reader.fixed(">r\nAAAAKAAAAAAAAR\n");
+    var small_reader = fasta.Reader.init(std.testing.allocator, &small, "test");
+    defer small_reader.deinit();
+    try tiny.add(&small_reader, .target);
+    try std.testing.expectError(error.MemoryTooSmall, tiny.plan());
+}
