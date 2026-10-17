@@ -151,7 +151,8 @@ pub const PeptideSet = struct {
     }
 
     /// The peptides of several sets over one store, under one policy, as one set: a merge of
-    /// sorted sets, with no new sort.
+    /// sorted sets, with no new sort. Requires at least one set, all borrowing one store under
+    /// one policy.
     pub fn merge(allocator: std.mem.Allocator, sets: []const *const PeptideSet) error{OutOfMemory}!PeptideSet {
         std.debug.assert(sets.len > 0);
         var total: usize = 0;
@@ -163,8 +164,9 @@ pub const PeptideSet = struct {
         errdefer allocator.free(groups);
         @memset(groups, 0);
         var len: usize = 0;
-        var cursors: [8]usize = @splat(0);
-        std.debug.assert(sets.len <= cursors.len);
+        const cursors = try allocator.alloc(usize, sets.len);
+        defer allocator.free(cursors);
+        @memset(cursors, 0);
         while (true) {
             // The smallest next key among the sets.
             var best: ?usize = null;

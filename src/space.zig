@@ -442,9 +442,10 @@ pub const Space = struct {
     }
 
     /// Reads every record of one input into the store. Inputs are numbered in the order they are
-    /// added. A decoy input, a database that already holds decoys, needs `decoys = none`.
+    /// added. A decoy input, a database that already holds decoys, needs `decoys = none`. Inputs
+    /// come before the plan: once `plan` or `iterator` has run, `add` fails with `AlreadyPlanned`.
     pub fn add(self: *Space, reader: *fasta.Reader, role: InputRole) !void {
-        std.debug.assert(!self.planned);
+        if (self.planned) return error.AlreadyPlanned;
         if (role == .decoy and self.settings.decoys != .none) return error.DecoyInputWithDecoys;
         if (self.inputs == std.math.maxInt(u16)) return error.TooManyInputs;
         const input = self.inputs;

@@ -648,7 +648,7 @@ test "[integration] - [search space]: a second iteration gives the same entries 
     try std.testing.expectEqual(totals[0].forms, planned.forms);
 }
 
-test "[failure] - [search space]: refuses definitions it cannot build and a mass too crowded for a slice" {
+test "[failure] - [search space]: refuses definitions it cannot build, inputs after the plan, and a mass too crowded for a slice" {
     var plan = mods.Plan{};
     const formic = space.Settings{ .set = .{ .profile = try rules.resolve("formic-acid") }, .modifications = &plan };
     try std.testing.expectError(error.RuleWithoutCleavageSide, space.Space.init(std.testing.allocator, formic));
@@ -662,6 +662,12 @@ test "[failure] - [search space]: refuses definitions it cannot build and a mass
     var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
     defer reader.deinit();
     try std.testing.expectError(error.DecoyInputWithDecoys, built.add(&reader, .decoy));
+    // Inputs come before the plan.
+    _ = try built.plan();
+    var late = std.Io.Reader.fixed(">t\nAK\n");
+    var late_reader = fasta.Reader.init(std.testing.allocator, &late, "test");
+    defer late_reader.deinit();
+    try std.testing.expectError(error.AlreadyPlanned, built.add(&late_reader, .target));
 
     // One exact peptide mass, A, occurring more often than a slice holds.
     var tight = try space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none }, .modifications = &plan });
