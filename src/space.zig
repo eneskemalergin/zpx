@@ -485,6 +485,8 @@ pub const Space = struct {
             .max_len = settings.max_len,
             .initiator_met = settings.initiator_met,
             .mass = .{ .min = min, .max = max, .residues = self.modifications.residues() },
+            // The space reads no missed counts.
+            .nonspecific_sites = false,
         };
     }
 
@@ -515,21 +517,8 @@ pub const Space = struct {
             if (!self.single_form) {
                 if (self.every_form) try placer.prepareCounting(protein) else try placer.prepare(protein);
             }
-            var cursor = try spans.cursor();
-            while (cursor.next()) |span| {
-                if (span.end - span.start > max_peptide_len) return error.PeptideTooLong;
-                const base = spans.peptideMass(span);
-                const forms: u64 = if (self.single_form) 1 else if (self.every_form) placer.countSpan(spanContext(&spans, span, protein.len)).forms else blk: {
-                    try placer.select(spanContext(&spans, span, protein.len));
-                    break :blk placer.countWithin(base, self.entry_min, self.entry_max);
-                };
-                // Slices hold every span in the window; one whose forms all miss the mass bounds
-                // gives no entry.
-                histogram[binOf(base)] += 1;
-                if (forms == 0) continue;
-                self.counts.spans += 1;
-                self.counts.forms +|= forms;
-            }
+            var counter = PlanCounter{ .space = self, .spans = &spans, .placer = &placer, .protein_len = protein.len, .histogram = histogram };
+            try eachSpan(&spans, self.settings.specificity, &counter);
         }
 
         var current: ?Slice = null;
@@ -592,12 +581,8 @@ pub const Space = struct {
         for (self.records.items) |stored| {
             if (stored.len == 0) continue;
             try spans.prepare(self.sequence(stored));
-            var cursor = try spans.cursor();
-            switch (cursor) {
-                inline else => |*inner| while (inner.next()) |span| {
-                    parts[@intCast((spans.peptideMass(span) - low) >> shift)] += 1;
-                },
-            }
+            var counter = PartCounter{ .parts = parts, .low = low, .shift = shift };
+            try eachSpan(&spans, self.settings.specificity, &counter);
         }
 
         var current: ?Slice = null;
@@ -726,6 +711,95 @@ fn spanContext(spans: *const digest.Spans, span: anytype, protein_len: usize) mo
 }
 
 // --- Building ---
+
+/// Calls `visitor.span(start, end, base)` for every span of the protein `spans` holds, its
+/// peptide mass `base`, choosing the cursor once per protein so its steps inline.
+inline fn eachSpan(spans: *const digest.Spans, specificity: cleavage.Specificity, visitor: anytype) !void {
+    const running = spans.options.mass.?.running;
+    switch (specificity) {
+        .full => {
+            var cursor = try spans.massWindowCursor();
+            while (cursor.next()) |span| try visitor.span(span.start, span.end, running[span.end] - running[span.start] + mass.water);
+        },
+        inline .semi, .none => |kind| {
+            var cursor = try spans.massRangeCursor(kind);
+            const boundaries = spans.boundaries;
+            while (cursor.next()) |ends| {
+                const from = running[ends.start];
+                for (ends.first..ends.last + 1) |index| {
+                    const end = if (ends.at_boundaries) boundaries[index] else index;
+                    try visitor.span(ends.start, end, running[end] - from + mass.water);
+                }
+            }
+        },
+    }
+}
+
+/// The planning pass over one protein: every span into its bin, and its forms counted.
+const PlanCounter = struct {
+    space: *Space,
+    spans: *const digest.Spans,
+    placer: *mods.Placer,
+    protein_len: usize,
+    histogram: []u64,
+
+    fn span(self: *PlanCounter, start: usize, end: usize, base: u64) !void {
+        const space = self.space;
+        if (end - start > max_peptide_len) return error.PeptideTooLong;
+        const window = cleavage.Window{ .start = start, .end = end, .missed = 0 };
+        const forms: u64 = if (space.single_form) 1 else if (space.every_form) self.placer.countSpan(spanContext(self.spans, window, self.protein_len)).forms else blk: {
+            try self.placer.select(spanContext(self.spans, window, self.protein_len));
+            break :blk self.placer.countWithin(base, space.entry_min, space.entry_max);
+        };
+        // Slices hold every span in the window; one whose forms all miss the mass bounds gives
+        // no entry.
+        self.histogram[binOf(base)] += 1;
+        if (forms == 0) return;
+        space.counts.spans += 1;
+        space.counts.forms +|= forms;
+    }
+};
+
+/// The counting pass of a divided bin over one protein: every span into its part.
+const PartCounter = struct {
+    parts: []u64,
+    low: u64,
+    shift: u6,
+
+    inline fn span(self: *PartCounter, _: usize, _: usize, base: u64) !void {
+        self.parts[@intCast((base - self.low) >> self.shift)] += 1;
+    }
+};
+
+/// The collecting pass of a slice over one protein: every span into its bucket.
+const Collector = struct {
+    iterator: *Iterator,
+    slice: Slice,
+    buckets: usize,
+    offset: u32,
+    protein: []const u8,
+    role: Role,
+    initiator: bool,
+
+    inline fn span(self: *Collector, start: usize, end: usize, base: u64) !void {
+        const iterator = self.iterator;
+        const slice = self.slice;
+        const bucket = bucketOf(slice, base);
+        // The plan counted every bucket exactly; a span outside them is a defect.
+        if (bucket >= self.buckets or iterator.cursors[bucket] == iterator.starts[bucket + 1]) return error.PlanMismatch;
+        const protein_n = start == 0 or (self.initiator and start == 1);
+        const protein_c = end == self.protein.len;
+        iterator.items.items[iterator.cursors[bucket]] = .{
+            .mass_low = @intCast(base - bucketLow(slice, bucket)),
+            .prefix = prefixOf(self.protein[start..end]),
+            .offset = self.offset + @as(u32, @intCast(start)),
+            .len = @intCast(end - start),
+            .role = self.role,
+            .ends = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & iterator.space.ends_used,
+        };
+        iterator.cursors[bucket] += 1;
+    }
+};
 
 /// The occurrences of one distinct peptide in the current group, or a generated decoy's.
 const Run = struct {
@@ -916,41 +990,20 @@ pub const Iterator = struct {
             if (stored.len == 0) continue;
             const protein = space.sequence(stored);
             try spans.prepare(protein);
-            const role: Role = if (stored.role == .decoy) .decoy else .target;
-            // One cursor kind per protein: its steps inline into the loop.
-            var cursor = try spans.cursor();
-            switch (cursor) {
-                inline else => |*inner| try self.collect(inner, slice, buckets, stored, protein, role),
-            }
+            var collector = Collector{
+                .iterator = self,
+                .slice = slice,
+                .buckets = buckets,
+                .offset = stored.offset,
+                .protein = protein,
+                .role = if (stored.role == .decoy) .decoy else .target,
+                .initiator = spans.options.initiator_start,
+            };
+            try eachSpan(spans, space.settings.specificity, &collector);
         }
         for (0..buckets) |bucket| {
             if (self.cursors[bucket] != self.starts[bucket + 1]) return error.PlanMismatch;
             sortItems(items[self.starts[bucket]..self.starts[bucket + 1]], ItemOrder{ .residues = space.residues.items });
-        }
-    }
-
-    /// Writes every span of one protein's cursor into its bucket.
-    inline fn collect(self: *Iterator, cursor: anytype, slice: Slice, buckets: usize, stored: Record, protein: []const u8, role: Role) !void {
-        const space = self.space;
-        const spans = &self.spans.?;
-        const items = self.items.items;
-        const initiator = spans.options.initiator_start;
-        while (cursor.next()) |span| {
-            const base = spans.peptideMass(span);
-            const bucket = bucketOf(slice, base);
-            // The plan counted every bucket exactly; a span outside them is a defect.
-            if (bucket >= buckets or self.cursors[bucket] == self.starts[bucket + 1]) return error.PlanMismatch;
-            const protein_n = span.start == 0 or (initiator and span.start == 1);
-            const protein_c = span.end == protein.len;
-            items[self.cursors[bucket]] = .{
-                .mass_low = @intCast(base - bucketLow(slice, bucket)),
-                .prefix = prefixOf(protein[span.start..span.end]),
-                .offset = stored.offset + @as(u32, @intCast(span.start)),
-                .len = @intCast(span.end - span.start),
-                .role = role,
-                .ends = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & space.ends_used,
-            };
-            self.cursors[bucket] += 1;
         }
     }
 

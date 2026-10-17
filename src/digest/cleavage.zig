@@ -783,6 +783,42 @@ pub const MassSpanCursor = struct {
     }
 };
 
+/// One start's ends within mass bounds: positions `first` to `last`, or, when `at_boundaries`,
+/// the boundaries at those indexes.
+pub const MassEnds = struct {
+    start: usize,
+    first: usize,
+    last: usize,
+    at_boundaries: bool,
+};
+
+/// The spans of `MassSpanCursor`, one start at a time and without missed-cleavage counts, for
+/// callers that walk each start's ends themselves. Specialized by specificity, so a caller
+/// switches once per protein, not once per span.
+pub fn MassRangeCursor(comptime specificity: Specificity) type {
+    return struct {
+        scan: MassScan,
+
+        const Self = @This();
+
+        /// Borrows `boundaries` (0, the sites in increasing order, then the length) and the mass
+        /// bounds for the cursor's lifetime. `options.specificity` must be `specificity`.
+        pub fn init(boundaries: []const usize, options: SpanOptions) Error!Self {
+            std.debug.assert(options.specificity == specificity);
+            const bounds = try checkMassOptions(boundaries, options);
+            return .{ .scan = MassScan.init(boundaries, options, bounds) };
+        }
+
+        pub fn next(self: *Self) ?MassEnds {
+            // Non-specific starts need no segment: only missed counts read it.
+            const range = self.scan.nextFor(specificity, specificity != .none) orelse return null;
+            const start = self.scan.start;
+            self.scan.start += 1;
+            return .{ .start = start, .first = range.first, .last = range.last, .at_boundaries = range.at_boundaries };
+        }
+    };
+}
+
 /// Counts the spans `MassSpanCursor` would return, without building them.
 pub fn countMassSpans(boundaries: []const usize, options: SpanOptions) Error!usize {
     const bounds = try checkMassOptions(boundaries, options);

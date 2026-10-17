@@ -2364,6 +2364,33 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             try std.testing.expectEqual(summedMass(residues, sequence[span.start..span.end]).?, spans.peptideMass(got));
         }
         try std.testing.expect(cursor.next() == null);
+
+        // Without sites, a non-specific set gives the same spans and counts, no missed cleavages.
+        if (specificity == .none) {
+            var siteless = try digest.Spans.init(std.testing.allocator, .{
+                .profile = profile,
+                .specificity = .none,
+                .min_len = min_len,
+                .max_len = max_len,
+                .initiator_met = initiator_met,
+                .mass = window,
+                .nonspecific_sites = false,
+            });
+            defer siteless.deinit();
+            try siteless.prepare(sequence[0..length]);
+            try std.testing.expectEqual(skipped, try siteless.skipped());
+            try std.testing.expectEqual(count, try siteless.count());
+            var ranges = try siteless.massRangeCursor(.none);
+            var at: usize = 0;
+            while (ranges.next()) |ends| {
+                for (ends.first..ends.last + 1) |end| {
+                    try std.testing.expectEqual(expected[at].start, ends.start);
+                    try std.testing.expectEqual(expected[at].end, end);
+                    at += 1;
+                }
+            }
+            try std.testing.expectEqual(count, at);
+        }
     }
 }
 
@@ -2630,6 +2657,23 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
         try std.testing.expect(cursor.next() == null);
         try std.testing.expect(cursor.next() == null);
         try std.testing.expectEqual(count, try cleavage.countMassSpans(protein, options));
+        // The range cursor gives the same spans, start by start.
+        switch (specificity) {
+            inline else => |kind| {
+                var ranges = try cleavage.MassRangeCursor(kind).init(protein, options);
+                var at: usize = 0;
+                while (ranges.next()) |range| {
+                    for (range.first..range.last + 1) |index| {
+                        const end = if (range.at_boundaries) protein[index] else index;
+                        if (at == count) return error.ExtraSpan;
+                        try std.testing.expectEqual(expected[at].start, range.start);
+                        try std.testing.expectEqual(expected[at].end, end);
+                        at += 1;
+                    }
+                }
+                try std.testing.expectEqual(count, at);
+            },
+        }
         if (specificity == .full) {
             var windows = try cleavage.MassWindowCursor.init(protein, missed, min_len, max_len, initiator, bounds);
             for (expected[0..count]) |span| try std.testing.expectEqual(span, windows.next() orelse return error.MissingSpan);

@@ -64,6 +64,9 @@ pub const SpanSet = struct {
     /// Keeps only spans whose peptide mass is in the window; null keeps spans of any mass and
     /// spans with ambiguous residues.
     mass: ?MassWindow = null,
+    /// Whether a non-specific set finds its sites, which only its missed counts and the site
+    /// count read. False skips them: non-specific spans then report no missed cleavages.
+    nonspecific_sites: bool = true,
 };
 
 pub const MassWindow = mass.Window;
@@ -118,13 +121,14 @@ pub const Spans = struct {
     /// Finds the sites of `sequence`, a normalized protein. The other calls read this protein
     /// until the next `prepare`, and borrow `sequence` as long.
     pub fn prepare(self: *Spans, sequence: []const u8) !void {
-        const boundaries: []usize = if (self.set.profile.rule == .no_cleavage) &self.end_boundaries else buffer: {
+        const without_sites = self.set.profile.rule == .no_cleavage or (self.set.specificity == .none and !self.set.nonspecific_sites);
+        const boundaries: []usize = if (without_sites) &self.end_boundaries else buffer: {
             // Room for the two ends and up to `len - 1` sites; an empty protein still has both ends.
             const slots = @max(std.math.add(usize, sequence.len, 1) catch return error.InputTooLarge, 2);
             try self.boundaries_buffer.resize(self.allocator, slots);
             break :buffer self.boundaries_buffer.items;
         };
-        const site_count = if (sequence.len == 0) 0 else self.finder.find(sequence, boundaries[1..]);
+        const site_count = if (sequence.len == 0 or without_sites) 0 else self.finder.find(sequence, boundaries[1..]);
         boundaries[0] = 0;
         boundaries[site_count + 1] = sequence.len;
         self.boundaries = boundaries[0 .. site_count + 2];
@@ -253,6 +257,11 @@ pub const Spans = struct {
     /// Valid for every set with a mass window; `massWindowCursor` is faster for full spans.
     pub fn massSpanCursor(self: *const Spans) !cleavage.MassSpanCursor {
         return cleavage.MassSpanCursor.init(self.boundaries, self.options);
+    }
+
+    /// Valid for semi and non-specific sets with a mass window: each start's ends at once.
+    pub fn massRangeCursor(self: *const Spans, comptime specificity: cleavage.Specificity) !cleavage.MassRangeCursor(specificity) {
+        return cleavage.MassRangeCursor(specificity).init(self.boundaries, self.options);
     }
 
     /// The protein's spans in output order: increasing start, then increasing end.
