@@ -198,19 +198,20 @@ fn writeRows(built: *space.Space, writer: *std.Io.Writer) !void {
     var wrote_header = false;
     var spread: space.Spread = undefined;
     var last: ?space.Occurrences = null;
+    // Each row's fields, written straight into the output buffer.
     while (try entries.next()) |entry| {
         if (!wrote_header) {
             try writer.writeAll(header);
             wrote_header = true;
         }
-        try writer.print("{d}\t{s}\t", .{ entry.id, @tagName(entry.role) });
+        try writeDecimal(writer, entry.id);
+        try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
         try built.writePeptidoform(entry, writer);
         try writer.writeByte('\t');
         try mass.formatDaltons(entry.mass, writer);
         try writer.writeByte('\t');
-        if (entry.pair) |pair| try writer.print("{d}", .{pair});
-        try writer.writeByte('\t');
-        if (entry.role == .decoy) try writer.writeByte(if (entry.collision) '1' else '0');
+        if (entry.pair) |pair| try writeDecimal(writer, pair);
+        try writer.writeAll(if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
 
         // A decoy shares its target's occurrences: the spread is reused, not walked again.
         const occurrences = entry.occurrences;
@@ -218,7 +219,11 @@ fn writeRows(built: *space.Space, writer: *std.Io.Writer) !void {
             spread = occurrences.spread();
             last = occurrences;
         }
-        try writer.print("\t{d}\t{d}\t", .{ spread.records, occurrences.len() });
+        try writer.writeByte('\t');
+        try writeDecimal(writer, spread.records);
+        try writer.writeByte('\t');
+        try writeDecimal(writer, occurrences.len());
+        try writer.writeByte('\t');
         var first_source = true;
         for ([_]space.InputRole{ .target, .contaminant, .entrapment, .decoy }) |role| {
             if (!spread.sources.contains(role)) continue;
@@ -228,8 +233,33 @@ fn writeRows(built: *space.Space, writer: *std.Io.Writer) !void {
         }
         const first = spread.first;
         const record = built.record(first.record);
-        try writer.print("\t{d}\t{d}\t{s}\t{d}\t{d}\n", .{ record.input, record.ordinal, record.identifier, first.start, first.end });
+        try writer.writeByte('\t');
+        try writeDecimal(writer, record.input);
+        try writer.writeByte('\t');
+        try writeDecimal(writer, record.ordinal);
+        try writer.writeByte('\t');
+        try writer.writeAll(record.identifier);
+        try writer.writeByte('\t');
+        try writeDecimal(writer, first.start);
+        try writer.writeByte('\t');
+        try writeDecimal(writer, first.end);
+        try writer.writeByte('\n');
     }
     // The header waits for the first entry so that a build failing early writes nothing.
     if (!wrote_header) try writer.writeAll(header);
+}
+
+/// Writes `value` in decimal straight into the writer's buffer.
+fn writeDecimal(writer: *std.Io.Writer, value: u64) std.Io.Writer.Error!void {
+    var digits: usize = 1;
+    var rest = value / 10;
+    while (rest != 0) : (rest /= 10) digits += 1;
+    const out = try writer.writableSlice(digits);
+    rest = value;
+    var at = digits;
+    while (at > 0) {
+        at -= 1;
+        out[at] = '0' + @as(u8, @intCast(rest % 10));
+        rest /= 10;
+    }
 }

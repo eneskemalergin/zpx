@@ -44,6 +44,9 @@ pub const Identity = enum { il, exact };
 /// not grow with the space.
 pub const slice_capacity: usize = 3 << 19;
 
+/// Store offsets per block of the record index: 1,024, about four bytes per kilobase.
+const record_block_shift = 10;
+
 /// The longest peptide in a space: slots, one past each residue, are 16-bit.
 pub const max_peptide_len = std.math.maxInt(u16) - 1;
 
@@ -393,6 +396,8 @@ pub const Space = struct {
     inputs: u16 = 0,
     counts: Counts = .{},
     slices: std.ArrayList(Slice) = .empty,
+    /// Per block of `1 << record_block_shift` store offsets: the record holding its first.
+    record_index: std.ArrayList(u32) = .empty,
     /// Span occurrences per mass bin, from the planning pass, and per part of the bins divided.
     bins: []u64 = &.{},
     part_counts: std.ArrayList(u64) = .empty,
@@ -435,6 +440,7 @@ pub const Space = struct {
         self.records.deinit(self.allocator);
         self.slices.deinit(self.allocator);
         self.part_counts.deinit(self.allocator);
+        self.record_index.deinit(self.allocator);
         self.allocator.free(self.bins);
     }
 
@@ -479,11 +485,14 @@ pub const Space = struct {
     }
 
     /// The record holding store offset `offset`: the last one starting at or before it, so an
-    /// empty record never wins over the record that follows it.
+    /// empty record never wins over the record that follows it. The record index narrows the
+    /// search to the records starting in one block.
     fn recordAt(self: *const Space, offset: u32) usize {
         const records = self.records.items;
-        var low: usize = 0;
-        var high = records.len;
+        const block = offset >> record_block_shift;
+        // The answer lies from this block's first holder to the next block's.
+        var low: usize = self.record_index.items[block];
+        var high: usize = if (block + 1 < self.record_index.items.len) self.record_index.items[block + 1] + 1 else records.len;
         while (high - low > 1) {
             const middle = low + (high - low) / 2;
             if (records[middle].offset <= offset) low = middle else high = middle;
@@ -517,6 +526,7 @@ pub const Space = struct {
     pub fn plan(self: *Space) !Counts {
         if (self.planned) return self.counts;
         const allocator = self.allocator;
+        try self.indexRecords();
         if (self.bins.len == 0) self.bins = try allocator.alloc(u64, bin_count);
         const histogram = self.bins;
         @memset(histogram, 0);
@@ -570,6 +580,19 @@ pub const Space = struct {
         self.counts.slices = self.slices.items.len;
         self.planned = true;
         return self.counts;
+    }
+
+    /// Builds `record_index`: for each block of store offsets, the record holding its first.
+    fn indexRecords(self: *Space) !void {
+        const blocks = (self.residues.items.len >> record_block_shift) + 1;
+        try self.record_index.resize(self.allocator, blocks);
+        var holder: usize = 0;
+        const records = self.records.items;
+        for (self.record_index.items, 0..) |*slot, block| {
+            const offset = block << record_block_shift;
+            while (holder + 1 < records.len and records[holder + 1].offset <= offset) holder += 1;
+            slot.* = @intCast(holder);
+        }
     }
 
     /// Counts the span occurrences of peptide masses `low` to `high` again, in up to
