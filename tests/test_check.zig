@@ -9,6 +9,7 @@ const command = @import("command");
 const decoy = @import("decoy");
 const digest = @import("digest");
 const fasta = @import("fasta");
+const fuzz = @import("fuzz");
 const random = @import("random");
 const rules = @import("rules");
 
@@ -271,5 +272,79 @@ test "[failure] - [check command]: rejects incomplete and repeated requests" {
     for (cases) |case| {
         var buffer: [256]u8 = undefined;
         try std.testing.expectError(case.err, runCheck(case.args, &buffer));
+    }
+}
+
+test "[fuzz] - [protein reader]: any bytes read alike through short reads, and lenient reading keeps what strict reading returns" {
+    try fuzz.run(fuzzReader, &.{
+        &.{">p1 desc\nACDK\nmk\n\n>p2\r\nRR\r\n"},
+        &.{"AC\n>\n>x\x01 y\nA1C\n>z\n  W*W  \n"},
+        &.{" \t\n>only"},
+        &.{@embedFile("data/check-malformed.fa")},
+    });
+}
+
+fn fuzzReader(_: void, smith: *std.testing.Smith) !void {
+    const allocator = std.testing.allocator;
+    var input: [fuzz.max_part]u8 = undefined;
+    const bytes = input[0..smith.slice(&input)];
+
+    var whole = std.Io.Reader.fixed(bytes);
+    var strict = try readEverything(allocator, &whole, null);
+    defer strict.records.deinit(allocator);
+
+    // Where reads end changes neither the records nor where reading fails.
+    var buffer: [64]u8 = undefined;
+    var pieces = std.testing.Reader.init(&buffer, &.{.{ .buffer = bytes }});
+    var short = try readEverything(allocator, &pieces.interface, null);
+    defer short.records.deinit(allocator);
+    try std.testing.expectEqualStrings(strict.records.items, short.records.items);
+    try std.testing.expectEqual(strict.failure, short.failure);
+    try std.testing.expectEqual(strict.line, short.line);
+    try std.testing.expectEqual(strict.column, short.column);
+
+    // Lenient reading never fails: it returns what strict reading returned, and more only past
+    // a logged fault.
+    var log: fasta.IssueLog = .{};
+    var again = std.Io.Reader.fixed(bytes);
+    var lenient = try readEverything(allocator, &again, &log);
+    defer lenient.records.deinit(allocator);
+    try std.testing.expectEqual(null, lenient.failure);
+    try std.testing.expect(std.mem.startsWith(u8, lenient.records.items, strict.records.items));
+    if (strict.failure == null) {
+        try std.testing.expectEqualStrings(strict.records.items, lenient.records.items);
+        try std.testing.expectEqual(0, log.total());
+    } else {
+        try std.testing.expect(log.total() > 0);
+    }
+}
+
+/// Every record of one input, each as its identifier and sequence with their lengths, then the
+/// error that ended reading, if any, and where.
+const ReadOutcome = struct {
+    records: std.ArrayList(u8) = .empty,
+    failure: ?anyerror = null,
+    line: usize = 0,
+    column: usize = 0,
+};
+
+fn readEverything(allocator: std.mem.Allocator, source: *std.Io.Reader, log: ?*fasta.IssueLog) !ReadOutcome {
+    var reader = fasta.Reader.init(allocator, source, "fuzz");
+    defer reader.deinit();
+    reader.issues = log;
+    var outcome: ReadOutcome = .{};
+    errdefer outcome.records.deinit(allocator);
+    while (true) {
+        const record = reader.next() catch |err| switch (err) {
+            error.SequenceBeforeHeader, error.EmptyIdentifier, error.InvalidIdentifierByte, error.InvalidSequenceByte => {
+                outcome.failure = err;
+                outcome.line = reader.line_number;
+                outcome.column = reader.failure_column;
+                return outcome;
+            },
+            else => return err,
+        } orelse return outcome;
+        for (record.sequence) |byte| try std.testing.expect(byte >= 'A' and byte <= 'Z');
+        try outcome.records.print(allocator, "{d}:{s}{d}:{s}", .{ record.identifier.len, record.identifier, record.sequence.len, record.sequence });
     }
 }

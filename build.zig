@@ -48,10 +48,10 @@ const command_imports = [_][]const u8{ "check_command", "cli", "command", "decoy
 
 /// The cross-module contracts under `tests/`.
 const test_files = [_]Module{
-    .{ .name = "test_digest", .path = "tests/test_digest.zig", .imports = &.{ "cleavage", "cli", "command", "compare", "definition", "digest", "fasta", "mass", "mods", "residue", "rules", "rules_command" } },
+    .{ .name = "test_digest", .path = "tests/test_digest.zig", .imports = &.{ "cleavage", "cli", "command", "compare", "definition", "digest", "fasta", "fuzz", "mass", "mods", "residue", "rules", "rules_command" } },
     .{ .name = "test_decoy", .path = "tests/test_decoy.zig", .imports = &.{ "cleavage", "cli", "command", "decoy", "decoy_command", "digest", "fasta", "mass", "random", "residue", "rules", "transform" } },
-    .{ .name = "test_check", .path = "tests/test_check.zig", .imports = &.{ "check", "check_command", "cli", "command", "decoy", "digest", "fasta", "random", "rules" } },
-    .{ .name = "test_mods", .path = "tests/test_mods.zig", .imports = &.{ "cli", "command", "definition", "digest", "fasta", "mass", "mods", "mods_command", "rules" } },
+    .{ .name = "test_check", .path = "tests/test_check.zig", .imports = &.{ "check", "check_command", "cli", "command", "decoy", "digest", "fasta", "fuzz", "random", "rules" } },
+    .{ .name = "test_mods", .path = "tests/test_mods.zig", .imports = &.{ "cli", "command", "definition", "digest", "fasta", "fuzz", "mass", "mods", "mods_command", "rules" } },
     .{ .name = "test_space", .path = "tests/test_space.zig", .imports = &.{ "cleavage", "cli", "command", "decoy", "fasta", "mass", "mods", "rules", "space", "space_command" } },
 };
 
@@ -88,6 +88,13 @@ pub fn build(b: *std.Build) void {
     executable_module.strip = optimize == .ReleaseFast;
     b.installArtifact(b.addExecutable(.{ .name = "zpx", .root_module = executable_module }));
     addTests(b, test_step, createModule(b, &built, "src/main.zig", &(command_imports ++ .{"zpx"}), target, optimize));
+
+    // The fuzz driver the test files share, and how many mutations each target runs.
+    const fuzz_options = b.addOptions();
+    fuzz_options.addOption(usize, "rounds", b.option(usize, "fuzz-rounds", "Mutations each fuzz target runs (default 2000)") orelse 2000);
+    const fuzz_module = createModule(b, &built, "tests/fuzz.zig", &.{}, target, optimize);
+    fuzz_module.addOptions("fuzz_options", fuzz_options);
+    built.put("fuzz", fuzz_module) catch @panic("out of memory");
 
     for (test_files) |file| addTests(b, test_step, createModule(b, &built, file.path, file.imports, target, optimize));
 

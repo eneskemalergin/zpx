@@ -4,6 +4,7 @@ const std = @import("std");
 
 const cli = @import("cli");
 const fasta = @import("fasta");
+const fuzz = @import("fuzz");
 const digest = @import("digest");
 const command = @import("command");
 const definition = @import("definition");
@@ -2802,4 +2803,76 @@ test "[property] - [rule comparison]: rows are the bonds where exactly one rule'
     }
     // Most pairs differ somewhere on these sequences, so the rows are exercised.
     try std.testing.expect(compared > 200);
+}
+
+test "[fuzz] - [custom rule file]: any document compiles to a rule that cuts as defined, or is refused with a reason" {
+    try fuzz.run(fuzzRuleFile, &.{
+        &.{ @embedFile("data/digest-rule-pockets.json"), "AKRPKDDPEK" },
+        &.{ @embedFile("data/digest-rule-context.json"), "KPRDPKAKKR" },
+        &.{ @embedFile("data/digest-rule-no-cleavage.json"), "ACDK" },
+    });
+}
+
+test "[fuzz] - [definition file]: any document parses to a set whose spans keep its bounds, or is refused" {
+    try fuzz.run(fuzzDefinition, &.{
+        &.{ @embedFile("data/digest-definition.json"), "MAKRPKDDPEKGGR" },
+        &.{ "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed_mods\":{\"C\":57.021464}}", "MCKCR" },
+    });
+}
+
+/// The longest residue sequence a fuzz target digests.
+const max_fuzz_sequence = 160;
+
+/// A residue sequence from the fuzzer's bytes, every byte a letter.
+fn fuzzSequence(smith: *std.testing.Smith, out: *[max_fuzz_sequence]u8) []const u8 {
+    const sequence = out[0..smith.slice(out)];
+    for (sequence) |*byte| byte.* = 'A' + byte.* % 26;
+    return sequence;
+}
+
+fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
+    var document: [fuzz.max_part]u8 = undefined;
+    const bytes = document[0..smith.slice(&document)];
+    var diagnostic: rules.RuleFileDiagnostic = .{};
+    var owned = rules.compileRuleFile(std.testing.allocator, bytes, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            try std.testing.expect(diagnostic.cause != null or diagnostic.message != null);
+            return;
+        },
+    };
+    defer owned.deinit();
+    var letters: [max_fuzz_sequence]u8 = undefined;
+    const sequence = fuzzSequence(smith, &letters);
+    var expected: [max_fuzz_sequence]usize = undefined;
+    var actual: [max_fuzz_sequence]usize = undefined;
+    const rule = owned.profile().rule;
+    const want = oracleSites(rule, sequence, &expected);
+    try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..cleavage.findSites(rule, sequence, &actual)]);
+}
+
+fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
+    const allocator = std.testing.allocator;
+    var document: [fuzz.max_part]u8 = undefined;
+    const bytes = document[0..smith.slice(&document)];
+    var diagnostic: rules.RuleFileDiagnostic = .{};
+    var parsed = definition.parse(allocator, bytes, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidDefinitionFile => {
+            try std.testing.expect(diagnostic.cause != null or diagnostic.message != null);
+            return;
+        },
+    };
+    defer parsed.deinit();
+    var letters: [max_fuzz_sequence]u8 = undefined;
+    const sequence = fuzzSequence(smith, &letters);
+    var spans = try digest.Spans.init(allocator, parsed.set);
+    defer spans.deinit();
+    try spans.prepare(sequence);
+    var cursor = try spans.cursor();
+    while (cursor.next()) |window| {
+        const len = window.end - window.start;
+        try std.testing.expect(window.start < window.end and window.end <= sequence.len);
+        try std.testing.expect(len >= parsed.set.min_len and len <= parsed.set.max_len);
+    }
 }

@@ -8,6 +8,7 @@ const cli = @import("cli");
 const command = @import("command");
 const digest = @import("digest");
 const fasta = @import("fasta");
+const fuzz = @import("fuzz");
 const mass = @import("mass");
 const mods = @import("mods");
 const mods_command = @import("mods_command");
@@ -519,5 +520,64 @@ test "[failure] - [mods command]: rejects missing, conflicting, and invalid requ
         defer output.deinit();
         var cursor = cli.Args.init(case.args);
         try std.testing.expectError(case.err, mods_command.run(std.testing.allocator, std.testing.io, &cursor, &output.writer, null));
+    }
+}
+
+test "[fuzz] - [declarations]: any text is a declaration placed as the reference places it, or a named refusal" {
+    try fuzz.run(fuzzDeclarations, &.{
+        &.{ "[Carbamidomethyl]@C", "[Oxidation]@M", "MCKMCR" },
+        &.{ "[Formula:H-1N-1O]@Protein-C-term", "[Phospho]@S,T,Y^2", "STYKSPR" },
+        &.{ "[+42.010565]@N-term:G", "[UNIMOD:7]@N,Q^1,C-term", "GNQAQN" },
+    });
+}
+
+/// The longest protein a declaration fuzz input places on: every span is checked.
+const max_fuzz_protein = 12;
+
+/// A fixed and a variable declaration, then a protein: the forms of every span equal the
+/// reference enumeration's; the plan refuses only with its named errors, and never refuses as a
+/// parse error what the parser accepted.
+fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var plan = mods.Plan{};
+    var fixed: std.ArrayList(mods.Declaration) = .empty;
+    var variable: std.ArrayList(mods.Declaration) = .empty;
+    var texts: [2][fuzz.max_part]u8 = undefined;
+    for ([_]mods.Kind{ .fixed, .variable }, &texts) |kind, *buffer| {
+        const text = buffer[0..smith.slice(buffer)];
+        const declaration = mods.parseDeclaration(text) catch |err| switch (err) {
+            error.InvalidModification, error.UnknownModification => continue,
+        };
+        plan.add(kind, text) catch |err| switch (err) {
+            error.InvalidModification, error.UnknownModification => return error.TestUnexpectedResult,
+            else => continue,
+        };
+        try (if (kind == .fixed) &fixed else &variable).append(allocator, declaration);
+    }
+    try plan.setMaxVariable(2);
+    plan.checkResidues() catch return;
+
+    var letters: [max_fuzz_protein]u8 = undefined;
+    const protein = letters[0..smith.slice(&letters)];
+    for (protein) |*letter| letter.* = "ACDEFGHIKLMNPQRSTVWY"[letter.* % 20];
+    var placer = mods.Placer.init(allocator, &plan);
+    try placer.prepare(protein);
+    for (0..protein.len) |start| {
+        for (start + 1..protein.len + 1) |end| {
+            const span = mods.SpanContext{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein.len };
+            try placer.select(span);
+            var base: mass.Mass = mass.water;
+            for (protein[start..end]) |letter| base += plan.residues().of(letter);
+            var recorder = Recorder{ .allocator = allocator, .base = base };
+            try placer.forEach(&recorder);
+            const expected = try Reference.forms(allocator, fixed.items, variable.items, plan.max_variable, protein[start..end], span.protein_n, span.protein_c);
+            try std.testing.expectEqual(expected.len, recorder.forms.items.len);
+            for (expected, recorder.forms.items) |want, got| {
+                try std.testing.expectEqualStrings(want.text, got.text);
+                try std.testing.expectEqual(want.mass, got.mass);
+            }
+        }
     }
 }
