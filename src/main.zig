@@ -137,6 +137,7 @@ const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.RuleTooLong, .usage, "custom rule residue set is too long" },
     .{ error.InvalidFormat, .usage, "invalid output format" },
     .{ error.InvalidSpecificity, .usage, "invalid specificity" },
+    .{ error.InvalidAmbiguity, .usage, "invalid ambiguity policy" },
     .{ error.MissedWithNonSpecific, .usage, "missed cleavages do not apply to non-specific digestion" },
     .{ error.InvalidLength, .usage, "invalid length range" },
     .{ error.InvalidMass, .usage, "invalid mass range" },
@@ -574,7 +575,7 @@ test "[cli] - [profile inspection]: explains a definition file with every settin
     try std.testing.expect(std.mem.endsWith(
         u8,
         result.stdout,
-        "settings:\n  specificity: semi\n  missed: 2\n  length: 7:50\n  initiator_met: true\n",
+        "settings:\n  specificity: semi\n  missed: 2\n  length: 7:50\n  initiator_met: true\n  ambiguity: skip\n",
     ));
 }
 

@@ -71,6 +71,8 @@ pub const Counts = struct {
     spans: u64 = 0,
     /// Spans of the set left out because they hold B, J, X, or Z, which have no mass.
     skipped: u64 = 0,
+    /// Under the `reject` ambiguity policy: records left out because they hold B, J, X, or Z.
+    rejected: usize = 0,
     /// Peptidoform occurrences in the mass bounds, before deduplication.
     forms: u64 = 0,
     /// Mass slices the build runs in, and the span occurrences of the largest.
@@ -461,6 +463,13 @@ pub const Space = struct {
         const input = self.inputs;
         self.inputs += 1;
         while (try reader.next()) |protein| {
+            if (self.settings.set.rejects(protein.sequence)) {
+                // Read, so counted, but never stored.
+                self.counts.records += 1;
+                self.counts.residues += protein.sequence.len;
+                self.counts.rejected += 1;
+                continue;
+            }
             const offset = self.residues.items.len;
             if (protein.sequence.len > std.math.maxInt(u32) - offset) return error.InputTooLarge;
             if (protein.identifier.len > std.math.maxInt(u32) - self.names.items.len) return error.InputTooLarge;
@@ -549,7 +558,7 @@ pub const Space = struct {
         @memset(histogram, 0);
         self.slices.clearRetainingCapacity();
         self.part_counts.clearRetainingCapacity();
-        self.counts = .{ .records = self.counts.records, .residues = self.counts.residues };
+        self.counts = .{ .records = self.counts.records, .residues = self.counts.residues, .rejected = self.counts.rejected };
 
         try self.countPass(histogram, count_forms);
         self.forms_counted = count_forms;

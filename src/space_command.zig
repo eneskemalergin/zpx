@@ -6,6 +6,7 @@ const std = @import("std");
 const cli = @import("cli");
 const command = @import("command");
 const definition = @import("definition");
+const digest = @import("digest");
 const mass = @import("mass");
 const mods = @import("mods");
 const rules = @import("rules");
@@ -13,7 +14,7 @@ const space = @import("space");
 
 pub const HELP_TEXT =
     "Usage: zpx space INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
-    "                 [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites]\n" ++
+    "                 [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
     "                 [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
     "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan]\n" ++
     "       zpx space INPUT --definition PATH [inputs, --decoys, --identity, --format]\n" ++
@@ -25,7 +26,7 @@ pub const HELP_TEXT =
     "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side.\n" ++
     "A decoy whose residues equal a target's, I read as L under --identity il, is kept and flagged as a collision; modifications are not compared.\n" ++
     "Memory holds the inputs, one byte per residue, and a fixed working set; a larger space is built in more slices of peptide mass, with the same output.\n" ++
-    "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped. A peptide longer than 65,534 residues fails the build; bound --length to avoid one.\n" ++
+    "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped; under --ambiguity reject, the records holding them are left out whole and counted as rejected. A peptide longer than 65,534 residues fails the build; bound --length to avoid one.\n" ++
     "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
     "--format tsv writes one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
     "--format count writes the exact counts after the build: records, residues, spans, skipped, forms (peptidoform occurrences), slices, largest (span occurrences in the largest slice), targets, decoys, collisions.\n" ++
@@ -80,13 +81,13 @@ pub fn run(
 
     if (request.format == .plan) {
         const counts = built.plan() catch |err| return crowded(&built, err, diagnostic);
-        return writeCounts(writer, counts, false);
+        return writeCounts(writer, counts, parsed.options.set, false);
     }
     var entries = built.iterator() catch |err| return crowded(&built, err, diagnostic);
     defer entries.deinit();
     if (request.format == .count) {
         try entries.finish();
-        return writeCounts(writer, built.counts, true);
+        return writeCounts(writer, built.counts, parsed.options.set, true);
     }
     try built.writeTable(&entries, writer);
 }
@@ -143,10 +144,11 @@ const Request = struct {
     }
 };
 
-fn writeCounts(writer: *std.Io.Writer, counts: space.Counts, built: bool) !void {
+fn writeCounts(writer: *std.Io.Writer, counts: space.Counts, set: digest.SpanSet, built: bool) !void {
     try writer.print("records={d}\tresidues={d}\tspans={d}\tskipped={d}\tforms={d}\tslices={d}\tlargest={d}", .{
         counts.records, counts.residues, counts.spans, counts.skipped, counts.forms, counts.slices, counts.largest,
     });
+    if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
     if (built) try writer.print("\ttargets={d}\tdecoys={d}\tcollisions={d}", .{ counts.targets, counts.decoys, counts.collisions });
     try writer.writeByte('\n');
 }

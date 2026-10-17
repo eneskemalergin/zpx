@@ -27,7 +27,8 @@ pub const Diagnostic = struct {
 
 const HELP_TEXT =
     "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
-    "                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--format tsv|fasta|count|forms]\n" ++
+    "                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
+    "                        [--format tsv|fasta|count|forms]\n" ++
     "       zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]\n" ++
     "\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
@@ -38,6 +39,7 @@ const HELP_TEXT =
     "--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.\n" ++
     "--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded.\n" ++
     "With --mass, peptides containing B, J, X, or Z have no mass and are left out.\n" ++
+    "--ambiguity reject leaves out every record holding B, J, X, or Z, with or without --mass; the default, skip, leaves out only the peptides that need a mass and hold one.\n" ++
     "Masses are exact decimals with at most nine places; residue masses sum AME2020 monoisotopic element masses.\n" ++
     "\n" ++
     "MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS, and for a variable one optionally ^N.\n" ++
@@ -57,7 +59,7 @@ const HELP_TEXT =
     "FASTA emits one record per accepted occurrence using the input identifier token as its header.\n" ++
     "FASTA preserves duplicate occurrences in input, start, then end order.\n" ++
     "Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.\n" ++
-    "Count output reports records, residues, internal sites, and accepted occurrences; with --mass or forms, also the occurrences skipped for holding B, J, X, or Z.\n" ++
+    "Count output reports records, residues, internal sites, and accepted occurrences; with --mass or forms, also the occurrences skipped for holding B, J, X, or Z; with --ambiguity reject, also the records rejected.\n" ++
     "Output from a failed command may be partial and must be discarded.\n" ++
     "\n" ++
     "Profile names are case-sensitive canonical identities. Use zpx rules --list for the catalog or zpx rules --explain NAME for one rule.\n" ++
@@ -337,6 +339,7 @@ fn parseOptions(
     var mass_window: ?mass.Window = null;
     var max_variable: ?usize = null;
     var strict_sites = false;
+    var ambiguity: ?digest.Ambiguity = null;
 
     while (args.next()) |arg| {
         if (try rule.take(arg, args)) continue;
@@ -383,6 +386,9 @@ fn parseOptions(
         } else if (std.mem.eql(u8, arg, "--initiator-met")) {
             if (initiator_met) return error.RepeatedOption;
             initiator_met = true;
+        } else if (std.mem.eql(u8, arg, "--ambiguity")) {
+            if (ambiguity != null) return error.RepeatedOption;
+            ambiguity = std.meta.stringToEnum(digest.Ambiguity, try args.requireValue()) orelse return error.InvalidAmbiguity;
         } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
             return error.UnknownOption;
         } else {
@@ -392,7 +398,7 @@ fn parseOptions(
     }
 
     const mass_seen = mass_window != null or !plan.isEmpty() or max_variable != null or strict_sites;
-    if (mode == .inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen)) {
+    if (mode == .inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen or ambiguity != null)) {
         return error.UnexpectedArgument;
     }
     if (max_variable) |limit| {
@@ -414,7 +420,7 @@ fn parseOptions(
     if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
     const input_value = if (mode == .inspection) "" else input orelse return error.MissingInput;
     if (definition_path) |path| {
-        if (rule.given() or missed_seen or length_seen or specificity_seen or initiator_met or mass_seen) {
+        if (rule.given() or missed_seen or length_seen or specificity_seen or initiator_met or mass_seen or ambiguity != null) {
             return error.ConflictingDefinition;
         }
         const parsed = try loadDefinition(allocator, io, path, owned_definition, diagnostic);
@@ -433,6 +439,7 @@ fn parseOptions(
             .max_len = max_len,
             .initiator_met = initiator_met,
             .mass = mass_window,
+            .ambiguity = ambiguity orelse .skip,
         },
         .modifications = if (plan.isEmpty()) null else plan,
         .format = format,
@@ -517,6 +524,7 @@ pub fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
         try writer.print("  length: {d}:{d}\n", .{ set.min_len, set.max_len });
     }
     try writer.print("  initiator_met: {}\n", .{set.initiator_met});
+    try writer.print("  ambiguity: {s}\n", .{@tagName(set.ambiguity)});
     if (set.mass) |window| {
         try writer.writeAll("  mass: ");
         try mass.formatDaltons(window.min, writer);

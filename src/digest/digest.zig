@@ -35,6 +35,8 @@ pub const Counts = struct {
     /// With a mass window: spans of the set left out because they hold a residue without a
     /// mass (B, J, X, or Z). They pass every other condition; having no mass, they are in no window.
     skipped: usize = 0,
+    /// Under the `reject` ambiguity policy: records left out because they hold B, J, X, or Z.
+    rejected: usize = 0,
     /// With modifications: peptidoforms, spans with a slot a variable modification may take, and
     /// the most peptidoforms of one span.
     forms: usize = 0,
@@ -59,7 +61,20 @@ pub const SpanSet = struct {
     /// Whether a non-specific set finds its sites, which only its missed counts and the site
     /// count read. False skips them: non-specific spans then report no missed cleavages.
     nonspecific_sites: bool = true,
+    ambiguity: Ambiguity = .skip,
+
+    /// Whether the set leaves `sequence` out whole: under `reject`, a record holding an
+    /// ambiguity code.
+    pub fn rejects(self: SpanSet, sequence: []const u8) bool {
+        return self.ambiguity == .reject and std.mem.indexOfAny(u8, sequence, ambiguity_codes) != null;
+    }
 };
+
+/// What a set does with the ambiguity codes B, J, X, and Z, which have no mass: `skip` leaves out
+/// each span that needs a mass and holds one; `reject` leaves out every record holding one.
+pub const Ambiguity = enum { skip, reject };
+
+pub const ambiguity_codes = "BJXZ";
 
 pub const MassWindow = mass.Window;
 
@@ -307,6 +322,10 @@ pub fn runReader(
         try addCounter(&counts.residues, record.sequence.len);
 
         if (record.sequence.len == 0) continue;
+        if (options.set.rejects(record.sequence)) {
+            try addCounter(&counts.rejected, 1);
+            continue;
+        }
 
         try spans.prepare(record.sequence);
         try addCounter(&counts.sites, spans.sites().len);
@@ -341,7 +360,7 @@ pub fn runReader(
         }
     }
 
-    if (options.format == .count) try writeCount(writer, counts, options.set.mass != null, false);
+    if (options.format == .count) try writeCount(writer, counts, options.set, false);
     return counts;
 }
 
@@ -380,6 +399,10 @@ fn runForms(
         try addCounter(&counts.records, 1);
         try addCounter(&counts.residues, record.sequence.len);
         if (record.sequence.len == 0) continue;
+        if (options.set.rejects(record.sequence)) {
+            try addCounter(&counts.rejected, 1);
+            continue;
+        }
         try spans.prepare(record.sequence);
         try addCounter(&counts.sites, spans.sites().len);
         try addCounter(&counts.skipped, try spans.skipped());
@@ -407,7 +430,7 @@ fn runForms(
             counts.most_forms = @max(counts.most_forms, found);
         }
     }
-    if (options.format == .count) try writeCount(writer, counts, true, true);
+    if (options.format == .count) try writeCount(writer, counts, options.set, true);
     return counts;
 }
 
@@ -430,6 +453,10 @@ fn countForms(
         try addCounter(&counts.records, 1);
         try addCounter(&counts.residues, record.sequence.len);
         if (record.sequence.len == 0) continue;
+        if (set.rejects(record.sequence)) {
+            try addCounter(&counts.rejected, 1);
+            continue;
+        }
         try spans.prepare(record.sequence);
         try addCounter(&counts.sites, spans.sites().len);
         try placer.prepareCounting(record.sequence);
@@ -440,7 +467,7 @@ fn countForms(
         };
         try addCounter(&counts.forms, std.math.cast(usize, forms) orelse return error.CounterOverflow);
     }
-    try writeCount(writer, counts, true, true);
+    try writeCount(writer, counts, set, true);
     return counts;
 }
 
@@ -611,7 +638,9 @@ const Emitter = struct {
     }
 };
 
-fn writeCount(writer: *std.Io.Writer, counts: Counts, with_mass: bool, with_forms: bool) !void {
+/// The count line: `skipped` with a mass window or forms, `rejected` under `reject`, and the
+/// form counts with forms.
+fn writeCount(writer: *std.Io.Writer, counts: Counts, set: SpanSet, with_forms: bool) !void {
     var buffer: [160]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\tpeptides={d}", .{
         counts.records,
@@ -620,7 +649,8 @@ fn writeCount(writer: *std.Io.Writer, counts: Counts, with_mass: bool, with_form
         counts.peptides,
     });
     try writer.writeAll(line);
-    if (with_mass) try writer.print("\tskipped={d}", .{counts.skipped});
+    if (set.mass != null or with_forms) try writer.print("\tskipped={d}", .{counts.skipped});
+    if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
     if (with_forms) try writer.print("\tpeptidoforms={d}\tmodifiable={d}\tmost_forms={d}", .{ counts.forms, counts.modifiable, counts.most_forms });
     try writer.writeAll("\n");
 }

@@ -759,3 +759,41 @@ test "[failure] - [space command]: rejects requests that do not fit the job" {
     };
     for (cases) |case| try std.testing.expectError(case.err, runCommand(allocator, case.args));
 }
+
+test "[property] - [search space]: under reject, records holding ambiguity codes leave the entries they would add" {
+    var prng = std.Random.DefaultPrng.init(0xa3b1);
+    const random = prng.random();
+    for (0..40) |_| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var settings = space.Settings{
+            .set = .{
+                .profile = try rules.resolve("trypsin"),
+                .specificity = if (random.boolean()) .semi else .full,
+                .missed = random.uintLessThan(usize, 3),
+                .ambiguity = .reject,
+            },
+        };
+        // The same records, with each one holding B, J, X, or Z emptied instead.
+        var text: std.ArrayList(u8) = .empty;
+        var emptied: std.ArrayList(u8) = .empty;
+        var rejected: usize = 0;
+        // The store keeps only the other records: store index to record number.
+        var kept: std.ArrayList(usize) = .empty;
+        for (0..1 + random.uintLessThan(usize, 12)) |index| {
+            var sequence: [60]u8 = undefined;
+            const len = random.uintLessThan(usize, sequence.len);
+            for (sequence[0..len]) |*letter| letter.* = "MSTKRPCAGLIDEBJXZ"[random.uintLessThan(usize, if (random.uintLessThan(u8, 3) == 0) 17 else 13)];
+            const holds = std.mem.indexOfAny(u8, sequence[0..len], "BJXZ") != null;
+            rejected += @intFromBool(holds);
+            if (!holds) try kept.append(allocator, index);
+            try text.print(allocator, ">r{d}\n{s}\n", .{ index, sequence[0..len] });
+            try emptied.print(allocator, ">r{d}\n{s}\n", .{ index, if (holds) "" else sequence[0..len] });
+        }
+        const built = try build(allocator, settings, &.{.{ .role = .target, .text = text.items }});
+        try std.testing.expectEqual(rejected, built.counts.rejected);
+        settings.set.ambiguity = .skip;
+        try expectSameRows((try build(allocator, settings, &.{.{ .role = .target, .text = emptied.items }})).rows, built.rows, kept.items, allocator);
+    }
+}

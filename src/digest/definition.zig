@@ -34,7 +34,7 @@ pub const Definition = struct {
 
 pub const Error = error{InvalidDefinitionFile} || std.mem.Allocator.Error;
 
-const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable", "strict_sites" };
+const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable", "strict_sites", "ambiguity" };
 const KEYS_V1 = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed_mods" };
 const LENGTH_KEYS = [_][]const u8{ "min", "max" };
 const MASS_KEYS = LENGTH_KEYS;
@@ -125,6 +125,11 @@ pub fn parse(
     if (object.get("initiator_met")) |field| {
         if (field != .bool) return invalid(diagnostic, "initiator_met", "expected true or false");
         result.set.initiator_met = field.bool;
+    }
+    if (object.get("ambiguity")) |field| {
+        if (field != .string) return invalid(diagnostic, "ambiguity", "expected skip or reject");
+        result.set.ambiguity = std.meta.stringToEnum(digest.Ambiguity, field.string) orelse
+            return invalid(diagnostic, "ambiguity", "expected skip or reject");
     }
     if (object.get("mass")) |field| {
         const bounds = switch (field) {

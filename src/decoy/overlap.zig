@@ -117,6 +117,8 @@ pub const Analysis = struct {
         const offset = try self.residues.append(sequence);
         try self.sequences.append(self.allocator, .{ .offset = offset, .len = @intCast(sequence.len) });
         const stored = self.residues.residues.items[offset..][0..sequence.len];
+        // A record the set rejects has no peptides; its name and sequence still count for duplicates.
+        if (self.spans.set.rejects(stored)) return;
         try self.spans.prepare(stored);
         var cursor = try self.spans.cursor();
         const lists = &self.peptides[@intFromEnum(group)];

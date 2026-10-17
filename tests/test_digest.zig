@@ -550,6 +550,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     try std.testing.expectEqual(@as(usize, 1), minimal.set.min_len);
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), minimal.set.max_len);
     try std.testing.expect(!minimal.set.initiator_met);
+    try std.testing.expectEqual(digest.Ambiguity.skip, minimal.set.ambiguity);
     try std.testing.expect(minimal.owned_rule == null);
 
     var complete = try definition.parse(std.testing.allocator, @embedFile("data/digest-definition.json"), null);
@@ -571,6 +572,12 @@ test "[unit] - [definition file]: applies every field and the documented default
     try std.testing.expectEqual(@as(usize, 3), inline_rule.set.min_len);
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), inline_rule.set.max_len);
     try std.testing.expect(inline_rule.set.mass == null);
+
+    var rejecting = try definition.parse(std.testing.allocator,
+        \\{"schema":"zpx.definition.v2","rule":"trypsin","ambiguity":"reject"}
+    , null);
+    defer rejecting.deinit();
+    try std.testing.expectEqual(digest.Ambiguity.reject, rejecting.set.ambiguity);
 
     var masses = try definition.parse(std.testing.allocator,
         \\{"schema":"zpx.definition.v1","rule":"trypsin","mass":{"min":500,"max":4999.999999999},"fixed_mods":{"C":57.021464,"ST":-0.5}}
@@ -637,6 +644,8 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
         .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"\":1}}", .field = "fixed_mods", .message = fixed_message },
         .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"c\":1}}", .field = "fixed_mods", .message = fixed_message },
         .{ .document = prefix ++ "\"rule\":\"lys-c\"}", .field = null, .message = null },
+        .{ .document = prefix ++ "\"ambiguity\":\"reject\"}", .field = "ambiguity", .message = "unknown field" },
+        .{ .document = "{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",\"ambiguity\":\"keep\"}", .field = "ambiguity", .message = "expected skip or reject" },
     };
     for (cases) |case| {
         var detail: rules.RuleFileDiagnostic = .{};
@@ -3037,5 +3046,43 @@ test "[property] - [digest]: CRLF, lowercase, unwrapped, and ragged layouts give
                 try std.testing.expectEqualStrings(expected, try digestFile(allocator, directory.dir, "variant.fa", text, settings, format));
             }
         }
+    }
+}
+
+test "[property] - [digest]: under reject, records holding ambiguity codes give no rows and are counted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var prng = std.Random.DefaultPrng.init(0xa3b2);
+    const random = prng.random();
+    for (0..40) |trial| {
+        defer _ = arena.reset(.retain_capacity);
+        const allocator = arena.allocator();
+        const proteins = try randomProteins(allocator, random, random.uintAtMost(usize, 24));
+        // The same records, with each one holding an ambiguity code emptied instead.
+        const emptied = try allocator.alloc([2][]const u8, proteins.len);
+        var rejected: usize = 0;
+        for (proteins, emptied) |protein, *copy| {
+            const holds = std.mem.indexOfAny(u8, protein[1], digest.ambiguity_codes) != null;
+            rejected += @intFromBool(holds);
+            copy.* = .{ protein[0], if (holds) "" else protein[1] };
+        }
+        const settings = determinism_settings[trial % determinism_settings.len];
+        var rejecting: [16][]const u8 = undefined;
+        @memcpy(rejecting[0..settings.len], settings);
+        rejecting[settings.len] = "--ambiguity";
+        rejecting[settings.len + 1] = "reject";
+        const text = try writeLayout(allocator, random, proteins, .wrapped);
+        const reference = try writeLayout(allocator, random, emptied, .wrapped);
+        for ([_][]const u8{ "tsv", "fasta" }) |format| {
+            try std.testing.expectEqualStrings(
+                try digestFile(allocator, directory.dir, "emptied.fa", reference, settings, format),
+                try digestFile(allocator, directory.dir, "all.fa", text, rejecting[0 .. settings.len + 2], format),
+            );
+        }
+        const count = try digestFile(allocator, directory.dir, "all.fa", text, rejecting[0 .. settings.len + 2], "count");
+        var expected: [24]u8 = undefined;
+        try std.testing.expect(std.mem.endsWith(u8, count, try std.fmt.bufPrint(&expected, "\trejected={d}\n", .{rejected})));
     }
 }
