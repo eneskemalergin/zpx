@@ -119,7 +119,7 @@ pub fn run(
         .count => {
             var entries = try built.iterator();
             defer entries.deinit();
-            while (try entries.next()) |_| {}
+            try entries.finish();
             try writeCounts(writer, built.counts, true);
         },
         .tsv => try writeRows(&built, writer),
@@ -196,6 +196,8 @@ fn writeRows(built: *space.Space, writer: *std.Io.Writer) !void {
     var entries = try built.iterator();
     defer entries.deinit();
     var wrote_header = false;
+    var spread: space.Spread = undefined;
+    var last: ?space.Occurrences = null;
     while (try entries.next()) |entry| {
         if (!wrote_header) {
             try writer.writeAll(header);
@@ -210,8 +212,12 @@ fn writeRows(built: *space.Space, writer: *std.Io.Writer) !void {
         try writer.writeByte('\t');
         if (entry.role == .decoy) try writer.writeByte(if (entry.collision) '1' else '0');
 
+        // A decoy shares its target's occurrences: the spread is reused, not walked again.
         const occurrences = entry.occurrences;
-        const spread = occurrences.spread();
+        if (last == null or !last.?.same(occurrences)) {
+            spread = occurrences.spread();
+            last = occurrences;
+        }
         try writer.print("\t{d}\t{d}\t", .{ spread.records, occurrences.len() });
         var first_source = true;
         for ([_]space.InputRole{ .target, .contaminant, .entrapment, .decoy }) |role| {
@@ -220,7 +226,7 @@ fn writeRows(built: *space.Space, writer: *std.Io.Writer) !void {
             first_source = false;
             try writer.writeAll(@tagName(role));
         }
-        const first = occurrences.first();
+        const first = spread.first;
         const record = built.record(first.record);
         try writer.print("\t{d}\t{d}\t{s}\t{d}\t{d}\n", .{ record.input, record.ordinal, record.identifier, first.start, first.end });
     }

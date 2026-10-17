@@ -184,20 +184,33 @@ pub const Occurrences = struct {
         return occurrences.next().?;
     }
 
-    /// How many records hold the entry, and the roles of their inputs.
+    /// How many records hold the entry, the roles of their inputs, and the representative
+    /// occurrence, in one walk.
     pub fn spread(self: Occurrences) Spread {
         const records = self.space.records.items;
-        var result: Spread = .{ .records = 0, .sources = .{} };
+        var result: Spread = .{ .records = 0, .sources = .{}, .first = undefined };
         // Occurrences come in store order: a record's are adjacent.
         var end: u32 = 0;
         for (self.items) |*item| {
             if (!self.holds(item) or (result.records != 0 and item.offset < end)) continue;
-            const stored = records[self.space.recordAt(item.offset)];
+            const index = self.space.recordAt(item.offset);
+            const stored = records[index];
+            if (result.records == 0) {
+                const start = item.offset - stored.offset;
+                result.first = .{ .record = index, .start = start, .end = start + item.len };
+            }
             end = stored.offset + stored.len;
             result.records += 1;
             result.sources.insert(stored.role);
         }
         return result;
+    }
+
+    /// Whether two entries have the same occurrences, as a decoy and its target do: the same
+    /// span occurrences, held by the same forms.
+    pub fn same(self: Occurrences, other: Occurrences) bool {
+        return self.mask == other.mask and self.items.len == other.items.len and
+            self.items.len != 0 and self.items[0].offset == other.items[0].offset and self.items[0].len == other.items[0].len;
     }
 
     fn holds(self: Occurrences, item: *const Item) bool {
@@ -230,10 +243,11 @@ pub const OccurrenceIterator = struct {
     }
 };
 
-/// The records an entry occurs in and the roles of their inputs.
+/// The records an entry occurs in, the roles of their inputs, and its representative occurrence.
 pub const Spread = struct {
     records: usize,
     sources: std.EnumSet(InputRole),
+    first: Occurrence,
 };
 
 /// One entry of the space. `residues` borrows the iterator's state until its next `next` call.
@@ -811,6 +825,14 @@ pub const Iterator = struct {
             self.emit_form = 0;
         }
         return self.entry(run, form);
+    }
+
+    /// Builds every remaining entry without handing it out, so `counts` holds the built totals.
+    pub fn finish(self: *Iterator) !void {
+        while (true) {
+            self.emit_at = self.emission.items.len;
+            if (!try self.refill()) return;
+        }
     }
 
     /// Builds the next group with an entry, slice by slice; false after the last. Kept out of
