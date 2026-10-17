@@ -348,8 +348,8 @@ for format in count tsv fasta; do
     exec {pipe_input}>&-
     status=0
     wait "$pipe_pid" || status=$?
-    [[ $status -eq 1 ]]
-    cmp -- "$check_dir/write-error.expected" "$check_dir/pipe.err"
+    [[ $status -eq 141 ]]
+    [[ ! -s $check_dir/pipe.err ]]
 done
 
 if [[ -c /dev/full ]]; then

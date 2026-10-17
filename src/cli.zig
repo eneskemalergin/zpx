@@ -8,6 +8,9 @@ pub const Status = enum(u8) {
     usage = 2,
     /// The command finished and found problems it reports (`zpx check`).
     findings = 3,
+    /// The reader closed standard output before the command finished, as `head` does: the status a
+    /// shell reports for a process the closed pipe stops, 128 + SIGPIPE.
+    closed = 141,
 };
 
 pub const Error = error{

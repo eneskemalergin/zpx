@@ -32,12 +32,16 @@ pub fn main(init: std.process.Init) !void {
         &stdout_writer.interface,
         &stderr_writer.interface,
     );
-    stdout_writer.interface.flush() catch {
+    const flushed = if (stdout_writer.interface.flush()) true else |_| false;
+    // A reader that closed the output early, as `head` does, leaves it partial, so the run is no
+    // success; stopping was the reader's choice, so there is no diagnostic.
+    if (stdout_writer.err) |err| if (err == error.BrokenPipe) std.process.exit(@intFromEnum(cli.Status.closed));
+    if (!flushed) {
         if (exit_code == .success) {
             stderr_writer.interface.print("error: {s}\n", .{errorText(error.WriteFailed)}) catch {};
         }
         exit_code = .failure;
-    };
+    }
     stderr_writer.interface.flush() catch {
         exit_code = .failure;
     };
