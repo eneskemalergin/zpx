@@ -146,6 +146,102 @@ fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u
     return output.toOwnedSlice();
 }
 
+/// Records the forms `mods.Placer.forEach` visits, as `Reference` gives them.
+const Recorder = struct {
+    allocator: std.mem.Allocator,
+    base: mass.Mass,
+    forms: std.ArrayList(Reference.Form) = .empty,
+
+    pub fn form(self: *Recorder, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
+        var text: std.Io.Writer.Allocating = .init(self.allocator);
+        try placer.writeForm(depth, &text.writer);
+        try self.forms.append(self.allocator, .{ .text = text.written(), .mass = @as(i128, self.base) + delta, .key = &.{} });
+    }
+};
+
+test "[property] - [placements]: forms, their order, masses, and counts equal a per-slot enumeration" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const pool = [_]struct { mods.Kind, []const u8 }{
+        .{ .variable, "[Oxidation]@M" },
+        .{ .variable, "[Phospho]@S,T,Y^2" },
+        .{ .variable, "[Acetyl]@Protein-N-term,K" },
+        .{ .variable, "[Gln->pyro-Glu]@N-term:Q" },
+        .{ .variable, "[Deamidated]@N,Q^1" },
+        .{ .variable, "[Amidated]@C-term" },
+        .{ .variable, "[Methyl]@Protein-C-term:K,C-term,E" },
+        // A second choice on K and S, so residues offer several modifications.
+        .{ .variable, "[Formyl]@K,S" },
+        // Variable modifications on fixed ones' slots, which they replace.
+        .{ .variable, "[Methylthio]@C" },
+        .{ .variable, "[Propionyl]@N-term" },
+        .{ .fixed, "[Carbamidomethyl]@C" },
+        .{ .fixed, "[TMT6plex]@N-term" },
+        .{ .fixed, "[Formula:H-1N-1O]@Protein-C-term" },
+        .{ .fixed, "[Dimethyl]@C-term:R" },
+    };
+    var seed: u64 = 0x9e3779b97f4a7c15;
+    var trials: usize = 0;
+    while (trials < 3000) : (trials += 1) {
+        // Each trial's forms and placers are its own.
+        defer _ = arena.reset(.retain_capacity);
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        var plan = mods.Plan{};
+        var fixed: std.ArrayList(mods.Declaration) = .empty;
+        var variable: std.ArrayList(mods.Declaration) = .empty;
+        for (pool, 0..) |entry, index| {
+            if ((seed >> @intCast(index * 3 % 61)) & 1 == 0) continue;
+            plan.add(entry[0], entry[1]) catch continue;
+            const declaration = try mods.parseDeclaration(entry[1]);
+            switch (entry[0]) {
+                .fixed => try fixed.append(allocator, declaration),
+                .variable => try variable.append(allocator, declaration),
+            }
+        }
+        try plan.setMaxVariable(@intCast((seed >> 40) % 6));
+        const alphabet = "MSTYKQNCEPRGA";
+        var protein: [12]u8 = undefined;
+        const protein_len = 1 + (seed >> 20) % protein.len;
+        var state = seed;
+        for (protein[0..protein_len]) |*letter| {
+            state = state *% 6364136223846793005 +% 1442695040888963407;
+            letter.* = alphabet[(state >> 33) % alphabet.len];
+        }
+        var placer = mods.Placer.init(allocator, &plan);
+        try placer.prepare(protein[0..protein_len]);
+        for (0..protein_len) |start| {
+            for (start + 1..protein_len + 1) |end| {
+                const span = mods.SpanContext{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein_len };
+                const peptide = protein[start..end];
+                try placer.select(span);
+                var base: mass.Mass = mass.water;
+                for (peptide) |letter| base += plan.residues().of(letter);
+                var recorder = Recorder{ .allocator = allocator, .base = base };
+                try placer.forEach(&recorder);
+                const expected = try Reference.forms(allocator, fixed.items, variable.items, plan.max_variable, peptide, span.protein_n, span.protein_c);
+                try std.testing.expectEqual(expected.len, recorder.forms.items.len);
+                if (!plan.capped) {
+                    var counter = mods.Placer.init(allocator, &plan);
+                    try counter.prepareCounting(protein[0..protein_len]);
+                    try std.testing.expectEqual(@as(u64, expected.len), counter.countSpan(span).forms);
+                    try std.testing.expectEqual(placer.candidates.items.len > 0, counter.countSpan(span).modifiable);
+                }
+                for (expected, recorder.forms.items) |want, got| {
+                    try std.testing.expectEqualStrings(want.text, got.text);
+                    try std.testing.expectEqual(want.mass, got.mass);
+                }
+                // Counting within a window, from count vectors, equals the forms in it.
+                const low: mass.Mass = (state >> 7) % 2_000 * mass.per_dalton;
+                const high = low + (state >> 19) % 1_500 * mass.per_dalton;
+                var within: u64 = 0;
+                for (expected) |want| within += @intFromBool(want.mass > 0 and want.mass >= low and want.mass <= high);
+                try std.testing.expectEqual(within, placer.countWithin(base, low, high));
+            }
+        }
+    }
+}
+
 test "[property] - [forms]: rows and counts equal the spans' reference peptidoforms within the window" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

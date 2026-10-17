@@ -1212,28 +1212,6 @@ pub const Placer = struct {
         return 0;
     }
 
-    /// The number of peptidoforms of the selected span, without building any: a count of the
-    /// ways to choose up to `max_variable` candidates, each with one of its modifications, within
-    /// the caps.
-    pub fn count(self: *Placer) u64 {
-        if (self.plan.capped) {
-            var counter = Counter{};
-            self.forEach(&counter) catch unreachable;
-            return counter.forms;
-        }
-        var ways: [max_variable_limit + 1]u64 = @splat(0);
-        ways[0] = 1;
-        const limit = self.plan.max_variable;
-        for (self.candidates.items) |candidate| {
-            const options: u64 = @popCount(candidate.mask);
-            var k: usize = limit;
-            while (k > 0) : (k -= 1) ways[k] +|= ways[k - 1] *| options;
-        }
-        var total: u64 = 0;
-        for (ways[0 .. @as(usize, limit) + 1]) |value| total +|= value;
-        return total;
-    }
-
     /// The number of forms of the selected span whose mass, `base` plus their modifications, lies
     /// in `[min, max]` and is positive. When each candidate has one choice, a form's mass depends
     /// only on how many of each (modification, displaced fixed delta) group it carries, so the walk
@@ -1315,14 +1293,6 @@ pub const Placer = struct {
         pub fn form(self: *WindowCounter, _: *Placer, _: usize, delta: Delta) error{}!void {
             const total = @as(i128, self.base) + delta;
             self.forms += @intFromBool(total > 0 and total >= self.min and total <= self.max);
-        }
-    };
-
-    const Counter = struct {
-        forms: u64 = 0,
-
-        pub fn form(self: *Counter, _: *Placer, _: usize, _: Delta) error{}!void {
-            self.forms += 1;
         }
     };
 
@@ -1559,226 +1529,6 @@ test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications
     try std.testing.expectEqualStrings("[-100]@G", heavy.residueWithoutMass().?);
 }
 
-/// The reference: every slot's options from the declarations alone, every combination within
-/// the limit, sorted canonically.
-const Oracle = struct {
-    const Form = struct { text: []const u8, mass: i128, key: []const u32 };
-
-    fn matches(target: Target, slot: usize, peptide: []const u8, span: SpanContext) bool {
-        const len = peptide.len;
-        if (slot == 0) return target.residue == 0 and (target.where == .n_term or (target.where == .protein_n_term and span.protein_n));
-        if (slot == len + 1) return target.residue == 0 and (target.where == .c_term or (target.where == .protein_c_term and span.protein_c));
-        if (target.residue != peptide[slot - 1]) return false;
-        const first = slot == 1;
-        const last = slot == len;
-        return switch (target.where) {
-            .anywhere => true,
-            .n_term => first,
-            .protein_n_term => first and span.protein_n,
-            .c_term => last,
-            .protein_c_term => last and span.protein_c,
-        };
-    }
-
-    fn forms(
-        allocator: std.mem.Allocator,
-        fixed: []const Declaration,
-        variable: []const Declaration,
-        limit: usize,
-        peptide: []const u8,
-        span: SpanContext,
-    ) ![]Form {
-        const slots = peptide.len + 2;
-        const fixed_at = try allocator.alloc(?usize, slots);
-        const options = try allocator.alloc(std.ArrayList(usize), slots);
-        for (0..slots) |slot| {
-            fixed_at[slot] = null;
-            options[slot] = .empty;
-            for (fixed, 0..) |declaration, id| {
-                for (declaration.targetSlice()) |target| {
-                    if (matches(target, slot, peptide, span)) fixed_at[slot] = id;
-                }
-            }
-            // A variable modification may replace a fixed one on its slot.
-            for (variable, 0..) |declaration, id| {
-                for (declaration.targetSlice()) |target| {
-                    if (matches(target, slot, peptide, span)) {
-                        try options[slot].append(allocator, id);
-                        break;
-                    }
-                }
-            }
-        }
-        var result: std.ArrayList(Form) = .empty;
-        const choice = try allocator.alloc(?usize, slots);
-        @memset(choice, null);
-        try enumerate(allocator, &result, fixed, variable, limit, peptide, fixed_at, options, choice, 0, 0);
-        // Caps: drop the forms with more of a modification than its cap.
-        var kept: usize = 0;
-        for (result.items) |form| {
-            var counts: [max_declarations]usize = @splat(0);
-            for (form.key) |key| counts[key % 64] += 1;
-            const within = for (variable, 0..) |declaration, id| {
-                if (declaration.cap != 0 and counts[id] > declaration.cap) break false;
-            } else true;
-            if (within) {
-                result.items[kept] = form;
-                kept += 1;
-            }
-        }
-        result.items.len = kept;
-        std.mem.sort(Form, result.items, {}, struct {
-            fn less(_: void, a: Form, b: Form) bool {
-                return std.mem.order(u32, a.key, b.key) == .lt;
-            }
-        }.less);
-        return result.items;
-    }
-
-    fn enumerate(
-        allocator: std.mem.Allocator,
-        result: *std.ArrayList(Form),
-        fixed: []const Declaration,
-        variable: []const Declaration,
-        limit: usize,
-        peptide: []const u8,
-        fixed_at: []const ?usize,
-        options: []const std.ArrayList(usize),
-        choice: []?usize,
-        slot: usize,
-        used: usize,
-    ) !void {
-        if (slot == choice.len) {
-            var text: std.ArrayList(u8) = .empty;
-            var key: std.ArrayList(u32) = .empty;
-            var total: i128 = mass.water;
-            for (peptide) |letter| total += mass.Residues.standard().of(letter);
-            for (0..choice.len) |at| {
-                const term: ?[]const u8 = if (choice[at]) |id| blk: {
-                    total += variable[id].delta;
-                    // Slot then declaration, so sorting the keys sorts the forms canonically.
-                    try key.append(allocator, @intCast(at * 64 + id));
-                    break :blk variable[id].term;
-                } else if (fixed_at[at]) |id| blk: {
-                    total += fixed[id].delta;
-                    break :blk fixed[id].term;
-                } else null;
-                if (at == 0) {
-                    if (term) |t| try text.print(allocator, "[{s}]-", .{t});
-                } else if (at == choice.len - 1) {
-                    if (term) |t| try text.print(allocator, "-[{s}]", .{t});
-                } else {
-                    try text.append(allocator, peptide[at - 1]);
-                    if (term) |t| try text.print(allocator, "[{s}]", .{t});
-                }
-            }
-            try result.append(allocator, .{ .text = text.items, .mass = total, .key = key.items });
-            return;
-        }
-        try enumerate(allocator, result, fixed, variable, limit, peptide, fixed_at, options, choice, slot + 1, used);
-        if (used == limit) return;
-        for (options[slot].items) |id| {
-            choice[slot] = id;
-            try enumerate(allocator, result, fixed, variable, limit, peptide, fixed_at, options, choice, slot + 1, used + 1);
-            choice[slot] = null;
-        }
-    }
-};
-
-const Recorder = struct {
-    allocator: std.mem.Allocator,
-    base: mass.Mass,
-    forms: std.ArrayList(Oracle.Form) = .empty,
-
-    pub fn form(self: *Recorder, placer: *Placer, depth: usize, delta: Delta) !void {
-        var text: std.Io.Writer.Allocating = .init(self.allocator);
-        try placer.writeForm(depth, &text.writer);
-        try self.forms.append(self.allocator, .{ .text = text.written(), .mass = @as(i128, self.base) + delta, .key = &.{} });
-    }
-};
-
-test "[property] - [placements]: forms, their order, masses, and counts equal a per-slot enumeration" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const pool = [_]struct { Kind, []const u8 }{
-        .{ .variable, "[Oxidation]@M" },
-        .{ .variable, "[Phospho]@S,T,Y^2" },
-        .{ .variable, "[Acetyl]@Protein-N-term,K" },
-        .{ .variable, "[Gln->pyro-Glu]@N-term:Q" },
-        .{ .variable, "[Deamidated]@N,Q^1" },
-        .{ .variable, "[Amidated]@C-term" },
-        .{ .variable, "[Methyl]@Protein-C-term:K,C-term,E" },
-        // A second choice on K and S, so residues offer several modifications.
-        .{ .variable, "[Formyl]@K,S" },
-        // Variable modifications on fixed ones' slots, which they replace.
-        .{ .variable, "[Methylthio]@C" },
-        .{ .variable, "[Propionyl]@N-term" },
-        .{ .fixed, "[Carbamidomethyl]@C" },
-        .{ .fixed, "[TMT6plex]@N-term" },
-        .{ .fixed, "[Formula:H-1N-1O]@Protein-C-term" },
-        .{ .fixed, "[Dimethyl]@C-term:R" },
-    };
-    var seed: u64 = 0x9e3779b97f4a7c15;
-    var trials: usize = 0;
-    while (trials < 3000) : (trials += 1) {
-        seed = seed *% 6364136223846793005 +% 1442695040888963407;
-        var plan = Plan{};
-        var fixed: std.ArrayList(Declaration) = .empty;
-        var variable: std.ArrayList(Declaration) = .empty;
-        for (pool, 0..) |entry, index| {
-            if ((seed >> @intCast(index * 3 % 61)) & 1 == 0) continue;
-            plan.add(entry[0], entry[1]) catch continue;
-            const declaration = try parseDeclaration(entry[1]);
-            switch (entry[0]) {
-                .fixed => try fixed.append(allocator, declaration),
-                .variable => try variable.append(allocator, declaration),
-            }
-        }
-        try plan.setMaxVariable(@intCast((seed >> 40) % 6));
-        const alphabet = "MSTYKQNCEPRGA";
-        var protein: [12]u8 = undefined;
-        const protein_len = 1 + (seed >> 20) % protein.len;
-        var state = seed;
-        for (protein[0..protein_len]) |*letter| {
-            state = state *% 6364136223846793005 +% 1442695040888963407;
-            letter.* = alphabet[(state >> 33) % alphabet.len];
-        }
-        var placer = Placer.init(allocator, &plan);
-        try placer.prepare(protein[0..protein_len]);
-        for (0..protein_len) |start| {
-            for (start + 1..protein_len + 1) |end| {
-                const span = SpanContext{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein_len };
-                const peptide = protein[start..end];
-                try placer.select(span);
-                var base: mass.Mass = mass.water;
-                for (peptide) |letter| base += plan.residues().of(letter);
-                var recorder = Recorder{ .allocator = allocator, .base = base };
-                try placer.forEach(&recorder);
-                const expected = try Oracle.forms(allocator, fixed.items, variable.items, plan.max_variable, peptide, span);
-                try std.testing.expectEqual(expected.len, recorder.forms.items.len);
-                try std.testing.expectEqual(@as(u64, expected.len), placer.count());
-                if (!plan.capped) {
-                    var counter = Placer.init(allocator, &plan);
-                    try counter.prepareCounting(protein[0..protein_len]);
-                    try std.testing.expectEqual(@as(u64, expected.len), counter.countSpan(span).forms);
-                    try std.testing.expectEqual(placer.candidates.items.len > 0, counter.countSpan(span).modifiable);
-                }
-                for (expected, recorder.forms.items) |want, got| {
-                    try std.testing.expectEqualStrings(want.text, got.text);
-                    try std.testing.expectEqual(want.mass, got.mass);
-                }
-                // Counting within a window, from count vectors, equals the forms in it.
-                const low: mass.Mass = (state >> 7) % 2_000 * mass.per_dalton;
-                const high = low + (state >> 19) % 1_500 * mass.per_dalton;
-                var within: u64 = 0;
-                for (expected) |want| within += @intFromBool(want.mass > 0 and want.mass >= low and want.mass <= high);
-                try std.testing.expectEqual(within, placer.countWithin(base, low, high));
-            }
-        }
-    }
-}
-
 test "[unit] - [declarations]: forms have a mass unless the modifications can take it all away" {
     const cases = [_]struct { declarations: []const struct { Kind, []const u8 }, max_variable: u8, min_len: usize, has_mass: bool }{
         .{ .declarations = &.{.{ .variable, "[Oxidation]@M" }}, .max_variable = 3, .min_len = 1, .has_mass = true },
@@ -1927,6 +1677,23 @@ test "[edge] - [placements]: counting within a window includes forms exactly at 
     try std.testing.expectEqual(@as(u64, 0), placer.countWithin(base, 0, base - 1));
 }
 
+/// The forms of the selected span of an uncapped plan, from its candidates alone: the ways to
+/// choose up to `max_variable` of them, each in any of its modifications.
+fn countByChoices(placer: *const Placer) u64 {
+    std.debug.assert(!placer.plan.capped);
+    var ways: [max_variable_limit + 1]u64 = @splat(0);
+    ways[0] = 1;
+    const limit = placer.plan.max_variable;
+    for (placer.candidates.items) |candidate| {
+        const options: u64 = @popCount(candidate.mask);
+        var k: usize = limit;
+        while (k > 0) : (k -= 1) ways[k] +|= ways[k - 1] *| options;
+    }
+    var total: u64 = 0;
+    for (ways[0 .. @as(usize, limit) + 1]) |value| total +|= value;
+    return total;
+}
+
 test "[property] - [placements]: spans longer than the u64 path count the same in u128" {
     const allocator = std.testing.allocator;
     const plans = [_][]const []const u8{
@@ -1954,7 +1721,7 @@ test "[property] - [placements]: spans longer than the u64 path count the same i
             for ([_][2]usize{ .{ 0, 6000 }, .{ 17, 5000 }, .{ 900, 5000 } }) |bounds| {
                 const span = SpanContext{ .start = bounds[0], .end = bounds[1], .protein_n = bounds[0] == 0, .protein_c = bounds[1] == protein.len };
                 try placer.select(span);
-                try std.testing.expectEqual(placer.count(), counter.countSpan(span).forms);
+                try std.testing.expectEqual(countByChoices(&placer), counter.countSpan(span).forms);
             }
         }
     }

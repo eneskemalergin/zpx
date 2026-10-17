@@ -43,13 +43,15 @@ fn build(allocator: std.mem.Allocator, settings: space.Settings, inputs: []const
 }
 
 /// Builds with slices of at most `capacity` span occurrences.
+/// The space works in the testing allocator, which frees what it grows and drops and checks it
+/// for leaks; the rows it hands out go to `allocator`.
 fn buildSliced(allocator: std.mem.Allocator, settings: space.Settings, inputs: []const Input, capacity: usize) !Built {
-    var built = try space.Space.init(allocator, settings);
+    var built = try space.Space.init(std.testing.allocator, settings);
     defer built.deinit();
     built.capacity = capacity;
     for (inputs) |input| {
         var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(allocator, &source, "test");
+        var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
         defer reader.deinit();
         try built.add(&reader, input.role);
     }
@@ -223,42 +225,49 @@ fn reverseForm(allocator: std.mem.Allocator, text: []const u8, side: rules.Direc
         c_group = rest[dash..];
         rest = rest[0..dash];
     }
+    // The pieces are scratch, freed here; only the decoy's text and residues stay in `allocator`.
+    const scratch = std.heap.smp_allocator;
     var pieces: std.ArrayList([]const u8) = .empty;
+    defer pieces.deinit(scratch);
     var at: usize = 0;
     while (at < rest.len) {
         var end = at + 1;
         if (end < rest.len and rest[end] == '[') end = std.mem.indexOfScalarPos(u8, rest, end, ']').? + 1;
-        try pieces.append(allocator, rest[at..end]);
+        try pieces.append(scratch, rest[at..end]);
         at = end;
     }
     const all = pieces.items;
     var order: std.ArrayList([]const u8) = .empty;
+    defer order.deinit(scratch);
+    try order.ensureTotalCapacityPrecise(scratch, all.len);
     switch (side) {
         .after => {
             var index = all.len - 1;
             while (index > 0) {
                 index -= 1;
-                try order.append(allocator, all[index]);
+                order.appendAssumeCapacity(all[index]);
             }
-            try order.append(allocator, all[all.len - 1]);
+            order.appendAssumeCapacity(all[all.len - 1]);
         },
         .before => {
-            try order.append(allocator, all[0]);
+            order.appendAssumeCapacity(all[0]);
             var index = all.len;
             while (index > 1) {
                 index -= 1;
-                try order.append(allocator, all[index]);
+                order.appendAssumeCapacity(all[index]);
             }
         },
     }
     var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacityPrecise(allocator, text.len);
     var residues: std.ArrayList(u8) = .empty;
-    try out.appendSlice(allocator, n_group);
+    try residues.ensureTotalCapacityPrecise(allocator, all.len);
+    out.appendSliceAssumeCapacity(n_group);
     for (order.items) |piece| {
-        try out.appendSlice(allocator, piece);
-        try residues.append(allocator, piece[0]);
+        out.appendSliceAssumeCapacity(piece);
+        residues.appendAssumeCapacity(piece[0]);
     }
-    try out.appendSlice(allocator, c_group);
+    out.appendSliceAssumeCapacity(c_group);
     return .{ .text = out.items, .residues = residues.items };
 }
 
@@ -454,10 +463,15 @@ test "[property] - [search space]: peptides past 70 kDa, in wide mass bins, equa
     try plan.add(.variable, "[Oxidation]@M");
     try plan.setMaxVariable(1);
     // Two proteins of 700 and 1,200 residues: their prefixes and suffixes reach about 150 kDa.
+    // Three M each keep every span to a few forms; every form's text is held, so M at the rate
+    // of the other residues would hold gigabytes.
     var text: std.ArrayList(u8) = .empty;
     for ([_]usize{ 700, 1200 }, 0..) |len, record| {
         try text.print(allocator, ">w{d}\n", .{record});
-        for (0..len) |_| try text.append(allocator, "WMYRKAGS"[random.uintLessThan(usize, 8)]);
+        for (0..len) |at| {
+            const oxidizable = at == len / 4 or at == len / 2 or at == 3 * len / 4;
+            try text.append(allocator, if (oxidizable) 'M' else "WYRKAGS"[random.uintLessThan(usize, 7)]);
+        }
         try text.append(allocator, '\n');
     }
     const inputs = [_]Input{.{ .role = .target, .text = text.items }};
