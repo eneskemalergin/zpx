@@ -115,15 +115,14 @@ pub const Placement = struct {
 
 /// One span occurrence of the set, before deduplication.
 const Item = struct {
-    /// The peptide mass less its bucket's lowest, the first sort key: a slice's buckets are at
-    /// most `max_bucket_width` wide.
-    mass_low: u32,
-    /// The first four residues, I read as L, big-endian, zero past the end: the second key.
-    prefix: u32,
+    /// The sort key, compared as one number: the peptide mass less its bucket's lowest (bits 32
+    /// to 63; a slice's buckets are at most `max_bucket_width` wide), the role (bit 31, targets
+    /// first), and the first four residues, I read as L, seven bits each, zero past the end (bits
+    /// 3 to 30).
+    key: u64,
     /// Where the span's residues start in the protein store; the record follows from it.
     offset: u32,
     len: u16,
-    role: Role,
     /// Bit 0 when the span starts its protein (after an initiator methionine too), bit 1 when it
     /// ends it; only for the ends some modification depends on, so equal peptides elsewhere merge.
     ends: u8,
@@ -132,7 +131,26 @@ const Item = struct {
         // `slice_capacity` counts on this width.
         std.debug.assert(@sizeOf(Item) == 16);
     }
+
+    fn massLow(self: Item) u32 {
+        return @intCast(self.key >> 32);
+    }
+
+    fn role(self: Item) Role {
+        return @enumFromInt((self.key >> 31) & 1);
+    }
+
+    /// The key without the mass: equal for occurrences of one peptide.
+    fn peptideKey(self: Item) u32 {
+        return @truncate(self.key);
+    }
 };
+
+fn itemKey(mass_low: u32, role: Role, residues: []const u8) u64 {
+    const prefix = prefixOf(residues);
+    const packed_prefix = (prefix >> 24 & 0x7f) << 21 | (prefix >> 16 & 0x7f) << 14 | (prefix >> 8 & 0x7f) << 7 | (prefix & 0x7f);
+    return @as(u64, mass_low) << 32 | @as(u64, @intFromEnum(role)) << 31 | @as(u64, packed_prefix) << 3;
+}
 
 const Record = struct {
     offset: u32,
@@ -313,6 +331,17 @@ fn prefixOf(residues: []const u8) u32 {
     var prefix: u32 = 0;
     for (0..4) |index| {
         const letter: u32 = if (index < residues.len) foldLetter(residues[index]) else 0;
+        prefix = prefix << 8 | letter;
+    }
+    return prefix;
+}
+
+/// The prefix, as `prefixOf`, of the decoy `writeDecoy` makes of `residues`.
+fn decoyPrefix(side: rules.Direction, residues: []const u8) u32 {
+    var prefix: u32 = 0;
+    for (0..4) |index| {
+        // The reversal is its own inverse: the decoy's residue at `index` comes from there.
+        const letter: u32 = if (index < residues.len) foldLetter(residues[Space.decoyPosition(side, index, residues.len)]) else 0;
         prefix = prefix << 8 | letter;
     }
     return prefix;
@@ -790,11 +819,9 @@ const Collector = struct {
         const protein_n = start == 0 or (self.initiator and start == 1);
         const protein_c = end == self.protein.len;
         iterator.items.items[iterator.cursors[bucket]] = .{
-            .mass_low = @intCast(base - bucketLow(slice, bucket)),
-            .prefix = prefixOf(self.protein[start..end]),
+            .key = itemKey(@intCast(base - bucketLow(slice, bucket)), self.role, self.protein[start..end]),
             .offset = self.offset + @as(u32, @intCast(start)),
             .len = @intCast(end - start),
-            .role = self.role,
             .ends = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & iterator.space.ends_used,
         };
         iterator.cursors[bucket] += 1;
@@ -1016,12 +1043,12 @@ pub const Iterator = struct {
         const items = self.items.items;
         const start = self.position;
         while (start >= self.starts[self.bucket + 1]) self.bucket += 1;
-        const mass_low = items[start].mass_low;
+        const mass_low = items[start].massLow();
         const base = bucketLow(self.current, self.bucket) + mass_low;
         // A bucket ends where the next begins; equal masses never cross one.
         const bucket_end = self.starts[self.bucket + 1];
         var end = start + 1;
-        while (end < bucket_end and items[end].mass_low == mass_low) end += 1;
+        while (end < bucket_end and items[end].massLow() == mass_low) end += 1;
         self.position = end;
         self.runs.clearRetainingCapacity();
         self.forms.clearRetainingCapacity();
@@ -1051,15 +1078,15 @@ pub const Iterator = struct {
             const offset = self.scratch.items.len;
             self.scratch.appendSliceAssumeCapacity(store[item.offset..][0..item.len]);
             self.runs.appendAssumeCapacity(.{
-                .role = item.role,
+                .role = item.role(),
                 .start = @intCast(index),
                 .len = @intCast(run_end - index),
                 .offset = @intCast(offset),
                 .residues_len = item.len,
-                .prefix = item.prefix,
+                .prefix = prefixOf(store[item.offset..][0..item.len]),
                 .ends_present = ends_present,
             });
-            target_runs += @intFromBool(item.role == .target);
+            target_runs += @intFromBool(item.role() == .target);
             index = run_end;
         }
         // Forms of every peptide; runs come targets first, then decoy inputs.
@@ -1077,7 +1104,8 @@ pub const Iterator = struct {
                 var generated = source;
                 generated.role = .decoy;
                 generated.offset = @intCast(offset);
-                generated.prefix = prefixOf(out);
+                // From the target's residues: the decoy's were just written byte by byte.
+                generated.prefix = decoyPrefix(space.side, self.scratch.items[source.offset..][0..source.residues_len]);
                 generated.partner = @intCast(target);
                 self.runs.items[target].partner = @intCast(self.runs.items.len);
                 try self.order.append(allocator, @intCast(self.runs.items.len));
@@ -1240,27 +1268,28 @@ const Expansion = struct {
     }
 };
 
-/// Sorts span occurrences by `ItemOrder`: in place by peptide mass, a digit of up to 11 bits at a
-/// time from the top, about one part per item, then each part of one mass by its peptides.
+/// Sorts span occurrences by `ItemOrder`: in place by key (mass, role, first four residues), a
+/// digit of up to 11 bits at a time from the top, about one part per item, then each part of one
+/// key by its residues past the fourth.
 fn sortItems(items: []Item, order: ItemOrder) void {
     if (items.len <= 32) return sort(Item, items, order);
-    var low: u32 = std.math.maxInt(u32);
-    var high: u32 = 0;
+    var low: u64 = std.math.maxInt(u64);
+    var high: u64 = 0;
     for (items) |item| {
-        low = @min(low, item.mass_low);
-        high = @max(high, item.mass_low);
+        low = @min(low, item.key);
+        high = @max(high, item.key);
     }
-    if (low == high) return sortPeptides(items, order, 0);
-    const digit_bits: u6 = @min(11, std.math.log2_int(usize, items.len));
-    const bits: u6 = 32 - @as(u6, @clz(high - low));
-    const shift: u5 = if (bits > digit_bits) @intCast(bits - digit_bits) else 0;
+    if (low == high) return sortPeptides(items, order, 4);
+    const digit_bits: u7 = @min(11, std.math.log2_int(usize, items.len));
+    const bits: u7 = 64 - @as(u7, @clz(high - low));
+    const shift: u6 = if (bits > digit_bits) @intCast(bits - digit_bits) else 0;
     const parts = @as(usize, 1) << @intCast(@min(bits, digit_bits));
     var heads_buffer: [2048]u32 = undefined;
     var tails_buffer: [2048]u32 = undefined;
     const heads = heads_buffer[0..parts];
     const tails = tails_buffer[0..parts];
     @memset(heads, 0);
-    for (items) |item| heads[(item.mass_low - low) >> shift] += 1;
+    for (items) |item| heads[@intCast((item.key - low) >> shift)] += 1;
     var total: u32 = 0;
     for (heads, tails) |*head, *tail| {
         total += head.*;
@@ -1271,13 +1300,13 @@ fn sortItems(items: []Item, order: ItemOrder) void {
     for (0..parts) |part| {
         while (heads[part] < tails[part]) {
             var value = items[heads[part]];
-            var key: usize = (value.mass_low - low) >> shift;
+            var key: usize = @intCast((value.key - low) >> shift);
             while (key != part) {
                 const displaced = items[heads[key]];
                 items[heads[key]] = value;
                 heads[key] += 1;
                 value = displaced;
-                key = (value.mass_low - low) >> shift;
+                key = @intCast((value.key - low) >> shift);
             }
             items[heads[part]] = value;
             heads[part] += 1;
@@ -1290,9 +1319,8 @@ fn sortItems(items: []Item, order: ItemOrder) void {
     }
 }
 
-/// Sorts span occurrences of one peptide mass by `ItemOrder`, whose first `depth` residues, I
-/// read as L, are equal: in place by the residue at `depth` (role first), then each part by
-/// comparison once it is small.
+/// Sorts span occurrences of one key by `ItemOrder`, whose first `depth` residues, I read as L,
+/// are equal: in place by the residue at `depth`, then each part by comparison once it is small.
 fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
     if (items.len <= 32) return sort(Item, items, order);
     // Per role, part 0: peptides that end at `depth`; 1 to 26: the residue there, A to Z.
@@ -1371,7 +1399,7 @@ fn sortDecoyRuns(runs: []u32, order: DecoyRunOrder, depth: usize) void {
 
 /// Equal role and residues: one distinct peptide.
 fn samePeptide(store: []const u8, a: *const Item, b: *const Item) bool {
-    return a.role == b.role and a.prefix == b.prefix and a.len == b.len and std.mem.eql(u8, store[a.offset..][0..a.len], store[b.offset..][0..b.len]);
+    return a.peptideKey() == b.peptideKey() and a.len == b.len and std.mem.eql(u8, store[a.offset..][0..a.len], store[b.offset..][0..b.len]);
 }
 
 /// Residues with I read as L, then residue bytes: equal peptides, and I/L variants, side by side.
@@ -1413,9 +1441,7 @@ const ItemOrder = struct {
     residues: []const u8,
 
     fn lessThan(self: ItemOrder, a: *const Item, b: *const Item) bool {
-        if (a.mass_low != b.mass_low) return a.mass_low < b.mass_low;
-        if (a.role != b.role) return @intFromEnum(a.role) < @intFromEnum(b.role);
-        if (a.prefix != b.prefix) return a.prefix < b.prefix;
+        if (a.key != b.key) return a.key < b.key;
         switch (orderPeptides(self.residues[a.offset..][0..a.len], self.residues[b.offset..][0..b.len])) {
             .lt => return true,
             .gt => return false,
@@ -1426,10 +1452,9 @@ const ItemOrder = struct {
     /// The radix part of an occurrence at `depth`: its role, then its residue there (I read as L),
     /// or 0 past its end.
     fn digit(self: ItemOrder, item: Item, depth: usize) usize {
-        const role = @as(usize, @intFromEnum(item.role)) * 27;
+        const role = @as(usize, @intFromEnum(item.role())) * 27;
         if (depth >= item.len) return role;
-        const letter = if (depth < 4) @as(u8, @truncate(item.prefix >> @intCast(24 - 8 * depth))) else foldLetter(self.residues[item.offset + depth]);
-        return role + letter - 'A' + 1;
+        return role + foldLetter(self.residues[item.offset + depth]) - 'A' + 1;
     }
 };
 
@@ -1697,5 +1722,15 @@ test "[unit] - [search space]: folded order reads I as L, by words and by bytes 
         const want = std.mem.order(u8, fa[0..case[0].len], fb[0..case[1].len]);
         try std.testing.expectEqual(want, orderFolded(case[0], case[1]));
         try std.testing.expectEqual(want.invert(), orderFolded(case[1], case[0]));
+    }
+}
+
+test "[unit] - [search space]: a decoy's prefix is the prefix of its residues" {
+    var out: [9]u8 = undefined;
+    for ([_][]const u8{ "K", "AK", "PIK", "PEPTIDEK", "MILKR" }) |residues| {
+        for ([_]rules.Direction{ .after, .before }) |side| {
+            writeDecoy(side, residues, out[0..residues.len]);
+            try std.testing.expectEqual(prefixOf(out[0..residues.len]), decoyPrefix(side, residues));
+        }
     }
 }
