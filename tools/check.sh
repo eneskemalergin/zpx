@@ -53,7 +53,7 @@ trap 'rm -f -- "$check_dir"/* && rmdir -- "$check_dir"' EXIT
 # --- Installed command checks ---
 
 "$binary" --help >"$check_dir/help.out" 2>"$check_dir/help.err"
-printf '%s\n' 'Usage: zpx [--help|--version|digest|rules|decoy|check|mods]' >"$check_dir/help.expected"
+printf '%s\n' 'Usage: zpx [--help|--version|digest|rules|decoy|check|mods|space]' >"$check_dir/help.expected"
 cmp -- "$check_dir/help.expected" "$check_dir/help.out"
 [[ ! -s $check_dir/help.err ]]
 
@@ -70,7 +70,7 @@ set -e
 [[ ! -s $check_dir/unknown.out ]]
 printf '%s\n%s\n' \
     'error: unknown option: --unknown' \
-    'Usage: zpx [--help|--version|digest|rules|decoy|check|mods]' >"$check_dir/unknown.expected"
+    'Usage: zpx [--help|--version|digest|rules|decoy|check|mods|space]' >"$check_dir/unknown.expected"
 cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
 
 # --- Digest behavior checks ---
@@ -399,6 +399,37 @@ while IFS=$'\t' read -r profile status _; do
     expect_error 1 "empty FASTA identifier
   source: \"$check_dir/empty-id.fa\":3:4" digest "$check_dir/empty-id.fa" --digest "$profile" --format count
 done < "$check_dir/profiles.out"
+
+# --- Search space checks ---
+
+"$binary" space tests/data/digest.fa --digest trypsin --format count > "$check_dir/space-count.out"
+printf '%s\n' $'records=4\tresidues=19\tspans=7\tskipped=0\tforms=7\tslices=1\tlargest=7\ttargets=5\tdecoys=5\tcollisions=4' \
+    > "$check_dir/space-count.expected"
+cmp -- "$check_dir/space-count.expected" "$check_dir/space-count.out"
+
+# A space built in many slices equals the one built in a single slice.
+awk 'BEGIN {
+    srand(7)
+    for (i = 0; i < 600; i++) {
+        printf ">p%d\n", i
+        for (j = 0; j < 400; j++) printf "%s", substr("ACDEFGHIKLMNPQRSTVWY", int(rand() * 20) + 1, 1)
+        printf "\n"
+    }
+}' > "$check_dir/space.fa"
+space_args=(space "$check_dir/space.fa" --digest trypsin --specificity semi --missed 1
+    --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M' --max-variable 2)
+"$binary" "${space_args[@]}" > "$check_dir/space-whole.tsv"
+"$binary" "${space_args[@]}" --memory 4 > "$check_dir/space-sliced.tsv"
+cmp -- "$check_dir/space-whole.tsv" "$check_dir/space-sliced.tsv"
+space_plan=$("$binary" "${space_args[@]}" --memory 4 --format plan)
+[[ $space_plan =~ slices=([0-9]+) ]]
+(( BASH_REMATCH[1] > 1 ))
+
+awk 'BEGIN { printf ">r\n"; for (i = 0; i < 20000; i++) printf "A"; printf "\n" }' > "$check_dir/poly-a.fa"
+expect_error 1 $'one peptide mass bin holds more peptidoforms than --memory allows\n  detail: peptide mass 88.046829568 to 89.120571391 Da holds 20000 peptidoforms; --memory 2 fits it' \
+    space "$check_dir/poly-a.fa" --digest no-cleavage --specificity none --memory 1 --format plan
+expect_error 2 'rule has no single cleavage side' space tests/data/digest.fa --digest formic-acid
+expect_error 2 'invalid decoy method' space tests/data/digest.fa --digest trypsin --decoys shuffle
 
 # --- Output failure checks ---
 

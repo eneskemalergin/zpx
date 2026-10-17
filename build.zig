@@ -218,6 +218,33 @@ pub fn build(b: *std.Build) void {
     check_command_module.addImport("decoy", decoy_module);
     check_command_module.addImport("definition", definition_module);
 
+    const space_module = b.createModule(.{
+        .root_source_file = b.path("src/space/space.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    space_module.addImport("cleavage", cleavage_module);
+    space_module.addImport("decoy", decoy_module);
+    space_module.addImport("digest", digest_module);
+    space_module.addImport("fasta", fasta_module);
+    space_module.addImport("mass", mass_module);
+    space_module.addImport("mods", mods_module);
+    space_module.addImport("rules", rules_module);
+    package_module.addImport("space", space_module);
+
+    const space_command_module = b.createModule(.{
+        .root_source_file = b.path("src/space/command.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    space_command_module.addImport("cli", cli_module);
+    space_command_module.addImport("command", command_module);
+    space_command_module.addImport("definition", definition_module);
+    space_command_module.addImport("mass", mass_module);
+    space_command_module.addImport("mods", mods_module);
+    space_command_module.addImport("rules", rules_module);
+    space_command_module.addImport("space", space_module);
+
     const mods_command_module = b.createModule(.{
         .root_source_file = b.path("src/mods_command.zig"),
         .target = target,
@@ -241,6 +268,7 @@ pub fn build(b: *std.Build) void {
     executable_module.addImport("decoy_command", decoy_command_module);
     executable_module.addImport("check_command", check_command_module);
     executable_module.addImport("mods_command", mods_command_module);
+    executable_module.addImport("space_command", space_command_module);
 
     const executable = b.addExecutable(.{
         .name = "zpx",
@@ -260,6 +288,7 @@ pub fn build(b: *std.Build) void {
     test_module.addImport("decoy_command", decoy_command_module);
     test_module.addImport("check_command", check_command_module);
     test_module.addImport("mods_command", mods_command_module);
+    test_module.addImport("space_command", space_command_module);
 
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
@@ -313,6 +342,10 @@ pub fn build(b: *std.Build) void {
     const transform_tests = b.addTest(.{ .root_module = transform_module });
     const run_transform_tests = b.addRunArtifact(transform_tests);
     test_step.dependOn(&run_transform_tests.step);
+
+    const space_tests = b.addTest(.{ .root_module = space_module });
+    const run_space_tests = b.addRunArtifact(space_tests);
+    test_step.dependOn(&run_space_tests.step);
 
     const cleavage_tests = b.addTest(.{ .root_module = cleavage_module });
     const run_cleavage_tests = b.addRunArtifact(cleavage_tests);
@@ -412,6 +445,25 @@ pub fn build(b: *std.Build) void {
     const mods_integration_tests = b.addTest(.{ .root_module = mods_test_module });
     const run_mods_integration_tests = b.addRunArtifact(mods_integration_tests);
     test_step.dependOn(&run_mods_integration_tests.step);
+
+    const space_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/test_space.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    space_test_module.addImport("cleavage", cleavage_module);
+    space_test_module.addImport("cli", cli_module);
+    space_test_module.addImport("command", command_module);
+    space_test_module.addImport("decoy", decoy_module);
+    space_test_module.addImport("fasta", fasta_module);
+    space_test_module.addImport("mass", mass_module);
+    space_test_module.addImport("mods", mods_module);
+    space_test_module.addImport("rules", rules_module);
+    space_test_module.addImport("space", space_module);
+    space_test_module.addImport("space_command", space_command_module);
+    const space_integration_tests = b.addTest(.{ .root_module = space_test_module });
+    const run_space_integration_tests = b.addRunArtifact(space_integration_tests);
+    test_step.dependOn(&run_space_integration_tests.step);
 
     const example = b.addExecutable(.{
         .name = "digest_count",

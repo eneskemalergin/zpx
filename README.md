@@ -27,6 +27,7 @@ The executable is `zpx`:
 - `zpx decoy`: writes a target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminant, entrapment, and decoy inputs, shuffled-peptide entrapment proteins, and a JSON report of the target-decoy peptide overlap.
 - `zpx mods`: lists the compiled Unimod table, explains one modification (its record, delta, formula, and Unimod's sites), and finds the records, or pairs of records, whose mass matches a shift an open search observed.
 - `zpx check`: reads a database to the end and reports malformed records with their line and column, the residue census, duplicate identifiers and sequences, existing decoy tags, and per-role peptide counts.
+- `zpx space`: builds the target-decoy search space of a definition: every distinct target peptidoform with its exact mass and the proteins it occurs in, its peptide-level decoy, and whether that decoy equals a target. Exact counts come before the build, and a memory budget bounds it, however large the space.
 
 ## Quick start
 
@@ -41,6 +42,7 @@ zpx digest human.fasta --digest trypsin --missed 2 --length 7:50 \
     --max-variable 2 --format forms
 zpx decoy human.fasta --method reverse-switch --digest trypsin > target-decoy.fasta
 zpx check target-decoy.fasta --definition peptides.json
+zpx space human.fasta --definition peptides.json --format count
 ```
 
 A definition file holds the settings that define a peptide set, so the commands that take one agree on it:
@@ -62,7 +64,7 @@ The same jobs are available as the `zpx` package module, exported by `build.zig`
 
 ## Status
 
-Early development. The commands, their output, and the API may still change; nothing is promised until a release. Next comes the target-decoy search space that a search engine indexes, then mapping peptides back to proteins.
+Early development. The commands, their output, and the API may still change; nothing is promised until a release. Next comes mapping peptides back to proteins.
 
 z-peptide stops at the neutral peptide and its mass. It does not read spectra, score matches, estimate FDR, or infer proteins.
 

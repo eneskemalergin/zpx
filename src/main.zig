@@ -8,9 +8,10 @@ const check_command = @import("check_command");
 const decoy_command = @import("decoy_command");
 const mods_command = @import("mods_command");
 const rules_command = @import("rules_command");
+const space_command = @import("space_command");
 const zpx = @import("zpx");
 
-const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules|decoy|check|mods]\n";
+const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules|decoy|check|mods|space]\n";
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -123,6 +124,15 @@ fn run(
         return .success;
     }
 
+    if (std.mem.eql(u8, first, "space")) {
+        var diagnostic: command.Diagnostic = .{};
+        space_command.run(allocator, io, args, stdout, &diagnostic) catch |err| {
+            try writeDiagnostic(stderr, err, diagnostic);
+            return if (isUsageError(err)) .usage else .failure;
+        };
+        return .success;
+    }
+
     try stderr.print("error: unknown option: {s}\n{s}", .{ first, HELP_TEXT });
     return .usage;
 }
@@ -201,6 +211,10 @@ fn isUsageError(err: anyerror) bool {
         error.EntrapmentFromStdin,
         error.OverlapWithoutReport,
         error.TooManyTags,
+        error.InvalidIdentity,
+        error.InvalidMemory,
+        error.DecoyInputWithDecoys,
+        error.IlMassMismatch,
         => true,
         else => false,
     };
@@ -255,6 +269,14 @@ fn errorText(err: anyerror) []const u8 {
         error.EntrapmentFromStdin => "entrapment generation reads its inputs twice and needs paths",
         error.OverlapWithoutReport => "--overlap needs --report",
         error.TooManyTags => "too many tags",
+        error.InvalidIdentity => "invalid identity policy",
+        error.InvalidMemory => "--memory must be a positive number of MiB",
+        error.DecoyInputWithDecoys => "--decoy-input needs --decoys none",
+        error.IlMassMismatch => "--identity il needs I and L to carry the same fixed modifications",
+        error.SliceTooLarge => "one peptide mass bin holds more peptidoforms than --memory allows",
+        error.MemoryTooSmall => "the inputs alone exceed --memory",
+        error.PeptideTooLong => "a peptide of the space is longer than 65,534 residues",
+        error.PlanMismatch => "internal error: the build differs from its plan",
         error.TaggedInput => "input record already carries the decoy tag",
         error.ReportWriteFailed => "cannot write report",
         error.InputOpenFailed => "cannot open FASTA input",
@@ -525,6 +547,29 @@ test "[cli] - [mods]: explains a modification, and reports usage errors with sta
         try std.testing.expectEqual(cli.Status.usage, result.exit_code);
         try std.testing.expectEqualStrings("", result.stdout);
         try std.testing.expectEqualStrings(case.message, result.stderr);
+    }
+}
+
+test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
+    var stdout_buffer: [512]u8 = undefined;
+    var stderr_buffer: [512]u8 = undefined;
+    const counts = try runForTest(&.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--format", "count" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, counts.exit_code);
+    try std.testing.expectEqualStrings("records=3\tresidues=50\tspans=9\tskipped=0\tforms=9\tslices=1\tlargest=9\ttargets=7\tdecoys=7\tcollisions=3\n", counts.stdout);
+    try std.testing.expectEqualStrings("", counts.stderr);
+
+    const cases = [_]struct { args: []const []const u8, message: []const u8 }{
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--identity", "loose" }, .message = "error: invalid identity policy\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--memory", "0" }, .message = "error: --memory must be a positive number of MiB\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy-decoys.fa" }, .message = "error: --decoy-input needs --decoys none\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--fixed", "[+1]@L" }, .message = "error: --identity il needs I and L to carry the same fixed modifications\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "formic-acid" }, .message = "error: rule has no single cleavage side\n" },
+    };
+    for (cases) |case| {
+        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+        try std.testing.expectEqualStrings(case.message, result.stderr);
+        try std.testing.expectEqualStrings("", result.stdout);
     }
 }
 
