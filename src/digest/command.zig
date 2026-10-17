@@ -263,7 +263,7 @@ fn parseOptions(
         } else if (std.mem.eql(u8, arg, "--missed")) {
             if (missed_seen) return error.RepeatedOption;
             missed_seen = true;
-            missed = try parseUnsigned(try args.requireValue());
+            missed = try parseDecimal(usize, try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--length")) {
             if (length_seen) return error.RepeatedOption;
             length_seen = true;
@@ -287,7 +287,7 @@ fn parseOptions(
             strict_sites = true;
         } else if (std.mem.eql(u8, arg, "--max-variable")) {
             if (max_variable != null) return error.RepeatedOption;
-            max_variable = try parseUnsigned(try args.requireValue());
+            max_variable = try parseDecimal(usize, try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--format")) {
             if (format_seen) return error.RepeatedOption;
             format_seen = true;
@@ -491,23 +491,18 @@ const LengthBounds = struct {
 fn parseLength(text: []const u8) error{InvalidLength}!LengthBounds {
     const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidLength;
     if (colon == 0) return error.InvalidLength;
-    const min = parseUnsigned(text[0..colon]) catch return error.InvalidLength;
+    const min = parseDecimal(usize, text[0..colon]) catch return error.InvalidLength;
     const max = if (colon + 1 == text.len)
         std.math.maxInt(usize)
     else
-        parseUnsigned(text[colon + 1 ..]) catch return error.InvalidLength;
+        parseDecimal(usize, text[colon + 1 ..]) catch return error.InvalidLength;
     if (min == 0 or min > max) return error.InvalidLength;
     return .{ .min = min, .max = max };
 }
 
-fn parseUnsigned(text: []const u8) error{InvalidValue}!usize {
+/// `text` as a decimal number: digits alone, no sign or separator, and fitting `T`.
+pub fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
     if (text.len == 0) return error.InvalidValue;
-    var value: usize = 0;
-    for (text) |byte| {
-        if (byte < '0' or byte > '9') return error.InvalidValue;
-        const digit: usize = byte - '0';
-        if (value > (std.math.maxInt(usize) - digit) / 10) return error.InvalidValue;
-        value = value * 10 + digit;
-    }
-    return value;
+    for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidValue;
+    return std.fmt.parseUnsigned(T, text, 10) catch error.InvalidValue;
 }

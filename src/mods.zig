@@ -347,8 +347,8 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
 
     var rest = text[close + 2 ..];
     if (std.mem.lastIndexOfScalar(u8, rest, '^')) |caret| {
-        const cap = std.fmt.parseInt(u8, rest[caret + 1 ..], 10) catch return error.InvalidModification;
-        if (cap == 0 or cap > max_variable_limit or rest[caret + 1] == '+') return error.InvalidModification;
+        const cap = decimal(u8, rest[caret + 1 ..]) orelse return error.InvalidModification;
+        if (cap == 0 or cap > max_variable_limit) return error.InvalidModification;
         declaration.cap = cap;
         rest = rest[0..caret];
     }
@@ -377,7 +377,7 @@ fn resolveTerm(declaration: *Declaration) DeclarationError!void {
     const term = declaration.term;
     if (term.len == 0) return error.InvalidModification;
     if (std.mem.startsWith(u8, term, "UNIMOD:")) {
-        const accession = std.fmt.parseInt(u16, term["UNIMOD:".len..], 10) catch return error.UnknownModification;
+        const accession = decimal(u16, term["UNIMOD:".len..]) orelse return error.UnknownModification;
         const index = unimodByAccession(accession) orelse return error.UnknownModification;
         declaration.record = index;
         declaration.delta = unimod_deltas[index];
@@ -393,6 +393,14 @@ fn resolveTerm(declaration: *Declaration) DeclarationError!void {
         declaration.record = index;
         declaration.delta = unimod_deltas[index];
     }
+}
+
+/// `text` as a decimal number: digits alone, no sign or separator; null otherwise or when it does
+/// not fit `T`.
+fn decimal(comptime T: type, text: []const u8) ?T {
+    if (text.len == 0) return null;
+    for (text) |byte| if (byte < '0' or byte > '9') return null;
+    return std.fmt.parseUnsigned(T, text, 10) catch null;
 }
 
 fn parsePosition(text: []const u8) DeclarationError!Target {
@@ -1505,7 +1513,7 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     // A name holding brackets is still one term.
     try std.testing.expectEqualStrings("Xlink:DTSSP[88]", (try parseDeclaration("[Xlink:DTSSP[88]]@K")).term);
 
-    const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:x]@M", "[UNIMOD:99999]@M" };
+    const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:x]@M", "[UNIMOD:99999]@M", "[UNIMOD:3_5]@M", "[UNIMOD:+35]@M", "[UNIMOD:]@M" };
     for (unknown) |text| try std.testing.expectError(error.UnknownModification, parseDeclaration(text));
     const invalid = [_][]const u8{
         "",                 "Oxidation@M",       "[Oxidation]",        "[Oxidation]@",    "[Oxidation]M",
@@ -1513,7 +1521,7 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
         "[Oxidation]@M,",   "[]@M",              "[Formula:Xx]@M",     "[+1e3]@M",        "[Oxidation]@n-term",
         "[Acetyl]@N-term:", "[Acetyl]@N-term:X", "[Acetyl]@Protein-N", "[Oxidation@M",    "[[Oxidation]@M",
         "[Oxidation]@M^0",  "[Oxidation]@M^6",   "[Oxidation]@M^",     "[Oxidation]@M^x", "[Oxidation]@M^+1",
-        "[Oxidation]@^1",   "[Oxidation]@M^1^1",
+        "[Oxidation]@^1",   "[Oxidation]@M^1^1", "[Oxidation]@M^0_2",
     };
     for (invalid) |text| try std.testing.expectError(error.InvalidModification, parseDeclaration(text));
 }

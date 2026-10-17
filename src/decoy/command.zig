@@ -227,7 +227,7 @@ fn parse(
         }
         if (std.mem.eql(u8, arg, "--entrapment-copies")) {
             if (entrapment_copies != null) return error.RepeatedOption;
-            const copies = std.fmt.parseUnsigned(u8, try args.requireValue(), 10) catch return error.InvalidEntrapmentCopies;
+            const copies = command.parseDecimal(u8, try args.requireValue()) catch return error.InvalidEntrapmentCopies;
             if (copies == 0 or copies > decoy.max_entrapment_copies) return error.InvalidEntrapmentCopies;
             entrapment_copies = copies;
             continue;
@@ -262,7 +262,7 @@ fn parse(
             tag = try args.requireValue();
         } else if (std.mem.eql(u8, arg, "--seed")) {
             if (seed != null) return error.RepeatedOption;
-            seed = std.fmt.parseUnsigned(u64, try args.requireValue(), 10) catch return error.InvalidValue;
+            seed = try command.parseDecimal(u64, try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--keep-initiator")) {
             if (keep_initiator) return error.RepeatedOption;
             keep_initiator = true;
