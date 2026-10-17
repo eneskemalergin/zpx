@@ -478,15 +478,6 @@ pub const Space = struct {
         };
     }
 
-    /// Whether some residue of `residues` may take a variable modification anywhere.
-    fn modifiable(self: *const Space, residues: []const u8) bool {
-        const masks = &self.modifications.variable_residue[0];
-        for (residues) |letter| {
-            if (masks[letter - 'A'] != 0) return true;
-        }
-        return false;
-    }
-
     /// The record holding store offset `offset`: the last one starting at or before it, so an
     /// empty record never wins over the record that follows it.
     fn recordAt(self: *const Space, offset: u32) usize {
@@ -888,6 +879,10 @@ pub const Iterator = struct {
     cursors: []usize,
     /// Expands one distinct peptide into its forms.
     expander: mods.Placer,
+    /// The variable candidates of the peptide being expanded, for plans with every modification on
+    /// residues anywhere, and the uses of each capped modification so far.
+    candidates: std.ArrayList(mods.Candidate) = .empty,
+    used: [mods.max_declarations]u8 = @splat(0),
     spans: ?digest.Spans = null,
     runs: std.ArrayList(Run) = .empty,
     forms: std.ArrayList(Form) = .empty,
@@ -914,6 +909,7 @@ pub const Iterator = struct {
         allocator.free(self.starts);
         allocator.free(self.cursors);
         self.expander.deinit();
+        self.candidates.deinit(allocator);
         if (self.spans) |*spans| spans.deinit();
         self.runs.deinit(allocator);
         self.forms.deinit(allocator);
@@ -1181,7 +1177,27 @@ pub const Iterator = struct {
         const allocator = space.allocator;
         const run = &self.runs.items[run_index];
         const residues = self.scratch.items[run.offset..][0..run.residues_len];
-        if (space.single_form or (space.anywhere_only and !space.modifiable(residues))) {
+        if (!space.single_form and space.anywhere_only) {
+            // Every modification on residues anywhere: the peptide's own candidates, no placer.
+            const plan = space.modifications;
+            self.candidates.clearRetainingCapacity();
+            for (residues, 1..) |letter, slot| {
+                const index = letter - 'A';
+                const variable = plan.variable_residue[0][index];
+                if (variable == 0) continue;
+                const fixed = plan.fixed_residue[0][index];
+                try self.candidates.append(allocator, .{ .slot = @intCast(slot), .mask = variable, .displaced = if (fixed != 0) plan.fixed[fixed - 1].delta else 0 });
+            }
+            if (self.candidates.items.len > 0) {
+                const first = self.forms.items.len;
+                run.forms_start = @intCast(first);
+                var walk = AnywhereWalk{ .iterator = self, .base = base, .mask = run.ends_present };
+                try walk.visit(0, 0, 0, .{});
+                run.forms_len = @intCast(self.forms.items.len - first);
+                return;
+            }
+        }
+        if (space.single_form or space.anywhere_only) {
             // Only fixed modifications on residues anywhere, which the peptide mass holds.
             if (base < space.entry_min or base > space.entry_max) return;
             run.single = true;
@@ -1256,6 +1272,40 @@ pub const Iterator = struct {
             candidate.collision = true;
             self.space.counts.collisions += candidate.forms_len;
             return;
+        }
+    }
+};
+
+/// The forms of one peptide when every modification sits on a residue anywhere: the walk of
+/// `mods.Placer.forEach` over the peptide's own candidates, so the forms come in placement order,
+/// within `max_variable` and the caps, each variable modification replacing the fixed one on its
+/// residue.
+const AnywhereWalk = struct {
+    iterator: *Iterator,
+    base: u64,
+    mask: u8,
+
+    fn visit(self: *AnywhereWalk, depth: usize, from: usize, delta: mods.Delta, marks: Placement) !void {
+        const iterator = self.iterator;
+        const space = iterator.space;
+        const plan = space.modifications;
+        const total = @as(i128, self.base) + delta;
+        if (total > 0 and total >= space.entry_min and total <= space.entry_max) {
+            try iterator.forms.append(space.allocator, .{ .placement = marks, .mass = @intCast(total), .mask = self.mask });
+        }
+        if (depth == plan.max_variable) return;
+        for (iterator.candidates.items[from..], from..) |candidate, index| {
+            var ids = candidate.mask;
+            while (ids != 0) : (ids &= ids - 1) {
+                const id: u8 = @ctz(ids);
+                const cap = plan.variable[id].cap;
+                if (cap != 0 and iterator.used[id] == cap) continue;
+                iterator.used[id] += 1;
+                var next = marks;
+                next.push(candidate.slot, id);
+                try self.visit(depth + 1, index + 1, delta + plan.variable[id].delta - candidate.displaced, next);
+                iterator.used[id] -= 1;
+            }
         }
     }
 };
