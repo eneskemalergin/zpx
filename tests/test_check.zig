@@ -146,6 +146,92 @@ test "[property] - [check]: every count equals a naive recount of the records" {
     }
 }
 
+/// Every count `check` reports for `records`, read role by role in the order given.
+const Summary = struct {
+    residues: [26]u64,
+    records_with: [check.rare_letters.len]u64,
+    tag_records: [check.max_tags]usize,
+    duplicate_identifiers: usize,
+    duplicate_sequences: usize,
+    identifier_examples: usize,
+    sequence_examples: usize,
+    occurrences: [4]usize,
+    shared: [4]usize,
+    peptides: [4]usize,
+    shared_exact: usize,
+    shared_il: usize,
+    unique_ratio: f64,
+    length_distance: f64,
+    mass_distance: f64,
+};
+
+fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const Record) !Summary {
+    var analysis = try decoy.overlap.Analysis.init(allocator, set);
+    defer analysis.deinit();
+    var checker = try check.Checker.init(allocator, &.{}, &analysis);
+    defer checker.deinit();
+    var inputs: [4]check.InputCounts = undefined;
+    for (std.enums.values(decoy.InputRole), 0..) |role, index| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        for (records) |record| {
+            if (record.role == role) try text.print(allocator, ">{s}\n{s}\n", .{ record.identifier, record.sequence });
+        }
+        var source = std.Io.Reader.fixed(text.items);
+        var reader = fasta.Reader.init(allocator, &source, "test");
+        defer reader.deinit();
+        inputs[index] = .{ .path = "test", .role = role };
+        try checker.readInput(&reader, &inputs[index]);
+    }
+    var report = try checker.finish(&inputs);
+    defer report.deinit(allocator);
+    const found = report.overlap.?;
+    return .{
+        .residues = checker.residues,
+        .records_with = checker.records_with,
+        .tag_records = checker.tag_records,
+        .duplicate_identifiers = report.duplicate_identifiers,
+        .duplicate_sequences = report.duplicate_sequences,
+        .identifier_examples = report.identifier_examples.len,
+        .sequence_examples = report.sequence_examples.len,
+        .occurrences = report.records.occurrences,
+        .shared = report.records.shared,
+        .peptides = .{ found.peptides.targets, found.peptides.contaminants, found.peptides.entrapment, found.peptides.decoys },
+        .shared_exact = found.shared_exact,
+        .shared_il = found.shared_il,
+        .unique_ratio = found.unique_ratio.value,
+        .length_distance = found.length_distance.value,
+        .mass_distance = found.mass_distance.value,
+    };
+}
+
+test "[property] - [check]: record order leaves every count unchanged" {
+    const allocator = std.testing.allocator;
+    var generator = random.Generator.init(11);
+    const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .missed = 1, .min_len = 2, .max_len = 10 };
+    for (0..40) |_| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const count: usize = @intCast(1 + generator.below(25));
+        const records = try scratch.alloc(Record, count);
+        for (records) |*record| {
+            const sequence = try scratch.alloc(u8, @intCast(generator.below(30)));
+            for (sequence) |*byte| byte.* = "AKRPGILBX"[@intCast(generator.below(9))];
+            const identifier = try std.fmt.allocPrint(scratch, "{s}p{d}", .{ ([_][]const u8{ "", "", "rev_" })[@intCast(generator.below(3))], generator.below(8) });
+            record.* = .{ .identifier = identifier, .sequence = sequence, .role = @enumFromInt(generator.below(4)) };
+        }
+        const before = try summarize(allocator, set, records);
+        // Fisher-Yates over the records: every role's records move among themselves and the others.
+        var index = records.len;
+        while (index > 1) {
+            index -= 1;
+            std.mem.swap(Record, &records[index], &records[@intCast(generator.below(index + 1))]);
+        }
+        try std.testing.expectEqual(before, try summarize(allocator, set, records));
+    }
+}
+
 fn runCheck(args: []const []const u8, buffer: []u8) !struct { valid: bool, output: []const u8 } {
     var cursor = cli.Args.init(args);
     var writer = std.Io.Writer.fixed(buffer);
