@@ -242,6 +242,7 @@ pub fn build(b: *std.Build) void {
     space_command_module.addImport("definition", definition_module);
     space_command_module.addImport("mass", mass_module);
     space_command_module.addImport("mods", mods_module);
+    space_command_module.addImport("output", output_module);
     space_command_module.addImport("rules", rules_module);
     space_command_module.addImport("space", space_module);
 

@@ -1715,19 +1715,19 @@ fn compileRuleDocument(
 ) (ResolveError || std.mem.Allocator.Error)!RuleDocument {
     const object = try ruleFileObject(value, "$", diagnostic);
 
-    const schema = try ruleFileString(&object, "schema", true, diagnostic);
+    const schema = try ruleFileString(&object, "schema", diagnostic);
     if (!std.mem.eql(u8, schema, RULE_FILE_SCHEMA)) return invalidRuleField(diagnostic, "schema", "expected zpx.rule.v1");
 
-    const label = try ruleFileString(&object, "name", true, diagnostic);
+    const label = try ruleFileString(&object, "name", diagnostic);
     validateRuleLabel(label) catch return invalidRuleField(diagnostic, "name", "expected 1 through 128 bytes without ASCII whitespace or control bytes");
 
-    const alphabet = try ruleFileString(&object, "alphabet", true, diagnostic);
+    const alphabet = try ruleFileString(&object, "alphabet", diagnostic);
     if (!std.mem.eql(u8, alphabet, RULE_FILE_ALPHABET)) return invalidRuleField(diagnostic, "alphabet", "expected ABCDEFGHIJKLMNOPQRSTUVWXYZ");
 
-    const boundary = try ruleFileString(&object, "boundary", true, diagnostic);
+    const boundary = try ruleFileString(&object, "boundary", diagnostic);
     if (!std.mem.eql(u8, boundary, "internal")) return invalidRuleField(diagnostic, "boundary", "expected internal");
 
-    const kind = try ruleFileString(&object, "kind", true, diagnostic);
+    const kind = try ruleFileString(&object, "kind", diagnostic);
     try validateRuleFileKeysForKind(&object, kind, diagnostic);
     const semantic = if (std.mem.eql(u8, kind, "pockets"))
         try parsePocketRule(&object, diagnostic)
@@ -1799,13 +1799,9 @@ fn ruleFileObject(value: *const std.json.Value, key: ?[]const u8, diagnostic: ?*
 fn ruleFileString(
     object: *const std.json.ObjectMap,
     key: []const u8,
-    required: bool,
     diagnostic: ?*RuleFileDiagnostic,
 ) ResolveError![]const u8 {
-    const value = object.get(key) orelse {
-        if (required) return invalidRuleField(diagnostic, key, "required field");
-        return "";
-    };
+    const value = object.get(key) orelse return invalidRuleField(diagnostic, key, "required field");
     return switch (value) {
         .string => |text| text,
         else => invalidRuleField(diagnostic, key, "expected a string"),
@@ -1878,14 +1874,14 @@ fn parsePocketRule(
     object: *const std.json.ObjectMap,
     diagnostic: ?*RuleFileDiagnostic,
 ) (ResolveError || std.mem.Allocator.Error)!SemanticRule {
-    const direction_name = try ruleFileString(object, "direction", true, diagnostic);
+    const direction_name = try ruleFileString(object, "direction", diagnostic);
     const direction = if (std.mem.eql(u8, direction_name, "after"))
         Direction.after
     else if (std.mem.eql(u8, direction_name, "before"))
         Direction.before
     else
         return invalidRuleField(diagnostic, "direction", "expected after or before");
-    const cut = try ruleFileString(object, "cut", true, diagnostic);
+    const cut = try ruleFileString(object, "cut", diagnostic);
     const restrict = try ruleFileOptionalString(object, "restrict", diagnostic) orelse "";
     if (cut.len == 0) return invalidRuleField(diagnostic, "cut", "expected a nonempty residue set");
     try validateRuleResidues(cut, "cut", diagnostic);
@@ -1916,7 +1912,7 @@ fn parseContextRule(
             &pattern_count,
             diagnostic,
         );
-        try addRulePatternCount(&pattern_count, 1, null, diagnostic);
+        try addRulePattern(&pattern_count, diagnostic);
         try parsed_alternatives.append(allocator, .{
             .match = match,
             .reject = local_reject,
@@ -1945,7 +1941,7 @@ fn parseRulePatterns(
     for (values, 0..) |*value, index| {
         errdefer |err| if (err == error.InvalidRuleFile) prependRuleField(diagnostic, key, index);
         const pattern = try parseRulePattern(allocator, value, false, diagnostic);
-        try addRulePatternCount(pattern_count, 1, null, diagnostic);
+        try addRulePattern(pattern_count, diagnostic);
         try patterns.append(allocator, pattern);
     }
     return patterns.toOwnedSlice(allocator);
@@ -2002,7 +1998,7 @@ fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*RuleFileDiagnostic) 
         },
         .object => |object| blk: {
             try validateRuleFileKeys(&object, &.{ "include", "exclude" }, diagnostic);
-            const include = try ruleFileString(&object, "include", true, diagnostic);
+            const include = try ruleFileString(&object, "include", diagnostic);
             const exclude = try ruleFileOptionalString(&object, "exclude", diagnostic) orelse "";
             if (include.len == 0) return invalidRuleField(diagnostic, "include", "expected a nonempty residue set");
             try validateRuleResidues(include, "include", diagnostic);
@@ -2013,10 +2009,10 @@ fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*RuleFileDiagnostic) 
     };
 }
 
-fn addRulePatternCount(pattern_count: *usize, amount: usize, key: ?[]const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!void {
-    pattern_count.* = std.math.add(usize, pattern_count.*, amount) catch
-        return invalidRuleField(diagnostic, key, "expected at most 128 patterns in the whole rule");
-    if (pattern_count.* > MAX_RULE_FILE_PATTERNS) return invalidRuleField(diagnostic, key, "expected at most 128 patterns in the whole rule");
+/// Counts one more pattern of the rule; the whole rule holds at most `MAX_RULE_FILE_PATTERNS`.
+fn addRulePattern(pattern_count: *usize, diagnostic: ?*RuleFileDiagnostic) ResolveError!void {
+    pattern_count.* += 1;
+    if (pattern_count.* > MAX_RULE_FILE_PATTERNS) return invalidRuleField(diagnostic, null, "expected at most 128 patterns in the whole rule");
 }
 
 fn validateRuleResidues(bytes: []const u8, key: ?[]const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!void {

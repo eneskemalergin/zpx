@@ -5,42 +5,6 @@ const std = @import("std");
 /// The most decimal digits a `usize` can need.
 pub const max_decimal_digits = std.fmt.count("{d}", .{std.math.maxInt(usize)});
 
-/// Writes fields and rows through a caller-owned buffered writer.
-pub const Tsv = struct {
-    writer: *std.Io.Writer,
-
-    /// Creates a writer that borrows `writer` and does not flush or close it.
-    pub fn init(writer: *std.Io.Writer) Tsv {
-        return .{ .writer = writer };
-    }
-
-    /// Writes one field and rejects bytes that would change row structure.
-    pub fn field(self: *Tsv, bytes: []const u8) !void {
-        try checkField(bytes);
-        try self.writer.writeAll(bytes);
-    }
-
-    /// Writes an unsigned integer field without allocating.
-    pub fn number(self: *Tsv, value: usize) !void {
-        var buffer: [max_decimal_digits]u8 = undefined;
-        const len = decimalLength(value);
-        writeDecimal(buffer[0..len], value);
-        try self.writer.writeAll(buffer[0..len]);
-    }
-
-    pub fn delimiter(self: *Tsv) !void {
-        try self.writer.writeByte('\t');
-    }
-
-    pub fn endRow(self: *Tsv) !void {
-        try self.writer.writeByte('\n');
-    }
-
-    pub fn flush(self: *Tsv) !void {
-        try self.writer.flush();
-    }
-};
-
 /// Rejects bytes that would change row structure: control bytes and DEL.
 pub fn checkField(bytes: []const u8) error{InvalidField}!void {
     for (bytes) |byte| {
@@ -164,38 +128,11 @@ pub inline fn writeRow(
 
 // --- Tests ---
 
-test "[unit] - [tsv]: writes fields, numbers, delimiters, and rows" {
-    var buffer: [128]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    var tsv = Tsv.init(&writer);
-
-    try tsv.field("record");
-    try tsv.delimiter();
-    try tsv.number(@as(usize, 42));
-    try tsv.endRow();
-
-    try std.testing.expectEqualStrings("record\t42\n", writer.buffered());
-}
-
-test "[failure] - [tsv]: rejects structural control bytes in fields" {
-    var buffer: [32]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    var tsv = Tsv.init(&writer);
-
-    try std.testing.expectError(error.InvalidField, tsv.field("bad\tfield"));
-    try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
-}
-
-test "[failure] - [tsv]: propagates a flush failure" {
-    var buffer: [1]u8 = undefined;
-    var writer = std.Io.Writer{
-        .vtable = &.{ .drain = std.Io.Writer.failingDrain },
-        .buffer = &buffer,
-    };
-    try writer.writeByte('x');
-
-    var tsv = Tsv.init(&writer);
-    try std.testing.expectError(error.WriteFailed, tsv.flush());
+test "[failure] - [tsv]: rejects control bytes and DEL in fields" {
+    try checkField("sp|P12345|NAME desc");
+    for ([_][]const u8{ "bad\tfield", "two\nlines", "cr\r", "nul\x00", "del\x7f" }) |field| {
+        try std.testing.expectError(error.InvalidField, checkField(field));
+    }
 }
 
 test "[property] - [decimal]: matches std formatting at every digit boundary" {

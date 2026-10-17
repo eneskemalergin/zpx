@@ -1179,11 +1179,21 @@ test "[property] - [digest profiles]: sites match a scalar oracle across dense c
     };
     const sequences = [_][]const u8{
         "WAKRPAKXRMKRPWKRPAK" ** 4,
+        "WAKRPAKXRMKRPWKRPAK" ** 3,
         "A" ** 96,
         "K" ** 96,
         "R" ** 96,
         "KR" ** 48,
         "X" ** 96,
+        "WKP",
+        "MRP",
+        "CKD",
+        "DKD",
+        "CKH",
+        "CKY",
+        "CRK",
+        "RRH",
+        "RRR",
     };
 
     for (profile_names) |name| {
@@ -2010,37 +2020,6 @@ test "[integration] - [unspecific-cleavage]: retains the command missed-cleavage
             .sites = 3,
             .peptides = case.peptides,
         }, counts);
-    }
-}
-
-test "[property] - [digest profiles]: canonical rules match scalar boundaries" {
-    const profile_names = [_][]const u8{
-        "trypsin",
-        "trypsin-with-exceptions",
-        "trypsin-no-proline",
-        "lys-c",
-        "trypsin-with-x",
-        "trypsin-with-x-no-proline",
-        "lys-c-with-x",
-        "lys-c-with-x-no-proline",
-    };
-    const sequences = [_][]const u8{
-        "WKP",
-        "MRP",
-        "CKD",
-        "DKD",
-        "CKH",
-        "CKY",
-        "CRK",
-        "RRH",
-        "RRR",
-        "A" ** 96,
-        "WAKRPAKXRMKRPWKRPAK" ** 3,
-    };
-
-    for (profile_names) |name| {
-        const resolved = try rules.resolve(name);
-        for (sequences) |sequence| try expectSitePrefixes(resolved, sequence);
     }
 }
 

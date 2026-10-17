@@ -8,6 +8,7 @@ const command = @import("command");
 const definition = @import("definition");
 const mass = @import("mass");
 const mods = @import("mods");
+const output = @import("output");
 const rules = @import("rules");
 const space = @import("space");
 
@@ -251,16 +252,7 @@ fn writeRows(built: *space.Space, entries: *space.Iterator, writer: *std.Io.Writ
 }
 
 /// Writes `value` in decimal straight into the writer's buffer.
-fn writeDecimal(writer: *std.Io.Writer, value: u64) std.Io.Writer.Error!void {
-    var digits: usize = 1;
-    var rest = value / 10;
-    while (rest != 0) : (rest /= 10) digits += 1;
-    const out = try writer.writableSlice(digits);
-    rest = value;
-    var at = digits;
-    while (at > 0) {
-        at -= 1;
-        out[at] = '0' + @as(u8, @intCast(rest % 10));
-        rest /= 10;
-    }
+fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
+    const digits = output.decimalLength(value);
+    output.writeDecimal(try writer.writableSlice(digits), value);
 }

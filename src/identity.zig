@@ -235,12 +235,6 @@ pub const PeptideSet = struct {
     }
 };
 
-/// Sorts `keys` into byte order under the policy and keeps one key per distinct peptide at the
-/// front; returns how many. A least-significant-digit radix sort on the prefixes, 16 bits a
-/// digit, skipping digits every key shares, orders all but runs of equal prefixes. Each run's peptides then read their
-/// next 8 bytes once into a run-local array (a run is mostly a site's two or three
-/// missed-cleavage peptides), so ordering and deduplicating the run compares integers and touches
-/// residues again only for peptides longer than 16 that agree on all 16.
 /// Where `sortUnique` counts: `counts[i]` for the `i`th kept key, when `counts` is not empty.
 const Counting = struct {
     counts: []u32,
@@ -269,6 +263,12 @@ const Counting = struct {
     }
 };
 
+/// Sorts `keys` into byte order under the policy and keeps one key per distinct peptide at the
+/// front; returns how many. A least-significant-digit radix sort on the prefixes, 16 bits a
+/// digit, skipping digits every key shares, orders all but runs of equal prefixes. Each run's
+/// peptides then read their next 8 bytes once into a run-local array (a run is mostly a site's
+/// two or three missed-cleavage peptides), so ordering and deduplicating the run compares
+/// integers and touches residues again only for peptides longer than 16 that agree on all 16.
 fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, policy: Policy, groups: []u64, counting: Counting) error{OutOfMemory}!usize {
     if (keys.len >= 256) {
         const scratch = try allocator.alloc(Key, keys.len);
@@ -582,15 +582,6 @@ fn compareTo(residues: []const u8, policy: Policy, key: Key, probe: Key, query: 
 fn compareAcross(a: *const PeptideSet, i: usize, b: *const PeptideSet, j: usize) std.math.Order {
     return compareBytes(a.keys[i].prefix, a.peptide(i), b.keys[j].prefix, b.peptide(j), a.policy);
 }
-
-const SortContext = struct {
-    residues: []const u8,
-    policy: Policy,
-
-    fn lessThan(self: SortContext, a: Key, b: Key) bool {
-        return compareKeys(self.residues, self.policy, a, b) == .lt;
-    }
-};
 
 // --- Tests ---
 
