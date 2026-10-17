@@ -219,7 +219,7 @@ pub fn build(b: *std.Build) void {
     check_command_module.addImport("definition", definition_module);
 
     const space_module = b.createModule(.{
-        .root_source_file = b.path("src/space/space.zig"),
+        .root_source_file = b.path("src/space.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -233,7 +233,7 @@ pub fn build(b: *std.Build) void {
     package_module.addImport("space", space_module);
 
     const space_command_module = b.createModule(.{
-        .root_source_file = b.path("src/space/command.zig"),
+        .root_source_file = b.path("src/space_command.zig"),
         .target = target,
         .optimize = optimize,
     });
