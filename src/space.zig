@@ -858,6 +858,8 @@ const Run = struct {
 /// One form of a run with more than the plain one, pending output.
 const Form = struct {
     placement: Placement,
+    /// `placementKey` of the placement.
+    key: u64,
     mass: u64,
     /// The `ends` values of the run's items that hold this form, a bit each.
     mask: u8,
@@ -1137,8 +1139,10 @@ pub const Iterator = struct {
                 const first = self.forms.items.len;
                 for (0..source.forms_len) |at| {
                     const target = self.forms.items[source.forms_start + at];
+                    const mirrored = mirror(target.placement, source.residues_len, space.side);
                     try self.forms.append(allocator, .{
-                        .placement = mirror(target.placement, source.residues_len, space.side),
+                        .placement = mirrored,
+                        .key = placementKey(&mirrored),
                         .mass = target.mass,
                         .mask = target.mask,
                         // The target's position, until the sort settles the decoy's.
@@ -1225,7 +1229,7 @@ pub const Iterator = struct {
         // Forms equal across `ends` values are one entry.
         var kept: usize = 0;
         for (forms) |form| {
-            if (kept > 0 and Placement.order(&forms[kept - 1].placement, &form.placement) == .eq) {
+            if (kept > 0 and forms[kept - 1].key == form.key and Placement.order(&forms[kept - 1].placement, &form.placement) == .eq) {
                 forms[kept - 1].mask |= form.mask;
                 continue;
             }
@@ -1291,7 +1295,7 @@ const AnywhereWalk = struct {
         const plan = space.modifications;
         const total = @as(i128, self.base) + delta;
         if (total > 0 and total >= space.entry_min and total <= space.entry_max) {
-            try iterator.forms.append(space.allocator, .{ .placement = marks, .mass = @intCast(total), .mask = self.mask });
+            try iterator.forms.append(space.allocator, .{ .placement = marks, .key = placementKey(&marks), .mass = @intCast(total), .mask = self.mask });
         }
         if (depth == plan.max_variable) return;
         for (iterator.candidates.items[from..], from..) |candidate, index| {
@@ -1322,7 +1326,8 @@ const Expansion = struct {
     pub fn form(self: *Expansion, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
         const total = @as(i128, self.base) + delta;
         if (total <= 0 or total < self.min or total > self.max) return;
-        try self.forms.append(self.allocator, .{ .placement = placement(placer, depth), .mass = @intCast(total), .mask = self.mask });
+        const marks = placement(placer, depth);
+        try self.forms.append(self.allocator, .{ .placement = marks, .key = placementKey(&marks), .mass = @intCast(total), .mask = self.mask });
     }
 };
 
@@ -1542,6 +1547,7 @@ const DecoyRunOrder = struct {
 
 const FormOrder = struct {
     fn lessThan(_: FormOrder, a: *const Form, b: *const Form) bool {
+        if (a.key != wide_key and b.key != wide_key) return a.key < b.key;
         return Placement.order(&a.placement, &b.placement) == .lt;
     }
 };
@@ -1571,25 +1577,57 @@ fn placement(placer: *const mods.Placer, depth: usize) Placement {
 
 /// A placement moved with its residues into the decoy; group modifications stay.
 fn mirror(source: Placement, len: u32, side: rules.Direction) Placement {
-    var result = source;
-    for (result.slots[0..result.len]) |*slot| {
-        if (slot.* == 0 or slot.* == len + 1) continue;
-        slot.* = @intCast(Space.decoyPosition(side, slot.* - 1, len) + 1);
+    // Marks come in slot order; the reversed residues' marks come out in reverse.
+    var result: Placement = .{};
+    const slots = source.slots[0..source.len];
+    var low: usize = 0;
+    while (low < slots.len and slots[low] == 0) : (low += 1) result.push(0, source.ids[low]);
+    var high = slots.len;
+    while (high > low and slots[high - 1] == len + 1) high -= 1;
+    // The residue the reversal keeps in place: the last one for rules that cut after, the first
+    // for rules that cut before.
+    var kept: ?usize = null;
+    switch (side) {
+        .after => if (high > low and slots[high - 1] == len) {
+            kept = high - 1;
+            high -= 1;
+        },
+        .before => if (high > low and slots[low] == 1) {
+            result.push(1, source.ids[low]);
+            low += 1;
+        },
     }
-    // At most nine marks: an insertion sort restores slot order.
-    for (1..@max(result.len, 1)) |i| {
-        const slot = result.slots[i];
-        const id = result.ids[i];
-        var j = i;
-        while (j > 0 and result.slots[j - 1] > slot) : (j -= 1) {
-            result.slots[j] = result.slots[j - 1];
-            result.ids[j] = result.ids[j - 1];
-        }
-        result.slots[j] = slot;
-        result.ids[j] = id;
+    var index = high;
+    while (index > low) {
+        index -= 1;
+        const slot: u32 = switch (side) {
+            .after => len - slots[index],
+            .before => len + 2 - slots[index],
+        };
+        result.push(slot, source.ids[index]);
     }
+    if (kept) |mark| result.push(len, source.ids[mark]);
+    for (slots[high + @intFromBool(kept != null) ..], high + @intFromBool(kept != null)..) |_, mark| result.push(len + 1, source.ids[mark]);
     return result;
 }
+
+/// A placement as one number in placement order, when it has at most four marks on slots below
+/// 511: each mark `(slot + 1) << 6 | id` in 15 bits, the first highest, zero past the last.
+/// Others get `wide_key`, above every packed key, and compare as placements.
+fn placementKey(placement_value: *const Placement) u64 {
+    if (placement_value.len > 4) return wide_key;
+    var key: u64 = 0;
+    for (0..4) |index| {
+        key <<= 15;
+        if (index >= placement_value.len) continue;
+        const slot = placement_value.slots[index];
+        if (slot >= 511) return wide_key;
+        key |= (@as(u64, slot) + 1) << 6 | placement_value.ids[index];
+    }
+    return key;
+}
+
+const wide_key = std.math.maxInt(u64);
 
 /// Sorts `items` by `order.lessThan`: an introsort that moves whole values and inserts by
 /// shifting. Values here are wide, and `std.sort` swaps them byte by byte.
@@ -1789,6 +1827,48 @@ test "[unit] - [search space]: a decoy's prefix is the prefix of its residues" {
         for ([_]rules.Direction{ .after, .before }) |side| {
             writeDecoy(side, residues, out[0..residues.len]);
             try std.testing.expectEqual(prefixOf(out[0..residues.len]), decoyPrefix(side, residues));
+        }
+    }
+}
+
+test "[unit] - [search space]: placement keys order as placements, and mirroring reverses the kept residues' marks" {
+    var prng = std.Random.DefaultPrng.init(0x9ace);
+    const random = prng.random();
+    var placements: [64]Placement = undefined;
+    for (0..2000) |_| {
+        const len: u32 = 1 + random.uintLessThan(u32, 12);
+        for (&placements) |*one| {
+            one.* = .{};
+            var slot: u32 = 0;
+            while (one.len < 6) {
+                slot += random.uintLessThan(u32, 5);
+                if (slot > len + 1) break;
+                one.push(slot, random.uintLessThan(u8, 40));
+                slot += 1;
+            }
+        }
+        for (placements[0..63], placements[1..]) |*a, *b| {
+            const want = Placement.order(a, b);
+            const ka = placementKey(a);
+            const kb = placementKey(b);
+            if (ka != wide_key and kb != wide_key) try std.testing.expectEqual(want, std.math.order(ka, kb));
+            for ([_]rules.Direction{ .after, .before }) |side| {
+                // Mirrored marks against each residue moved one by one.
+                var want_mirror: Placement = .{};
+                var moved: [8]struct { u32, u8 } = undefined;
+                for (a.slots[0..a.len], a.ids[0..a.len], 0..) |slot, id, at| {
+                    const to: u32 = if (slot == 0 or slot == len + 1) slot else @intCast(Space.decoyPosition(side, slot - 1, len) + 1);
+                    moved[at] = .{ to, id };
+                }
+                std.mem.sort(struct { u32, u8 }, moved[0..a.len], {}, struct {
+                    fn lessThan(_: void, x: struct { u32, u8 }, y: struct { u32, u8 }) bool {
+                        return x[0] < y[0];
+                    }
+                }.lessThan);
+                for (moved[0..a.len]) |mark| want_mirror.push(mark[0], mark[1]);
+                const got = mirror(a.*, len, side);
+                try std.testing.expectEqual(Placement.order(&want_mirror, &got), .eq);
+            }
         }
     }
 }
