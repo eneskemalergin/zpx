@@ -1,0 +1,16 @@
+entry	role	peptidoform	mass	pair	collision	records	occurrences	sources	input	record	identifier	start	end
+0	decoy	K	146.105527694		0	1	1	decoy	2	0	rev_OLD1	0	1
+1	target	RP	271.164439549			2	2	contaminant	1	2	lowercase	3	5
+2	target	MK	277.146012778			1	1	contaminant	1	0	alpha	0	2
+3	target	AAK	288.179755260			2	2	contaminant	1	2	lowercase	0	3
+4	decoy	GGGK	317.169918851		0	1	1	decoy	2	1	OLD2	0	4
+5	decoy	AAAP	328.174669879		0	1	1	decoy	2	0	rev_OLD1	1	5
+6	target	WK	332.184840641			1	1	contaminant	1	0	alpha	2	4
+7	target	GICR	447.226388352			1	1	target	0	0	alpha	12	16
+8	target	RPAAK	541.333630126			1	1	contaminant	1	0	alpha	4	9
+9	target	DILGR	572.328210391			1	1	target	0	2	gamma	10	15
+10	target	DLLGR	572.328210391			1	1	target	0	2	gamma	0	5
+11	target	GLLDR	572.328210391			1	1	target	0	2	gamma	5	10
+12	target	AMMLK	592.307675619			2	2	target	0	0	alpha	7	12
+13	target	SAMPIER	802.400723877			1	1	target	0	1	beta	0	7
+14	target	SAMPLER	802.400723877			2	2	target	0	0	alpha	0	7

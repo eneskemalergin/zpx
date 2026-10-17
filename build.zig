@@ -232,6 +232,19 @@ pub fn build(b: *std.Build) void {
     space_module.addImport("rules", rules_module);
     package_module.addImport("space", space_module);
 
+    const space_command_module = b.createModule(.{
+        .root_source_file = b.path("src/space/command.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    space_command_module.addImport("cli", cli_module);
+    space_command_module.addImport("command", command_module);
+    space_command_module.addImport("definition", definition_module);
+    space_command_module.addImport("mass", mass_module);
+    space_command_module.addImport("mods", mods_module);
+    space_command_module.addImport("rules", rules_module);
+    space_command_module.addImport("space", space_module);
+
     const mods_command_module = b.createModule(.{
         .root_source_file = b.path("src/mods_command.zig"),
         .target = target,
@@ -255,6 +268,7 @@ pub fn build(b: *std.Build) void {
     executable_module.addImport("decoy_command", decoy_command_module);
     executable_module.addImport("check_command", check_command_module);
     executable_module.addImport("mods_command", mods_command_module);
+    executable_module.addImport("space_command", space_command_module);
 
     const executable = b.addExecutable(.{
         .name = "zpx",
@@ -274,6 +288,7 @@ pub fn build(b: *std.Build) void {
     test_module.addImport("decoy_command", decoy_command_module);
     test_module.addImport("check_command", check_command_module);
     test_module.addImport("mods_command", mods_command_module);
+    test_module.addImport("space_command", space_command_module);
 
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
@@ -437,12 +452,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     space_test_module.addImport("cleavage", cleavage_module);
+    space_test_module.addImport("cli", cli_module);
+    space_test_module.addImport("command", command_module);
     space_test_module.addImport("decoy", decoy_module);
     space_test_module.addImport("fasta", fasta_module);
     space_test_module.addImport("mass", mass_module);
     space_test_module.addImport("mods", mods_module);
     space_test_module.addImport("rules", rules_module);
     space_test_module.addImport("space", space_module);
+    space_test_module.addImport("space_command", space_command_module);
     const space_integration_tests = b.addTest(.{ .root_module = space_test_module });
     const run_space_integration_tests = b.addRunArtifact(space_integration_tests);
     test_step.dependOn(&run_space_integration_tests.step);

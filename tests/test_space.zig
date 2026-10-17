@@ -1,15 +1,18 @@
-//! Tests the search space against a plain construction from the definitions, and the slicing
-//! against a single slice.
+//! Tests the search space against a plain construction from the definitions, the slicing against a
+//! single slice, and `zpx space` end to end.
 
 const std = @import("std");
 
 const cleavage = @import("cleavage");
+const cli = @import("cli");
+const command = @import("command");
 const decoy = @import("decoy");
 const fasta = @import("fasta");
 const mass = @import("mass");
 const mods = @import("mods");
 const rules = @import("rules");
 const space = @import("space");
+const space_command = @import("space_command");
 
 /// One entry as text, so the oracle and the space compare without sharing code.
 const Row = struct {
@@ -460,4 +463,84 @@ test "[failure] - [search space]: refuses definitions it cannot build and budget
     defer small_reader.deinit();
     try tiny.add(&small_reader, .target);
     try std.testing.expectError(error.MemoryTooSmall, tiny.plan());
+}
+
+fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    var cursor = cli.Args.init(args);
+    try space_command.run(allocator, std.testing.io, &cursor, &output.writer, null);
+    return output.toOwnedSlice();
+}
+
+test "[integration] - [space command]: writes the reviewed rows, counts, and plan of a small database" {
+    const allocator = std.testing.allocator;
+    const rows = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin" });
+    defer allocator.free(rows);
+    // Sites: MKWKRPAAK cuts after K at 2 and 4 (R before P is blocked); each AAKRP cuts at 3.
+    // Decoys keep the C-terminal residue and reverse the rest; only RPAAK changes.
+    try std.testing.expectEqualStrings(
+        "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n" ++
+            "0\ttarget\tRP\t271.164439549\t1\t\t2\t2\ttarget\t0\t2\tlowercase\t3\t5\n" ++
+            "1\tdecoy\tRP\t271.164439549\t0\t1\t2\t2\ttarget\t0\t2\tlowercase\t3\t5\n" ++
+            "2\ttarget\tMK\t277.146012778\t3\t\t1\t1\ttarget\t0\t0\talpha\t0\t2\n" ++
+            "3\tdecoy\tMK\t277.146012778\t2\t1\t1\t1\ttarget\t0\t0\talpha\t0\t2\n" ++
+            "4\ttarget\tAAK\t288.179755260\t5\t\t2\t2\ttarget\t0\t2\tlowercase\t0\t3\n" ++
+            "5\tdecoy\tAAK\t288.179755260\t4\t1\t2\t2\ttarget\t0\t2\tlowercase\t0\t3\n" ++
+            "6\ttarget\tWK\t332.184840641\t7\t\t1\t1\ttarget\t0\t0\talpha\t2\t4\n" ++
+            "7\tdecoy\tWK\t332.184840641\t6\t1\t1\t1\ttarget\t0\t0\talpha\t2\t4\n" ++
+            "8\ttarget\tRPAAK\t541.333630126\t9\t\t1\t1\ttarget\t0\t0\talpha\t4\t9\n" ++
+            "9\tdecoy\tAAPRK\t541.333630126\t8\t0\t1\t1\ttarget\t0\t0\talpha\t4\t9\n",
+        rows,
+    );
+    const counts = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "count" });
+    defer allocator.free(counts);
+    try std.testing.expectEqualStrings("records=4\tresidues=19\tspans=7\tskipped=0\tforms=7\tslices=1\tlargest=7\ttargets=5\tdecoys=5\tcollisions=4\n", counts);
+    const planned = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "plan" });
+    defer allocator.free(planned);
+    try std.testing.expectEqualStrings("records=4\tresidues=19\tspans=7\tskipped=0\tforms=7\tslices=1\tlargest=7\n", planned);
+    // A definition file gives the same space as its options.
+    const from_file = try runCommand(allocator, &.{ "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--format", "count" });
+    defer allocator.free(from_file);
+    const from_options = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "semi", "--missed", "2", "--length", "7:50", "--initiator-met", "--format", "count" });
+    defer allocator.free(from_options);
+    try std.testing.expectEqualStrings(from_options, from_file);
+}
+
+test "[integration] - [space command]: the tier 1 proteome matches its reviewed goldens" {
+    // One peptide in two proteins (AMMLK, SAMPLER), I and L forms (SAMPIER, SAMPLER), decoys
+    // equal to targets exactly (DLLGR, GLLDR) and only under I = L (GLIDR), two modification
+    // sites (AMMLK), and a fixed modification (GICR).
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { args: []const []const u8, golden: []const u8 }{
+        .{
+            .args = &.{ "tests/data/space.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "2", "--fixed", "[Carbamidomethyl]@C" },
+            .golden = @embedFile("golden/space/oxidation.tsv"),
+        },
+        .{
+            .args = &.{ "tests/data/space.fa", "--digest", "trypsin", "--contaminants", "tests/data/digest.fa", "--decoy-input", "tests/data/decoy-decoys.fa", "--decoys", "none", "--identity", "exact" },
+            .golden = @embedFile("golden/space/roles.tsv"),
+        },
+    };
+    for (cases) |case| {
+        const output = try runCommand(allocator, case.args);
+        defer allocator.free(output);
+        try std.testing.expectEqualStrings(case.golden, output);
+    }
+}
+
+test "[failure] - [space command]: rejects requests that do not fit the job" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { args: []const []const u8, err: anyerror }{
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--decoys", "shuffle" }, .err = error.InvalidMethod },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--identity", "loose" }, .err = error.InvalidIdentity },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--memory", "0" }, .err = error.InvalidMemory },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "fasta" }, .err = error.InvalidFormat },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "tsv", "--format", "count" }, .err = error.RepeatedOption },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy.fa" }, .err = error.DecoyInputWithDecoys },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "formic-acid" }, .err = error.RuleWithoutCleavageSide },
+        .{ .args = &.{ "-", "--digest", "trypsin", "--contaminants", "-" }, .err = error.RepeatedStandardInput },
+        .{ .args = &.{ "--digest", "trypsin" }, .err = error.MissingInput },
+    };
+    for (cases) |case| try std.testing.expectError(case.err, runCommand(allocator, case.args));
 }

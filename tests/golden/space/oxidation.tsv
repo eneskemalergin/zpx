@@ -1,0 +1,25 @@
+entry	role	peptidoform	mass	pair	collision	records	occurrences	sources	input	record	identifier	start	end
+0	target	GIC[Carbamidomethyl]R	504.247852071	1		1	1	target	0	0	alpha	12	16
+1	decoy	C[Carbamidomethyl]IGR	504.247852071	0	0	1	1	target	0	0	alpha	12	16
+2	target	DILGR	572.328210391	6		1	1	target	0	2	gamma	10	15
+3	target	DLLGR	572.328210391	7		1	1	target	0	2	gamma	0	5
+4	target	GLLDR	572.328210391	5		1	1	target	0	2	gamma	5	10
+5	decoy	DLLGR	572.328210391	4	1	1	1	target	0	2	gamma	5	10
+6	decoy	GLIDR	572.328210391	2	1	1	1	target	0	2	gamma	10	15
+7	decoy	GLLDR	572.328210391	3	1	1	1	target	0	2	gamma	0	5
+8	target	AMMLK	592.307675619	12		2	2	target	0	0	alpha	7	12
+9	target	AM[Oxidation]MLK	608.302590238	15		2	2	target	0	0	alpha	7	12
+10	target	AM[Oxidation]M[Oxidation]LK	624.297504857	14		2	2	target	0	0	alpha	7	12
+11	target	AMM[Oxidation]LK	608.302590238	13		2	2	target	0	0	alpha	7	12
+12	decoy	LMMAK	592.307675619	8	0	2	2	target	0	0	alpha	7	12
+13	decoy	LM[Oxidation]MAK	608.302590238	11	0	2	2	target	0	0	alpha	7	12
+14	decoy	LM[Oxidation]M[Oxidation]AK	624.297504857	10	0	2	2	target	0	0	alpha	7	12
+15	decoy	LMM[Oxidation]AK	608.302590238	9	0	2	2	target	0	0	alpha	7	12
+16	target	SAMPIER	802.400723877	20		1	1	target	0	1	beta	0	7
+17	target	SAM[Oxidation]PIER	818.395638496	21		1	1	target	0	1	beta	0	7
+18	target	SAMPLER	802.400723877	22		2	2	target	0	0	alpha	0	7
+19	target	SAM[Oxidation]PLER	818.395638496	23		2	2	target	0	0	alpha	0	7
+20	decoy	EIPMASR	802.400723877	16	0	1	1	target	0	1	beta	0	7
+21	decoy	EIPM[Oxidation]ASR	818.395638496	17	0	1	1	target	0	1	beta	0	7
+22	decoy	ELPMASR	802.400723877	18	0	2	2	target	0	0	alpha	0	7
+23	decoy	ELPM[Oxidation]ASR	818.395638496	19	0	2	2	target	0	0	alpha	0	7

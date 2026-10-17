@@ -91,7 +91,7 @@ pub fn run(
         }
     }
 
-    const options = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, &plan, false, diagnostic);
+    const options = try parseOptions(allocator, io, args, &owned_rule, &owned_definition, &plan, .digest, diagnostic);
     var reader = try openInput(allocator, io, options.input, diagnostic);
     defer reader.deinit();
     return digest.runReader(allocator, &reader, options, writer) catch |err| {
@@ -133,7 +133,22 @@ pub fn parseInspection(
     diagnostic: ?*Diagnostic,
 ) !digest.Options {
     var unused: mods.Plan = .{};
-    return parseOptions(allocator, io, args, owned_rule, owned_definition, &unused, true, diagnostic);
+    return parseOptions(allocator, io, args, owned_rule, owned_definition, &unused, .inspection, diagnostic);
+}
+
+/// Parses the rule, digestion, and modification options of a job that builds a whole set, such as
+/// `zpx space`: one input and the options `zpx digest` takes, or one definition file, with no
+/// output format. `plan` receives the modifications given as options.
+pub fn parseSetOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: *cli.Args,
+    owned_rule: *?rules.OwnedRule,
+    owned_definition: *?definition.Definition,
+    plan: *mods.Plan,
+    diagnostic: ?*Diagnostic,
+) !digest.Options {
+    return parseOptions(allocator, io, args, owned_rule, owned_definition, plan, .set, diagnostic);
 }
 
 /// Reads and compiles a `zpx.rule.v1` file; `owned` holds the rule the profile borrows.
@@ -198,6 +213,10 @@ pub fn loadDefinition(
 
 const MAX_RULE_FILE_BYTES: usize = 1 << 20;
 
+/// Which command the options are for: `digest` checks them against its output format,
+/// `inspection` takes a rule alone, and `set` takes a whole set definition for a global job.
+const Mode = enum { digest, inspection, set };
+
 fn parseOptions(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -205,7 +224,7 @@ fn parseOptions(
     owned_rule: *?rules.OwnedRule,
     owned_definition: *?definition.Definition,
     plan: *mods.Plan,
-    inspection: bool,
+    mode: Mode,
     diagnostic: ?*Diagnostic,
 ) !digest.Options {
     var input: ?[]const u8 = null;
@@ -316,7 +335,7 @@ fn parseOptions(
     }
 
     const mass_seen = mass_window != null or !plan.isEmpty() or max_variable != null or strict_sites;
-    if (inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen)) {
+    if (mode == .inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen)) {
         return error.UnexpectedArgument;
     }
     if (max_variable) |limit| {
@@ -333,14 +352,14 @@ fn parseOptions(
         }
     }
     if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
-    const input_value = if (inspection) "" else input orelse return error.MissingInput;
+    const input_value = if (mode == .inspection) "" else input orelse return error.MissingInput;
     const has_custom = cut_after != null or cut_before != null or restrict != null;
     if (definition_path) |path| {
         if (profile_name != null or rule_file != null or has_custom or missed_seen or length_seen or specificity_seen or initiator_met or mass_seen) {
             return error.ConflictingDefinition;
         }
         const parsed = try loadDefinition(allocator, io, path, owned_definition, diagnostic);
-        try checkModifiedFormat(&parsed.modifications, parsed.mass != null, format);
+        if (mode == .digest) try checkModifiedFormat(&parsed.modifications, parsed.mass != null, format);
         return .{
             .input = input_value,
             .profile = parsed.profile,
@@ -354,7 +373,7 @@ fn parseOptions(
             .format = format,
         };
     }
-    try checkModifiedFormat(plan, mass_window != null, format);
+    if (mode == .digest) try checkModifiedFormat(plan, mass_window != null, format);
     if (mass_window) |*window| window.residues = plan.residues();
     const profile = if (rule_file) |path| blk: {
         if (profile_name != null or has_custom) return error.ConflictingProfileRule;
