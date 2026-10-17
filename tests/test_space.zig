@@ -431,6 +431,86 @@ test "[property] - [search space]: every memory budget gives the same entries" {
     try std.testing.expect(sliced_runs > 24);
 }
 
+test "[property] - [search space]: record order and input splits leave the entries unchanged" {
+    var prng = std.Random.DefaultPrng.init(0x0bde);
+    const random = prng.random();
+    for (0..40) |_| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[Oxidation]@M");
+        try plan.add(.fixed, "[Carbamidomethyl]@C");
+        try plan.setMaxVariable(2);
+        const settings = space.Settings{
+            .profile = try rules.resolve("trypsin"),
+            .specificity = if (random.boolean()) .semi else .full,
+            .missed = random.uintLessThan(usize, 3),
+            .modifications = &plan,
+        };
+        // Records with unique identifiers; some repeat a sequence, so peptides are shared.
+        const count = 2 + random.uintLessThan(usize, 10);
+        const records = try allocator.alloc([]const u8, count);
+        for (records, 0..) |*record, index| {
+            var text: std.ArrayList(u8) = .empty;
+            try text.print(allocator, ">r{d}\n", .{index});
+            if (index > 0 and random.uintLessThan(u8, 4) == 0) {
+                const earlier = records[random.uintLessThan(usize, index)];
+                try text.appendSlice(allocator, earlier[std.mem.indexOfScalar(u8, earlier, '\n').? + 1 ..]);
+            } else {
+                for (0..random.uintLessThan(usize, 60)) |_| try text.append(allocator, "MSTKRPCAGLIDE"[random.uintLessThan(usize, 13)]);
+                try text.append(allocator, '\n');
+            }
+            record.* = text.items;
+        }
+        const whole = try std.mem.concat(allocator, u8, records);
+        const reference = try build(allocator, settings, &.{.{ .role = .target, .text = whole }});
+
+        // The same records split over inputs: every row, record numbers included, is the same.
+        const cut = 1 + random.uintLessThan(usize, count - 1);
+        const split = [_]Input{
+            .{ .role = .target, .text = try std.mem.concat(allocator, u8, records[0..cut]) },
+            .{ .role = .target, .text = try std.mem.concat(allocator, u8, records[cut..]) },
+        };
+        try expectSameRows(reference.rows, (try build(allocator, settings, &split)).rows, null, null);
+
+        // The records shuffled: the same entries, their occurrences renumbered.
+        const order = try allocator.alloc(usize, count);
+        for (order, 0..) |*slot, index| slot.* = index;
+        random.shuffle(usize, order);
+        const shuffled = try allocator.alloc([]const u8, count);
+        for (shuffled, order) |*slot, from| slot.* = records[from];
+        const reordered = try build(allocator, settings, &.{.{ .role = .target, .text = try std.mem.concat(allocator, u8, shuffled) }});
+        try expectSameRows(reference.rows, reordered.rows, order, allocator);
+    }
+}
+
+/// Rows equal entry by entry. With `order` (new record index to old), occurrences are compared
+/// as sets after mapping their records back.
+fn expectSameRows(expected: []const Row, actual: []const Row, order: ?[]const usize, allocator: ?std.mem.Allocator) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |a, b| {
+        try std.testing.expectEqual(a.id, b.id);
+        try std.testing.expectEqual(a.role, b.role);
+        try std.testing.expectEqualStrings(a.text, b.text);
+        try std.testing.expectEqual(a.mass, b.mass);
+        try std.testing.expectEqual(a.pair, b.pair);
+        try std.testing.expectEqual(a.collision, b.collision);
+        const mapping = order orelse {
+            try std.testing.expectEqualSlices([3]usize, a.occurrences, b.occurrences);
+            continue;
+        };
+        const mapped = try allocator.?.dupe([3]usize, b.occurrences);
+        for (mapped) |*occurrence| occurrence[0] = mapping[occurrence[0]];
+        std.mem.sort([3]usize, mapped, {}, occurrenceLessThan);
+        try std.testing.expectEqualSlices([3]usize, a.occurrences, mapped);
+    }
+}
+
+fn occurrenceLessThan(_: void, a: [3]usize, b: [3]usize) bool {
+    return std.mem.order(usize, &a, &b) == .lt;
+}
+
 test "[failure] - [search space]: refuses definitions it cannot build and budgets that cannot hold a slice" {
     var plan = mods.Plan{};
     const formic = space.Settings{ .profile = try rules.resolve("formic-acid"), .modifications = &plan };
