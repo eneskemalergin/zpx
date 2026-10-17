@@ -24,6 +24,7 @@ const digest = @import("digest");
 const fasta = @import("fasta");
 const mass = @import("mass");
 const mods = @import("mods");
+const output = @import("output");
 const residue = @import("residue");
 const rules = @import("rules");
 
@@ -287,6 +288,15 @@ pub const Entry = struct {
 };
 
 const empty_plan = mods.Plan{};
+
+/// The header of `writeTable`.
+pub const table_header = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
+
+/// Writes `value` in decimal straight into the writer's buffer.
+fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
+    const digits = output.decimalLength(value);
+    output.writeDecimal(try writer.writableSlice(digits), value);
+}
 
 // --- Mass bins ---
 
@@ -752,6 +762,66 @@ pub const Space = struct {
             try writer.writeAll(self.term(marks.ids[mark]));
             try writer.writeByte(']');
         }
+    }
+
+    /// Writes the entries `entries` hands out as the `zpx space` table: one row per entry, its
+    /// id, role, peptidoform, mass, pair, collision flag, records, occurrences, source roles, and
+    /// representative occurrence (input, record, identifier, start, end). The header waits for the
+    /// first entry, so a build failing early writes nothing; an empty space writes the header
+    /// alone. On failure the writer may hold part of the table, which the caller discards.
+    pub fn writeTable(self: *Space, entries: *Iterator, writer: *std.Io.Writer) !void {
+        var wrote_header = false;
+        var spread: Spread = undefined;
+        var last: ?Occurrences = null;
+        // Each row's fields, written straight into the output buffer.
+        while (try entries.next()) |entry| {
+            if (!wrote_header) {
+                try writer.writeAll(table_header);
+                wrote_header = true;
+            }
+            try writeDecimal(writer, entry.id);
+            try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
+            try self.writePeptidoform(entry, writer);
+            try writer.writeByte('\t');
+            try mass.formatDaltons(entry.mass, writer);
+            try writer.writeByte('\t');
+            if (entry.pair) |pair| try writeDecimal(writer, pair);
+            try writer.writeAll(if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
+
+            // A decoy shares its target's occurrences: the spread is reused, not walked again.
+            const occurrences = entry.occurrences;
+            if (last == null or !last.?.same(occurrences)) {
+                spread = occurrences.spread();
+                last = occurrences;
+            }
+            try writer.writeByte('\t');
+            try writeDecimal(writer, spread.records);
+            try writer.writeByte('\t');
+            try writeDecimal(writer, occurrences.len());
+            try writer.writeByte('\t');
+            var first_source = true;
+            for ([_]InputRole{ .target, .contaminant, .entrapment, .decoy }) |role| {
+                if (!spread.sources.contains(role)) continue;
+                if (!first_source) try writer.writeByte(',');
+                first_source = false;
+                try writer.writeAll(@tagName(role));
+            }
+            const first = spread.first;
+            const holder = self.record(first.record);
+            try writer.writeByte('\t');
+            try writeDecimal(writer, holder.input);
+            try writer.writeByte('\t');
+            try writeDecimal(writer, holder.ordinal);
+            try writer.writeByte('\t');
+            try writer.writeAll(holder.identifier);
+            try writer.writeByte('\t');
+            try writeDecimal(writer, first.start);
+            try writer.writeByte('\t');
+            try writeDecimal(writer, first.end);
+            try writer.writeByte('\n');
+        }
+        // The header waits for the first entry so that a build failing early writes nothing.
+        if (!wrote_header) try writer.writeAll(table_header);
     }
 
     fn term(self: *const Space, id: u8) []const u8 {

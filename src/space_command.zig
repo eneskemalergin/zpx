@@ -8,7 +8,6 @@ const command = @import("command");
 const definition = @import("definition");
 const mass = @import("mass");
 const mods = @import("mods");
-const output = @import("output");
 const rules = @import("rules");
 const space = @import("space");
 
@@ -89,7 +88,7 @@ pub fn run(
         try entries.finish();
         return writeCounts(writer, built.counts, true);
     }
-    try writeRows(&built, &entries, writer);
+    try built.writeTable(&entries, writer);
 }
 
 /// Names the crowded peptide mass in the diagnostic, then returns `err`.
@@ -150,67 +149,4 @@ fn writeCounts(writer: *std.Io.Writer, counts: space.Counts, built: bool) !void 
     });
     if (built) try writer.print("\ttargets={d}\tdecoys={d}\tcollisions={d}", .{ counts.targets, counts.decoys, counts.collisions });
     try writer.writeByte('\n');
-}
-
-const header = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
-
-fn writeRows(built: *space.Space, entries: *space.Iterator, writer: *std.Io.Writer) !void {
-    var wrote_header = false;
-    var spread: space.Spread = undefined;
-    var last: ?space.Occurrences = null;
-    // Each row's fields, written straight into the output buffer.
-    while (try entries.next()) |entry| {
-        if (!wrote_header) {
-            try writer.writeAll(header);
-            wrote_header = true;
-        }
-        try writeDecimal(writer, entry.id);
-        try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
-        try built.writePeptidoform(entry, writer);
-        try writer.writeByte('\t');
-        try mass.formatDaltons(entry.mass, writer);
-        try writer.writeByte('\t');
-        if (entry.pair) |pair| try writeDecimal(writer, pair);
-        try writer.writeAll(if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
-
-        // A decoy shares its target's occurrences: the spread is reused, not walked again.
-        const occurrences = entry.occurrences;
-        if (last == null or !last.?.same(occurrences)) {
-            spread = occurrences.spread();
-            last = occurrences;
-        }
-        try writer.writeByte('\t');
-        try writeDecimal(writer, spread.records);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, occurrences.len());
-        try writer.writeByte('\t');
-        var first_source = true;
-        for ([_]space.InputRole{ .target, .contaminant, .entrapment, .decoy }) |role| {
-            if (!spread.sources.contains(role)) continue;
-            if (!first_source) try writer.writeByte(',');
-            first_source = false;
-            try writer.writeAll(@tagName(role));
-        }
-        const first = spread.first;
-        const record = built.record(first.record);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, record.input);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, record.ordinal);
-        try writer.writeByte('\t');
-        try writer.writeAll(record.identifier);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, first.start);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, first.end);
-        try writer.writeByte('\n');
-    }
-    // The header waits for the first entry so that a build failing early writes nothing.
-    if (!wrote_header) try writer.writeAll(header);
-}
-
-/// Writes `value` in decimal straight into the writer's buffer.
-fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
-    const digits = output.decimalLength(value);
-    output.writeDecimal(try writer.writableSlice(digits), value);
 }
