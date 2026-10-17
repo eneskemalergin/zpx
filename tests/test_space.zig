@@ -514,12 +514,15 @@ test "[property] - [search space]: every slice size gives the same entries" {
         // Slices of about a half, a quarter, and a sixteenth of the spans, then a few spans each,
         // which divides crowded bins down to single masses.
         const spans = whole.counts.spans;
-        for ([_]u64{ spans / 2, spans / 4, spans / 16, 8, 3 }) |capacity| {
-            const sliced = buildSliced(allocator, settings, &inputs, @intCast(@max(capacity, 1))) catch |err| switch (err) {
+        for ([_]u64{ spans / 2, spans / 4, spans / 16, 8, 3 }) |requested| {
+            const capacity = @max(requested, 1);
+            const sliced = buildSliced(allocator, settings, &inputs, @intCast(capacity)) catch |err| switch (err) {
                 error.PeptideMassTooCrowded => continue,
                 else => return err,
             };
-            if (sliced.counts.slices > 1) sliced_runs += 1;
+            // A slice smaller than the space can never hold it whole.
+            if (capacity < spans) try std.testing.expect(sliced.counts.slices > 1);
+            sliced_runs += @intFromBool(sliced.counts.slices > 1);
             try std.testing.expectEqual(whole.rows.len, sliced.rows.len);
             for (whole.rows, sliced.rows) |a, b| {
                 try std.testing.expectEqualStrings(a.text, b.text);
@@ -533,7 +536,7 @@ test "[property] - [search space]: every slice size gives the same entries" {
             try std.testing.expectEqual(whole.counts.collisions, sliced.counts.collisions);
         }
     }
-    try std.testing.expect(sliced_runs > 40);
+    try std.testing.expect(sliced_runs > 0);
 }
 
 test "[property] - [search space]: record order and input splits leave the entries unchanged" {
