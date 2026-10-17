@@ -1,7 +1,7 @@
 .{
-    .name = .z_peptide,
+    .name = .zpx,
     .version = "0.0.1-dev",
-    .fingerprint = 0xdd13ee9215e1fbbb,
+    .fingerprint = 0xd7c6b46c584d9ecb,
     .minimum_zig_version = "0.16.0",
     .paths = .{
         "build.zig",

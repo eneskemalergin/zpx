@@ -26,7 +26,7 @@ case $peer in all|python|sage|openms) ;; *) usage >&2; exit 2 ;; esac
 jobs=${TOOL_JOBS:-8}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail 'TOOL_JOBS must be a positive integer'
 
-check_dir=$(mktemp -d "${TMPDIR:-/var/tmp}/z-peptide-peers.XXXXXX")
+check_dir=$(mktemp -d "${TMPDIR:-/var/tmp}/zpx-peers.XXXXXX")
 trap 'rm -rf -- "$check_dir"' EXIT
 printf '>one\nAKAKR\n>rev_two\nAK\n' > "$check_dir/input.fa"
 
@@ -49,7 +49,8 @@ publish() {
     local source=$1 name=$2
     [[ ! -e $tools_dir/bin/$name || -L $tools_dir/bin/$name ]] ||
         fail "will not replace a non-symlink: $tools_dir/bin/$name"
-    ln -sfn -- "$source" "$tools_dir/bin/$name"
+    # Relative links stay valid when the repository directory is moved or renamed.
+    ln -sfn -- "$(realpath --relative-to="$tools_dir/bin" "$source")" "$tools_dir/bin/$name"
 }
 
 check_python() {
@@ -112,6 +113,8 @@ check_sage() {
 
 check_openms() {
     local digestor=$1
+    # OpenMS reads its shared data from the source tree, not from a path beside the binary.
+    export OPENMS_DATA_PATH=$tools_dir/src/openms-3.5.0/share/OpenMS
     OPENMS_HOME_PATH=$check_dir "$digestor" --help > "$check_dir/openms-help" 2>&1
     [[ $(awk '$1 == "Version:" { print $2; exit }' "$check_dir/openms-help") == "$OPENMS_VERSION" ]] ||
         fail 'unexpected OpenMS version'
@@ -156,6 +159,7 @@ install_sage() {
 }
 
 install_openms() {
+    command -v patchelf >/dev/null || fail 'native OpenMS install needs patchelf'
     source_tree openms-3.5.0 "$OPENMS_SOURCE"
     local prefix=${OPENMS_PREFIX:-$tools_dir/build/openms-deps/usr}
     if [[ -z ${OPENMS_PREFIX:-} ]]; then
@@ -188,6 +192,10 @@ install_openms() {
         -DGIT_TRACKING=OFF -DOPENMS_GIT_SHORT_REFSPEC="$OPENMS_TAG" \
         -DOPENMS_GIT_SHORT_SHA1="${OPENMS_COMMIT:0:7}"
     cmake --build "$build" --target Digestor --parallel "$jobs"
+    # The build writes its absolute build path into the RPATH. A path relative to the executable
+    # keeps it working after the checkout moves; the libraries it loads inherit that path.
+    patchelf --force-rpath --set-rpath "\$ORIGIN/../lib:\$ORIGIN/$(realpath --relative-to="$build/bin" "$prefix/lib64")" \
+        "$build/bin/Digestor"
     check_openms "$build/bin/Digestor"
     publish "$build/bin/Digestor" Digestor
 }

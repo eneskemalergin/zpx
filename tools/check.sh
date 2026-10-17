@@ -46,7 +46,7 @@ if [[ ! -x $binary ]]; then
     exit 1
 fi
 
-check_dir=$(mktemp -d "${TMPDIR:-/var/tmp}/z-peptide-check.XXXXXX")
+check_dir=$(mktemp -d "${TMPDIR:-/var/tmp}/zpx-check.XXXXXX")
 # The scratch directory is flat: every file is written directly into it.
 trap 'rm -f -- "$check_dir"/* && rmdir -- "$check_dir"' EXIT
 

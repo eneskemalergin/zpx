@@ -27,7 +27,7 @@ Use `python`, `sage`, or `openms` instead of `all` to select one installation. B
 - [versions.sh](versions.sh) pins Sage and native OpenMS source revisions, expected executable versions, and native dependency packages.
 - [adapters/sage/](adapters/sage/) contains a digest-only caller of `sage-core` and its Cargo lockfile.
 
-Python installation needs `uv` and an interpreter with compatible wheels. Sage installation needs Rust/Cargo and `strip`. Native OpenMS installation needs CMake, Ninja, and a C++ toolchain. The installer also uses `curl`, `tar`, and `flock`.
+Python installation needs `uv` and an interpreter with compatible wheels. Sage installation needs Rust/Cargo and `strip`. Native OpenMS installation needs CMake, Ninja, a C++ toolchain, and `patchelf`, which gives the built executable a path relative to its own location. The installer also uses `curl`, `tar`, and `flock`.
 
 The default OpenMS dependency recipe requires Fedora 44 x86_64, with `dnf`, `rpmkeys`, `rpm2cpio`, and `cpio`. It verifies downloaded RPM signatures and unpacks dependencies locally. Set `OPENMS_PREFIX` to an existing development-dependency prefix to use another setup. The recipe does not install system packages.
 

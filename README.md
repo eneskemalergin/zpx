@@ -1,6 +1,6 @@
 <!-- markdownlint-disable MD033 MD041 -->
 
-<h1 align="center">z-peptide</h1>
+<h1 align="center">zpx</h1>
 
 <p align="center">
   Exactly defined peptide sets from protein FASTA. Streaming, native, in Zig.
@@ -14,7 +14,7 @@
 
 ---
 
-z-peptide turns a protein database into the peptides a proteomics search will look for, and says exactly which ones: the enzyme rule, the specificity, the missed cleavages, the length and mass limits, and where each peptide sits in its protein. I am building it as the peptide side of my Zig mass-spectrometry tools, next to [zmz](https://github.com/eneskemalergin/zmz) and [mzBridge](https://github.com/eneskemalergin/mzBridge): digestion, decoys, and database checks for search engines and for people preparing their databases.
+zpx turns a protein database into the peptides a proteomics search will look for, and says exactly which ones: the enzyme rule, the specificity, the missed cleavages, the length and mass limits, and where each peptide sits in its protein. I am building it as the peptide side of my Zig mass-spectrometry tools, next to [zmz](https://github.com/eneskemalergin/zmz) and [mzBridge](https://github.com/eneskemalergin/mzBridge): digestion, decoys, and database checks for search engines and for people preparing their databases.
 
 It reads one protein at a time, so memory stays bounded by the longest protein unless a job needs the whole set (duplicates, overlap, unique peptides), and then it says so. The same input and settings always give the same bytes.
 
@@ -66,7 +66,7 @@ The same jobs are available as the `zpx` package module, exported by `build.zig`
 
 Early development. The commands, their output, and the API may still change; nothing is promised until a release. Next comes mapping peptides back to proteins.
 
-z-peptide stops at the neutral peptide and its mass. It does not read spectra, score matches, estimate FDR, or infer proteins.
+zpx stops at the neutral peptide and its mass. It does not read spectra, score matches, estimate FDR, or infer proteins.
 
 ## License
 
