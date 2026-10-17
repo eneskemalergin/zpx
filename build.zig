@@ -107,15 +107,22 @@ pub fn build(b: *std.Build) void {
     const unimod_step = b.step("unimod", "Regenerate src/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
     unimod_step.dependOn(&run_unimod_generator.step);
 
-    const example = b.addExecutable(.{
-        .name = "digest_count",
-        .root_module = createModule(b, &built, "examples/digest_count.zig", &.{"zpx"}, target, optimize),
-    });
-    const run_example = b.addRunArtifact(example);
-    run_example.addFileArg(b.path("tests/data/digest.fa"));
-    run_example.addArg("trypsin");
-    run_example.expectStdOutEqual("records=4\tresidues=19\tsites=4\tpeptides=7\n");
-    test_step.dependOn(&run_example.step);
+    // Each example runs on the digest fixture with trypsin and must print what it states.
+    const examples = [_]struct { []const u8, []const u8 }{
+        .{ "digest_count", "records=4\tresidues=19\tsites=4\tpeptides=7\n" },
+        .{ "space_count", "targets=5\tdecoys=5\tlightest=271.164439549\n" },
+    };
+    for (examples) |example| {
+        const executable = b.addExecutable(.{
+            .name = example[0],
+            .root_module = createModule(b, &built, b.fmt("examples/{s}.zig", .{example[0]}), &.{"zpx"}, target, optimize),
+        });
+        const run_example = b.addRunArtifact(executable);
+        run_example.addFileArg(b.path("tests/data/digest.fa"));
+        run_example.addArg("trypsin");
+        run_example.expectStdOutEqual(example[1]);
+        test_step.dependOn(&run_example.step);
+    }
 }
 
 /// A module rooted at `path` that imports the already built modules `imports`.

@@ -60,7 +60,7 @@ Requires **Zig 0.16.0** exactly and nothing else. Only x86_64 Linux is tested.
 
 ## Zig API
 
-The same jobs are available as the `zpx` package module, exported by `build.zig`; [`src/root.zig`](src/root.zig) lists its modules, and [`examples/`](examples/) has a program built and run by `zig build test`.
+The same jobs are available as the `zpx` package module, exported by `build.zig`; [`src/root.zig`](src/root.zig) lists its modules, and [`examples/`](examples/) has programs, built and run by `zig build test`, that count a digest and build a search space through it.
 
 ## Status
 
