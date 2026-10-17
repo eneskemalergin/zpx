@@ -104,26 +104,29 @@ pub fn run(
         };
     }
 
-    const counts = built.plan() catch |err| {
-        if (err == error.PeptideMassTooCrowded) if (diagnostic) |detail| {
-            var text = std.Io.Writer.fixed(&overfull_text);
-            text.writeAll("peptide mass ") catch {};
-            mass.formatDaltons(built.overfull.min, &text) catch {};
-            text.print(" Da occurs {d} times; a slice holds {d}", .{ built.overfull.spans, space.slice_capacity }) catch {};
-            detail.rule.message = text.buffered();
-        };
-        return err;
-    };
-    switch (request.format) {
-        .plan => try writeCounts(writer, counts, false),
-        .count => {
-            var entries = try built.iterator();
-            defer entries.deinit();
-            try entries.finish();
-            try writeCounts(writer, built.counts, true);
-        },
-        .tsv => try writeRows(&built, writer),
+    if (request.format == .plan) {
+        const counts = built.plan() catch |err| return crowded(&built, err, diagnostic);
+        return writeCounts(writer, counts, false);
     }
+    var entries = built.iterator() catch |err| return crowded(&built, err, diagnostic);
+    defer entries.deinit();
+    if (request.format == .count) {
+        try entries.finish();
+        return writeCounts(writer, built.counts, true);
+    }
+    try writeRows(&built, &entries, writer);
+}
+
+/// Names the crowded peptide mass in the diagnostic, then returns `err`.
+fn crowded(built: *const space.Space, err: anyerror, diagnostic: ?*command.Diagnostic) anyerror {
+    if (err == error.PeptideMassTooCrowded) if (diagnostic) |detail| {
+        var text = std.Io.Writer.fixed(&overfull_text);
+        text.writeAll("peptide mass ") catch {};
+        mass.formatDaltons(built.overfull.min, &text) catch {};
+        text.print(" Da occurs {d} times; a slice holds {d}", .{ built.overfull.spans, space.slice_capacity }) catch {};
+        detail.rule.message = text.buffered();
+    };
+    return err;
 }
 
 const Input = struct {
@@ -192,9 +195,7 @@ fn writeCounts(writer: *std.Io.Writer, counts: space.Counts, built: bool) !void 
 
 const header = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
 
-fn writeRows(built: *space.Space, writer: *std.Io.Writer) !void {
-    var entries = try built.iterator();
-    defer entries.deinit();
+fn writeRows(built: *space.Space, entries: *space.Iterator, writer: *std.Io.Writer) !void {
     var wrote_header = false;
     var spread: space.Spread = undefined;
     var last: ?space.Occurrences = null;

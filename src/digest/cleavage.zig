@@ -930,7 +930,8 @@ pub const MassSiteCursor = struct {
             const high = @min(start +| self.max_len, known_end, boundaries[@min(segment +| self.missed +| 1, segments)]);
             if (low > high) continue;
             const base = running[start];
-            if (running[high] < base +| self.min) continue;
+            // The longest span too light, or the shortest too heavy: none in the bounds.
+            if (running[high] < base +| self.min or running[low] > base +| self.max) continue;
             const first = lowerBound(running, low, high + 1, base +| self.min);
             const last = upperBound(running, first, high + 1, base +| self.max);
             if (first == last) continue;
@@ -954,6 +955,8 @@ pub const MassSiteCursor = struct {
                 const high = end - self.min_len;
                 const top = running[end];
                 if (low > high or top < self.min) continue;
+                // The shortest span too heavy, or the longest too light: none in the bounds.
+                if (running[high] < top -| self.max or running[low] > top - self.min) continue;
                 const first = lowerBound(running, low, high + 1, top -| self.max);
                 const last = upperBound(running, first, high + 1, top - self.min);
                 if (first == last) continue;

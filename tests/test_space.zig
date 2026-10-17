@@ -78,7 +78,12 @@ fn buildSliced(allocator: std.mem.Allocator, settings: space.Settings, inputs: [
             .occurrences = occurrences,
         });
     }
-    return .{ .rows = rows.items, .counts = built.counts };
+    // The plan's own count, span by span with the placer, equals the build's.
+    const built_counts = built.counts;
+    const planned = try built.plan();
+    try std.testing.expectEqual(built_counts.spans, planned.spans);
+    try std.testing.expectEqual(built_counts.forms, planned.forms);
+    return .{ .rows = rows.items, .counts = built_counts };
 }
 
 // --- The oracle ---
@@ -591,6 +596,33 @@ fn expectSameRows(expected: []const Row, actual: []const Row, order: ?[]const us
 
 fn occurrenceLessThan(_: void, a: [3]usize, b: [3]usize) bool {
     return std.mem.order(usize, &a, &b) == .lt;
+}
+
+test "[integration] - [search space]: a second iteration gives the same entries and counts" {
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try plan.setMaxVariable(1);
+    var built = try space.Space.init(std.testing.allocator, .{ .profile = try rules.resolve("trypsin"), .modifications = &plan });
+    defer built.deinit();
+    var source = std.Io.Reader.fixed(@embedFile("data/space.fa"));
+    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    defer reader.deinit();
+    try built.add(&reader, .target);
+    var totals: [2]space.Counts = undefined;
+    var entries: [2]usize = .{ 0, 0 };
+    for (&totals, &entries) |*total, *count| {
+        var each = try built.iterator();
+        defer each.deinit();
+        while (try each.next()) |_| count.* += 1;
+        total.* = built.counts;
+    }
+    try std.testing.expectEqual(entries[0], entries[1]);
+    try std.testing.expectEqual(totals[0], totals[1]);
+    try std.testing.expectEqual(@as(u64, entries[0]), totals[0].targets + totals[0].decoys);
+    // The plan's own count, span by span with the placer, equals the build's.
+    const planned = try built.plan();
+    try std.testing.expectEqual(totals[0].spans, planned.spans);
+    try std.testing.expectEqual(totals[0].forms, planned.forms);
 }
 
 test "[failure] - [search space]: refuses definitions it cannot build and a mass too crowded for a slice" {
