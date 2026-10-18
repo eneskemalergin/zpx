@@ -92,7 +92,7 @@ pub fn run(
     var reader = try openInput(allocator, io, request.input, diagnostic);
     defer reader.deinit();
     return digest.runReader(allocator, &reader, request.options, writer) catch |err| {
-        recordInputFailure(&reader, request.input, diagnostic);
+        recordInputFailure(&reader, request.input, err, diagnostic);
         return err;
     };
 }
@@ -136,10 +136,16 @@ pub fn describeFailure(failure: fasta.Failure, inputs: []const decoy.Input, diag
     detail.record = failure.record;
 }
 
-/// Records where `reader` failed, when the failure was in the input.
-pub fn recordInputFailure(reader: *const fasta.Reader, input: []const u8, diagnostic: ?*Diagnostic) void {
-    if (reader.failure == null) return;
+/// Records where `reader` failed, when the failure was in the input. `InputTooLarge` from a
+/// record the reader returned (a protein whose mass sum overflows) names that record.
+pub fn recordInputFailure(reader: *const fasta.Reader, input: []const u8, err: anyerror, diagnostic: ?*Diagnostic) void {
     const detail = diagnostic orelse return;
+    if (reader.failure == null) {
+        if (err != error.InputTooLarge or reader.ordinal == 0) return;
+        detail.source = input;
+        detail.record = reader.ordinal - 1;
+        return;
+    }
     detail.source = input;
     detail.line = reader.line_number;
     detail.column = reader.failure_column;

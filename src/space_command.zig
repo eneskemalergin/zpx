@@ -74,16 +74,16 @@ pub fn run(
         var reader = try command.openInput(allocator, io, input.path, diagnostic);
         defer reader.deinit();
         built.add(&reader, input.role) catch |err| {
-            command.recordInputFailure(&reader, input.path, diagnostic);
+            command.recordInputFailure(&reader, input.path, err, diagnostic);
             return err;
         };
     }
 
     if (request.format == .plan) {
-        const counts = built.plan() catch |err| return crowded(&built, err, diagnostic);
+        const counts = built.plan() catch |err| return describe(&built, &request.inputs, err, diagnostic);
         return writeCounts(writer, counts, parsed.options.set, false);
     }
-    var entries = built.iterator() catch |err| return crowded(&built, err, diagnostic);
+    var entries = built.iterator() catch |err| return describe(&built, &request.inputs, err, diagnostic);
     defer entries.deinit();
     if (request.format == .count) {
         try entries.finish();
@@ -92,8 +92,14 @@ pub fn run(
     try built.writeTable(&entries, writer);
 }
 
-/// Names the crowded peptide mass in the diagnostic, then returns `err`.
-fn crowded(built: *const space.Space, err: anyerror, diagnostic: ?*command.Diagnostic) anyerror {
+/// Names the crowded peptide mass, or the record the build stopped in, in the diagnostic, then
+/// returns `err`.
+fn describe(built: *const space.Space, inputs: *const command.Inputs, err: anyerror, diagnostic: ?*command.Diagnostic) anyerror {
+    if (built.stopped) |index| if (diagnostic) |detail| {
+        const stored = built.record(index);
+        detail.source = inputs.items()[stored.input].path;
+        detail.record = stored.ordinal;
+    };
     if (err == error.PeptideMassTooCrowded) if (diagnostic) |detail| {
         var text = std.Io.Writer.fixed(&overfull_text);
         text.writeAll("peptide mass ") catch {};

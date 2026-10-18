@@ -100,7 +100,7 @@ fn compareRules(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, write
     var reader = try command.openInput(allocator, io, path, diagnostic);
     defer reader.deinit();
     _ = compare.compareReader(allocator, &reader, profiles[0], profiles[1], format orelse .tsv, writer) catch |err| {
-        command.recordInputFailure(&reader, path, diagnostic);
+        command.recordInputFailure(&reader, path, err, diagnostic);
         return err;
     };
 }

@@ -415,6 +415,9 @@ pub const Space = struct {
     capacity: usize = slice_capacity,
     /// After `error.PeptideMassTooCrowded`: the peptide mass and its span occurrences.
     overfull: Slice = .{ .min = 0, .max = 0, .spans = 0 },
+    /// After `error.InputTooLarge` (a protein whose mass sum overflows) or `error.PeptideTooLong`
+    /// from the planning pass: the stored record it stopped in, for `record`.
+    stopped: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator, settings: Settings) !Space {
         if (settings.set.min_len == 0 or settings.set.min_len > settings.set.max_len) return error.InvalidLength;
@@ -595,6 +598,9 @@ pub const Space = struct {
         placer.record_marks = false;
         const with_placer = count_forms and !self.single_form;
         for (0..self.records.items.len) |index| {
+            errdefer |err| if (err == error.InputTooLarge or err == error.PeptideTooLong) {
+                self.stopped = index;
+            };
             const protein = self.sequence(index);
             if (protein.len == 0) continue;
             try spans.prepare(protein);
@@ -1242,7 +1248,7 @@ pub const Iterator = struct {
         }
         // Forms of every peptide; runs come targets first, then decoy inputs.
         for (0..self.runs.items.len) |run| try self.expand(@intCast(run), base);
-        self.countOccurrences();
+        try self.countOccurrences();
 
         if (space.settings.decoys == .@"enzyme-reverse") {
             // Each target peptide's decoy residues, then the decoy runs in residue order.
@@ -1338,7 +1344,7 @@ pub const Iterator = struct {
 
     /// Adds the group's span occurrences with a form in the mass bounds, and their forms, to the
     /// counts: what the plan counts span by span with the placer.
-    fn countOccurrences(self: *Iterator) void {
+    fn countOccurrences(self: *Iterator) error{CounterOverflow}!void {
         const counts = &self.space.counts;
         for (self.runs.items) |*run| {
             if (run.forms_len == 0) continue;
@@ -1356,7 +1362,8 @@ pub const Iterator = struct {
             }
             if (everywhere) {
                 counts.spans += run.len;
-                counts.forms +|= @as(u64, run.len) * run.forms_len;
+                const held = std.math.mul(u64, run.len, run.forms_len) catch return error.CounterOverflow;
+                counts.forms = std.math.add(u64, counts.forms, held) catch return error.CounterOverflow;
                 continue;
             }
             // Forms that need protein ends: each occurrence counts the forms it holds.
@@ -1365,7 +1372,7 @@ pub const Iterator = struct {
                 for (forms) |form| held += (form.mask >> @intCast(item.ends)) & 1;
                 if (held == 0) continue;
                 counts.spans += 1;
-                counts.forms +|= held;
+                counts.forms = std.math.add(u64, counts.forms, held) catch return error.CounterOverflow;
             }
         }
     }

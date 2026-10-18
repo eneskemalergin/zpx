@@ -260,8 +260,10 @@ pub const Entrapper = struct {
         self.out.deinit(self.allocator);
     }
 
-    /// Adds a target-side protein's pieces to the collision index; call before `finishIndex`.
+    /// Adds a target-side protein's pieces to the collision index. Every target-side protein comes
+    /// before the first `make`, which builds the index over the store.
     pub fn addTargetSide(self: *Entrapper, sequence: []const u8) !void {
+        if (self.index != null) return error.TargetSideAfterEntrapment;
         const sites = try self.findSites(sequence);
         const offset = try self.store.append(sequence);
         var start: usize = 0;
@@ -273,7 +275,7 @@ pub const Entrapper = struct {
         }
     }
 
-    pub fn finishIndex(self: *Entrapper) !void {
+    fn finishIndex(self: *Entrapper) !void {
         var set = try identity.PeptideSet.init(self.allocator, self.store.residues.items, self.pieces.items, .il);
         defer set.deinit();
         self.pieces.clearAndFree(self.allocator);
@@ -282,6 +284,8 @@ pub const Entrapper = struct {
 
     /// The entrapment protein of copy `copy` (1 based) of `record`, valid until the next call.
     pub fn make(self: *Entrapper, record: fasta.ProteinRecord, copy: u8, counts: *EntrapmentCounts) ![]const u8 {
+        if (self.index == null) try self.finishIndex();
+        const index = &self.index.?;
         const sequence = record.sequence;
         const sites = try self.findSites(sequence);
         try self.out.resize(self.allocator, sequence.len);
@@ -297,7 +301,7 @@ pub const Entrapper = struct {
             var tries: usize = 0;
             while (true) {
                 transform.shuffleWithinClasses(piece, &self.classes, &generator, self.positions.items);
-                if (piece.len < checked_len or !self.index.?.contains(piece)) break;
+                if (piece.len < checked_len or !index.contains(piece)) break;
                 tries += 1;
                 if (tries == attempts) {
                     @memcpy(piece, sequence[start..end]);
@@ -484,7 +488,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
                 return err;
             }) |record| try entrapper.?.addTargetSide(record.sequence);
         }
-        try entrapper.?.finishIndex();
     }
 
     var result: Result = .{};
@@ -524,8 +527,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
 }
 
 /// The `zpx.decoy-report.v2` document: the request and the counts of the passes that read every
-/// record. It holds nothing about time or host, so equal runs give equal reports.
-pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Options, order: Order, counts: Counts, overlap_definition: ?[]const u8, found: ?overlap.Overlap) std.Io.Writer.Error!void {
+/// record. It holds nothing about time or host, so equal runs give equal reports. The rule is
+/// named when the method or entrapment generation uses it.
+pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Options, order: Order, counts: Counts, overlap_definition: ?[]const u8, found: ?overlap.Overlap) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
+    const uses_rule = options.method.usesRule() or options.entrapment_copies > 0;
+    const rule = if (uses_rule) (options.profile orelse return error.MissingDecoyRule).canonical_id else null;
     const ReportInput = struct { path: []const u8, role: []const u8 };
     var listed: [max_report_inputs]ReportInput = undefined;
     for (inputs[0..@min(inputs.len, max_report_inputs)], 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
@@ -534,7 +540,7 @@ pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Optio
         .settings = .{
             .inputs = listed[0..@min(inputs.len, max_report_inputs)],
             .method = @tagName(options.method),
-            .rule = if (options.method.usesRule()) options.profile.?.canonical_id else null,
+            .rule = rule,
             .seed = if (options.method.usesSeed() or options.entrapment_copies > 0) options.seed else null,
             .keep_initiator = options.method.usesInitiator() and options.keep_initiator,
             .tag = options.tag,

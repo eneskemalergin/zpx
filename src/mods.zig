@@ -298,6 +298,11 @@ pub const Where = enum(u3) {
     fn isN(self: Where) bool {
         return self == .n_term or self == .protein_n_term;
     }
+
+    /// The terminus positions of this one's side: the protein's terminus is also the peptide's.
+    fn sameEnd(self: Where) [2]Where {
+        return if (self.isN()) .{ .n_term, .protein_n_term } else .{ .c_term, .protein_c_term };
+    }
 };
 
 /// One position: a residue anywhere, or a terminus: its group when `residue` is 0, else that
@@ -508,6 +513,9 @@ pub const Plan = struct {
         for (self.declarations[0..self.declaration_count]) |seen| {
             if (std.mem.eql(u8, self.text[seen.start..][0..seen.len], text)) return error.RepeatedModification;
         }
+        for (declaration.targetSlice()) |target| {
+            if (self.alreadyOn(declaration.record, declaration.term, target)) return error.RepeatedModification;
+        }
         if (self.declaration_count == self.declarations.len) return error.TooManyModifications;
         if (self.text.len - self.text_len < text.len) return error.TooManyModifications;
         var next = self.*;
@@ -526,8 +534,7 @@ pub const Plan = struct {
                 for (declaration.targetSlice()) |target| {
                     if (target.residue == 0) {
                         // One group modification per terminus: the protein's terminus is also the peptide's.
-                        const same_end = if (target.where.isN()) [2]Where{ .n_term, .protein_n_term } else [2]Where{ .c_term, .protein_c_term };
-                        for (same_end) |where| {
+                        for (target.where.sameEnd()) |where| {
                             if (next.fixed_group[@intFromEnum(where) - 1] != 0) return error.ConflictingFixedModifications;
                         }
                         next.fixed_group[@intFromEnum(target.where) - 1] = id + 1;
@@ -556,6 +563,42 @@ pub const Plan = struct {
         }
         next.updateCapped();
         self.* = next;
+    }
+
+    /// Whether the modification with Unimod record `record`, else term `term`, is already declared
+    /// on a slot `target` can share: on the same residue in any position (one residue is both
+    /// termini of a one-residue peptide), or on the same terminus. Declaring it there again would
+    /// give one peptidoform twice.
+    fn alreadyOn(self: *const Plan, record: ?usize, term: []const u8, target: Target) bool {
+        for (self.fixed[0..self.fixed_count], 1..) |entry, mark| {
+            if (!self.sameModification(entry, record, term)) continue;
+            if (target.residue == 0) {
+                for (target.where.sameEnd()) |where| {
+                    if (self.fixed_group[@intFromEnum(where) - 1] == mark) return true;
+                }
+            } else for (self.fixed_residue) |row| {
+                if (row[target.residue - 'A'] == mark) return true;
+            }
+        }
+        for (self.variable[0..self.variable_count], 0..) |entry, id| {
+            if (!self.sameModification(entry, record, term)) continue;
+            const bit = @as(u32, 1) << @intCast(id);
+            if (target.residue == 0) {
+                for (target.where.sameEnd()) |where| {
+                    if (self.variable_group[@intFromEnum(where) - 1] & bit != 0) return true;
+                }
+            } else for (self.variable_residue) |row| {
+                if (row[target.residue - 'A'] & bit != 0) return true;
+            }
+        }
+        return false;
+    }
+
+    /// One modification: the same Unimod record, or the same term when neither has one. Equal
+    /// masses alone do not make two modifications one.
+    fn sameModification(self: *const Plan, entry: Entry, record: ?usize, term: []const u8) bool {
+        if (entry.record) |known| return record == known;
+        return record == null and std.mem.eql(u8, self.text[entry.term_start..][0..entry.term_len], term);
     }
 
     fn updateCapped(self: *Plan) void {
@@ -1517,6 +1560,21 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     for (invalid) |text| try std.testing.expectError(error.InvalidModification, parseDeclaration(text));
 }
 
+test "[failure] - [plans]: one modification is refused on slots it already takes, under any name" {
+    var plan = Plan{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[UNIMOD:35]@M"));
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Oxidation]@N-term:M^1"));
+    try plan.add(.variable, "[Acetyl]@N-term");
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Acetyl]@Protein-N-term"));
+    // Another residue, the other terminus, and modifications of equal mass under other terms.
+    try plan.add(.variable, "[Oxidation]@W");
+    try plan.add(.variable, "[Acetyl]@C-term");
+    try plan.add(.variable, "[+15.994915]@M");
+    try plan.add(.variable, "[Formula:O]@M");
+    try std.testing.expectEqual(@as(u8, 6), plan.variable_count);
+}
+
 test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications are refused" {
     var plan = Plan{};
     try plan.add(.fixed, "[Carbamidomethyl]@C");
@@ -1524,6 +1582,9 @@ test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications
     try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Acetyl]@N-term:C"));
     try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Carbamidomethyl]@C"));
     try std.testing.expectError(error.CappedFixedModification, plan.add(.fixed, "[Oxidation]@M^1"));
+    // One modification under another name, or on a position sharing slots, gives forms twice.
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[UNIMOD:4]@C"));
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Carbamidomethyl]@C-term:C"));
     // A variable modification may take a fixed one's slot: it replaces it there.
     try plan.add(.variable, "[Oxidation]@C,M");
     try plan.add(.fixed, "[TMT6plex]@N-term");

@@ -333,7 +333,6 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !v
     const alphabets = [_][]const u8{ residue.letters, namedLetters(rule, &named) };
     var entrapper = decoy.Entrapper.init(allocator, rule, 9);
     defer entrapper.deinit();
-    try entrapper.finishIndex();
     const finder = cleavage.SiteFinder.init(rule);
     for (0..80) |_| {
         const len: usize = @intCast(generator.below(sequence.len + 1));
@@ -410,11 +409,23 @@ test "[unit] - [entrapment]: a piece whose every arrangement is a target piece s
     for ([_][]const u8{ "AAGGGK", "AGAGGK", "AGGAGK", "AGGGAK", "GAAGGK", "GAGAGK", "GAGGAK", "GGAAGK", "GGAGAK", "GGGAAK" }) |piece| {
         try entrapper.addTargetSide(piece);
     }
-    try entrapper.finishIndex();
     const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = "GAGGAK" };
     var counts: decoy.EntrapmentCounts = .{};
     try std.testing.expectEqualStrings("GAGGAK", try entrapper.make(record, 1, &counts));
     try std.testing.expectEqual(decoy.EntrapmentCounts{ .pieces = 1, .pieces_reshuffled = 1, .pieces_kept = 1 }, counts);
+}
+
+test "[failure] - [entrapment]: refuses a target-side protein after the first entrapment protein" {
+    const allocator = std.testing.allocator;
+    var entrapper = decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4);
+    defer entrapper.deinit();
+    try entrapper.addTargetSide("PEPTIDEKAAAAAK");
+    const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEK" };
+    var counts: decoy.EntrapmentCounts = .{};
+    _ = try entrapper.make(record, 1, &counts);
+    // The index borrows the store, so a later protein would move the residues it reads.
+    try std.testing.expectError(error.TargetSideAfterEntrapment, entrapper.addTargetSide("GLLR"));
+    _ = try entrapper.make(record, 2, &counts);
 }
 
 test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies differ" {
@@ -425,7 +436,6 @@ test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies 
     // AAAAAK cannot change and stays the target's piece.
     try entrapper.addTargetSide("PEPTIDEKAAAAAKGLLR");
     try entrapper.addTargetSide("PEPTLDEK");
-    try entrapper.finishIndex();
     const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEKAAAAAKGLLR" };
     var counts: decoy.EntrapmentCounts = .{};
     var first: [18]u8 = undefined;
@@ -747,6 +757,17 @@ test "[unit] - [decoy job]: rejects unusable tags and rule-dependent methods wit
     var failure: fasta.Failure = .{};
     const job = decoy.Job{ .options = .{ .entrapment_copies = 1 }, .inputs = &.{.{ .path = "tests/data/decoy.fa", .role = .target }} };
     try std.testing.expectError(error.MissingDecoyRule, decoy.run(std.testing.allocator, std.testing.io, job, &writer, &failure));
+}
+
+test "[unit] - [decoy job]: the report names the rule entrapment generation uses" {
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const inputs = [_]decoy.Input{.{ .path = "in.fa", .role = .target }};
+    const options: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = 1 };
+    try decoy.writeReport(&writer, &inputs, options, .interleaved, .{}, null, null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"rule\": \"trypsin\"") != null);
+    const without: decoy.Options = .{ .entrapment_copies = 1 };
+    try std.testing.expectError(error.MissingDecoyRule, decoy.writeReport(&writer, &inputs, without, .interleaved, .{}, null, null));
 }
 
 test "[unit] - [decoy job]: the report names every setting and count" {

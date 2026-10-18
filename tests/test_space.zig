@@ -760,6 +760,17 @@ test "[failure] - [space command]: rejects requests that do not fit the job" {
     for (cases) |case| try std.testing.expectError(case.err, runCommand(allocator, case.args));
 }
 
+test "[failure] - [space command]: a protein whose mass sum overflows names its record" {
+    // A fixed modification of 10^9 Da on W makes the second protein weigh more than 2^64 nDa.
+    var args = cli.Args.init(&.{ "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+1000000000]@W" });
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var diagnostic: command.Diagnostic = .{};
+    try std.testing.expectError(error.InputTooLarge, space_command.run(std.testing.allocator, std.testing.io, &args, &output.writer, &diagnostic));
+    try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", diagnostic.source.?);
+    try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
+}
+
 test "[property] - [search space]: under reject, records holding ambiguity codes leave the entries they would add" {
     var prng = std.Random.DefaultPrng.init(0xa3b1);
     const random = prng.random();

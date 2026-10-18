@@ -904,6 +904,17 @@ test "[integration] - [digest]: releases reader and growing scratch on allocatio
     }
 }
 
+test "[failure] - [digest command]: a protein whose mass sum overflows names its record" {
+    // A fixed modification of 10^9 Da on W makes the second protein weigh more than 2^64 nDa.
+    var args = cli.Args.init(&.{ "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+1000000000]@W", "--mass", "1:" });
+    var buffer: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var diagnostic: command.Diagnostic = .{};
+    try std.testing.expectError(error.InputTooLarge, command.run(std.testing.allocator, std.testing.io, &args, &writer, &diagnostic));
+    try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", diagnostic.source.?);
+    try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
+}
+
 fn runCustomFileWithAllocator(
     allocator: std.mem.Allocator,
     input_path: []const u8,
