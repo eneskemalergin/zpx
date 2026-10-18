@@ -15,9 +15,10 @@ const unimod = @import("unimod");
 
 pub const Delta = mass.Delta;
 
-/// The most modifications of each kind one plan holds, and the most positions one declaration lists.
+/// The most modifications of each kind one plan holds.
 pub const max_declarations = 32;
-pub const max_targets = 32;
+/// The most positions one declaration lists.
+const max_targets = 32;
 /// The most variable modifications one peptidoform carries, as MSFragger and Comet allow.
 pub const max_variable_limit = 5;
 
@@ -487,6 +488,8 @@ const Entry = struct {
 /// freely; it owns the text of its terms.
 pub const Plan = struct {
     max_variable: u8 = 0,
+    /// Whether `finish` held every Unimod modification to its Unimod sites.
+    strict_sites: bool = false,
     fixed: [max_declarations]Entry = undefined,
     fixed_count: u8 = 0,
     variable: [max_declarations]Entry = undefined,
@@ -615,6 +618,7 @@ pub const Plan = struct {
     /// fixed modification that leaves a residue weighing zero or less; and, with `strict_sites`, a
     /// Unimod modification declared outside its Unimod sites.
     pub fn finish(self: *Plan, max_variable: ?usize, strict_sites: bool) FinishError!void {
+        self.strict_sites = strict_sites;
         if (max_variable) |limit| {
             if (!self.hasVariable()) return error.LimitWithoutVariable;
             self.setMaxVariable(limit) catch return error.InvalidVariableLimit;

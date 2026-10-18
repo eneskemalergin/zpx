@@ -29,7 +29,7 @@ cd -- "$root_dir"
 
 # --- Toolchain and build checks ---
 
-"$ZIG" fmt --check src tests examples build.zig build.zig.zon
+"$ZIG" fmt --check src tests examples tools/unimod build.zig build.zig.zon
 "$ZIG" build test --summary all
 "$ZIG" build test -Doptimize=ReleaseFast --summary all
 set +e
@@ -53,8 +53,11 @@ trap 'rm -f -- "$check_dir"/* && rmdir -- "$check_dir"' EXIT
 # --- Installed command checks ---
 
 "$binary" --help >"$check_dir/help.out" 2>"$check_dir/help.err"
-printf '%s\n' 'Usage: zpx [--help|--version|digest|rules|decoy|check|mods|space]' >"$check_dir/help.expected"
-cmp -- "$check_dir/help.expected" "$check_dir/help.out"
+IFS= read -r first_line <"$check_dir/help.out"
+[[ $first_line == 'Usage: zpx COMMAND [OPTIONS]' ]]
+for name in digest rules decoy check mods space; do
+    grep -q "^  $name " "$check_dir/help.out"
+done
 [[ ! -s $check_dir/help.err ]]
 
 "$binary" --version >"$check_dir/version.out" 2>"$check_dir/version.err"
@@ -68,12 +71,10 @@ unknown_status=$?
 set -e
 [[ $unknown_status -eq 2 ]]
 [[ ! -s $check_dir/unknown.out ]]
-printf '%s\n%s\n' \
-    'error: unknown option: --unknown' \
-    'Usage: zpx [--help|--version|digest|rules|decoy|check|mods|space]' >"$check_dir/unknown.expected"
-cmp -- "$check_dir/unknown.expected" "$check_dir/unknown.err"
+IFS= read -r first_line <"$check_dir/unknown.err"
+[[ $first_line == 'error: unknown option: --unknown' ]]
 
-# --- Digest behavior checks ---
+# --- Command behavior checks ---
 
 # A command's help: on standard output alone, starting with its usage line. The text itself is
 # the command's to state; its tests and this check do not repeat it.
@@ -237,13 +238,13 @@ expect_error 2 'unknown digest profile: "openms:Trypsin"' digest "$check_dir/mis
 expect_error 1 "cannot open FASTA input
   source: \"$check_dir/missing.fa\"
   cause: FileNotFound" digest "$check_dir/missing.fa" --digest trypsin
-expect_error 2 'unexpected argument' digest --help extra
-expect_error 2 'unknown option' digest tests/data/digest.fa --digest=trypsin
+expect_error 2 'unexpected argument: "extra"' digest --help extra
+expect_error 2 'unknown option: "--digest=trypsin"' digest tests/data/digest.fa --digest=trypsin
 for option in --digest --specificity --missed --length --format --cut-after --cut-before --restrict; do
-    expect_error 2 'missing option value' digest tests/data/digest.fa "$option"
+    expect_error 2 "missing option value: \"$option\"" digest tests/data/digest.fa "$option"
 done
-expect_error 2 'missing option value' rules --explain
-expect_error 2 'unknown option' digest --list-profiles
+expect_error 2 'missing option value: "--explain"' rules --explain
+expect_error 2 'unknown option: "--list-profiles"' digest --list-profiles
 expect_error 2 'missing FASTA input' rules --compare trypsin trypsin-low
 for value in '' -1 +1 ' 1' '1 ' 1x 18446744073709551616; do
     expect_error 2 'invalid numeric value' digest "$check_dir/missing.fa" --digest trypsin --missed "$value"
@@ -251,10 +252,10 @@ done
 for value in '' :4 4 0:4 5:4 1:-1 1:2:3 1:18446744073709551616; do
     expect_error 2 'invalid length range' digest "$check_dir/missing.fa" --digest trypsin --length "$value"
 done
-expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --digest lys-c
-expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --length 1: --length 2:
-expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --format count --format tsv
-expect_error 2 'repeated option' digest tests/data/digest.fa --digest trypsin --initiator-met --initiator-met
+expect_error 2 'repeated option: "--digest"' digest tests/data/digest.fa --digest trypsin --digest lys-c
+expect_error 2 'repeated option: "--length"' digest tests/data/digest.fa --digest trypsin --length 1: --length 2:
+expect_error 2 'repeated option: "--format"' digest tests/data/digest.fa --digest trypsin --format count --format tsv
+expect_error 2 'repeated option: "--initiator-met"' digest tests/data/digest.fa --digest trypsin --initiator-met --initiator-met
 expect_error 2 'definition file and digest options are both specified' digest tests/data/digest.fa --definition tests/data/digest-definition.json --digest trypsin
 expect_error 1 "cannot open definition file
   source: \"$check_dir/missing.json\"

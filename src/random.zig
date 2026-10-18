@@ -1,7 +1,7 @@
 //! Named pseudo-random generators, fully specified so a random decoy never changes with a library.
 //!
 //! Seeds come from content: the caller's seed mixed with a record's identifier and residues, so a
-//! result does not depend on input order, sharding, or the thread that made it.
+//! result does not depend on input order or on how the input was split.
 
 const std = @import("std");
 

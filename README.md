@@ -27,9 +27,16 @@ The executable is `zpx`:
 - `zpx decoy`: writes a target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminant, entrapment, and decoy inputs, shuffled-peptide entrapment proteins, and a JSON report of the target-decoy peptide overlap.
 - `zpx mods`: lists the compiled Unimod table, explains one modification (its record, delta, formula, and Unimod's sites), and finds the records, or pairs of records, whose mass matches a shift an open search observed.
 - `zpx check`: reads a database to the end and reports malformed records with their line and column, the residue census, duplicate identifiers and sequences, existing decoy tags, and per-role peptide counts.
-- `zpx space`: builds the target-decoy search space of a definition: every distinct target peptidoform with its exact mass and the proteins it occurs in, its peptide-level decoy, and whether that decoy equals a target. Exact counts come before the build, which runs in a small fixed working set however large the space.
+- `zpx space`: builds the target-decoy search space of a definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, its peptide-level decoy, and whether that decoy equals a target. Span and peptidoform counts come before the build; memory holds the input proteins, one byte per residue, and a fixed working set however large the space.
 
 ## Quick start
+
+A definition file holds the settings that define a peptide set, so the commands that take one agree on it. The examples below use this one as `peptides.json`:
+
+```json
+{"schema": "zpx.definition.v2", "rule": "trypsin", "missed": 2, "length": {"min": 7, "max": 50},
+ "fixed": ["[Carbamidomethyl]@C"], "variable": ["[Oxidation]@M"], "max_variable": 2}
+```
 
 ```bash
 zig build -Doptimize=ReleaseFast
@@ -45,16 +52,35 @@ zpx check target-decoy.fasta --definition peptides.json
 zpx space human.fasta --definition peptides.json --format count
 ```
 
-A definition file holds the settings that define a peptide set, so the commands that take one agree on it:
-
-```json
-{"schema": "zpx.definition.v2", "rule": "trypsin", "missed": 2, "length": {"min": 7, "max": 50},
- "fixed": ["[Carbamidomethyl]@C"], "variable": ["[Oxidation]@M"], "max_variable": 2}
-```
-
 A modification is written as in ProForma 2.1's global modifications, `[TERM]@POSITIONS`: a Unimod name (`Oxidation`) or accession (`UNIMOD:35`), a formula (`Formula:C2H3NO`), or a signed mass, then residues and termini (`M`, `S,T,Y`, `N-term:Q`, `Protein-N-term`), and for a variable one an optional cap (`[Phospho]@S,T,Y^2`). A variable modification may replace a fixed one on its position, as with fixed TMT and a variable protein N-terminal acetyl. Masses come from elemental compositions and the AME2020 atomic masses, as exact integers.
 
-`zpx check` exits 0 for a clean database, 3 when its report is complete but some record is malformed, 1 when it fails, and 2 for a usage error. Each command's `--help` lists its options.
+Every command exits 0 on success, 1 when it fails, 2 for a usage error, and 141 when the reader closes its output early (`zpx digest ... | head`); `zpx check` also exits 3 when its report is complete but some record is malformed. `zpx --help` lists the commands, and each command's `--help` its options.
+
+## Definition files
+
+A `zpx.definition.v2` JSON object. Unknown fields and repeated keys are refused, and errors name the field path.
+
+- `schema`: `"zpx.definition.v2"`, required. A `zpx.definition.v1` document is still read.
+- `rule`: required; a profile name (`"trypsin"`) or a rule object as below.
+- `specificity`: `"full"` (default), `"semi"`, or `"none"`.
+- `missed`: missed cleavages, 0 by default; not with `"none"`.
+- `length`: `{"min": 1, "max": null}`; `null` means unbounded.
+- `initiator_met`: also start peptides after a protein-initial M; `false` by default.
+- `mass`: `{"min": 0, "max": null}` in daltons; peptides outside it are left out.
+- `ambiguity`: `"skip"` (default) leaves out the peptides that need a mass and hold B, J, X, or Z; `"reject"` leaves out every record holding one.
+- `fixed`, `variable`: arrays of modifications written as above; `max_variable` (0 to 5) is required with `variable`.
+- `strict_sites`: refuse a Unimod modification on a position none of its Unimod sites covers; `false` by default.
+
+## Rule files
+
+`--rule-file PATH`, or a definition's `rule`, takes a `zpx.rule.v1` JSON object for a rule the catalog lacks. `tests/data/digest-rule-*.json` holds one of each kind.
+
+- Every rule has `schema` (`"zpx.rule.v1"`), `name` (its own, not a catalog profile's), `kind`, `alphabet` (`"ABCDEFGHIJKLMNOPQRSTUVWXYZ"`), and `boundary` (`"internal"`).
+- `"pockets"`: `direction` (`"after"` or `"before"`), the residues it cuts at (`cut`), and optionally the residues that block a cut (`restrict`: the next residue for `after`, the cut residue for `before`).
+- `"context"`: `accept` lists patterns of residues `before` and `after` the bond, nearest first, each with an optional `reject` that vetoes it; a top-level `reject` vetoes any cut. A position is a residue string or `{"include": "...", "exclude": "..."}`.
+- `"no_cleavage"`: each protein is one peptide.
+
+Residues are uppercase A to Z, each literal: `X` matches X only.
 
 Requires **Zig 0.16.0** exactly and nothing else. Only x86_64 Linux is tested.
 

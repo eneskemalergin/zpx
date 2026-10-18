@@ -1,5 +1,7 @@
 //! Builds the search space of one enzyme profile through the `zpx` package, as an engine would,
-//! and counts its entries.
+//! with the defaults of `zpx space`: full specificity, no missed cleavage, no modifications,
+//! enzyme-reverse decoys, and I read as L for collisions. It prints the targets, the decoys, and
+//! the lightest entry's mass; an engine would read each entry's peptidoform and occurrences too.
 //!
 //! usage: space_count FASTA PROFILE
 

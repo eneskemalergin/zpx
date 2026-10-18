@@ -1,4 +1,5 @@
-//! Residues: the A-Z alphabet and sets of residues.
+//! Residues: the A-Z alphabet, sets of residues, I read as L, and the byte orders peptides sort
+//! by.
 //!
 //! Every letter is literal: an ambiguity code (B, J, X, Z) matches only itself and is never expanded.
 
@@ -100,6 +101,8 @@ pub fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
     }
     return std.math.order(a.len, b.len);
 }
+
+// --- Tests ---
 
 test "[property] - [residue]: a word folds as its letters do" {
     var prng = std.Random.DefaultPrng.init(0xf01d);

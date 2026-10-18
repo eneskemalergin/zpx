@@ -1,9 +1,10 @@
-//! Writes checked tab-separated fields and rows.
+//! Writes tab-separated rows: decimal numbers, and fields checked for the control bytes and DEL
+//! that would break a row.
 
 const std = @import("std");
 
 /// The most decimal digits a `usize` can need.
-pub const max_decimal_digits = std.fmt.count("{d}", .{std.math.maxInt(usize)});
+const max_decimal_digits = std.fmt.count("{d}", .{std.math.maxInt(usize)});
 
 /// Rejects bytes that would change row structure: control bytes and DEL.
 pub fn checkField(bytes: []const u8) error{InvalidField}!void {

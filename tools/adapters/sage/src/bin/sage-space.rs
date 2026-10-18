@@ -3,7 +3,8 @@
 //! The input is the `database` object of a Sage configuration, `fasta` included. The build runs
 //! on one thread, as `zpx` does. Sage reads the whole FASTA, digests every protein, places
 //! static and variable modifications, keeps peptides in the mass window, makes reversed decoys,
-//! and deduplicates; the fragment index that a search adds is not built.
+//! drops decoys equal to a target, and deduplicates; the fragment index that a search adds is
+//! not built.
 
 use sage_core::database::Builder;
 use sage_core::fasta::Fasta;

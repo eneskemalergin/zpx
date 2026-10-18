@@ -1,7 +1,8 @@
 //! Reads normalized protein records from one FASTA input, and writes records back.
 //!
 //! A reader owns its current header and sequence. Returned records borrow
-//! those buffers until the next call to `next`.
+//! those buffers until the next call to `next`. Strict reading stops at the first malformed
+//! record; lenient reading, which `zpx check` uses, logs it and goes on.
 
 const std = @import("std");
 
@@ -319,7 +320,8 @@ pub const Reader = struct {
         try appendChecked(self.allocator, destination, bytes);
         var invalid_offset: usize = 0;
         split.* = splitHeader(destination.items, &invalid_offset) catch |err| {
-            self.failure_column = invalid_offset + 2; // Include the leading `>`.
+            // The column counts the leading `>`.
+            self.failure_column = invalid_offset + 2;
             if (err == error.InvalidIdentifierByte) self.failure_byte = bytes[invalid_offset];
             const log = self.issues orelse return err;
             log.add(.{
@@ -467,29 +469,16 @@ fn splitHeaderAsRead(bytes: []const u8) HeaderSplit {
 /// description, the rest without surrounding spaces and tabs. On failure, `invalid_offset` is
 /// where the identifier starts, or the offending identifier byte.
 fn splitHeader(bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier, InvalidIdentifierByte }!HeaderSplit {
-    var begin: usize = 0;
-    while (begin < bytes.len and isBlank(bytes[begin])) : (begin += 1) {}
-    invalid_offset.* = begin;
-    var end = bytes.len;
-    while (end > begin and isBlank(bytes[end - 1])) : (end -= 1) {}
-    if (begin == end) return error.EmptyIdentifier;
-
-    var token_end = begin;
-    while (token_end < end and !isBlank(bytes[token_end])) : (token_end += 1) {
-        const byte = bytes[token_end];
+    const split = splitHeaderAsRead(bytes);
+    invalid_offset.* = split.identifier_start;
+    if (split.identifier_start == split.identifier_end) return error.EmptyIdentifier;
+    for (bytes[split.identifier_start..split.identifier_end], split.identifier_start..) |byte, at| {
         if (byte < 0x20 or byte == 0x7f) {
-            invalid_offset.* = token_end;
+            invalid_offset.* = at;
             return error.InvalidIdentifierByte;
         }
     }
-    var description_start = token_end;
-    while (description_start < end and isBlank(bytes[description_start])) : (description_start += 1) {}
-    return .{
-        .identifier_start = begin,
-        .identifier_end = token_end,
-        .description_start = description_start,
-        .description_end = end,
-    };
+    return split;
 }
 
 fn appendChecked(

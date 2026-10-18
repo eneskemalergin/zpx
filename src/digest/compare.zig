@@ -73,6 +73,8 @@ pub fn compareReader(
     format: Format,
     writer: *std.Io.Writer,
 ) !Counts {
+    // Each differing bond names the rule that cuts it.
+    if (std.mem.eql(u8, first.canonical_id, second.canonical_id)) return error.SameRuleNames;
     var first_sites: std.ArrayList(usize) = .empty;
     defer first_sites.deinit(allocator);
     var second_sites: std.ArrayList(usize) = .empty;
@@ -118,6 +120,8 @@ pub fn compareReader(
     }
     return counts;
 }
+
+// --- Tests ---
 
 test "[unit] - [rule comparison]: yields the bonds in one site list only, in order" {
     var differences = Differences{ .first = &.{ 2, 5, 9, 12 }, .second = &.{ 3, 5, 12, 14 } };

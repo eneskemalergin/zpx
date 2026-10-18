@@ -1,8 +1,9 @@
-//! Peptide identity: sorted sets of distinct peptides under an identity policy.
+//! Peptide identity: sorted sets of distinct peptides under an identity policy, and the count of
+//! duplicate record identifiers and sequences.
 //!
 //! Peptides are spans of one residue store, so a set costs 16 bytes per peptide besides the
-//! residues it borrows. A set is sorted once and answers membership by binary search and overlap
-//! by merging; peptides are compared by their residues, never by hashes. Peptides hold no zero
+//! residues it borrows. A set is sorted once and answers overlap by merging; an `Index` over it
+//! answers membership. Peptides are compared by their residues, never by hashes. Peptides hold no zero
 //! byte, which orders a shorter peptide before a longer one it begins.
 
 const std = @import("std");
@@ -464,7 +465,7 @@ pub const Index = struct {
         return number;
     }
 
-    /// Whether the indexed set holds `query`, as `PeptideSet.contains`.
+    /// Whether the indexed set holds `query` under its policy.
     pub fn contains(self: *const Index, query: []const u8) bool {
         const prefix = prefixOf(query, self.policy);
         if (query.len >= 5) {

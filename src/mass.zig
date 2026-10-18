@@ -17,7 +17,7 @@ pub const ParseError = error{InvalidMass};
 
 /// The nuclides compositions are written in: a plain symbol names the element's most abundant
 /// isotope, which is what a monoisotopic mass uses; the four stable isotopes labels use are named
-/// with their mass number. These are the 39 that Unimod compositions use.
+/// with their mass number. Unimod's compositions use 31 of these 39.
 pub const Element = enum(u8) {
     H,
     @"2H",
@@ -383,7 +383,6 @@ test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to na
     const table = Residues.standard();
     for (expected) |entry| try std.testing.expectEqual(entry[1], table.of(entry[0]));
     try std.testing.expectEqual(@as(Mass, 18_010_564_683), water);
-    // Exactly the ambiguity codes have no mass.
     // The ambiguity codes, and only they, have no mass.
     for ('A'..'Z' + 1) |letter| try std.testing.expectEqual(std.mem.indexOfScalar(u8, "BJXZ", @intCast(letter)) != null, table.of(@intCast(letter)) == 0);
 }

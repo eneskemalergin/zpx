@@ -125,10 +125,10 @@ pub const Counts = struct {
     tagged: usize = 0,
     entrapment: EntrapmentCounts = .{},
 
-    fn add(self: *Counts, role: Role, residues: usize) error{CountOverflow}!void {
+    fn add(self: *Counts, role: Role, residues: usize) error{CounterOverflow}!void {
         const counts = self.roles.getPtr(role);
         counts.records += 1;
-        counts.residues = std.math.add(usize, counts.residues, residues) catch return error.CountOverflow;
+        counts.residues = std.math.add(usize, counts.residues, residues) catch return error.CounterOverflow;
     }
 };
 
@@ -411,7 +411,8 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Prote
     // Every pass makes the same proteins; only the counting pass counts their pieces.
     var discarded: EntrapmentCounts = .{};
     for (1..@as(usize, options.entrapment_copies) + 1) |copy| {
-        var name_buffer: [2 * max_tag_len + 8]u8 = undefined;
+        // The copy's name (entrapment tag, copy number, `_`), then its decoy's (tag, copy's name).
+        var name_buffer: [3 * max_tag_len + 8]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buffer, "{s}{d}_", .{ options.entrapment_tag, copy }) catch unreachable;
         const sequence = try entrapper.make(record, @intCast(copy), if (counting) &counts.entrapment else &discarded);
         const entrapment = fasta.ProteinRecord{
@@ -451,6 +452,13 @@ pub const Input = struct {
     role: InputRole,
 };
 
+/// How many of `inputs` read standard input (`-`).
+pub fn standardInputs(inputs: []const Input) usize {
+    var count: usize = 0;
+    for (inputs) |input| count += @intFromBool(std.mem.eql(u8, input.path, "-"));
+    return count;
+}
+
 /// One decoy job: how to make decoys, the order to write in, and the inputs.
 pub const Job = struct {
     options: Options,
@@ -459,7 +467,8 @@ pub const Job = struct {
     /// Standard input (`-`) appears at most once, and only in a job that reads it once: not with
     /// `targets-first` or entrapment generation.
     inputs: []const Input,
-    /// Takes every written record, for the overlap section, when set.
+    /// Takes every written record, for the overlap section, when set; it counts duplicates
+    /// (`overlap.Analysis.init` with `count_duplicates`).
     analysis: ?*overlap.Analysis = null,
 };
 
@@ -474,6 +483,17 @@ pub const Result = struct {
 /// target-side pieces for entrapment generation. When the job stops in an input, `failure` says
 /// which and where.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *fasta.Failure) !Result {
+    // The report names every input, and the overlap section counts duplicates.
+    if (job.inputs.len > max_report_inputs) return error.TooManyInputs;
+    if (job.options.entrapment_copies > max_entrapment_copies) return error.InvalidEntrapmentCopies;
+    // Standard input can be read once, and only by a single pass.
+    const stdin_inputs = standardInputs(job.inputs);
+    if (stdin_inputs > 0 and job.order == .@"targets-first") return error.TargetsFirstFromStdin;
+    if (stdin_inputs > 0 and job.options.entrapment_copies > 0) return error.EntrapmentFromStdin;
+    if (stdin_inputs > 1) return error.RepeatedStandardInput;
+    if (job.analysis) |analysis| {
+        if (analysis.duplicates == null) return error.AnalysisWithoutDuplicates;
+    }
     var decoyer = try Decoyer.init(allocator, job.options);
     defer decoyer.deinit();
 

@@ -12,29 +12,33 @@ const mods = @import("mods");
 const rules = @import("rules");
 const space = @import("space");
 
-pub const HELP_TEXT =
+const HELP_TEXT =
     "Usage: zpx space INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
     "                 [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
     "                 [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
     "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan]\n" ++
-    "       zpx space INPUT --definition PATH [inputs, --decoys, --identity, --format]\n" ++
+    "       zpx space INPUT --definition PATH [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
+    "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan]\n" ++
     "\n" ++
-    "Writes the search space of one set definition: every distinct target peptidoform, its decoy, their exact masses, and the proteins each occurs in.\n" ++
-    "RULE and the digestion and modification options are those of zpx digest; see zpx digest --help.\n" ++
+    "Writes the search space of one set definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, and its decoy.\n" ++
+    "RULE is --digest NAME, --rule-file PATH, or --cut-after RESIDUES|--cut-before RESIDUES with optional --restrict RESIDUES; RULE and the digestion and modification options are those of zpx digest (see zpx digest --help).\n" ++
+    "--mass bounds each peptidoform's mass, its modifications included.\n" ++
     "INPUT holds the targets; --contaminants and --entrapment add target-side inputs, and --decoy-input a database that already holds decoys (it needs --decoys none). Each may repeat. One input may be - for standard input.\n" ++
     "Defaults: --decoys enzyme-reverse --identity il --format tsv\n" ++
-    "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side.\n" ++
-    "A decoy whose residues equal a target's, I read as L under --identity il, is kept and flagged as a collision; modifications are not compared.\n" ++
-    "Memory holds the inputs, one byte per residue, and a fixed working set; a larger space is built in more slices of peptide mass, with the same output.\n" ++
+    "\n" ++
+    "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side. --decoys none makes no decoys.\n" ++
+    "A decoy whose residues equal a target's is kept and flagged as a collision; modifications are not compared. --identity il reads I as L in that comparison, exact compares the residues as written; entries stay distinct by their residues as written either way.\n" ++
     "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped; under --ambiguity reject, the records holding them are left out whole and counted as rejected. A peptide longer than 65,534 residues fails the build; bound --length to avoid one.\n" ++
+    "Memory holds the input proteins (one byte per residue, their identifiers, and 16 bytes per record) and a working set of fixed size; a larger space is built in more slices of peptide mass, with the same output.\n" ++
+    "\n" ++
     "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
     "--format tsv writes one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
-    "--format count writes the exact counts after the build: records, residues, spans, skipped, forms (peptidoform occurrences), slices, largest (span occurrences in the largest slice), targets, decoys, collisions.\n" ++
-    "--format plan writes the counts known before the build, from one counting pass that builds nothing.\n" ++
-    "Record numbers and coordinates are zero-based; spans are [start, end) in normalized proteins.\n" ++
+    "--format count writes the exact counts after the build: records, residues, spans (peptide occurrences), skipped, forms (peptidoform occurrences), slices, largest (span occurrences in the largest slice), rejected under --ambiguity reject, targets, decoys, collisions.\n" ++
+    "--format plan writes the counts known before the build, from one counting pass that builds nothing: records, residues, spans, skipped, forms, slices, largest, and rejected under --ambiguity reject.\n" ++
+    "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
     "Output from a failed command may be partial and must be discarded.\n";
 
-pub const Format = enum { tsv, count, plan };
+const Format = enum { tsv, count, plan };
 
 /// The peptide mass that did not fit one slice, for the diagnostic.
 var overfull_text: [160]u8 = undefined;
@@ -58,7 +62,13 @@ pub fn run(
     defer if (owned_definition) |*parsed| parsed.deinit();
     var plan: mods.Plan = .{};
     var rest = cli.Args.init(request.rest.items);
-    const parsed = try command.parseSetOptions(allocator, io, &rest, &owned_rule, &owned_definition, &plan, diagnostic);
+    const parsed = command.parseSetOptions(allocator, io, &rest, &owned_rule, &owned_definition, &plan, diagnostic) catch |err| {
+        // Name the argument from the arguments the set parser read, not this command's.
+        if (diagnostic) |detail| {
+            if (detail.value == null and cli.namesArgument(err)) detail.value = rest.last;
+        }
+        return err;
+    };
 
     request.inputs.finish(parsed.input);
     if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;

@@ -1,6 +1,6 @@
 //! Package root for zpx: protein FASTA in, exactly defined peptide sets and decoys out.
 //!
-//! The API is private and may change without notice until a release promises it.
+//! The API may change without notice until a release promises it.
 
 /// The version `build.zig.zon` declares.
 pub const PRIVATE_VERSION = @import("build_options").version;

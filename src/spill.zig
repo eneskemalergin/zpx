@@ -250,7 +250,6 @@ pub const Sorter = struct {
     /// The radix sort's second array and digit counts, kept between sorts.
     radix_scratch: std.ArrayList(Entry) = .empty,
     radix_counts: []u32 = &.{},
-    count: u64 = 0,
 
     /// `prefix` is the key's first 8 bytes, big-endian, padded with zero bytes: integer order is
     /// byte order on those bytes.
@@ -297,7 +296,6 @@ pub const Sorter = struct {
             .start = @intCast(start),
             .key_len = @intCast(key_len),
         });
-        self.count += 1;
     }
 
     fn keyOf(self: *const Sorter, entry: Entry) []const u8 {

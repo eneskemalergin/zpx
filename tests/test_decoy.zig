@@ -749,6 +749,58 @@ test "[integration] - [decoy job]: roles decide decoys and where records are cou
     try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5 }, decoys.counts.roles.get(.decoy_inputs));
 }
 
+test "[failure] - [decoy job]: refuses more inputs or copies than the report holds, and an analysis without duplicates" {
+    const allocator = std.testing.allocator;
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var failure: fasta.Failure = .{};
+    const input = decoy.Input{ .path = "tests/data/decoy.fa", .role = .target };
+    const many = [_]decoy.Input{input} ** (decoy.max_report_inputs + 1);
+    try std.testing.expectError(error.TooManyInputs, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &many }, &writer, &failure));
+    const copies: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = decoy.max_entrapment_copies + 1 };
+    try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .options = copies, .inputs = &.{input} }, &writer, &failure));
+    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer spill_area.deinit();
+    var analysis = try decoy.overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, false);
+    defer analysis.deinit();
+    try std.testing.expectError(error.AnalysisWithoutDuplicates, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &.{input}, .analysis = &analysis }, &writer, &failure));
+    // Standard input is read once, by one pass.
+    const stdin = decoy.Input{ .path = "-", .role = .target };
+    try std.testing.expectError(error.RepeatedStandardInput, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &.{ stdin, stdin } }, &writer, &failure));
+    try std.testing.expectError(error.TargetsFirstFromStdin, decoy.run(allocator, std.testing.io, .{ .options = .{}, .order = .@"targets-first", .inputs = &.{stdin} }, &writer, &failure));
+}
+
+test "[edge] - [decoy job]: entrapment names keep their copy numbers with the longest tags" {
+    const allocator = std.testing.allocator;
+    const options: decoy.Options = .{
+        .profile = try rules.resolve("trypsin"),
+        .tag = "t" ** decoy.max_tag_len,
+        .entrapment_tag = "e" ** decoy.max_tag_len,
+        .entrapment_copies = decoy.max_entrapment_copies,
+    };
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    var failure: fasta.Failure = .{};
+    _ = try decoy.run(allocator, std.testing.io, .{ .options = options, .inputs = &.{.{ .path = "tests/data/decoy.fa", .role = .target }} }, &output.writer, &failure);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, output.written(), '\n');
+    while (lines.next()) |line| {
+        if (line.len > 0 and line[0] == '>') try names.append(allocator, line[1..]);
+    }
+    std.sort.pdq([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    for (names.items[1..], names.items[0 .. names.items.len - 1]) |name, previous| try std.testing.expect(!std.mem.eql(u8, name, previous));
+    // The last copy's decoy: the tag, then the copy's own name.
+    const last = "t" ** decoy.max_tag_len ++ "e" ** decoy.max_tag_len ++ "16_";
+    var found = false;
+    for (names.items) |name| found = found or std.mem.startsWith(u8, name, last);
+    try std.testing.expect(found);
+}
+
 test "[unit] - [decoy job]: rejects unusable tags and rule-dependent methods without a rule" {
     for ([_][]const u8{ "", "rev ", "a\tb", "x\x01" }) |tag| {
         try std.testing.expectError(error.InvalidTag, decoy.Decoyer.init(std.testing.allocator, .{ .tag = tag }));

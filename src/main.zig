@@ -1,4 +1,5 @@
-//! Runs the private `zpx` command.
+//! Runs the `zpx` command: dispatches to each subcommand, prints its diagnostics, and sets the
+//! exit status.
 
 const std = @import("std");
 
@@ -11,7 +12,22 @@ const rules_command = @import("rules_command");
 const space_command = @import("space_command");
 const zpx = @import("zpx");
 
-const HELP_TEXT = "Usage: zpx [--help|--version|digest|rules|decoy|check|mods|space]\n";
+const HELP_TEXT =
+    "Usage: zpx COMMAND [OPTIONS]\n" ++
+    "       zpx --help | --version\n" ++
+    "\n" ++
+    "Turns protein FASTA into exactly defined peptide sets.\n" ++
+    "\n" ++
+    "Commands:\n" ++
+    "  digest   digest proteins into peptides or peptidoforms under one rule and its limits\n" ++
+    "  rules    list the cleavage rules, explain one, or compare two on a database\n" ++
+    "  decoy    write a target-decoy protein database, with entrapment proteins and a report\n" ++
+    "  check    report a database's records, residues, malformed records, duplicates, and decoy tags\n" ++
+    "  mods     look up Unimod modifications by name, accession, or mass\n" ++
+    "  space    build the target-decoy search space of one set definition\n" ++
+    "\n" ++
+    "Run zpx COMMAND --help for its options.\n" ++
+    "Exit status: 0 success, 1 failure, 2 usage error, 3 when check finds malformed records, 141 when the reader closes the output early.\n";
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -80,6 +96,7 @@ fn run(
         if (std.mem.eql(u8, first, entry[0])) {
             var diagnostic: command.Diagnostic = .{};
             const outcome = entry[1](allocator, io, args, stdout, &diagnostic) catch |err| {
+                if (diagnostic.value == null and cli.namesArgument(err)) diagnostic.value = args.last;
                 try writeDiagnostic(stderr, err, diagnostic);
                 return if (isUsageError(err)) .usage else .failure;
             };
@@ -88,7 +105,8 @@ fn run(
         }
     }
 
-    try stderr.print("error: unknown option: {s}\n{s}", .{ first, HELP_TEXT });
+    const what = if (first.len > 0 and first[0] == '-') "option" else "command";
+    try stderr.print("error: unknown {s}: {s}\n{s}", .{ what, first, HELP_TEXT });
     return .usage;
 }
 
@@ -127,7 +145,7 @@ fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: command.Diagno
 /// (status 1). An error not listed fails with its name.
 const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.MissingInput, .usage, "missing FASTA input" },
-    .{ error.MissingDigest, .usage, "missing --digest profile" },
+    .{ error.MissingDigest, .usage, "missing rule: --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES" },
     .{ error.MissingOptionValue, .usage, "missing option value" },
     .{ error.RepeatedOption, .usage, "repeated option" },
     .{ error.UnexpectedArgument, .usage, "unexpected argument" },
@@ -145,6 +163,7 @@ const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.MissedWithNonSpecific, .usage, "missed cleavages do not apply to non-specific digestion" },
     .{ error.InvalidLength, .usage, "invalid length range" },
     .{ error.InvalidMass, .usage, "invalid mass range" },
+    .{ error.InvalidDaltons, .usage, "invalid mass: expected daltons, at most nine decimals" },
     .{ error.InvalidModification, .usage, "invalid modification" },
     .{ error.ResidueWithoutMass, .usage, "fixed modification leaves a residue weighing zero or less" },
     .{ error.UnknownModification, .usage, "unknown modification" },
@@ -156,6 +175,10 @@ const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.OutsideUnimodSites, .usage, "modification declared outside its Unimod sites" },
     .{ error.ConflictingModes, .usage, "choose one of --list, --explain, and --mass" },
     .{ error.MissingMode, .usage, "missing --list, --explain, or --mass" },
+    .{ error.MissingRulesMode, .usage, "missing --list, --explain, or --compare" },
+    .{ error.MissingComparedRules, .usage, "--compare takes two rules, then INPUT" },
+    .{ error.MassOptionsWithoutMass, .usage, "--tolerance and --combinations need --mass" },
+    .{ error.SettingsWithExplain, .usage, "--explain takes a rule alone, or a definition file" },
     .{ error.InvalidCombinations, .usage, "--combinations must be 1 or 2" },
     .{ error.InvalidValue, .usage, "invalid numeric value" },
     .{ error.InvalidMethod, .usage, "invalid decoy method" },
@@ -188,6 +211,7 @@ const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.RuleFileReadFailed, .failure, "rule file read failed" },
     .{ error.RuleFileTooLarge, .usage, "rule file is too large" },
     .{ error.InvalidRuleFile, .usage, "invalid rule file" },
+    .{ error.SameRuleNames, .usage, "the compared rules share a name" },
     .{ error.InvalidDefinitionFile, .usage, "invalid definition file" },
     .{ error.DefinitionFileOpenFailed, .failure, "cannot open definition file" },
     .{ error.DefinitionFileReadFailed, .failure, "definition file read failed" },
@@ -199,8 +223,7 @@ const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.InvalidIdentifierByte, .failure, "invalid FASTA identifier byte" },
     .{ error.InvalidSequenceByte, .failure, "invalid FASTA sequence byte" },
     .{ error.InputTooLarge, .failure, "input too large" },
-    .{ error.CountOverflow, .failure, "digest count overflow" },
-    .{ error.CounterOverflow, .failure, "digest counter overflow" },
+    .{ error.CounterOverflow, .failure, "a count passed 2^64 - 1" },
     .{ error.InvalidField, .failure, "invalid tabular output field" },
     .{ error.WriteFailed, .failure, "output write failed" },
 };
@@ -250,8 +273,8 @@ fn runForTest(args: []const []const u8, stdout_buffer: []u8, stderr_buffer: []u8
 // --- Tests ---
 
 test "[unit] - [zpx]: writes help to stdout for empty and explicit help arguments" {
-    var stdout_buffer: [256]u8 = undefined;
-    var stderr_buffer: [256]u8 = undefined;
+    var stdout_buffer: [2048]u8 = undefined;
+    var stderr_buffer: [2048]u8 = undefined;
 
     const empty_args = [_][]const u8{};
     const empty_result = try runForTest(empty_args[0..], &stdout_buffer, &stderr_buffer);
@@ -266,9 +289,9 @@ test "[unit] - [zpx]: writes help to stdout for empty and explicit help argument
     try std.testing.expectEqualStrings("", help_result.stderr);
 }
 
-test "[unit] - [zpx]: writes private version to stdout" {
-    var stdout_buffer: [256]u8 = undefined;
-    var stderr_buffer: [256]u8 = undefined;
+test "[unit] - [zpx]: writes its version to stdout" {
+    var stdout_buffer: [2048]u8 = undefined;
+    var stderr_buffer: [2048]u8 = undefined;
     const version_args = [_][]const u8{"--version"};
 
     const result = try runForTest(version_args[0..], &stdout_buffer, &stderr_buffer);
@@ -284,8 +307,8 @@ test "[unit] - [zpx]: writes private version to stdout" {
 }
 
 test "[unit] - [zpx]: rejects unknown arguments on stderr with usage status" {
-    var stdout_buffer: [256]u8 = undefined;
-    var stderr_buffer: [256]u8 = undefined;
+    var stdout_buffer: [2048]u8 = undefined;
+    var stderr_buffer: [2048]u8 = undefined;
     const unknown_args = [_][]const u8{"--unknown"};
 
     const result = try runForTest(unknown_args[0..], &stdout_buffer, &stderr_buffer);
@@ -296,11 +319,16 @@ test "[unit] - [zpx]: rejects unknown arguments on stderr with usage status" {
         "error: unknown option: --unknown\n" ++ HELP_TEXT,
         result.stderr,
     );
+
+    const command_args = [_][]const u8{"search"};
+    const unknown_command = try runForTest(command_args[0..], &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.usage, unknown_command.exit_code);
+    try std.testing.expectEqualStrings("error: unknown command: search\n" ++ HELP_TEXT, unknown_command.stderr);
 }
 
 test "[unit] - [zpx]: rejects extra arguments without partial output" {
-    var stdout_buffer: [256]u8 = undefined;
-    var stderr_buffer: [256]u8 = undefined;
+    var stdout_buffer: [2048]u8 = undefined;
+    var stderr_buffer: [2048]u8 = undefined;
     const extra_args = [_][]const u8{ "--help", "extra" };
 
     const result = try runForTest(extra_args[0..], &stdout_buffer, &stderr_buffer);
@@ -320,7 +348,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
     }{
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa" },
-            .message = "error: missing --digest profile\n",
+            .message = "error: missing rule: --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES\n",
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "unknown" },
@@ -348,7 +376,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
                 "--missed",
                 "2",
             },
-            .message = "error: repeated option\n",
+            .message = "error: repeated option: \"--missed\"\n",
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--missed", "1" },
@@ -370,7 +398,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
                 "--digest",
                 "trypsin",
             },
-            .message = "error: unexpected argument\n",
+            .message = "error: unexpected argument: \"tests/data/digest.fa\"\n",
         },
     };
 
@@ -543,7 +571,7 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    relation: exact\n" ++
             "    source: project\n" ++
             "    selector: project:trypsin_p\n" ++
-            "    revision: private\n" ++
+            "    revision: zpx\n" ++
             "    expression: cut after KR\n" ++
             "    note: \n" ++
             "  [1]\n" ++
@@ -700,7 +728,7 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
         "    relation: exact\n" ++
         "    source: project\n" ++
         "    selector: custom\n" ++
-        "    revision: private\n" ++
+        "    revision: zpx\n" ++
         "    expression: bounded residue sets, fixed contexts, or no cleavage\n" ++
         "    note: executable custom input; no comparator is implied\n";
     for (cases) |case| {
@@ -791,7 +819,7 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
         const invalid = try runForTest(args, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.usage, invalid.exit_code);
         try std.testing.expectEqualStrings("", invalid.stdout);
-        try std.testing.expectEqualStrings("error: unexpected argument\n", invalid.stderr);
+        try std.testing.expectEqualStrings("error: --explain takes a rule alone, or a definition file\n", invalid.stderr);
     }
 }
 
@@ -899,16 +927,16 @@ test "[cli] - [rule comparison]: reports the bonds only one rule cuts, with cont
 
 test "[cli] - [rule comparison]: rejects incomplete and unknown requests with usage status" {
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{"rules"}, .message = "error: missing option value\n" },
-        .{ .args = &.{ "rules", "trypsin" }, .message = "error: unexpected argument\n" },
-        .{ .args = &.{ "rules", "--list", "extra" }, .message = "error: unexpected argument\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin" }, .message = "error: missing option value\n" },
+        .{ .args = &.{"rules"}, .message = "error: missing --list, --explain, or --compare\n" },
+        .{ .args = &.{ "rules", "trypsin" }, .message = "error: unexpected argument: \"trypsin\"\n" },
+        .{ .args = &.{ "rules", "--list", "extra" }, .message = "error: unexpected argument: \"extra\"\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin" }, .message = "error: --compare takes two rules, then INPUT\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low" }, .message = "error: missing FASTA input\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "Trypsin", "tests/data/digest.fa" }, .message = "error: unknown digest profile: \"Trypsin\"\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "fasta" }, .message = "error: invalid output format\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "tsv", "--format", "count" }, .message = "error: repeated option\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "tests/data/digest.fa" }, .message = "error: unexpected argument\n" },
-        .{ .args = &.{ "digest", "--list-profiles" }, .message = "error: unknown option\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "tsv", "--format", "count" }, .message = "error: repeated option: \"--format\"\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "tests/data/digest.fa" }, .message = "error: unexpected argument: \"tests/data/digest.fa\"\n" },
+        .{ .args = &.{ "digest", "--list-profiles" }, .message = "error: unknown option: \"--list-profiles\"\n" },
     };
     for (cases) |case| {
         var stdout_buffer: [256]u8 = undefined;

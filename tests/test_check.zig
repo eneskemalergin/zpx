@@ -280,6 +280,20 @@ test "[integration] - [check command]: a definition's fixed modifications move p
     try std.testing.expectEqual(@as(i64, 1), occurrences.object.get("targets").?.integer);
 }
 
+test "[failure] - [check]: refuses an invalid extra tag and standard input twice" {
+    const allocator = std.testing.allocator;
+    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer spill_area.deinit();
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var failure: fasta.Failure = .{};
+    const input = decoy.Input{ .path = "tests/data/decoy.fa", .role = .target };
+    // An empty prefix would make every record a tagged one.
+    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &.{input}, &.{""}, null, &spill_area, &writer, &failure));
+    const stdin = decoy.Input{ .path = "-", .role = .target };
+    try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &.{ stdin, stdin }, &.{}, null, &spill_area, &writer, &failure));
+}
+
 test "[failure] - [check command]: rejects incomplete and repeated requests" {
     const cases = [_]struct { args: []const []const u8, err: anyerror }{
         .{ .args = &.{}, .err = error.MissingInput },

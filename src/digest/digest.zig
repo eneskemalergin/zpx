@@ -1,4 +1,6 @@
-//! Runs digestion over records from a FASTA reader: full, semi-specific, or non-specific spans.
+//! Runs digestion over records from a FASTA reader: full, semi-specific, or non-specific spans,
+//! optionally in a mass window and with modifications, written as TSV, FASTA, peptidoforms, or
+//! counts.
 
 const std = @import("std");
 
@@ -57,7 +59,7 @@ pub const SpanSet = struct {
     initiator_met: bool = false,
     /// Keeps only spans whose peptide mass is in the window; null keeps spans of any mass and
     /// spans with ambiguous residues.
-    mass: ?MassWindow = null,
+    mass: ?mass.Window = null,
     /// Whether a non-specific set finds its sites, which only its missed counts and the site
     /// count read. False skips them: non-specific spans then report no missed cleavages.
     nonspecific_sites: bool = true,
@@ -75,8 +77,6 @@ pub const SpanSet = struct {
 pub const Ambiguity = enum { skip, reject };
 
 pub const ambiguity_codes = "BJXZ";
-
-pub const MassWindow = mass.Window;
 
 /// The spans of one protein at a time, as coordinates into its sequence: no text, and no
 /// allocation per protein once the site buffer has grown to the longest protein.
@@ -369,7 +369,7 @@ fn runForms(
     // from prefix sums.
     if (options.format == .count and options.set.mass == null and !plan.capped and plan.formsHaveMass(options.set.min_len)) return countForms(allocator, reader, options.set, plan, writer);
     const unbounded = std.math.maxInt(mass.Mass);
-    const window = options.set.mass orelse MassWindow{};
+    const window = options.set.mass orelse mass.Window{};
     const bounds = plan.deltaBounds();
     var span_set = options.set;
     span_set.mass = .{

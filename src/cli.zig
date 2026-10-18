@@ -1,4 +1,4 @@
-//! Command-line argument handling and process statuses.
+//! The argument cursor every command parses with, and the exit statuses of `zpx`.
 
 const std = @import("std");
 
@@ -18,10 +18,17 @@ pub const Error = error{
     UnexpectedArgument,
 };
 
+/// Whether `err` is about one argument, the last one a command took, which its message names.
+pub fn namesArgument(err: anyerror) bool {
+    return err == error.UnknownOption or err == error.UnexpectedArgument or err == error.RepeatedOption or err == error.MissingOptionValue;
+}
+
 /// Advances through the arguments after the executable name.
 pub const Args = struct {
     values: []const []const u8,
     index: usize = 0,
+    /// The argument `next` returned last.
+    last: ?[]const u8 = null,
 
     /// Creates a cursor over `values` without taking ownership of the slice.
     pub fn init(values: []const []const u8) Args {
@@ -32,6 +39,7 @@ pub const Args = struct {
         if (self.index == self.values.len) return null;
         const value = self.values[self.index];
         self.index += 1;
+        self.last = value;
         return value;
     }
 

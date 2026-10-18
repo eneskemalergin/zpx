@@ -9,22 +9,22 @@ const compare = @import("compare");
 const definition = @import("definition");
 const rules = @import("rules");
 
-pub const HELP_TEXT =
+const HELP_TEXT =
     "Usage: zpx rules --list\n" ++
     "       zpx rules --explain NAME\n" ++
+    "       zpx rules --explain --digest NAME\n" ++
     "       zpx rules --explain --rule-file PATH\n" ++
     "       zpx rules --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]\n" ++
     "       zpx rules --explain --definition PATH\n" ++
-    "       zpx rules --compare RULE RULE INPUT [--format tsv|count]\n" ++
+    "       zpx rules --compare NAME|FILE NAME|FILE INPUT [--format tsv|count]\n" ++
     "\n" ++
-    "--list writes the profile catalog: name, shape, summary, and evidence.\n" ++
+    "--list writes the profile catalog as TSV: name; shape (residue_set: cuts at listed residues, with optional blocking residues; fixed_context: cuts by patterns of several positions; no_cleavage); a one-line summary; and evidence, the sources the profile was checked against, each as role:source:identity@revision=what it says[agreement, note], separated by ;.\n" ++
     "--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting.\n" ++
-    "--compare reports the bonds of INPUT where exactly one of the two rules cuts.\n" ++
-    "RULE is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json.\n" ++
-    "INPUT is a FASTA path or - for standard input.\n" ++
+    "--compare reports the bonds of INPUT where exactly one of the two rules cuts. Each rule is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json; the two need different names.\n" ++
+    "INPUT is a FASTA path or - for standard input. --format defaults to tsv.\n" ++
     "TSV rows give the record, the identifier, the bond (zero-based: between residues bond - 1 and bond), the rule that cuts it, and up to four residues on each side of it.\n" ++
-    "Count output reports records, residues, each rule's sites, and the bonds only the first or only the second rule cuts.\n" ++
-    "Profile names are case-sensitive canonical identities.\n" ++
+    "--format count writes one line: records, residues, first_sites and second_sites (each rule's sites), and first_only and second_only (the bonds only that rule cuts).\n" ++
+    "Profile names are case-sensitive: trypsin, not Trypsin.\n" ++
     "Output from a failed command may be partial and must be discarded.\n";
 
 /// Runs one `zpx rules` request. Resets `diagnostic` and fills it on failure.
@@ -36,11 +36,8 @@ pub fn run(
     diagnostic: ?*command.Diagnostic,
 ) !void {
     if (diagnostic) |detail| detail.* = .{};
-    const request = args.next() orelse return error.MissingOptionValue;
-    if (std.mem.eql(u8, request, "--help")) {
-        try args.requireEnd();
-        return writer.writeAll(HELP_TEXT);
-    }
+    if (try args.help(writer, HELP_TEXT)) return;
+    const request = args.next() orelse return error.MissingRulesMode;
     if (std.mem.eql(u8, request, "--list")) {
         try args.requireEnd();
         return rules.writeCatalog(writer);
@@ -76,7 +73,7 @@ fn compareRules(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, write
     };
     var profiles: [2]rules.Profile = undefined;
     for (&profiles, &owned) |*profile, *slot| {
-        const text = try args.requireValue();
+        const text = args.next() orelse return error.MissingComparedRules;
         profile.* = if (std.mem.indexOfScalar(u8, text, '/') != null or std.mem.endsWith(u8, text, ".json"))
             try command.loadRuleFile(allocator, io, text, slot, diagnostic)
         else

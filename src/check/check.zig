@@ -26,7 +26,7 @@ pub const Tag = struct {
 /// Decoy tags looked for besides those the caller adds. The suffixes are the long ones decoy
 /// tools append (SearchGUI's `-REVERSED`, OpenMS's affixes): a short one such as `_REV` could be
 /// the species code that ends a UniProt entry name.
-pub const common_tags = [_]Tag{
+const common_tags = [_]Tag{
     .{ .text = "rev_" },
     .{ .text = "REV_" },
     .{ .text = "DECOY_" },
@@ -51,7 +51,7 @@ pub const max_tags = common_tags.len + 16;
 pub const rare_letters = "BJOUXZ";
 
 /// The most examples listed per kind of duplicate.
-pub const max_examples = 20;
+const max_examples = 20;
 
 pub const InputCounts = struct {
     path: []const u8,
@@ -77,11 +77,13 @@ pub const Checker = struct {
     duplicates: identity.Duplicates,
     analysis: ?*overlap.Analysis,
 
-    /// `extra_tags` are prefixes. Duplicates spill to `scratch`.
-    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{TooManyTags}!Checker {
+    /// `extra_tags` are prefixes, each a valid decoy tag (`decoy.checkTag`). Duplicates spill to
+    /// `scratch`.
+    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag }!Checker {
         var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis };
         for (common_tags) |tag| checker.addTag(tag);
         for (extra_tags) |tag| {
+            try decoy.checkTag(tag);
             if (checker.tag_count == max_tags) return error.TooManyTags;
             checker.addTag(.{ .text = tag });
         }
@@ -163,6 +165,7 @@ pub fn run(
     failure: *fasta.Failure,
 ) !bool {
     if (inputs.len > decoy.max_report_inputs) return error.TooManyInputs;
+    if (decoy.standardInputs(inputs) > 1) return error.RepeatedStandardInput;
     var checker = try Checker.init(allocator, extra_tags, analysis, scratch);
     defer checker.deinit();
     var counts: [decoy.max_report_inputs]InputCounts = undefined;

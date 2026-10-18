@@ -1,4 +1,6 @@
-//! Canonical semantic digestion rules and their source evidence.
+//! Cleavage rules: the catalog of named profiles with their source evidence, rules from residue
+//! flags, the `zpx.rule.v1` rule-file compiler with its field diagnostics, and the text that lists
+//! and explains rules.
 
 const std = @import("std");
 
@@ -155,7 +157,7 @@ const CUSTOM_DEFINITION = RuleDefinition{
         .relation = .exact,
         .source = "project",
         .selector = "custom",
-        .revision = "private",
+        .revision = "zpx",
         .expression = "bounded residue sets, fixed contexts, or no cleavage",
         .note = "executable custom input; no comparator is implied",
     }},
@@ -1316,7 +1318,7 @@ fn projectEvidence(selector: []const u8, expression: []const u8) Evidence {
         .exact,
         "project",
         selector,
-        "private",
+        "zpx",
         expression,
         "",
     );
@@ -1555,6 +1557,9 @@ fn compileRuleDocument(
 
     const label = try ruleFileString(&object, "name", diagnostic);
     validateRuleLabel(label) catch return invalidRuleField(diagnostic, "name", "expected 1 through 128 bytes without ASCII whitespace or control bytes");
+    // A profile's name promises its behavior, and flag rules are named `custom`.
+    if (std.mem.eql(u8, label, CUSTOM_DEFINITION.canonical_id)) return invalidRuleField(diagnostic, "name", "names a catalog profile or custom; a rule file takes a name of its own");
+    if (resolve(label)) |_| return invalidRuleField(diagnostic, "name", "names a catalog profile or custom; a rule file takes a name of its own") else |_| {}
 
     const alphabet = try ruleFileString(&object, "alphabet", diagnostic);
     if (!std.mem.eql(u8, alphabet, RULE_FILE_ALPHABET)) return invalidRuleField(diagnostic, "alphabet", "expected ABCDEFGHIJKLMNOPQRSTUVWXYZ");
@@ -1832,7 +1837,7 @@ fn validateRuleResidues(bytes: []const u8, key: ?[]const u8, diagnostic: ?*RuleF
 fn validateRuleLabel(label: []const u8) ResolveError!void {
     if (label.len == 0 or label.len > 128) return error.InvalidRuleFile;
     for (label) |byte| {
-        if (byte < 0x21 or byte == 0x7f or byte == '\t') return error.InvalidRuleFile;
+        if (byte < 0x21 or byte == 0x7f) return error.InvalidRuleFile;
     }
 }
 

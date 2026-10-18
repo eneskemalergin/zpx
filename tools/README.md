@@ -10,7 +10,7 @@ Set `ZIG` to an absolute path to Zig 0.16.0:
 ZIG=/path/to/zig-0.16.0/zig tools/check.sh
 ```
 
-`check.sh` checks formatting, runs Debug and ReleaseFast tests, verifies that ReleaseSmall is rejected, builds the stripped ReleaseFast executable, and checks its CLI behavior. Its fixtures cover profile inspection, rule comparison, custom rules, decoy output and its report, file and stdin input, diagnostics, and output failures. The output-failure checks use Linux `/dev/full`.
+`check.sh` checks formatting, runs Debug and ReleaseFast tests, verifies that ReleaseSmall is rejected, builds the stripped ReleaseFast executable, and checks its CLI behavior. Its fixtures cover every command: digestion and its formats, modifications and peptidoforms, profile inspection, rule comparison, custom rules, decoy output and its report, database checks, the search space, file and stdin input, diagnostics, and output failures. The output-failure checks use Linux `/dev/full`.
 
 The script accepts no arguments and builds from the existing checkout. It does not install comparison tools or compare their results with `zpx`.
 

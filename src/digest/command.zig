@@ -1,4 +1,5 @@
-//! Parses `zpx digest` arguments, opens its files, and runs the digest job.
+//! Parses `zpx digest` arguments, opens its files, and runs the digest job. Its argument
+//! parsing, input roles, document reading, and diagnostics serve the other commands too.
 
 const std = @import("std");
 
@@ -27,20 +28,22 @@ pub const Diagnostic = struct {
 };
 
 const HELP_TEXT =
-    "Usage: zpx digest INPUT --digest NAME [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
-    "                        [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
-    "                        [--format tsv|fasta|count|forms]\n" ++
+    "Usage: zpx digest INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
+    "                  [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
+    "                  [--format tsv|fasta|count|forms]\n" ++
     "       zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]\n" ++
     "\n" ++
+    "Cuts every protein of INPUT at the rule's sites and writes the peptides the options admit.\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
-    "Defaults: --specificity full --missed 0 --length 1: --format tsv\n" ++
+    "RULE is --digest NAME (a catalog profile; zpx rules --list shows them, zpx rules --explain NAME one of them), --cut-after RESIDUES or --cut-before RESIDUES with optional --restrict RESIDUES, or --rule-file PATH.\n" ++
+    "Defaults: --specificity full --missed 0 --length 1: --ambiguity skip --format tsv\n" ++
+    "\n" ++
     "--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring.\n" ++
     "--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.\n" ++
     "--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.\n" ++
     "--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.\n" ++
-    "--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded.\n" ++
-    "With --mass, peptides containing B, J, X, or Z have no mass and are left out.\n" ++
-    "--ambiguity reject leaves out every record holding B, J, X, or Z, with or without --mass; the default, skip, leaves out only the peptides that need a mass and hold one.\n" ++
+    "--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded. Peptides holding B, J, X, or Z have no mass and are left out.\n" ++
+    "--ambiguity skip leaves out only the peptides that need a mass and hold B, J, X, or Z; reject leaves out every record holding one, with or without --mass.\n" ++
     "Masses are exact decimals with at most nine places; residue masses sum AME2020 monoisotopic element masses.\n" ++
     "\n" ++
     "MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS, and for a variable one optionally ^N.\n" ++
@@ -52,23 +55,21 @@ const HELP_TEXT =
     "A variable MOD ending in ^N (1 to 5), as [Phospho]@S,T,Y^2, carries at most N of that modification in one peptidoform.\n" ++
     "--strict-sites refuses a Unimod modification on a position none of its Unimod specificities covers.\n" ++
     "Unimod is the snapshot of 2026-02-17; modification masses sum AME2020 element masses over each composition.\n" ++
+    "\n" ++
+    "--format tsv writes one row per peptide occurrence: record, identifier, start, end, missed, peptide.\n" ++
+    "--format fasta writes one record per peptide occurrence, headed by the protein's identifier.\n" ++
     "--format forms writes one row per peptidoform: record, identifier, start, end, missed, the ProForma 2.1 peptidoform with every modification inline, and its mass with nine decimals; --mass applies to that mass.\n" ++
-    "With modifications that are not fixed on residues anywhere, --format count adds peptidoforms, the peptides a variable modification may take, and the most forms of one peptide; tsv and fasta take only fixed modifications on residues, which then apply to --mass.\n" ++
-    "No empty peptides are emitted.\n" ++
-    "Lowercase ASCII is uppercased. A-Z are literal residues, not wildcards.\n" ++
-    "TSV preserves duplicate occurrences in input, start, then end order.\n" ++
-    "FASTA emits one record per accepted occurrence using the input identifier token as its header.\n" ++
-    "FASTA preserves duplicate occurrences in input, start, then end order.\n" ++
-    "Record numbers and coordinates are zero-based; spans use [start, end) in normalized proteins.\n" ++
-    "Count output reports records, residues, internal sites, and accepted occurrences; with --mass or forms, also the occurrences skipped for holding B, J, X, or Z; with --ambiguity reject, also the records rejected.\n" ++
+    "--format count writes one line: records, residues, sites (internal cleavage sites), and peptides (occurrences written); with --mass, skipped (peptides left out for B, J, X, or Z); with --ambiguity reject, rejected (records). Modifications other than fixed ones on residues anywhere add skipped, peptidoforms, modifiable (peptides a variable modification may take), and most_forms (the most forms of one peptide).\n" ++
+    "tsv and fasta write peptides, not peptidoforms: they take fixed modifications on residues anywhere, and only with --mass, whose masses those modifications shift. Other modifications need forms or count.\n" ++
+    "Rows come in input order, then by start, then by end; a peptide that occurs twice is written twice.\n" ++
+    "Lowercase letters are read as uppercase; A-Z are literal residues, not wildcards.\n" ++
+    "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
     "Output from a failed command may be partial and must be discarded.\n" ++
     "\n" ++
-    "Profile names are case-sensitive canonical identities. Use zpx rules --list for the catalog or zpx rules --explain NAME for one rule.\n" ++
-    "Custom rules use --cut-after RESIDUES or --cut-before RESIDUES, with optional --restrict RESIDUES.\n" ++
-    "Complex custom rules use --rule-file PATH with the bounded zpx.rule.v1 JSON format.\n" ++
-    "--definition PATH reads the rule and every digestion setting from one zpx.definition.v2 (or v1) JSON file; only --format may accompany it.\n" ++
-    "For --cut-after, --restrict excludes the next residue; for --cut-before, it excludes the cut residue.\n" ++
-    "Custom rules are bounded residue sets or fixed-width contexts; arbitrary regular expressions are not accepted.\n";
+    "Profile names are case-sensitive: trypsin, not Trypsin.\n" ++
+    "For --cut-after, --restrict blocks a cut when the next residue is one of its residues; for --cut-before, when the cut residue is.\n" ++
+    "--rule-file PATH reads a zpx.rule.v1 JSON rule: residue pockets, or contexts of several positions with exceptions. Regular expressions are not accepted.\n" ++
+    "--definition PATH reads the rule and every digestion setting from one zpx.definition.v2 (or v1) JSON file; only --format may accompany it.\n";
 
 // --- Command ---
 
@@ -274,9 +275,7 @@ pub const Inputs = struct {
 
     /// How many of the inputs are standard input (`-`).
     pub fn standardInputs(self: *const Inputs) usize {
-        var count: usize = 0;
-        for (self.items()) |input| count += @intFromBool(std.mem.eql(u8, input.path, "-"));
-        return count;
+        return decoy.standardInputs(self.items());
     }
 };
 
@@ -420,7 +419,7 @@ fn parseOptions(
 
     const mass_seen = mass_window != null or !plan.isEmpty() or max_variable != null or strict_sites;
     if (mode == .inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen or ambiguity != null)) {
-        return error.UnexpectedArgument;
+        return error.SettingsWithExplain;
     }
     plan.finish(max_variable, strict_sites) catch |err| {
         // Name the declaration at fault.
@@ -542,6 +541,7 @@ pub fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
     for (plan.declarationTexts(.fixed, &texts)) |text| try writer.print("  fixed: {s}\n", .{text});
     for (plan.declarationTexts(.variable, &texts)) |text| try writer.print("  variable: {s}\n", .{text});
     if (plan.hasVariable()) try writer.print("  max_variable: {d}\n", .{plan.max_variable});
+    if (!plan.isEmpty()) try writer.print("  strict_sites: {}\n", .{plan.strict_sites});
 }
 
 fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {

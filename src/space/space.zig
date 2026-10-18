@@ -50,7 +50,7 @@ pub const slice_capacity: usize = 3 << 19;
 const record_block_shift = 10;
 
 /// The longest peptide in a space: slots, one past each residue, are 16-bit.
-pub const max_peptide_len = std.math.maxInt(u16) - 1;
+const max_peptide_len = std.math.maxInt(u16) - 1;
 
 /// The set definition of one search space.
 pub const Settings = struct {
@@ -201,12 +201,6 @@ pub const Occurrences = struct {
         return .{ .occurrences = self };
     }
 
-    /// The representative occurrence.
-    pub fn first(self: Occurrences) Occurrence {
-        var occurrences = self.iterator();
-        return occurrences.next().?;
-    }
-
     /// How many records hold the entry, the roles of their inputs, and the representative
     /// occurrence, in one walk.
     pub fn spread(self: Occurrences) Spread {
@@ -292,7 +286,7 @@ pub const Entry = struct {
 const empty_plan = mods.Plan{};
 
 /// The header of `writeTable`.
-pub const table_header = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
+const table_header = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
 
 /// Writes `value` in decimal straight into the writer's buffer.
 fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
@@ -975,7 +969,7 @@ const Run = struct {
     /// holds them in protein order, not mass order.
     offset: u32,
     residues_len: u16,
-    /// The first four residues, I read as L, as `Item.prefix`.
+    /// The first four residues, I read as L, as `prefixOf` packs them.
     prefix: u32,
     /// One form, without a placement, at the peptide mass, held by every occurrence: no record
     /// in `forms`.
@@ -1834,13 +1828,13 @@ fn placement(placer: *const mods.Placer, depth: usize) Placement {
     return result;
 }
 
-/// A placement moved with its residues into the decoy; group modifications stay.
 /// Where the mark on residue slot `slot` of a peptide of `len` residues goes in its decoy, for a
 /// residue the decoy moves: `Space.decoyPosition` in slots, which count from 1.
 fn mirroredSlot(side: rules.Direction, slot: u32, len: u32) u32 {
     return @intCast(Space.decoyPosition(side, slot - 1, len) + 1);
 }
 
+/// A placement moved with its residues into the decoy; group modifications stay.
 fn mirror(source: Placement, len: u32, side: rules.Direction) Placement {
     // Marks come in slot order; the reversed residues' marks come out in reverse.
     var result: Placement = .{};

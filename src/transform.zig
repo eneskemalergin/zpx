@@ -26,7 +26,7 @@ pub const Cut = struct {
     /// Whether `letters` holds every cleavage residue.
     vector: bool,
 
-    pub const max_letters = 8;
+    const max_letters = 8;
 
     pub fn init(set: residue.Set) Cut {
         var cut: Cut = .{ .table = @splat(false), .letters = @splat(0), .letter_count = 0, .vector = true };
@@ -161,7 +161,7 @@ pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize,
 pub const Classes = struct {
     of: [256]u8,
 
-    pub const fixed: u8 = 0xff;
+    const fixed: u8 = 0xff;
 
     pub fn init(rule: rules.Rule) Classes {
         var signatures: [26]u128 = @splat(0);

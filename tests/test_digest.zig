@@ -7,6 +7,7 @@ const fasta = @import("fasta");
 const fuzz = @import("fuzz");
 const digest = @import("digest");
 const command = @import("command");
+const compare = @import("compare");
 const definition = @import("definition");
 const cleavage = @import("cleavage");
 const mods = @import("mods");
@@ -1718,6 +1719,33 @@ test "[integration] - [custom rule file]: owns its label and contexts after inpu
     try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "profile: owned\n"));
 }
 
+test "[unit] - [definition file]: an explanation writes every modification setting, strict sites included" {
+    var args = cli.Args.init(&.{ "--explain", "--definition", "tests/data/digest-definition-strict.json" });
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try rules_command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
+    try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "  variable: [Oxidation]@M\n  max_variable: 1\n  strict_sites: true\n"));
+}
+
+test "[failure] - [custom rule file]: refuses a catalog profile's name, and a comparison of two rules with one name" {
+    for ([_][]const u8{ "trypsin", "custom" }) |name| {
+        const document = try std.fmt.allocPrint(std.testing.allocator,
+            \\{{"schema":"zpx.rule.v1","name":"{s}","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}}
+        , .{name});
+        defer std.testing.allocator.free(document);
+        var diagnostic: rules.RuleFileDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.compileRuleFile(std.testing.allocator, document, &diagnostic));
+        try std.testing.expectEqualStrings("name", diagnostic.field().?);
+    }
+    var source = std.Io.Reader.fixed(">p\nAAKAARAAKPAA\n");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    defer reader.deinit();
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const trypsin = try rules.resolve("trypsin");
+    try std.testing.expectError(error.SameRuleNames, compare.compareReader(std.testing.allocator, &reader, trypsin, trypsin, .tsv, &writer));
+}
+
 test "[failure] - [custom rule file]: rejects nested exclusion fields" {
     const prefix =
         \\{"schema":"zpx.rule.v1","name":"nested","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
@@ -2368,7 +2396,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             }
             // `maxInt` means no upper bound; as a lower bound it is out of range.
             const low = @min(bounds[0], bounds[1]);
-            break :mass_window digest.MassWindow{ .min = if (low == std.math.maxInt(mass.Mass)) 0 else low, .max = @max(bounds[0], bounds[1]), .residues = residues };
+            break :mass_window mass.Window{ .min = if (low == std.math.maxInt(mass.Mass)) 0 else low, .max = @max(bounds[0], bounds[1]), .residues = residues };
         };
         var count: usize = 0;
         var skipped: usize = 0;
@@ -2628,7 +2656,7 @@ test "[failure] - [mass window]: rejects malformed mass options" {
     var args = cli.Args.init(&.{ "--explain", "--digest", "trypsin", "--mass", "1:" });
     var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try std.testing.expectError(error.UnexpectedArgument, rules_command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
+    try std.testing.expectError(error.SettingsWithExplain, rules_command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
     try std.testing.expectEqualStrings("", writer.buffered());
 }
 
@@ -2786,7 +2814,6 @@ test "[property] - [residue]: the FASTA reader accepts exactly the alphabet, in 
 }
 
 test "[property] - [rule comparison]: rows are the bonds where exactly one rule's oracle cuts" {
-    const compare = @import("compare");
     var prng = std.Random.DefaultPrng.init(0xc0a9);
     const random = prng.random();
     const ids = rules.catalogIds();
@@ -2803,6 +2830,8 @@ test "[property] - [rule comparison]: rows are the bonds where exactly one rule'
         const offset = if (round % 2 == 0) 1 else random.uintLessThan(usize, ids.len);
         const first = rules.resolve(ids[first_index]) catch continue;
         const second = rules.resolve(ids[(first_index + offset) % ids.len]) catch continue;
+        // A rule compared with itself is refused: every bond would name one rule.
+        if (std.mem.eql(u8, first.canonical_id, second.canonical_id)) continue;
         var letters: [52]u8 = undefined;
         const first_letters = ruleLetters(first.rule, letters[0..26]);
         const second_letters = ruleLetters(second.rule, letters[26..52]);

@@ -1,4 +1,4 @@
-//! Finds cleavage sites and peptide windows for a digest.
+//! Finds cleavage sites, and enumerates and counts a protein's spans under a digest's limits.
 
 const std = @import("std");
 
@@ -14,7 +14,7 @@ pub const Error = error{
     InvalidLength,
     InvalidMass,
     InputTooLarge,
-    CountOverflow,
+    CounterOverflow,
 };
 
 /// Hot per-protein kernels are compiled out of line and start on a cache-line boundary,
@@ -286,7 +286,7 @@ pub noinline fn countAcceptedWindows(
         {
             last_end += 1;
         }
-        count = std.math.add(usize, count, last_end - first_end + 1) catch return error.CountOverflow;
+        count = std.math.add(usize, count, last_end - first_end + 1) catch return error.CounterOverflow;
     }
     return count;
 }
@@ -487,7 +487,7 @@ noinline fn countBoundedSpans(sites: []const usize, sequence_len: usize, options
             const protein_end: usize = if (range.last == sequence_len) 1 else 0;
             break :blk past_last - first_site + protein_end;
         };
-        count = std.math.add(usize, count, ends) catch return error.CountOverflow;
+        count = std.math.add(usize, count, ends) catch return error.CounterOverflow;
     }
     return count;
 }
@@ -500,7 +500,7 @@ fn countEverySpan(sequence_len: usize, min_len: usize, max_len: usize) Error!usi
     // Lengths min_len..longest give sequence_len + 1 - len spans each: an arithmetic series.
     const first: u128 = sequence_len + 1 - min_len;
     const last: u128 = sequence_len + 1 - longest;
-    return std.math.cast(usize, lengths * (first + last) / 2) orelse error.CountOverflow;
+    return std.math.cast(usize, lengths * (first + last) / 2) orelse error.CounterOverflow;
 }
 
 const EndRange = struct {
@@ -1074,7 +1074,7 @@ noinline fn countMassScan(comptime specificity: Specificity, initial: MassScan) 
     var scan = initial;
     var count: usize = 0;
     while (scan.nextFor(specificity, false)) |range| : (scan.start += 1) {
-        count = std.math.add(usize, count, range.last - range.first + 1) catch return error.CountOverflow;
+        count = std.math.add(usize, count, range.last - range.first + 1) catch return error.CounterOverflow;
     }
     return count;
 }
@@ -1176,11 +1176,11 @@ pub noinline fn countMassWindows(boundaries: []const usize, missed: usize, min_l
     var count: usize = 0;
     for (0..segments) |segment| {
         if (ends.ends(boundaries, widths, min_len, max_len, bounds, segment, boundaries[segment])) |range| {
-            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CountOverflow;
+            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CounterOverflow;
         }
         if (segment == 0 and initiatorAdds(initiator_start, boundaries[segments], boundaries[1])) {
             const range = ends.ends(boundaries, widths, min_len, max_len, bounds, 0, 1) orelse continue;
-            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CountOverflow;
+            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CounterOverflow;
         }
     }
     return count;
@@ -1836,7 +1836,7 @@ test "[edge] - [spans]: the non-specific count is exact near the limit and repor
     const every = SpanOptions{ .specificity = .none, .missed = 0, .min_len = 1, .max_len = std.math.maxInt(usize) };
     // 2^32 residues: 2^32 * (2^32 + 1) / 2 spans, which fits in 64 bits.
     try std.testing.expectEqual(@as(usize, (1 << 63) + (1 << 31)), try countSpans(&.{}, 1 << 32, every));
-    try std.testing.expectError(error.CountOverflow, countSpans(&.{}, std.math.maxInt(usize) - 1, every));
+    try std.testing.expectError(error.CounterOverflow, countSpans(&.{}, std.math.maxInt(usize) - 1, every));
     // A window shorter than the protein: lengths 3 to 5 in 10 residues give 8 + 7 + 6 spans.
     try std.testing.expectEqual(@as(usize, 21), try countSpans(&.{}, 10, .{ .specificity = .none, .missed = 0, .min_len = 3, .max_len = 5 }));
     try std.testing.expectEqual(@as(usize, 0), try countSpans(&.{}, 2, .{ .specificity = .none, .missed = 0, .min_len = 3, .max_len = 5 }));

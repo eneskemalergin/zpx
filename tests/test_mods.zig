@@ -553,9 +553,9 @@ test "[failure] - [mods command]: rejects missing, conflicting, and invalid requ
     const cases = [_]struct { args: []const []const u8, err: anyerror }{
         .{ .args = &.{}, .err = error.MissingMode },
         .{ .args = &.{ "--list", "--mass", "1" }, .err = error.ConflictingModes },
-        .{ .args = &.{ "--list", "--tolerance", "1" }, .err = error.UnexpectedArgument },
-        .{ .args = &.{ "--mass", "1e3" }, .err = error.InvalidMass },
-        .{ .args = &.{ "--mass", "1", "--tolerance", "-1" }, .err = error.InvalidMass },
+        .{ .args = &.{ "--list", "--tolerance", "1" }, .err = error.MassOptionsWithoutMass },
+        .{ .args = &.{ "--mass", "1e3" }, .err = error.InvalidDaltons },
+        .{ .args = &.{ "--mass", "1", "--tolerance", "-1" }, .err = error.InvalidDaltons },
         .{ .args = &.{ "--mass", "1", "--combinations", "3" }, .err = error.InvalidCombinations },
         .{ .args = &.{ "--mass", "1", "--combinations", "1", "--combinations", "2" }, .err = error.RepeatedOption },
         .{ .args = &.{ "--explain", "Oxidised" }, .err = error.UnknownModification },

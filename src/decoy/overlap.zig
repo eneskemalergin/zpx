@@ -1,6 +1,6 @@
-//! The decoy report's overlap and duplicate sections: every record of the database written is
-//! stored once and digested under a set definition, and the peptides of each group are compared
-//! as sorted sets (`identity`).
+//! The peptide sections of the decoy and check reports, and the decoy report's duplicates: every
+//! record is stored once and digested under a set definition, and the peptides of each group are
+//! compared as sorted sets (`identity`).
 
 const std = @import("std");
 
@@ -276,7 +276,7 @@ pub const Overlap = struct {
     mass_distance: Fixed = .of(0),
     entrapment_shared_il: ?usize = null,
     entrapment_ratio: ?Fixed = null,
-    /// Filled by `Analysis.duplicates`, which `finish` leaves to the caller that reports it.
+    /// Filled by `Analysis.duplicateCounts`, which `finish` leaves to the caller that reports it.
     duplicates: Duplicates = .{},
 };
 

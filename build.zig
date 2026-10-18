@@ -1,4 +1,4 @@
-//! Builds the private `zpx` executable, the `zpx` package module, its tests, and the examples.
+//! Builds the `zpx` executable, the `zpx` package module, their tests, and the examples.
 
 const std = @import("std");
 
@@ -64,7 +64,7 @@ pub fn build(b: *std.Build) void {
         @panic("ReleaseSmall is not supported; use Debug or ReleaseFast");
     }
 
-    const test_step = b.step("test", "Run the root tests");
+    const test_step = b.step("test", "Run every module's tests, the suites under tests/, and the examples");
     var built = std.StringHashMap(*std.Build.Module).init(b.allocator);
     for (modules) |module| {
         const made = createModule(b, &built, module.path, module.imports, target, optimize);
@@ -114,6 +114,8 @@ pub fn build(b: *std.Build) void {
     run_unimod_generator.addArg(b.pathFromRoot("src/mods/unimod.zig"));
     const unimod_step = b.step("unimod", "Regenerate src/mods/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
     unimod_step.dependOn(&run_unimod_generator.step);
+    // The generator imports `mass`, so it compiles with every test run.
+    test_step.dependOn(&unimod_generator.step);
 
     // Each example runs on the digest fixture with trypsin and must print what it states.
     const examples = [_]struct { []const u8, []const u8 }{
