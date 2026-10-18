@@ -3,9 +3,12 @@ name = "sage-digest"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "sage-digest"
 
 [dependencies]
 sage-core = { path = "../../src/sage-0.14.7/crates/sage" }
+rayon = "=1.9.0"
+serde_json = "=1.0.114"
 
 [profile.release]
 lto = "fat"

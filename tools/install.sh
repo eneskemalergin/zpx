@@ -82,7 +82,7 @@ PY
 }
 
 check_sage() {
-    local sage=$1 adapter=$2
+    local sage=$1 adapter=$2 space=$3
     [[ $("$sage" --version) == "sage $SAGE_VERSION" ]] || fail 'unexpected Sage version'
     "$adapter" "$check_dir/input.fa" sage:trypsin_p 1 1 100 count > "$check_dir/sage.out"
     printf 'records=2\tresidues=7\tpeptides=5\n' > "$check_dir/sage.expected"
@@ -108,11 +108,22 @@ check_sage() {
         "$adapter" "$check_dir/rules.fa" "$profile" 0 1 100 tsv > "$check_dir/sage-rules.tsv"
         cmp -- "$check_dir/sage-rules.expected" "$check_dir/sage-rules.tsv"
     done
-    printf '%s\n' 'Sage: version, per-protein duplicates, decoy-tag records, and output checks passed'
+    # The database build: a fixed modification, reversed decoys, and the decoys equal to their
+    # targets (MAK, CDK) dropped.
+    printf '>one\nMAKCDKR\n' > "$check_dir/space.fa"
+    printf '{"enzyme":{"missed_cleavages":1,"min_len":2,"max_len":50},"peptide_min_mass":0,"peptide_max_mass":5000,"static_mods":{"C":57.0216},"generate_decoys":true,"decoy_tag":"rev_","fasta":"%s"}' \
+        "$check_dir/space.fa" > "$check_dir/space.json"
+    [[ $("$space" "$check_dir/space.json" count) == $'peptides=6\ttargets=4\tdecoys=2' ]] ||
+        fail 'unexpected Sage database build'
+    printf '%s\n' 'Sage: version, per-protein duplicates, decoy-tag records, database build, and output checks passed'
 }
 
+# The OpenMS tools zpx is compared with: digestion, decoys, and FASTA statistics.
+openms_tools=(Digestor DecoyDatabase FileInfo)
+
 check_openms() {
-    local digestor=$1
+    local bin=$1
+    local digestor=$bin/Digestor
     # OpenMS reads its shared data from the source tree, not from a path beside the binary.
     export OPENMS_DATA_PATH=$tools_dir/src/openms-3.5.0/share/OpenMS
     OPENMS_HOME_PATH=$check_dir "$digestor" --help > "$check_dir/openms-help" 2>&1
@@ -127,7 +138,20 @@ check_openms() {
     awk '!/^>/ { print }' "$check_dir/openms.fasta" | LC_ALL=C sort > "$check_dir/openms.out"
     printf 'AK\nAK\nAK\nAKAK\nAKR\nR\n' > "$check_dir/openms.expected"
     cmp -- "$check_dir/openms.expected" "$check_dir/openms.out"
-    printf '%s\n' 'OpenMS: version and native Digestor occurrence checks passed'
+    # Peptide-level reversal between Trypsin/P sites, the cleavage residue kept in place:
+    # MAK PCK R becomes AMK CPK R. DecoyDatabase refuses input that already holds decoys.
+    printf '>one\nMAKPCKR\n' > "$check_dir/targets.fa"
+    OPENMS_HOME_PATH=$check_dir "$bin/DecoyDatabase" -in "$check_dir/targets.fa" -out "$check_dir/decoys.fasta" \
+        -enzyme Trypsin/P -decoy_string rev_ -Decoy:keepPeptideNTerm false -threads 1 -no_progress > "$check_dir/decoys.log" 2>&1 || {
+            cat "$check_dir/decoys.log" >&2
+            fail 'OpenMS decoy check failed'
+        }
+    [[ $(awk '/^>/ { name = $1; next } name == ">rev_one" { print }' "$check_dir/decoys.fasta") == AMKCPKR ]] ||
+        fail 'unexpected OpenMS decoy'
+    OPENMS_HOME_PATH=$check_dir "$bin/FileInfo" -in "$check_dir/input.fa" -threads 1 -no_progress \
+        > "$check_dir/info.log" 2>&1 || { cat "$check_dir/info.log" >&2; fail 'OpenMS FileInfo check failed'; }
+    grep -q '^Number of sequences   : 2$' "$check_dir/info.log" || fail 'unexpected OpenMS FileInfo report'
+    printf '%s\n' 'OpenMS: version, Digestor occurrences, DecoyDatabase, and FileInfo checks passed'
 }
 
 install_python() {
@@ -151,11 +175,13 @@ install_sage() {
         --target-dir "$tools_dir/build/sage-adapter" -j "$jobs"
     local sage=$tools_dir/build/sage-0.14.7/release/sage
     local adapter=$tools_dir/build/sage-adapter/release/sage-digest
+    local space=$tools_dir/build/sage-adapter/release/sage-space
     strip "$sage"
     printf 'Sage source: %s (%s)\n' "$SAGE_TAG" "$SAGE_COMMIT"
-    check_sage "$sage" "$adapter"
+    check_sage "$sage" "$adapter" "$space"
     publish "$sage" sage
     publish "$adapter" sage-digest
+    publish "$space" sage-space
 }
 
 install_openms() {
@@ -191,13 +217,16 @@ install_openms() {
         -DENABLE_TDL=OFF -DENABLE_UPDATE_CHECK=OFF -DHAS_XSERVER=OFF \
         -DGIT_TRACKING=OFF -DOPENMS_GIT_SHORT_REFSPEC="$OPENMS_TAG" \
         -DOPENMS_GIT_SHORT_SHA1="${OPENMS_COMMIT:0:7}"
-    cmake --build "$build" --target Digestor --parallel "$jobs"
+    cmake --build "$build" --target "${openms_tools[@]}" --parallel "$jobs"
     # The build writes its absolute build path into the RPATH. A path relative to the executable
     # keeps it working after the checkout moves; the libraries it loads inherit that path.
-    patchelf --force-rpath --set-rpath "\$ORIGIN/../lib:\$ORIGIN/$(realpath --relative-to="$build/bin" "$prefix/lib64")" \
-        "$build/bin/Digestor"
-    check_openms "$build/bin/Digestor"
-    publish "$build/bin/Digestor" Digestor
+    local tool
+    for tool in "${openms_tools[@]}"; do
+        patchelf --force-rpath --set-rpath "\$ORIGIN/../lib:\$ORIGIN/$(realpath --relative-to="$build/bin" "$prefix/lib64")" \
+            "$build/bin/$tool"
+    done
+    check_openms "$build/bin"
+    for tool in "${openms_tools[@]}"; do publish "$build/bin/$tool" "$tool"; done
 }
 
 if ! $check_only; then
@@ -212,8 +241,8 @@ for peer in "${peers[@]}"; do
     if $check_only; then
         case $peer in
             python) check_python ;;
-            sage) check_sage "$tools_dir/bin/sage" "$tools_dir/bin/sage-digest" ;;
-            openms) check_openms "$tools_dir/bin/Digestor" ;;
+            sage) check_sage "$tools_dir/bin/sage" "$tools_dir/bin/sage-digest" "$tools_dir/bin/sage-space" ;;
+            openms) check_openms "$tools_dir/bin" ;;
         esac
     else
         "install_$peer"

@@ -1,6 +1,6 @@
 # Repository tools
 
-The scripts in this directory check the repository and install comparison tools. They are separate from the `zpx` runtime.
+The scripts in this directory check the repository and install the comparison tools the benchmarks in [bench/](../bench/README.md) time. They are separate from the `zpx` runtime.
 
 ## Check the repository
 
@@ -25,7 +25,10 @@ Use `python`, `sage`, or `openms` instead of `all` to select one installation. B
 
 - [requirements.txt](requirements.txt) pins Pyteomics, pyOpenMS, and their Python dependencies.
 - [versions.sh](versions.sh) pins Sage and native OpenMS source revisions, expected executable versions, and native dependency packages.
-- [adapters/sage/](adapters/sage/) contains a digest-only caller of `sage-core` and its Cargo lockfile.
+- [adapters/sage/](adapters/sage/) contains two callers of `sage-core` and their Cargo lockfile: `sage-digest`, Sage's digest alone, and `sage-space`, Sage's peptide database build without its fragment index.
+- [adapters/python/](adapters/python/) holds the Python lanes: `digest.py`, `decoy.py`, `check.py`, and `forms.py`, each running one job with Pyteomics or pyOpenMS.
+
+The installed executables are linked from `tools/bin/`: `sage`, `sage-digest`, `sage-space`, and OpenMS's `Digestor`, `DecoyDatabase`, and `FileInfo`.
 
 Python installation needs `uv` and an interpreter with compatible wheels. Sage installation needs Rust/Cargo and `strip`. Native OpenMS installation needs CMake, Ninja, a C++ toolchain, and `patchelf`, which gives the built executable a path relative to its own location. The installer also uses `curl`, `tar`, and `flock`.
 
@@ -37,7 +40,7 @@ Each installation must pass its checks before executable links are created. The 
 
 ### What the checks establish
 
-The Python check verifies pinned distribution versions and small Pyteomics and pyOpenMS digestion examples. The Sage check verifies its version, the adapter's four profiles, per-protein duplicate handling, decoy-tagged input records, and output. The native OpenMS check verifies the version token and Trypsin/P peptide multiplicities.
+The Python check verifies pinned distribution versions and small Pyteomics and pyOpenMS digestion examples. The Sage check verifies its version, the digest adapter's four profiles, per-protein duplicate handling, decoy-tagged input records, and output, and the database build's counts on a small protein. The native OpenMS check verifies the version token, Trypsin/P peptide multiplicities, a peptide-level reversed decoy, and a FASTA statistics report.
 
 These checks do not compare complete datasets with `zpx`. The installer reuses cached archives and source directories without authenticating their contents against the pinned revisions. OpenMS's revision string is supplied by the build recipe. Version strings and passing fixtures do not prove that cached source or an executable matches an upstream commit.
 
@@ -53,3 +56,24 @@ tools/bin/sage-digest tests/data/digest.fa sage:trypsin_p 2 1 40 tsv
 Arguments are `INPUT PROFILE MISSED MIN MAX count|tsv [semi]`. The optional `semi` selects Sage's semi-enzymatic digestion: every prefix and suffix of each full peptide, filtered by the length bounds. Profiles are `sage:trypsin`, `sage:trypsin_p`, `sage:lysc`, and `sage:lysc_p`. Missed cleavages must be at most 254; length bounds must satisfy `1 <= MIN <= MAX`.
 
 The adapter uses Sage's FASTA parser and Sage's per-protein full- or semi-specific digestion, writing each protein's peptides before the next, so memory holds one protein's peptides. It retains input records with decoy-tagged identifiers and does not generate decoys or build a search index. Sage deduplicates peptide sequences within each protein, so its counts are not occurrence counts. The adapter creates peptide strings even in count mode. Compare output definitions and settings before comparing elapsed time with another program.
+
+## Run the Sage database build
+
+```bash
+tools/bin/sage-space DATABASE.json count
+tools/bin/sage-space DATABASE.json tsv
+```
+
+`DATABASE.json` is the `database` object of a Sage configuration, `fasta` included. The adapter builds Sage's peptide database on one thread: it reads the whole FASTA, digests it, places static and variable modifications, keeps peptides in the mass window, makes reversed decoys, drops decoys equal to a target, and deduplicates. It does not build the fragment index a search adds. `count` writes the peptide, target, and decoy counts; `tsv` writes one row per peptide: label (1 target, -1 decoy), peptidoform, `f32` mass, protein count, and proteins.
+
+## Run the Python lanes
+
+```bash
+tools/venv/bin/python -I -B tools/adapters/python/digest.py pyteomics|pyopenms FASTA MISSED MIN MAX full|semi
+tools/venv/bin/python -I -B tools/adapters/python/decoy.py pyteomics reverse|shuffle FASTA
+tools/venv/bin/python -I -B tools/adapters/python/decoy.py pyopenms reverse|pseudo-reverse|shuffle FASTA
+tools/venv/bin/python -I -B tools/adapters/python/check.py FASTA
+tools/venv/bin/python -I -B tools/adapters/python/forms.py pyteomics|pyopenms FASTA MISSED MIN MAX MAX_VARIABLE
+```
+
+Each script's docstring states the library calls it makes and the zpx profile or method its output matches.
