@@ -7,12 +7,13 @@ const command = @import("command");
 const decoy = @import("decoy");
 const definition = @import("definition");
 const fasta = @import("fasta");
+const spill = @import("spill");
 const rules = @import("rules");
 
 pub const HELP_TEXT =
     "Usage: zpx decoy INPUT [--method reverse|reverse-switch|pseudo-reverse|shuffle] [RULE] [--keep-initiator] [--seed N] [--tag TEXT] [--tagged fail|pass] [--order interleaved|targets-first|decoys-only] [--report PATH]\n" ++
     "                 [--contaminants PATH]... [--contaminant-decoys yes|no] [--entrapment PATH]... [--decoy-input PATH]...\n" ++
-    "                 [--entrapment-copies N [--entrapment-tag TEXT]] [--overlap DEFINITION]\n" ++
+    "                 [--entrapment-copies N [--entrapment-tag TEXT]] [--overlap DEFINITION] [--in-memory]\n" ++
     "\n" ++
     "Writes a target-decoy protein FASTA: each target record, and a decoy of it whose identifier starts with the tag.\n" ++
     "INPUT is a FASTA path or - for standard input.\n" ++
@@ -28,6 +29,7 @@ pub const HELP_TEXT =
     "INPUT holds the targets. --contaminants and --entrapment add target-side inputs (an entrapment input is a proteome absent from the sample); --decoy-input adds a database of decoys. Each may repeat.\n" ++
     "--entrapment-copies N (1 to 16) writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag, default entrap_), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 times, else left as the target's. It reads the inputs twice and needs paths.\n" ++
     "--overlap DEFINITION digests every written record under a zpx.definition.v2 file (v1 is also read) and adds an overlap section to the report (it needs --report): distinct peptides per role, target-side peptides also among the decoys (exact and I = L), the decoy-to-target peptide ratio, length and mass distances, the entrapment ratio, and duplicate identifiers and sequences. It holds every written residue and one key per peptide.\n" ++
+    "The overlap section's duplicate counts sort every identifier and sequence written on scratch disk, under $TMPDIR, else /var/tmp, removed at exit: about 2.4 bytes per input residue, since decoys double what is written. It reads and writes at disk speed: use a fast SSD. --in-memory keeps that scratch data in memory instead, as much memory as the disk it saves; use it only where the scratch disk is slow or small.\n" ++
     "Contaminants get decoys unless --contaminant-decoys no. Decoy-input records are written as decoys, with the tag in front when they lack it, and never transformed.\n" ++
     "--order targets-first writes every target-side record, then every decoy, reading the inputs twice; it needs paths. Decoy-input records come last in every order.\n" ++
     "Records are written as > identifier, a space and the description when there is one, then the uppercase sequence on one line.\n" ++
@@ -49,13 +51,15 @@ pub fn run(
     defer if (owned_rule) |*rule| rule.deinit();
     const request = try parse(allocator, io, args, &owned_rule, diagnostic);
 
+    var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(request.in_memory));
+    defer scratch.deinit();
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
     var analysis: ?decoy.overlap.Analysis = null;
     defer if (analysis) |*found| found.deinit();
     if (request.overlap) |path| {
         const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set);
+        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set, &scratch, true);
     }
 
     // The job checks its tags too; here a bad one is named in the diagnostic.
@@ -75,7 +79,7 @@ pub fn run(
         .analysis = if (analysis) |*found| found else null,
     };
     const result = decoy.run(allocator, io, job, writer, &failure) catch |err| {
-        command.describeFailure(failure, job.inputs, diagnostic);
+        if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, job.inputs, diagnostic);
         if (err == error.TaggedInput) if (diagnostic) |detail| {
             detail.value = request.options.tag;
         };
@@ -93,6 +97,8 @@ const Request = struct {
     report: ?[]const u8,
     /// A definition file path for the overlap sections.
     overlap: ?[]const u8 = null,
+    /// Spill to memory instead of the scratch directory.
+    in_memory: bool = false,
 };
 
 fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts: decoy.Counts, found: ?decoy.overlap.Overlap, diagnostic: ?*command.Diagnostic) !void {
@@ -137,6 +143,7 @@ fn parse(
     var entrapment_tag: ?[]const u8 = null;
     var overlap_path: ?[]const u8 = null;
     var inputs: command.Inputs = .{};
+    var in_memory = false;
 
     while (args.next()) |arg| {
         if (try rule.take(arg, args)) continue;
@@ -146,6 +153,11 @@ fn parse(
             const copies = command.parseDecimal(u8, try args.requireValue()) catch return error.InvalidEntrapmentCopies;
             if (copies == 0 or copies > decoy.max_entrapment_copies) return error.InvalidEntrapmentCopies;
             entrapment_copies = copies;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--in-memory")) {
+            if (in_memory) return error.RepeatedOption;
+            in_memory = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--overlap")) {
@@ -206,7 +218,7 @@ fn parse(
 
     if (overlap_path != null and report == null) return error.OverlapWithoutReport;
     inputs.finish(input_value);
-    var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = inputs };
+    var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = inputs, .in_memory = in_memory };
     // Standard input can be read once, and only by a single pass.
     const stdin_inputs = inputs.standardInputs();
     if (stdin_inputs > 0 and chosen_order == .@"targets-first") return error.TargetsFirstFromStdin;

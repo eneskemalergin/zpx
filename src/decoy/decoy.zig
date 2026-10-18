@@ -517,7 +517,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     }
     if (job.analysis) |analysis| {
         result.overlap = try analysis.finish();
-        result.overlap.?.duplicates = try analysis.duplicates();
+        result.overlap.?.duplicates = try analysis.duplicateCounts();
     }
     return result;
 }

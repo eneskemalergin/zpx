@@ -13,6 +13,7 @@ const fasta = @import("fasta");
 const random = @import("random");
 const residue = @import("residue");
 const rules = @import("rules");
+const spill = @import("spill");
 const transform = @import("transform");
 
 const FIXTURE_PATH = "tests/data/decoy.fa";
@@ -527,8 +528,15 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
     var generator = random.Generator.init(31);
     const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .missed = 1, .min_len = 2, .max_len = 12 };
     for (0..25) |_| {
-        var analysis = try decoy.overlap.Analysis.init(allocator, set);
+        var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer spill_area.deinit();
+        var analysis = try decoy.overlap.Analysis.init(allocator, set, &spill_area, true);
         defer analysis.deinit();
+        // Duplicates go through one-record runs and merge rounds.
+        for ([_]*spill.Sorter{ &analysis.duplicates.?.names, &analysis.duplicates.?.sequences }) |sorter| {
+            sorter.capacity = 1;
+            sorter.merge_width = 2;
+        }
         var naive: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
         var naive_il: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
         var names: NaiveSet = .{};
@@ -561,7 +569,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
             }
         }
         const found = try analysis.finish();
-        const duplicates = try analysis.duplicates();
+        const duplicates = try analysis.duplicateCounts();
 
         var target_side: NaiveSet = .{};
         defer target_side.deinit(allocator);

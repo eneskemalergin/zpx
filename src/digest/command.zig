@@ -11,6 +11,7 @@ const fasta = @import("fasta");
 const mass = @import("mass");
 const mods = @import("mods");
 const rules = @import("rules");
+const spill = @import("spill");
 
 /// Failure details from `run`. Paths and option values borrow the argument slices.
 pub const Diagnostic = struct {
@@ -105,6 +106,22 @@ pub fn openInput(allocator: std.mem.Allocator, io: std.Io, input: []const u8, di
         }
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InputOpenFailed;
     };
+}
+
+/// The parent of every job's scratch directory: `$TMPDIR` when `main` finds it set, else
+/// `/var/tmp`. Never `/tmp`, which many systems hold in memory.
+pub var scratch_parent: []const u8 = "/var/tmp";
+
+/// Where a job spills: memory with `--in-memory`, else a directory under `scratch_parent`.
+pub fn scratchPlace(in_memory: bool) spill.Place {
+    return if (in_memory) .memory else .{ .disk = scratch_parent };
+}
+
+/// Fills `diagnostic` from a failed scratch directory: its path and the cause.
+pub fn describeScratch(scratch: *const spill.Scratch, diagnostic: ?*Diagnostic) void {
+    const detail = diagnostic orelse return;
+    detail.source = scratch.path;
+    detail.cause = scratch.cause;
 }
 
 /// Fills `diagnostic` from where a job stopped in `inputs`, when it stopped in one.

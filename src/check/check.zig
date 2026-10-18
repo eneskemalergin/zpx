@@ -6,6 +6,7 @@ const std = @import("std");
 const decoy = @import("decoy");
 const fasta = @import("fasta");
 const identity = @import("identity");
+const spill = @import("spill");
 
 const overlap = decoy.overlap;
 
@@ -72,17 +73,13 @@ pub const Checker = struct {
     records_with: [rare_letters.len]u64 = @splat(0),
     role_records: std.enums.EnumArray(decoy.Role, usize) = .initFill(0),
     role_residues: std.enums.EnumArray(decoy.Role, usize) = .initFill(0),
-    /// Every identifier and sequence, for duplicates, when there is no analysis; with one, the
-    /// analysis holds them.
-    names: identity.Store,
-    name_spans: std.ArrayList(identity.Span) = .empty,
-    sequences: identity.Store,
-    sequence_spans: std.ArrayList(identity.Span) = .empty,
+    /// Duplicate identifiers and sequences, spilled to the job's scratch.
+    duplicates: identity.Duplicates,
     analysis: ?*overlap.Analysis,
 
-    /// `extra_tags` are prefixes.
-    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, analysis: ?*overlap.Analysis) error{TooManyTags}!Checker {
-        var checker = Checker{ .allocator = allocator, .names = .init(allocator), .sequences = .init(allocator), .analysis = analysis };
+    /// `extra_tags` are prefixes. Duplicates spill to `scratch`.
+    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{TooManyTags}!Checker {
+        var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis };
         for (common_tags) |tag| checker.addTag(tag);
         for (extra_tags) |tag| {
             if (checker.tag_count == max_tags) return error.TooManyTags;
@@ -101,10 +98,7 @@ pub const Checker = struct {
     }
 
     pub fn deinit(self: *Checker) void {
-        self.names.deinit();
-        self.name_spans.deinit(self.allocator);
-        self.sequences.deinit();
-        self.sequence_spans.deinit(self.allocator);
+        self.duplicates.deinit();
     }
 
     /// Reads one input to the end, logging malformed records instead of stopping.
@@ -133,6 +127,7 @@ pub const Checker = struct {
                 tagged = true;
             }
 
+            try self.duplicates.add("", record.identifier, sequence);
             if (self.analysis) |analysis| {
                 const group: overlap.Group = if (tagged or counts.role == .decoy) .decoys else switch (counts.role) {
                     .target => .targets,
@@ -141,32 +136,14 @@ pub const Checker = struct {
                     .decoy => unreachable,
                 };
                 try analysis.add(group, "", record.identifier, sequence);
-            } else {
-                const name = try self.names.append(record.identifier);
-                try self.name_spans.append(self.allocator, .{ .offset = name, .len = @intCast(record.identifier.len) });
-                const offset = try self.sequences.append(sequence);
-                try self.sequence_spans.append(self.allocator, .{ .offset = offset, .len = @intCast(sequence.len) });
             }
         }
     }
 
     /// The finished report's contents.
     pub fn finish(self: *Checker, inputs: []const InputCounts) !Report {
-        var report = Report{ .checker = self, .inputs = inputs };
-        const name_residues = if (self.analysis) |analysis| analysis.names.residues.items else self.names.residues.items;
-        const name_spans = if (self.analysis) |analysis| analysis.name_spans.items else self.name_spans.items;
-        var names = try identity.PeptideSet.initCounting(self.allocator, name_residues, name_spans, .exact, null);
-        defer names.deinit();
-        report.duplicate_identifiers = name_spans.len - names.count();
-        report.identifier_examples = try identifierExamples(self.allocator, &names);
-
-        const residues = if (self.analysis) |analysis| analysis.residues.residues.items else self.sequences.residues.items;
-        const spans = if (self.analysis) |analysis| analysis.sequences.items else self.sequence_spans.items;
-        var sequences = try identity.PeptideSet.initCounting(self.allocator, residues, spans, .exact, null);
-        defer sequences.deinit();
-        report.duplicate_sequences = spans.len - sequences.count();
-        report.sequence_examples = try sequenceExamples(self.allocator, &sequences, spans, name_residues, name_spans);
-
+        var report = Report{ .checker = self, .inputs = inputs, .duplicates = try self.duplicates.finish(max_examples) };
+        errdefer report.deinit(self.allocator);
         if (self.analysis) |analysis| {
             report.overlap = try analysis.finish();
             report.records = analysis.records.?;
@@ -178,19 +155,20 @@ pub const Checker = struct {
 /// Reads every input to the end, leniently, and writes the `zpx.check-report.v2` document to
 /// `writer`; returns whether no record is malformed. `inputs` are in reading order, at most
 /// `decoy.max_report_inputs`; `extra_tags` are prefixes looked for besides the common tags;
-/// `analysis`, when set, takes every record for the peptide section. When the check stops in an
-/// input, `failure` says which and where.
+/// `analysis`, when set, takes every record for the peptide section. Duplicates spill to
+/// `scratch`. When the check stops in an input, `failure` says which and where.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
     inputs: []const decoy.Input,
     extra_tags: []const []const u8,
     analysis: ?*overlap.Analysis,
+    scratch: *spill.Scratch,
     writer: *std.Io.Writer,
     failure: *fasta.Failure,
 ) !bool {
     if (inputs.len > decoy.max_report_inputs) return error.TooManyInputs;
-    var checker = try Checker.init(allocator, extra_tags, analysis);
+    var checker = try Checker.init(allocator, extra_tags, analysis, scratch);
     defer checker.deinit();
     var counts: [decoy.max_report_inputs]InputCounts = undefined;
     for (inputs, 0..) |input, index| {
@@ -208,60 +186,18 @@ pub fn run(
     return report.valid();
 }
 
-pub const Example = struct {
-    /// The duplicated identifier, or an identifier of a record holding the duplicated sequence.
-    identifier: []const u8,
-    records: u32,
-};
-
-/// Up to `max_examples` duplicated identifiers, in byte order.
-fn identifierExamples(allocator: std.mem.Allocator, names: *const identity.PeptideSet) ![]Example {
-    var list: std.ArrayList(Example) = .empty;
-    errdefer list.deinit(allocator);
-    for (0..names.count()) |index| {
-        if (names.counts[index] < 2) continue;
-        if (list.items.len == max_examples) break;
-        try list.append(allocator, .{ .identifier = names.peptide(index), .records = names.counts[index] });
-    }
-    return list.toOwnedSlice(allocator);
-}
-
-/// Up to `max_examples` duplicated sequences, in byte order, each labeled by the identifier of
-/// the record whose span the set kept. `sequence_spans` and `name_spans` are in record order.
-fn sequenceExamples(allocator: std.mem.Allocator, sequences: *const identity.PeptideSet, sequence_spans: []const identity.Span, name_residues: []const u8, name_spans: []const identity.Span) ![]Example {
-    var list: std.ArrayList(Example) = .empty;
-    errdefer list.deinit(allocator);
-    for (0..sequences.count()) |index| {
-        if (sequences.counts[index] < 2) continue;
-        if (list.items.len == max_examples) break;
-        const kept = sequences.keys[index].span;
-        // Records are stored in order: the first record at the kept offset with the kept length
-        // (empty records share an offset with the next record).
-        var record = std.sort.lowerBound(identity.Span, sequence_spans, kept.offset, struct {
-            fn order(offset: u32, span: identity.Span) std.math.Order {
-                return std.math.order(offset, span.offset);
-            }
-        }.order);
-        while (sequence_spans[record].len != kept.len) record += 1;
-        const name = name_spans[record];
-        try list.append(allocator, .{ .identifier = name_residues[name.offset..][0..name.len], .records = sequences.counts[index] });
-    }
-    return list.toOwnedSlice(allocator);
-}
+/// A duplicated identifier, or an identifier of the first record holding a duplicated sequence.
+pub const Example = identity.Example;
 
 pub const Report = struct {
     checker: *const Checker,
     inputs: []const InputCounts,
-    duplicate_identifiers: usize = 0,
-    duplicate_sequences: usize = 0,
-    identifier_examples: []Example = &.{},
-    sequence_examples: []Example = &.{},
+    duplicates: identity.Duplicates.Result,
     overlap: ?overlap.Overlap = null,
     records: overlap.RecordCounts = .{},
 
     pub fn deinit(self: *Report, allocator: std.mem.Allocator) void {
-        allocator.free(self.identifier_examples);
-        allocator.free(self.sequence_examples);
+        self.duplicates.deinit(allocator);
     }
 
     pub fn valid(self: *const Report) bool {
@@ -381,9 +317,9 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
             .first = first[0..checker.issues.len],
         },
         .duplicates = .{
-            .identifiers = report.duplicate_identifiers,
-            .sequences = report.duplicate_sequences,
-            .examples = .{ .identifiers = report.identifier_examples, .sequences = report.sequence_examples },
+            .identifiers = report.duplicates.identifiers,
+            .sequences = report.duplicates.sequences,
+            .examples = .{ .identifiers = report.duplicates.identifier_examples, .sequences = report.duplicates.sequence_examples },
         },
         .decoy_tags = tags[0..tag_len],
         .peptides = peptides,

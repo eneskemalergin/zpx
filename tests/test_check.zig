@@ -12,6 +12,7 @@ const fasta = @import("fasta");
 const fuzz = @import("fuzz");
 const random = @import("random");
 const rules = @import("rules");
+const spill = @import("spill");
 
 const Record = struct { identifier: []const u8, sequence: []const u8, role: decoy.InputRole };
 
@@ -59,10 +60,17 @@ test "[property] - [check]: every count equals a naive recount of the records" {
             const role: decoy.InputRole = @enumFromInt(generator.below(4));
             try records.append(scratch, .{ .identifier = identifier, .sequence = sequence, .role = role });
         }
-        var analysis = try decoy.overlap.Analysis.init(allocator, set);
+        var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer spill_area.deinit();
+        var analysis = try decoy.overlap.Analysis.init(allocator, set, &spill_area, false);
         defer analysis.deinit();
-        var checker = try check.Checker.init(allocator, &.{}, &analysis);
+        var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
         defer checker.deinit();
+        // Duplicates go through one-record runs and merge rounds.
+        for ([_]*spill.Sorter{ &checker.duplicates.names, &checker.duplicates.sequences }) |sorter| {
+            sorter.capacity = 1;
+            sorter.merge_width = 2;
+        }
         var inputs: [4]check.InputCounts = undefined;
         for (std.enums.values(decoy.InputRole), 0..) |role, index| {
             var text: std.ArrayList(u8) = .empty;
@@ -104,10 +112,10 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         try std.testing.expectEqual(with_x, checker.records_with[std.mem.indexOfScalar(u8, check.rare_letters, 'X').?]);
         try std.testing.expectEqual(rev_tagged, checker.tag_records[0]);
         try std.testing.expectEqual(reversed_tagged, checker.tag_records[8]);
-        try std.testing.expectEqual(naiveDuplicates(names.items), report.duplicate_identifiers);
-        try std.testing.expectEqual(naiveDuplicates(sequences.items), report.duplicate_sequences);
-        for (report.identifier_examples) |example| try std.testing.expectEqual(naiveCount(names.items, example.identifier), example.records);
-        for (report.sequence_examples) |example| {
+        try std.testing.expectEqual(naiveDuplicates(names.items), report.duplicates.identifiers);
+        try std.testing.expectEqual(naiveDuplicates(sequences.items), report.duplicates.sequences);
+        for (report.duplicates.identifier_examples) |example| try std.testing.expectEqual(naiveCount(names.items, example.identifier), example.records);
+        for (report.duplicates.sequence_examples) |example| {
             // The label is an identifier of a record holding the duplicated sequence.
             const record = for (ordered.items) |item| {
                 if (std.mem.eql(u8, item.identifier, example.identifier)) break item;
@@ -175,9 +183,11 @@ const Summary = struct {
 };
 
 fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const Record) !Summary {
-    var analysis = try decoy.overlap.Analysis.init(allocator, set);
+    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer spill_area.deinit();
+    var analysis = try decoy.overlap.Analysis.init(allocator, set, &spill_area, false);
     defer analysis.deinit();
-    var checker = try check.Checker.init(allocator, &.{}, &analysis);
+    var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
     defer checker.deinit();
     var inputs: [4]check.InputCounts = undefined;
     for (std.enums.values(decoy.InputRole), 0..) |role, index| {
@@ -199,10 +209,10 @@ fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const
         .residues = checker.residues,
         .records_with = checker.records_with,
         .tag_records = checker.tag_records,
-        .duplicate_identifiers = report.duplicate_identifiers,
-        .duplicate_sequences = report.duplicate_sequences,
-        .identifier_examples = report.identifier_examples.len,
-        .sequence_examples = report.sequence_examples.len,
+        .duplicate_identifiers = report.duplicates.identifiers,
+        .duplicate_sequences = report.duplicates.sequences,
+        .identifier_examples = report.duplicates.identifier_examples.len,
+        .sequence_examples = report.duplicates.sequence_examples.len,
         .occurrences = report.records.occurrences,
         .shared = report.records.shared,
         .peptides = .{ found.peptides.targets, found.peptides.contaminants, found.peptides.entrapment, found.peptides.decoys },

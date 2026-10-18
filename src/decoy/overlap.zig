@@ -8,6 +8,7 @@ const digest = @import("digest");
 const identity = @import("identity");
 const mass = @import("mass");
 const sort = @import("sort");
+const spill = @import("spill");
 
 /// Peptide groups: the target side by role, and every decoy (generated, decoy inputs, and
 /// tagged records passed through).
@@ -82,17 +83,19 @@ pub const Analysis = struct {
     records: ?RecordCounts = null,
     residues: identity.Store,
     peptides: [4][buckets]SpanChunks = @splat(@splat(.{})),
-    /// Every record's sequence, for duplicate sequences.
-    sequences: std.ArrayList(identity.Span) = .empty,
-    names: identity.Store,
-    name_spans: std.ArrayList(identity.Span) = .empty,
+    /// Each record's first residue in the store, ascending, when `records` is set: the owners
+    /// of shared peptides.
+    record_starts: std.ArrayList(u32) = .empty,
+    /// Duplicate identifiers and sequences, when counted (`decoy`'s duplicates section).
+    duplicates: ?identity.Duplicates = null,
 
-    pub fn init(allocator: std.mem.Allocator, set: digest.SpanSet) !Analysis {
+    /// Spills to `scratch`; `count_duplicates` adds the duplicates section.
+    pub fn init(allocator: std.mem.Allocator, set: digest.SpanSet, scratch: *spill.Scratch, count_duplicates: bool) !Analysis {
         return .{
             .allocator = allocator,
             .spans = try digest.Spans.init(allocator, set),
             .residues = .init(allocator),
-            .names = .init(allocator),
+            .duplicates = if (count_duplicates) identity.Duplicates.init(allocator, scratch) else null,
         };
     }
 
@@ -102,22 +105,18 @@ pub const Analysis = struct {
         for (&self.peptides) |*group| {
             for (group) |*chunks| chunks.deinit(self.allocator);
         }
-        self.sequences.deinit(self.allocator);
-        self.names.deinit();
-        self.name_spans.deinit(self.allocator);
+        if (self.duplicates) |*duplicates| duplicates.deinit();
+        self.record_starts.deinit(self.allocator);
     }
 
     /// Adds one written record: its name (`prefix` and `identifier`), its sequence, and the
     /// peptides of the sequence under the definition.
     pub fn add(self: *Analysis, group: Group, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
-        const name_start = try self.names.append(prefix);
-        _ = try self.names.append(identifier);
-        try self.name_spans.append(self.allocator, .{ .offset = name_start, .len = @intCast(prefix.len + identifier.len) });
-
+        if (self.duplicates) |*duplicates| try duplicates.add(prefix, identifier, sequence);
         const offset = try self.residues.append(sequence);
-        try self.sequences.append(self.allocator, .{ .offset = offset, .len = @intCast(sequence.len) });
+        if (self.records != null) try self.record_starts.append(self.allocator, offset);
         const stored = self.residues.residues.items[offset..][0..sequence.len];
-        // A record the set rejects has no peptides; its name and sequence still count for duplicates.
+        // A record the set rejects has no peptides; it still counts for duplicates.
         if (self.spans.set.rejects(stored)) return;
         try self.spans.prepare(stored);
         var cursor = try self.spans.cursor();
@@ -143,10 +142,7 @@ pub const Analysis = struct {
         defer for (masses) |side| {
             for (side) |list| allocator.free(list);
         };
-        // Each record's first residue in the store, ascending: the owners of shared peptides.
-        const record_starts = try allocator.alloc(u32, if (self.records != null) self.sequences.items.len else 0);
-        defer allocator.free(record_starts);
-        for (record_starts, self.sequences.items[0..record_starts.len]) |*start, span| start.* = span.offset;
+        const record_starts = self.record_starts.items;
         var entrapment_known: usize = 0;
         var entrapment_all: usize = 0;
         var entrapment_shared: usize = 0;
@@ -208,16 +204,11 @@ pub const Analysis = struct {
     }
 
     /// How many records repeat an earlier record's identifier, and its sequence.
-    pub fn duplicates(self: *const Analysis) !Duplicates {
-        const allocator = self.allocator;
-        var sequences = try identity.PeptideSet.init(allocator, self.residues.residues.items, self.sequences.items, .exact);
-        defer sequences.deinit();
-        var names = try identity.PeptideSet.init(allocator, self.names.residues.items, self.name_spans.items, .exact);
-        defer names.deinit();
-        return .{
-            .identifiers = self.name_spans.items.len - names.count(),
-            .sequences = self.sequences.items.len - sequences.count(),
-        };
+    /// The duplicates section; needs `count_duplicates`.
+    pub fn duplicateCounts(self: *Analysis) !Duplicates {
+        var result = try self.duplicates.?.finish(0);
+        defer result.deinit(self.allocator);
+        return .{ .identifiers = result.identifiers, .sequences = result.sequences };
     }
 };
 

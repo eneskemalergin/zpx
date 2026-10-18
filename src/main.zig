@@ -17,6 +17,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var cursor = cli.Args.init(args);
     _ = cursor.next() orelse return error.MissingExecutableArgument;
+    if (init.environ_map.get("TMPDIR")) |directory| {
+        if (directory.len > 0) command.scratch_parent = directory;
+    }
 
     // Row output can be gigabytes; 64 KiB per write keeps the syscall count low on files and pipes.
     var stdout_buffer: [64 * 1024]u8 = undefined;
@@ -138,6 +141,7 @@ const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.InvalidFormat, .usage, "invalid output format" },
     .{ error.InvalidSpecificity, .usage, "invalid specificity" },
     .{ error.InvalidAmbiguity, .usage, "invalid ambiguity policy" },
+    .{ error.ScratchFailed, .failure, "scratch directory failed" },
     .{ error.MissedWithNonSpecific, .usage, "missed cleavages do not apply to non-specific digestion" },
     .{ error.InvalidLength, .usage, "invalid length range" },
     .{ error.InvalidMass, .usage, "invalid mass range" },
