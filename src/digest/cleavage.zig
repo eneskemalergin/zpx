@@ -122,6 +122,17 @@ pub const Window = struct {
     missed: usize,
 };
 
+/// Refuses length bounds that admit no span: a minimum of 0, or one above the maximum.
+pub fn checkLengths(min_len: usize, max_len: usize) error{InvalidLength}!void {
+    if (min_len == 0 or min_len > max_len) return error.InvalidLength;
+}
+
+/// The widest window, in segments: `missed + 1`, at most `segment_count`; `maxInt` takes them all.
+fn maxWidth(missed: usize, segment_count: usize) usize {
+    if (missed == std.math.maxInt(usize)) return segment_count;
+    return @min(std.math.add(usize, missed, 1) catch segment_count, segment_count);
+}
+
 /// Reports whether the initiator start adds spans the boundaries do not already give: bond 1 is
 /// not a site, and the protein has a second residue.
 fn initiatorAdds(initiator_start: bool, sequence_len: usize, first_site: ?usize) bool {
@@ -165,13 +176,10 @@ fn WindowCursorOf(comptime with_initiator: bool) type {
             min_len: usize,
             max_len: usize,
         ) Error!Self {
-            if (min_len == 0 or min_len > max_len) return error.InvalidLength;
+            try checkLengths(min_len, max_len);
             const segment_count = std.math.add(usize, sites.len, 1) catch
                 return error.InputTooLarge;
-            const max_width = if (missed == std.math.maxInt(usize))
-                segment_count
-            else
-                @min(std.math.add(usize, missed, 1) catch segment_count, segment_count);
+            const max_width = maxWidth(missed, segment_count);
             var self = Self{
                 .sites = sites,
                 .sequence_len = sequence_len,
@@ -248,14 +256,11 @@ pub noinline fn countAcceptedWindows(
     min_len: usize,
     max_len: usize,
 ) align(kernel_alignment) Error!usize {
-    if (min_len == 0 or min_len > max_len) return error.InvalidLength;
+    try checkLengths(min_len, max_len);
     if (sequence_len < min_len) return 0;
     const segment_count = std.math.add(usize, sites.len, 1) catch
         return error.InputTooLarge;
-    const max_width = if (missed == std.math.maxInt(usize))
-        segment_count
-    else
-        @min(std.math.add(usize, missed, 1) catch segment_count, segment_count);
+    const max_width = maxWidth(missed, segment_count);
 
     var count: usize = 0;
     var segment: usize = 0;
@@ -292,7 +297,7 @@ const max_counted_widths = 8;
 /// Counts accepted windows from a protein's boundaries: 0, then its sites in increasing order,
 /// then its length. Gives the same count as `WindowCursor` over the sites alone.
 pub fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool) Error!usize {
-    if (min_len == 0 or min_len > max_len) return error.InvalidLength;
+    try checkLengths(min_len, max_len);
     std.debug.assert(boundaries.len >= 2);
     const segments = boundaries.len - 1;
     var count = if (missed >= max_counted_widths)
@@ -359,6 +364,12 @@ pub fn initiatorStart(enabled: bool, sequence: []const u8) bool {
     return enabled and sequence.len >= 2 and sequence[0] == 'M';
 }
 
+/// Whether a span starting at `start` starts the protein: at its first residue, or after the
+/// initiator methionine when `initiator_start` holds.
+pub fn startsProtein(start: usize, initiator_start: bool) bool {
+    return start == 0 or (initiator_start and start == 1);
+}
+
 /// Iterates the spans of one protein by increasing start, then increasing end, without allocating.
 /// Takes options without mass bounds.
 pub const SpanCursor = struct {
@@ -381,7 +392,7 @@ pub const SpanCursor = struct {
     /// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
     /// Site order and bounds are not validated.
     pub fn init(sites: []const usize, sequence_len: usize, options: SpanOptions) Error!SpanCursor {
-        if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
+        try checkLengths(options.min_len, options.max_len);
         if (options.mass != null) return error.InvalidMass;
         return .{ .sites = sites, .sequence_len = sequence_len, .options = options };
     }
@@ -447,7 +458,7 @@ pub const SpanCursor = struct {
 ///
 /// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
 pub fn countSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) Error!usize {
-    if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
+    try checkLengths(options.min_len, options.max_len);
     if (options.mass != null) return error.InvalidMass;
     if (options.specificity == .none) return countEverySpan(sequence_len, options.min_len, options.max_len);
     return countBoundedSpans(sites, sequence_len, options);
@@ -456,7 +467,7 @@ pub fn countSpans(sites: []const usize, sequence_len: usize, options: SpanOption
 /// Full and semi spans, one start at a time. It checks the length bounds itself as well, which
 /// keeps its compiled loop the same however `countSpans` dispatches to it.
 noinline fn countBoundedSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) align(kernel_alignment) Error!usize {
-    if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
+    try checkLengths(options.min_len, options.max_len);
     var count: usize = 0;
     var at_or_before: usize = 0;
     // Both end bounds only grow with the start, so the sites inside them are tracked by two
@@ -541,7 +552,7 @@ pub const MassBounds = struct {
 };
 
 fn checkMassOptions(boundaries: []const usize, options: SpanOptions) Error!MassBounds {
-    if (options.min_len == 0 or options.min_len > options.max_len) return error.InvalidLength;
+    try checkLengths(options.min_len, options.max_len);
     std.debug.assert(boundaries.len >= 2);
     const bounds = options.mass orelse return error.InvalidMass;
     if (bounds.min > bounds.max or bounds.running.len != boundaries[boundaries.len - 1] +| 1) return error.InvalidMass;
@@ -1186,13 +1197,7 @@ fn findSitesAfterLetters(comptime letters: []const u8, sequence: []const u8, out
         const chunk: SimdBytes = sequence[pos..][0..SIMD_CHUNK].*;
         var hits: @Vector(SIMD_CHUNK, bool) = @splat(false);
         inline for (letters) |letter| hits = hits | (chunk == @as(SimdBytes, @splat(letter)));
-        const lanes: @Vector(SIMD_CHUNK, u1) = @select(
-            u1,
-            hits,
-            @as(@Vector(SIMD_CHUNK, u1), @splat(1)),
-            @as(@Vector(SIMD_CHUNK, u1), @splat(0)),
-        );
-        var mask: u32 = @bitCast(lanes);
+        var mask = laneMask(hits);
         while (mask != 0) {
             const offset: usize = @intCast(@ctz(mask));
             const site = pos + offset + 1;

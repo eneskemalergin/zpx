@@ -1,4 +1,4 @@
-//! Writes `src/unimod.zig` from a Unimod `unimod.xml` (schema `unimod_2`): every modification's
+//! Writes `src/mods/unimod.zig` from a Unimod `unimod.xml` (schema `unimod_2`): every modification's
 //! accession, name, tabulated monoisotopic mass, elemental composition, and sites (each
 //! specificity's residue or terminus and position, once each), sorted by accession.
 //!
@@ -17,7 +17,7 @@ const scale_digits = 10;
 
 const Atom = struct { element: mass.Element, count: i32 };
 
-/// Unimod's positions, in the order `src/unimod.zig` declares them.
+/// Unimod's positions, in the order `src/mods/unimod.zig` declares them.
 const positions = [_][]const u8{ "Anywhere", "Any N-term", "Any C-term", "Protein N-term", "Protein C-term" };
 const position_names = [_][]const u8{ "anywhere", "any_n_term", "any_c_term", "protein_n_term", "protein_c_term" };
 

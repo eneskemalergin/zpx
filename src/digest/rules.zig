@@ -1666,17 +1666,18 @@ fn validateRuleFileKeys(
     allowed: []const []const u8,
     diagnostic: ?*RuleFileDiagnostic,
 ) ResolveError!void {
+    if (unknownKey(object, allowed)) |key| return invalidRuleField(diagnostic, key, "unknown field");
+}
+
+/// The first key of `object` that `allowed` does not list, or null.
+pub fn unknownKey(object: *const std.json.ObjectMap, allowed: []const []const u8) ?[]const u8 {
     var iterator = object.iterator();
     while (iterator.next()) |entry| {
-        var known = false;
         for (allowed) |key| {
-            if (std.mem.eql(u8, entry.key_ptr.*, key)) {
-                known = true;
-                break;
-            }
-        }
-        if (!known) return invalidRuleField(diagnostic, entry.key_ptr.*, "unknown field");
+            if (std.mem.eql(u8, entry.key_ptr.*, key)) break;
+        } else return entry.key_ptr.*;
     }
+    return null;
 }
 
 fn parsePocketRule(
@@ -1825,10 +1826,7 @@ fn addRulePattern(pattern_count: *usize, diagnostic: ?*RuleFileDiagnostic) Resol
 }
 
 fn validateRuleResidues(bytes: []const u8, key: ?[]const u8, diagnostic: ?*RuleFileDiagnostic) ResolveError!void {
-    if (bytes.len > 26) return invalidRuleField(diagnostic, key, "expected at most 26 uppercase A-Z bytes");
-    for (bytes) |byte| {
-        if (byte < 'A' or byte > 'Z') return invalidRuleField(diagnostic, key, "expected at most 26 uppercase A-Z bytes");
-    }
+    validateResidues(bytes) catch return invalidRuleField(diagnostic, key, "expected at most 26 uppercase A-Z bytes");
 }
 
 fn validateRuleLabel(label: []const u8) ResolveError!void {
@@ -1917,13 +1915,9 @@ fn writeRuleExplanation(writer: *std.Io.Writer, compiled: Rule) !void {
             try writer.writeAll("  kind: fixed_context\n");
             for (rule.alternatives, 0..) |alternative, index| {
                 try writePatternExplanation(writer, "accept", index, alternative.match);
-                for (alternative.reject, 0..) |pattern, reject_index| {
-                    try writer.print("  accept[{d}].reject[{d}]: before=", .{ index, reject_index });
-                    try writeByteSetList(writer, pattern.before);
-                    try writer.writeAll(" after=");
-                    try writeByteSetList(writer, pattern.after);
-                    try writer.print(" anchor={s}\n", .{@tagName(pattern.anchor)});
-                }
+                var label_buffer: [32]u8 = undefined;
+                const label = std.fmt.bufPrint(&label_buffer, "accept[{d}].reject", .{index}) catch unreachable;
+                for (alternative.reject, 0..) |pattern, reject_index| try writePatternExplanation(writer, label, reject_index, pattern);
             }
             for (rule.reject, 0..) |pattern, index| {
                 try writePatternExplanation(writer, "reject", index, pattern);

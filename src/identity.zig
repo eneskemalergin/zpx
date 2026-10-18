@@ -207,22 +207,6 @@ pub const PeptideSet = struct {
         return self.residues[span.offset..][0..span.len];
     }
 
-    /// Whether the set holds `query` under its policy.
-    pub fn contains(self: *const PeptideSet, query: []const u8) bool {
-        const probe = Key{ .prefix = prefixOf(query, self.policy), .span = undefined };
-        var low: usize = 0;
-        var high = self.keys.len;
-        while (low < high) {
-            const middle = low + (high - low) / 2;
-            switch (compareTo(self.residues, self.policy, self.keys[middle], probe, query)) {
-                .lt => low = middle + 1,
-                .gt => high = middle,
-                .eq => return true,
-            }
-        }
-        return false;
-    }
-
     /// How many peptides of `self` are also in `other`. Both sets must share a policy; they may
     /// borrow different stores.
     pub fn countShared(self: *const PeptideSet, other: *const PeptideSet) usize {
@@ -281,12 +265,8 @@ const Counting = struct {
 /// integers and touches residues again only for peptides longer than 16 that agree on all 16.
 fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, policy: Policy, groups: []u64, counting: Counting) error{OutOfMemory}!usize {
     if (keys.len >= 256) {
-        const scratch = try allocator.alloc(Key, keys.len);
-        defer allocator.free(scratch);
         // Sixteen-bit digits: four passes at most, fewer where every key shares a digit.
-        const counts = try allocator.alloc(u32, 1 << 16);
-        defer allocator.free(counts);
-        sort.radix(Key, 16, keys, scratch, counts, Key.prefixOf);
+        try sort.radixAlloc(allocator, Key, 16, keys, Key.prefixOf);
     } else {
         std.sort.pdq(Key, keys, {}, struct {
             fn lessThan(_: void, a: Key, b: Key) bool {
@@ -545,27 +525,17 @@ inline fn prefixOf(bytes: []const u8, policy: Policy) u64 {
 fn compareBytes(a_prefix: u64, a: []const u8, b_prefix: u64, b: []const u8, policy: Policy) std.math.Order {
     const folded = compareFolded(a_prefix, a, b_prefix, b, policy);
     if (folded != .eq or policy != .il_then_exact) return folded;
-    return std.mem.order(u8, a, b);
+    return residue.orderBytes(a, b);
 }
 
 fn compareFolded(a_prefix: u64, a: []const u8, b_prefix: u64, b: []const u8, policy: Policy) std.math.Order {
     if (a_prefix != b_prefix) return std.math.order(a_prefix, b_prefix);
     if (a.len <= 8 or b.len <= 8) return std.math.order(a.len, b.len);
-    const shorter = @min(a.len, b.len);
-    for (a[8..shorter], b[8..shorter]) |x, y| {
-        const fx = policy.fold(x);
-        const fy = policy.fold(y);
-        if (fx != fy) return std.math.order(fx, fy);
-    }
-    return std.math.order(a.len, b.len);
+    return if (policy == .exact) residue.orderBytes(a[8..], b[8..]) else residue.orderFolded(a[8..], b[8..]);
 }
 
 fn compareKeys(residues: []const u8, policy: Policy, a: Key, b: Key) std.math.Order {
     return compareBytes(a.prefix, residues[a.span.offset..][0..a.span.len], b.prefix, residues[b.span.offset..][0..b.span.len], policy);
-}
-
-fn compareTo(residues: []const u8, policy: Policy, key: Key, probe: Key, query: []const u8) std.math.Order {
-    return compareBytes(key.prefix, residues[key.span.offset..][0..key.span.len], probe.prefix, query, policy);
 }
 
 fn compareAcross(a: *const PeptideSet, i: usize, b: *const PeptideSet, j: usize) std.math.Order {
@@ -779,7 +749,6 @@ test "[property] - [identity]: sets, membership, and overlap equal sorted folded
             defer index.deinit();
             for (spans[1]) |span| {
                 const query = store.residues.items[span.offset..][0..span.len];
-                try std.testing.expectEqual(oracle_a.contains(query, policy), a.contains(query));
                 try std.testing.expectEqual(oracle_a.contains(query, policy), index.contains(query));
             }
         }
@@ -908,9 +877,13 @@ test "[unit] - [identity]: I and L are one peptide only under the I/L policy" {
     defer il.deinit();
     try std.testing.expectEqual(@as(usize, 4), exact.count());
     try std.testing.expectEqual(@as(usize, 2), il.count());
-    try std.testing.expect(il.contains("PEPTLDEKAAAAAAAAR"));
-    try std.testing.expect(!exact.contains("PEPTIDEKAAAAAAAAL"));
-    try std.testing.expect(!il.contains("PEPTIDE"));
+    var il_index = try Index.init(allocator, &il);
+    defer il_index.deinit();
+    var exact_index = try Index.init(allocator, &exact);
+    defer exact_index.deinit();
+    try std.testing.expect(il_index.contains("PEPTLDEKAAAAAAAAR"));
+    try std.testing.expect(!exact_index.contains("PEPTIDEKAAAAAAAAL"));
+    try std.testing.expect(!il_index.contains("PEPTIDE"));
 }
 
 test "[failure] - [identity]: a set frees what it holds after any shrink or allocation fails" {

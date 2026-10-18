@@ -4,7 +4,7 @@ Copyright 2026 Enes Kemal Ergin
 zpx is licensed under the Apache License, Version 2.0 (LICENSE), except for the
 Unimod-derived file below.
 
-src/unimod.zig, "the zpx Unimod table", is derived from Unimod
+src/mods/unimod.zig, "the zpx Unimod table", is derived from Unimod
 (https://www.unimod.org), Copyright (C) 2002-2006 Unimod, which is distributed under the
 Design Science License; a copy of that license is in DSL.txt. The table is a derivative work
 distributed under the same license. It was generated from the Unimod snapshot of 2026-02-17

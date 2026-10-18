@@ -59,7 +59,7 @@ pub fn run(
     defer if (analysis) |*found| found.deinit();
     if (request.overlap) |path| {
         const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set, &scratch, true);
+        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set, parsed.modifications.residues(), &scratch, true);
     }
 
     // The job checks its tags too; here a bad one is named in the diagnostic.

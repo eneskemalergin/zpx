@@ -175,7 +175,6 @@ pub fn parse(
         if (result.modifications.residueWithoutMass() != null) return invalid(diagnostic, "fixed_mods", message);
     }
     if (version == 2) try parseModifications(&object, &result.modifications, diagnostic);
-    if (result.set.mass) |*window| window.residues = result.modifications.residues();
     return result;
 }
 
@@ -197,20 +196,18 @@ fn parseModifications(object: *const std.json.ObjectMap, plan: *mods.Plan, diagn
             plan.add(field[1], text) catch |err| return invalid(diagnostic, field[0], modificationMessage(err));
         }
     }
-    if (plan.residueWithoutMass() != null) return invalid(diagnostic, "fixed", "leaves a residue weighing zero or less");
-    if (object.get("max_variable")) |field| {
-        if (!plan.hasVariable()) return invalid(diagnostic, "max_variable", "requires variable modifications");
-        const limit = try unsigned(field, null, "max_variable", 0, diagnostic);
-        plan.setMaxVariable(limit) catch return invalid(diagnostic, "max_variable", "expected 0 to 5");
-    } else if (plan.hasVariable()) {
-        return invalid(diagnostic, "max_variable", "required with variable modifications");
-    }
-    if (object.get("strict_sites")) |field| {
-        if (field != .bool) return invalid(diagnostic, "strict_sites", "expected true or false");
-        if (field.bool) {
-            if (plan.outsideUnimodSites() != null) return invalid(diagnostic, "strict_sites", "a modification is declared outside its Unimod sites");
-        }
-    }
+    const max_variable = if (object.get("max_variable")) |field| try unsigned(field, null, "max_variable", 0, diagnostic) else null;
+    const strict_sites = if (object.get("strict_sites")) |field| switch (field) {
+        .bool => |value| value,
+        else => return invalid(diagnostic, "strict_sites", "expected true or false"),
+    } else false;
+    plan.finish(max_variable, strict_sites) catch |err| return switch (err) {
+        error.LimitWithoutVariable => invalid(diagnostic, "max_variable", "requires variable modifications"),
+        error.VariableWithoutLimit => invalid(diagnostic, "max_variable", "required with variable modifications"),
+        error.InvalidVariableLimit => invalid(diagnostic, "max_variable", "expected 0 to 5"),
+        error.ResidueWithoutMass => invalid(diagnostic, "fixed", "leaves a residue weighing zero or less"),
+        error.OutsideUnimodSites => invalid(diagnostic, "strict_sites", "a modification is declared outside its Unimod sites"),
+    };
 }
 
 /// What is wrong with a modification, for diagnostics.
@@ -261,14 +258,7 @@ fn rejectUnknownKeys(
     parent: ?[]const u8,
     diagnostic: ?*rules.RuleFileDiagnostic,
 ) error{InvalidDefinitionFile}!void {
-    var iterator = object.iterator();
-    while (iterator.next()) |entry| {
-        for (allowed) |key| {
-            if (std.mem.eql(u8, entry.key_ptr.*, key)) break;
-        } else {
-            return invalidIn(diagnostic, parent, entry.key_ptr.*, "unknown field");
-        }
-    }
+    if (rules.unknownKey(object, allowed)) |key| return invalidIn(diagnostic, parent, key, "unknown field");
 }
 
 fn invalid(diagnostic: ?*rules.RuleFileDiagnostic, key: []const u8, message: []const u8) error{InvalidDefinitionFile} {

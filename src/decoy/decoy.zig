@@ -88,6 +88,16 @@ pub const InputRole = enum {
             .decoy => .decoy_inputs,
         };
     }
+
+    /// The overlap group of the role's records.
+    pub fn group(self: InputRole) overlap.Group {
+        return switch (self) {
+            .target => .targets,
+            .contaminant => .contaminants,
+            .entrapment => .entrapment,
+            .decoy => .decoys,
+        };
+    }
 };
 
 /// The report's record groups.
@@ -363,12 +373,7 @@ pub fn writeReader(
     const counts = output.counts;
     const counting = pass != .targets;
     const decoyed = role != .contaminant or options.contaminant_decoys;
-    const group: overlap.Group = switch (role) {
-        .target => .targets,
-        .contaminant => .contaminants,
-        .entrapment => .entrapment,
-        .decoy => unreachable,
-    };
+    const group = role.group();
     while (try reader.next()) |record| {
         if (counting) try counts.add(role.counted(), record.sequence.len);
         if (std.mem.startsWith(u8, record.identifier, options.tag)) {

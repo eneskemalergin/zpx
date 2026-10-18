@@ -74,7 +74,7 @@ pub fn run(
     defer if (analysis) |*found| found.deinit();
     if (definition_path) |path| {
         const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set, &scratch, false);
+        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set, parsed.modifications.residues(), &scratch, false);
     }
 
     var failure: fasta.Failure = .{};

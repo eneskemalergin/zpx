@@ -79,6 +79,8 @@ pub const RecordCounts = struct {
 pub const Analysis = struct {
     allocator: std.mem.Allocator,
     spans: digest.Spans,
+    /// Residue masses with the definition's fixed modifications, for the peptides' masses.
+    residue_masses: mass.Residues,
     /// When set, `finish` also fills it: occurrences and shared peptides per group.
     records: ?RecordCounts = null,
     residues: identity.Store,
@@ -89,11 +91,15 @@ pub const Analysis = struct {
     /// Duplicate identifiers and sequences, when counted (`decoy`'s duplicates section).
     duplicates: ?identity.Duplicates = null,
 
-    /// Spills to `scratch`; `count_duplicates` adds the duplicates section.
-    pub fn init(allocator: std.mem.Allocator, set: digest.SpanSet, scratch: *spill.Scratch, count_duplicates: bool) !Analysis {
+    /// Spills to `scratch`; `count_duplicates` adds the duplicates section. `residue_masses` holds
+    /// the definition's fixed modifications on residues anywhere (`mods.Plan.residues`).
+    pub fn init(allocator: std.mem.Allocator, set: digest.SpanSet, residue_masses: mass.Residues, scratch: *spill.Scratch, count_duplicates: bool) !Analysis {
+        var span_set = set;
+        if (span_set.mass) |*window| window.residues = residue_masses;
         return .{
             .allocator = allocator,
-            .spans = try digest.Spans.init(allocator, set),
+            .spans = try digest.Spans.init(allocator, span_set),
+            .residue_masses = residue_masses,
             .residues = .init(allocator),
             .duplicates = if (count_duplicates) identity.Duplicates.init(allocator, scratch) else null,
         };
@@ -130,18 +136,16 @@ pub const Analysis = struct {
 
     /// Compares the groups bucket by bucket. Each bucket's group is sorted once, under I = L then
     /// bytes, which answers the exact and the I = L questions together; the target side is a
-    /// merge of its groups (or the one group that has peptides). Masses are kept per bucket in
-    /// order and merged once for the distance.
+    /// merge of its groups (or the one group that has peptides). Each side's masses are collected
+    /// over the buckets and sorted once for the distance.
     pub fn finish(self: *Analysis) !Overlap {
         const allocator = self.allocator;
         const residues = self.residues.residues.items;
         var result: Overlap = .{};
         var lengths: [2]std.ArrayList(usize) = .{ .empty, .empty };
         defer for (&lengths) |*list| list.deinit(allocator);
-        var masses: [2][buckets][]mass.Mass = @splat(@splat(&.{}));
-        defer for (masses) |side| {
-            for (side) |list| allocator.free(list);
-        };
+        var masses: [2]std.ArrayList(mass.Mass) = .{ .empty, .empty };
+        defer for (&masses) |*list| list.deinit(allocator);
         const record_starts = self.record_starts.items;
         var entrapment_known: usize = 0;
         var entrapment_all: usize = 0;
@@ -180,8 +184,8 @@ pub const Analysis = struct {
             result.shared_exact += target_side.countShared(decoys);
             try addLengths(allocator, &lengths[0], target_side);
             try addLengths(allocator, &lengths[1], decoys);
-            masses[0][bucket] = try massesOf(allocator, target_side);
-            masses[1][bucket] = try massesOf(allocator, decoys);
+            try addMasses(allocator, &masses[0], target_side, self.residue_masses);
+            try addMasses(allocator, &masses[1], decoys, self.residue_masses);
             result.shared_il += target_side.countSharedIl(decoys);
             if (any_entrapment) {
                 var known_merged = try mergeNonEmpty(allocator, &.{ targets, contaminants });
@@ -195,7 +199,8 @@ pub const Analysis = struct {
 
         result.unique_ratio = .of(ratio(result.decoys, result.target_side));
         result.length_distance = .of(lengthDistance(lengths[0].items, lengths[1].items, result.target_side, result.decoys));
-        result.mass_distance = .of(massDistance(&masses[0], &masses[1]));
+        for (&masses) |*list| try sortMasses(allocator, list.items);
+        result.mass_distance = .of(massDistance(masses[0].items, masses[1].items));
         if (any_entrapment) {
             result.entrapment_shared_il = entrapment_shared;
             result.entrapment_ratio = .of(ratio(entrapment_all - entrapment_shared, entrapment_known));
@@ -296,104 +301,29 @@ fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: u
     return total / 2;
 }
 
-/// The two-sample Kolmogorov-Smirnov statistic between two mass multisets, each given as sorted
-/// runs (one per bucket), merged here through a small heap per side without one large copy.
-fn massDistance(a: *const [buckets][]mass.Mass, b: *const [buckets][]mass.Mass) f64 {
-    var side_a = RunMerge.init(a);
-    var side_b = RunMerge.init(b);
-    const na = side_a.total;
-    const nb = side_b.total;
-    if (na == 0 or nb == 0) return 0;
+/// The two-sample Kolmogorov-Smirnov statistic between two mass multisets, each sorted
+/// ascending.
+fn massDistance(a: []const mass.Mass, b: []const mass.Mass) f64 {
+    if (a.len == 0 or b.len == 0) return 0;
     var below_a: usize = 0;
     var below_b: usize = 0;
     var largest: f64 = 0;
-    while (below_a < na and below_b < nb) {
-        const value = @min(side_a.peek(), side_b.peek());
-        below_a += side_a.takeEqual(value);
-        below_b += side_b.takeEqual(value);
-        largest = @max(largest, @abs(@as(f64, @floatFromInt(below_a)) / @as(f64, @floatFromInt(na)) - @as(f64, @floatFromInt(below_b)) / @as(f64, @floatFromInt(nb))));
+    while (below_a < a.len and below_b < b.len) {
+        const value = @min(a[below_a], b[below_b]);
+        while (below_a < a.len and a[below_a] == value) below_a += 1;
+        while (below_b < b.len and b[below_b] == value) below_b += 1;
+        largest = @max(largest, @abs(@as(f64, @floatFromInt(below_a)) / @as(f64, @floatFromInt(a.len)) - @as(f64, @floatFromInt(below_b)) / @as(f64, @floatFromInt(b.len))));
     }
     return largest;
 }
 
-/// The merge of sorted runs in ascending order: a binary min-heap of the runs' next values.
-const RunMerge = struct {
-    runs: *const [buckets][]mass.Mass,
-    heads: [buckets]usize = @splat(0),
-    /// Run numbers ordered as a heap on their next value; only runs with values left.
-    heap: [buckets]u8 = undefined,
-    len: usize = 0,
-    total: usize = 0,
-
-    fn init(runs: *const [buckets][]mass.Mass) RunMerge {
-        var merge = RunMerge{ .runs = runs };
-        for (runs, 0..) |run, index| {
-            merge.total += run.len;
-            if (run.len == 0) continue;
-            merge.heap[merge.len] = @intCast(index);
-            merge.len += 1;
-            merge.siftUp(merge.len - 1);
-        }
-        return merge;
-    }
-
-    fn value(self: *const RunMerge, run: u8) mass.Mass {
-        return self.runs[run][self.heads[run]];
-    }
-
-    fn peek(self: *const RunMerge) mass.Mass {
-        return self.value(self.heap[0]);
-    }
-
-    /// Takes every next value equal to `target`; returns how many.
-    fn takeEqual(self: *RunMerge, target: mass.Mass) usize {
-        var taken: usize = 0;
-        while (self.len > 0 and self.peek() == target) {
-            const run = self.heap[0];
-            while (self.heads[run] < self.runs[run].len and self.runs[run][self.heads[run]] == target) : (self.heads[run] += 1) taken += 1;
-            if (self.heads[run] == self.runs[run].len) {
-                self.len -= 1;
-                self.heap[0] = self.heap[self.len];
-            }
-            if (self.len > 0) self.siftDown(0);
-        }
-        return taken;
-    }
-
-    fn siftUp(self: *RunMerge, start: usize) void {
-        var child = start;
-        while (child > 0) {
-            const parent = (child - 1) / 2;
-            if (self.value(self.heap[parent]) <= self.value(self.heap[child])) return;
-            std.mem.swap(u8, &self.heap[parent], &self.heap[child]);
-            child = parent;
-        }
-    }
-
-    fn siftDown(self: *RunMerge, start: usize) void {
-        var parent = start;
-        while (true) {
-            var least = parent;
-            for ([_]usize{ 2 * parent + 1, 2 * parent + 2 }) |child| {
-                if (child < self.len and self.value(self.heap[child]) < self.value(self.heap[least])) least = child;
-            }
-            if (least == parent) return;
-            std.mem.swap(u8, &self.heap[parent], &self.heap[least]);
-            parent = least;
-        }
-    }
-};
-
-/// Neutral masses of the set's peptides that have one, ascending. Peptides are summed in store
+/// Appends the neutral masses of the set's peptides that have one. Peptides are summed in store
 /// order, so the residues are read from front to back.
-fn massesOf(allocator: std.mem.Allocator, set: *const identity.PeptideSet) ![]mass.Mass {
-    const table = mass.Residues.standard();
+fn addMasses(allocator: std.mem.Allocator, masses: *std.ArrayList(mass.Mass), set: *const identity.PeptideSet, table: mass.Residues) !void {
     const spans = try set.distinctSpans(allocator);
     defer allocator.free(spans);
     try sortByOffset(allocator, spans);
-    var masses: std.ArrayList(mass.Mass) = .empty;
-    errdefer masses.deinit(allocator);
-    try masses.ensureTotalCapacity(allocator, spans.len);
+    try masses.ensureUnusedCapacity(allocator, spans.len);
     peptides: for (spans) |span| {
         var total = mass.water;
         for (set.residues[span.offset..][0..span.len]) |byte| {
@@ -403,16 +333,11 @@ fn massesOf(allocator: std.mem.Allocator, set: *const identity.PeptideSet) ![]ma
         }
         masses.appendAssumeCapacity(total);
     }
-    try sortMasses(allocator, masses.items);
-    return masses.toOwnedSlice(allocator);
 }
 
 /// Spans by increasing offset, a byte of it at a time.
 fn sortByOffset(allocator: std.mem.Allocator, spans: []identity.Span) !void {
-    const scratch = try allocator.alloc(identity.Span, spans.len);
-    defer allocator.free(scratch);
-    var counts: [256]u32 = undefined;
-    sort.radix(identity.Span, 8, spans, scratch, &counts, struct {
+    try sort.radixAlloc(allocator, identity.Span, 8, spans, struct {
         fn of(span: identity.Span) u32 {
             return span.offset;
         }
@@ -421,11 +346,7 @@ fn sortByOffset(allocator: std.mem.Allocator, spans: []identity.Span) !void {
 
 /// Ascending, sixteen bits at a time.
 fn sortMasses(allocator: std.mem.Allocator, values: []u64) !void {
-    const scratch = try allocator.alloc(u64, values.len);
-    defer allocator.free(scratch);
-    const counts = try allocator.alloc(u32, 1 << 16);
-    defer allocator.free(counts);
-    sort.radix(u64, 16, values, scratch, counts, struct {
+    try sort.radixAlloc(allocator, u64, 16, values, struct {
         fn of(value: u64) u64 {
             return value;
         }

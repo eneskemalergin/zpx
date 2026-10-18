@@ -99,12 +99,10 @@ pub fn run(
 
 /// Opens a FASTA input, recording the path and cause in `diagnostic` when it cannot.
 pub fn openInput(allocator: std.mem.Allocator, io: std.Io, input: []const u8, diagnostic: ?*Diagnostic) !fasta.Reader {
-    return fasta.Reader.open(allocator, io, input) catch |err| {
-        if (diagnostic) |detail| {
-            detail.source = input;
-            detail.cause = err;
-        }
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.InputOpenFailed;
+    var failure: fasta.Failure = .{};
+    return fasta.openInput(allocator, io, input, 0, &failure) catch |err| {
+        describeInput(failure, input, diagnostic);
+        return err;
     };
 }
 
@@ -127,8 +125,14 @@ pub fn describeScratch(scratch: *const spill.Scratch, diagnostic: ?*Diagnostic) 
 /// Fills `diagnostic` from where a job stopped in `inputs`, when it stopped in one.
 pub fn describeFailure(failure: fasta.Failure, inputs: []const decoy.Input, diagnostic: ?*Diagnostic) void {
     const index = failure.input orelse return;
+    describeInput(failure, inputs[index].path, diagnostic);
+}
+
+/// Fills `diagnostic` from where a job stopped in the input at `path`, when it stopped in one.
+fn describeInput(failure: fasta.Failure, path: []const u8, diagnostic: ?*Diagnostic) void {
+    if (failure.input == null) return;
     const detail = diagnostic orelse return;
-    detail.source = inputs[index].path;
+    detail.source = path;
     detail.line = failure.line;
     detail.column = failure.column;
     detail.byte = failure.byte;
@@ -139,18 +143,12 @@ pub fn describeFailure(failure: fasta.Failure, inputs: []const decoy.Input, diag
 /// Records where `reader` failed, when the failure was in the input. `InputTooLarge` from a
 /// record the reader returned (a protein whose mass sum overflows) names that record.
 pub fn recordInputFailure(reader: *const fasta.Reader, input: []const u8, err: anyerror, diagnostic: ?*Diagnostic) void {
-    const detail = diagnostic orelse return;
-    if (reader.failure == null) {
-        if (err != error.InputTooLarge or reader.ordinal == 0) return;
-        detail.source = input;
-        detail.record = reader.ordinal - 1;
-        return;
+    var failure: fasta.Failure = .{};
+    reader.recordFailure(0, &failure);
+    if (failure.input == null and err == error.InputTooLarge and reader.ordinal > 0) {
+        failure = .{ .input = 0, .record = reader.ordinal - 1 };
     }
-    detail.source = input;
-    detail.line = reader.line_number;
-    detail.column = reader.failure_column;
-    detail.byte = reader.failure_byte;
-    if (reader.owned_file_reader) |file_reader| detail.cause = file_reader.err;
+    describeInput(failure, input, diagnostic);
 }
 
 /// Parses the rule options that `zpx rules --explain` takes: one rule (residue flags or a rule
@@ -424,22 +422,15 @@ fn parseOptions(
     if (mode == .inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen or ambiguity != null)) {
         return error.UnexpectedArgument;
     }
-    if (max_variable) |limit| {
-        if (!plan.hasVariable()) return error.LimitWithoutVariable;
-        plan.setMaxVariable(limit) catch return error.InvalidVariableLimit;
-    } else if (plan.hasVariable()) {
-        return error.VariableWithoutLimit;
-    }
-    if (plan.residueWithoutMass()) |declaration| {
-        if (diagnostic) |detail| detail.value = declaration;
-        return error.ResidueWithoutMass;
-    }
-    if (strict_sites) {
-        if (plan.outsideUnimodSites()) |declaration| {
-            if (diagnostic) |detail| detail.value = declaration;
-            return error.OutsideUnimodSites;
-        }
-    }
+    plan.finish(max_variable, strict_sites) catch |err| {
+        // Name the declaration at fault.
+        if (diagnostic) |detail| detail.value = switch (err) {
+            error.ResidueWithoutMass => plan.residueWithoutMass(),
+            error.OutsideUnimodSites => plan.outsideUnimodSites(),
+            else => null,
+        };
+        return err;
+    };
     if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
     const input_value = if (mode == .inspection) "" else input orelse return error.MissingInput;
     if (definition_path) |path| {
@@ -451,7 +442,6 @@ fn parseOptions(
         return .{ .input = input_value, .options = .{ .set = parsed.set, .modifications = &parsed.modifications, .format = format } };
     }
     if (mode == .digest) try digest.checkFormat(plan, mass_window != null, format);
-    if (mass_window) |*window| window.residues = plan.residues();
     const profile = try rule.resolve(allocator, io, owned_rule, diagnostic) orelse return error.MissingDigest;
     return .{ .input = input_value, .options = .{
         .set = .{
@@ -575,7 +565,7 @@ fn parseLength(text: []const u8) error{InvalidLength}!LengthBounds {
         std.math.maxInt(usize)
     else
         parseDecimal(usize, text[colon + 1 ..]) catch return error.InvalidLength;
-    if (min == 0 or min > max) return error.InvalidLength;
+    try cleavage.checkLengths(min, max);
     return .{ .min = min, .max = max };
 }
 

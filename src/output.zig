@@ -43,6 +43,23 @@ pub inline fn writeDecimal(destination: []u8, value: usize) void {
     }
 }
 
+/// A decimal number and a tab, formatted once for every row that starts with it.
+pub const NumberField = struct {
+    bytes: [max_decimal_digits + 1]u8 = undefined,
+    len: usize = 0,
+
+    pub fn set(self: *NumberField, value: usize) void {
+        const len = decimalLength(value);
+        writeDecimal(self.bytes[0..len], value);
+        self.bytes[len] = '\t';
+        self.len = len + 1;
+    }
+
+    pub inline fn slice(self: *const NumberField) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 /// Copies `source` into `destination`, which has the same length and does not overlap it.
 /// Uses fixed-width moves that stay inside both slices, the last one overlapping the one before,
 /// so a short field costs a few loads and stores instead of a library call.

@@ -608,6 +608,52 @@ pub const Plan = struct {
         }
     }
 
+    pub const FinishError = error{ LimitWithoutVariable, VariableWithoutLimit, InvalidVariableLimit, ResidueWithoutMass, OutsideUnimodSites };
+
+    /// Completes a plan after its declarations, for every front end that builds one: sets the
+    /// variable limit, required with variable modifications and refused without them; refuses a
+    /// fixed modification that leaves a residue weighing zero or less; and, with `strict_sites`, a
+    /// Unimod modification declared outside its Unimod sites.
+    pub fn finish(self: *Plan, max_variable: ?usize, strict_sites: bool) FinishError!void {
+        if (max_variable) |limit| {
+            if (!self.hasVariable()) return error.LimitWithoutVariable;
+            self.setMaxVariable(limit) catch return error.InvalidVariableLimit;
+        } else if (self.hasVariable()) {
+            return error.VariableWithoutLimit;
+        }
+        try self.checkResidues();
+        if (strict_sites and self.outsideUnimodSites() != null) return error.OutsideUnimodSites;
+    }
+
+    /// The variable modifications a span's N-terminal group slot may take: the peptide's, and the
+    /// protein's when the span starts the protein.
+    inline fn variableAtN(self: *const Plan, protein_n: bool) u32 {
+        return self.variable_group[0] | (if (protein_n) self.variable_group[2] else 0);
+    }
+
+    /// As `variableAtN`, for the C-terminal group slot.
+    inline fn variableAtC(self: *const Plan, protein_c: bool) u32 {
+        return self.variable_group[1] | (if (protein_c) self.variable_group[3] else 0);
+    }
+
+    /// The variable modifications residue `index` ('A' is 0) may take: anywhere, and at the
+    /// peptide's or the protein's terminus when it sits there.
+    inline fn variableOn(self: *const Plan, index: usize, at_n: bool, at_c: bool, protein_n: bool, protein_c: bool) u32 {
+        var mask = self.variable_residue[0][index];
+        if (at_n) mask |= self.variable_residue[1][index] | (if (protein_n) self.variable_residue[3][index] else 0);
+        if (at_c) mask |= self.variable_residue[2][index] | (if (protein_c) self.variable_residue[4][index] else 0);
+        return mask;
+    }
+
+    /// The candidate at `slot` of residue `index` ('A' is 0) from the modifications on residues
+    /// anywhere: their variable choices and the delta of the fixed one they would replace.
+    pub inline fn anywhereCandidate(self: *const Plan, index: usize, slot: u32) Candidate {
+        const mask = self.variable_residue[0][index];
+        if (mask == 0) return .{ .slot = slot, .mask = 0 };
+        const fixed = self.fixed_residue[0][index];
+        return .{ .slot = slot, .mask = mask, .displaced = if (fixed != 0) self.fixed[fixed - 1].delta else 0 };
+    }
+
     pub fn setMaxVariable(self: *Plan, limit: usize) PlanError!void {
         if (limit > max_variable_limit) return error.InvalidVariableLimit;
         self.max_variable = @intCast(limit);
@@ -1049,51 +1095,10 @@ pub const Placer = struct {
         return self.countSpanIn(u64, span);
     }
 
-    /// Spans longer than `short_span` residues, which digestion rarely makes: in u128, with the
-    /// limit at run time, so this rare path stays one small function.
+    /// Spans longer than `short_span` residues, which digestion rarely makes: in u128, out of
+    /// line, so the common path stays small.
     noinline fn countLongSpan(self: *Placer, span: SpanContext) error{CounterOverflow}!SpanCount {
-        const plan = self.plan;
-        const len = span.end - span.start;
-        const limit: usize = plan.max_variable;
-        var modifiable = false;
-        var interior: [max_variable_limit + 1]u128 = .{ 1, 0, 0, 0, 0, 0 };
-        const ends_have_rules = !self.anywhere_only;
-        const interior_start = if (ends_have_rules) span.start + 1 else span.start;
-        const interior_end = if (ends_have_rules) span.end - 1 else span.end;
-        if (self.single_choice) {
-            const n: u128 = self.prefix.items[interior_end] - self.prefix.items[interior_start];
-            if (n > 0) modifiable = true;
-            // Every term is a count of forms, so one past 2^64 - 1 is an overflow; below it, the
-            // next product fits in u128.
-            for (1..limit + 1) |k| {
-                interior[k] = interior[k - 1] * (n -| (k - 1)) / k;
-                if (interior[k] > std.math.maxInt(u64)) return error.CounterOverflow;
-            }
-        } else {
-            var power: [max_variable_limit]u64 = undefined;
-            for (&power, self.sums.items[interior_end], self.sums.items[interior_start]) |*slot, h, l| slot.* = h - l;
-            if (power[0] > 0) modifiable = true;
-            interior = elementary(u128, power) orelse return error.CounterOverflow;
-        }
-        var ends_ways: [max_variable_limit + 1]u128 = .{ 1, 0, 0, 0, 0, 0 };
-        if (ends_have_rules) {
-            const n_choices: u32 = @popCount(plan.variable_group[0] | (if (span.protein_n) plan.variable_group[2] else 0));
-            const c_choices: u32 = @popCount(plan.variable_group[1] | (if (span.protein_c) plan.variable_group[3] else 0));
-            for ([_]u32{ n_choices, self.residueChoices(span, 0, len), self.residueChoices(span, len - 1, len), c_choices }) |options| {
-                if (options == 0) continue;
-                modifiable = true;
-                var k: usize = limit;
-                while (k > 0) : (k -= 1) ends_ways[k] +|= ends_ways[k - 1] *| options;
-            }
-        }
-        var total: u128 = 0;
-        for (0..limit + 1) |k| {
-            for (0..k + 1) |i| {
-                const ways = std.math.mul(u128, interior[i], ends_ways[k - i]) catch return error.CounterOverflow;
-                total = std.math.add(u128, total, ways) catch return error.CounterOverflow;
-            }
-        }
-        return .{ .forms = std.math.cast(u64, total) orelse return error.CounterOverflow, .modifiable = modifiable };
+        return self.countSpanIn(u128, span);
     }
 
     /// The count in integers of type `T`: u64 is exact for spans up to `short_span` residues.
@@ -1124,6 +1129,9 @@ pub const Placer = struct {
                 var term: T = 1;
                 inline for (1..limit + 1) |k| {
                     term = term *% (n -% (k - 1)) / k;
+                    // In u128, for long spans, a term past 2^64 - 1 is already an overflow, and
+                    // below it the next product fits.
+                    if (T != u64 and term > std.math.maxInt(u64)) return error.CounterOverflow;
                     interior[k] = term;
                 }
             } else {
@@ -1144,8 +1152,8 @@ pub const Placer = struct {
         var ends_ways: [limit + 1]T = undefined;
         ends_ways[0] = 1;
         inline for (1..limit + 1) |k| ends_ways[k] = 0;
-        const n_choices: u32 = @popCount(plan.variable_group[0] | (if (span.protein_n) plan.variable_group[2] else 0));
-        const c_choices: u32 = @popCount(plan.variable_group[1] | (if (span.protein_c) plan.variable_group[3] else 0));
+        const n_choices: u32 = @popCount(plan.variableAtN(span.protein_n));
+        const c_choices: u32 = @popCount(plan.variableAtC(span.protein_c));
         const first = self.residueChoices(span, 0, len);
         const last = if (len > 1) self.residueChoices(span, len - 1, len) else 0;
         for ([_]u32{ n_choices, first, last, c_choices }) |options| {
@@ -1166,12 +1174,8 @@ pub const Placer = struct {
 
     /// The choices of variable modifications on residue `offset` of a span.
     inline fn residueChoices(self: *const Placer, span: SpanContext, offset: usize, len: usize) u32 {
-        const plan = self.plan;
         const index = self.sequence[span.start + offset] - 'A';
-        var mask = plan.variable_residue[0][index];
-        if (offset == 0) mask |= plan.variable_residue[1][index] | (if (span.protein_n) plan.variable_residue[3][index] else 0);
-        if (offset == len - 1) mask |= plan.variable_residue[2][index] | (if (span.protein_c) plan.variable_residue[4][index] else 0);
-        return @popCount(mask);
+        return @popCount(self.plan.variableOn(index, offset == 0, offset == len - 1, span.protein_n, span.protein_c));
     }
 
     /// Collects the span's candidates and conditional fixed modifications.
@@ -1193,7 +1197,7 @@ pub const Placer = struct {
             self.addConditional(0, n_fixed - 1);
             if (self.record_marks) try self.marks.append(self.allocator, .{ .slot = 0, .term = plan.fixedTerm(n_fixed - 1) });
         }
-        const n_mask = plan.variable_group[0] | (if (span.protein_n) plan.variable_group[2] else 0);
+        const n_mask = plan.variableAtN(span.protein_n);
         if (n_mask != 0) try self.candidates.append(self.allocator, .{ .slot = 0, .mask = n_mask, .displaced = displaced });
 
         // Residues: the first and the last get their terminal rules; the interior ones only the
@@ -1208,13 +1212,7 @@ pub const Placer = struct {
         }
         if (len > 2) {
             for (self.positions.items[self.prefix.items[span.start + 1]..self.prefix.items[span.end - 1]]) |position| {
-                const index = self.sequence[position] - 'A';
-                const fixed = plan.fixed_residue[0][index];
-                try self.candidates.append(self.allocator, .{
-                    .slot = @intCast(position - span.start + 1),
-                    .mask = plan.variable_residue[0][index],
-                    .displaced = if (fixed != 0) plan.fixed[fixed - 1].delta else 0,
-                });
+                try self.candidates.append(self.allocator, plan.anywhereCandidate(self.sequence[position] - 'A', @intCast(position - span.start + 1)));
             }
         }
         if (len > 1) try self.selectResidue(len - 1, len);
@@ -1228,7 +1226,7 @@ pub const Placer = struct {
             self.addConditional(@intCast(len + 1), c_fixed - 1);
             if (self.record_marks) try self.marks.append(self.allocator, .{ .slot = @intCast(len + 1), .term = plan.fixedTerm(c_fixed - 1) });
         }
-        const c_mask = plan.variable_group[1] | (if (span.protein_c) plan.variable_group[3] else 0);
+        const c_mask = plan.variableAtC(span.protein_c);
         if (c_mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(len + 1), .mask = c_mask, .displaced = displaced });
     }
 
@@ -1246,9 +1244,7 @@ pub const Placer = struct {
             self.addConditional(@intCast(offset + 1), fixed_id - 1);
             if (self.record_marks) try self.marks.append(self.allocator, .{ .slot = @intCast(offset + 1), .term = plan.fixedTerm(fixed_id - 1) });
         }
-        var mask = plan.variable_residue[0][index];
-        if (at_n) mask |= plan.variable_residue[1][index] | (if (self.span.protein_n) plan.variable_residue[3][index] else 0);
-        if (at_c) mask |= plan.variable_residue[2][index] | (if (self.span.protein_c) plan.variable_residue[4][index] else 0);
+        const mask = plan.variableOn(index, at_n, at_c, self.span.protein_n, self.span.protein_c);
         if (mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(offset + 1), .mask = mask, .displaced = displaced });
     }
 
@@ -1405,7 +1401,6 @@ pub const Placer = struct {
     pub inline fn writeForm(self: *const Placer, depth: usize, writer: *std.Io.Writer) !void {
         const span = self.span;
         const peptide = self.sequence[span.start..span.end];
-        const len = peptide.len;
         const marks = self.marks.items;
         const chosen = self.chosen[0..depth];
         // Fixed marks and chosen variable ones, merged by slot; a chosen one replaces a fixed
@@ -1430,27 +1425,29 @@ pub const Placer = struct {
                 term = self.plan.variableTerm(chosen[chosen_at].id);
                 chosen_at += 1;
             } else break;
-            if (slot == 0) {
-                try writer.writeByte('[');
-                try writer.writeAll(term);
-                try writer.writeAll("]-");
-            } else if (slot == len + 1) {
-                try writer.writeAll(peptide[written..]);
-                written = len;
-                try writer.writeAll("-[");
-                try writer.writeAll(term);
-                try writer.writeByte(']');
-            } else {
-                try writer.writeAll(peptide[written..slot]);
-                written = slot;
-                try writer.writeByte('[');
-                try writer.writeAll(term);
-                try writer.writeByte(']');
-            }
+            try writeMark(writer, peptide, &written, slot, term);
         }
         try writer.writeAll(peptide[written..]);
     }
 };
+
+/// Writes `peptide`'s residues from `written.*` up to `slot`, then the ProForma 2.1 mark of `term`
+/// on that slot: `[term]-` on the N-terminus (slot 0), `-[term]` on the C-terminus (slot
+/// `peptide.len + 1`), else `[term]` after the residue. Marks come in increasing slot order, and
+/// the caller writes the residues left after the last.
+pub inline fn writeMark(writer: *std.Io.Writer, peptide: []const u8, written: *usize, slot: usize, term: []const u8) std.Io.Writer.Error!void {
+    if (slot == 0) {
+        try writer.writeByte('[');
+        try writer.writeAll(term);
+        return writer.writeAll("]-");
+    }
+    const end = @min(slot, peptide.len);
+    try writer.writeAll(peptide[written.*..end]);
+    written.* = end;
+    try writer.writeAll(if (slot == peptide.len + 1) "-[" else "[");
+    try writer.writeAll(term);
+    try writer.writeByte(']');
+}
 
 // --- Tests ---
 

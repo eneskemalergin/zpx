@@ -103,7 +103,7 @@ pub const Spans = struct {
     unchecked_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, set: SpanSet) error{ InvalidLength, InvalidMass }!Spans {
-        if (set.min_len == 0 or set.min_len > set.max_len) return error.InvalidLength;
+        try cleavage.checkLengths(set.min_len, set.max_len);
         var self = Spans{ .allocator = allocator, .set = set, .finder = .init(set.profile.rule) };
         if (set.mass) |window| {
             if (window.min > window.max) return error.InvalidMass;
@@ -333,17 +333,7 @@ pub fn runReader(
     var emitter = Emitter{ .format = options.format, .writer = writer, .counts = &counts };
 
     while (try reader.next()) |record| {
-        try addCounter(&counts.records, 1);
-        try addCounter(&counts.residues, record.sequence.len);
-
-        if (record.sequence.len == 0) continue;
-        if (options.set.rejects(record.sequence)) {
-            try addCounter(&counts.rejected, 1);
-            continue;
-        }
-
-        try spans.prepare(record.sequence);
-        try addCounter(&counts.sites, spans.sites().len);
+        if (!try prepareRecord(&counts, &spans, record)) continue;
         try addCounter(&counts.skipped, try spans.skipped());
 
         if (options.format == .count) {
@@ -352,26 +342,10 @@ pub fn runReader(
         }
 
         try emitter.beginRecord(record);
-        // Each cursor gets its own row loop, so none pays for another's dispatch. The cursors
-        // take the record's own length, which lets the compiler drop the per-row slice check.
-        const set = spans.set;
-        if (spans.options.mass != null) {
-            if (spans.fullWindows()) {
-                var mass_windows = try spans.massWindowCursor();
-                try emitter.writeRecord(record, &mass_windows);
-            } else {
-                var mass_spans = try spans.massSpanCursor();
-                try emitter.writeRecord(record, &mass_spans);
-            }
-        } else if (spans.fullWindows() and spans.options.initiator_start) {
-            var windows = try cleavage.InitiatorWindowCursor.init(spans.sites(), record.sequence.len, set.missed, set.min_len, set.max_len);
-            try emitter.writeRecord(record, &windows);
-        } else if (spans.fullWindows()) {
-            var windows = try cleavage.WindowCursor.init(spans.sites(), record.sequence.len, set.missed, set.min_len, set.max_len);
-            try emitter.writeRecord(record, &windows);
-        } else {
-            var span_cursor = try cleavage.SpanCursor.init(spans.sites(), record.sequence.len, spans.options);
-            try emitter.writeRecord(record, &span_cursor);
+        // Each cursor gets its own row loop, so none pays for another's dispatch.
+        var cursor = try spans.cursor();
+        switch (cursor) {
+            inline else => |*inner| try emitter.writeRecord(record, inner),
         }
     }
 
@@ -411,15 +385,7 @@ fn runForms(
     var counts: Counts = .{};
     var forms = FormWriter{ .writer = writer, .min = window.min, .max = window.max, .write = options.format == .forms };
     while (try reader.next()) |record| {
-        try addCounter(&counts.records, 1);
-        try addCounter(&counts.residues, record.sequence.len);
-        if (record.sequence.len == 0) continue;
-        if (options.set.rejects(record.sequence)) {
-            try addCounter(&counts.rejected, 1);
-            continue;
-        }
-        try spans.prepare(record.sequence);
-        try addCounter(&counts.sites, spans.sites().len);
+        if (!try prepareRecord(&counts, &spans, record)) continue;
         try addCounter(&counts.skipped, try spans.skipped());
         try placer.prepare(record.sequence);
         if (forms.write) try forms.beginRecord(record);
@@ -429,7 +395,7 @@ fn runForms(
             try placer.select(.{
                 .start = span.start,
                 .end = span.end,
-                .protein_n = span.start == 0 or (protein_starts_after_initiator and span.start == 1),
+                .protein_n = cleavage.startsProtein(span.start, protein_starts_after_initiator),
                 .protein_c = span.end == record.sequence.len,
             });
             const base = spans.peptideMass(span);
@@ -465,15 +431,7 @@ fn countForms(
     defer placer.deinit();
     var counts: Counts = .{};
     while (try reader.next()) |record| {
-        try addCounter(&counts.records, 1);
-        try addCounter(&counts.residues, record.sequence.len);
-        if (record.sequence.len == 0) continue;
-        if (set.rejects(record.sequence)) {
-            try addCounter(&counts.rejected, 1);
-            continue;
-        }
-        try spans.prepare(record.sequence);
-        try addCounter(&counts.sites, spans.sites().len);
+        if (!try prepareRecord(&counts, &spans, record)) continue;
         try placer.prepareCounting(record.sequence);
         var cursor = try spans.cursor();
         // One loop per cursor kind, each with its step inlined.
@@ -484,6 +442,21 @@ fn countForms(
     }
     try writeCount(writer, counts, set, true);
     return counts;
+}
+
+/// Counts `record` and its residues, then prepares its spans and counts its sites; false when it
+/// gives no spans: empty, or left out whole by the ambiguity policy (counted as rejected).
+fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.ProteinRecord) !bool {
+    try addCounter(&counts.records, 1);
+    try addCounter(&counts.residues, record.sequence.len);
+    if (record.sequence.len == 0) return false;
+    if (spans.set.rejects(record.sequence)) {
+        try addCounter(&counts.rejected, 1);
+        return false;
+    }
+    try spans.prepare(record.sequence);
+    try addCounter(&counts.sites, spans.sites().len);
+    return true;
 }
 
 noinline fn countRecordForms(placer: *mods.Placer, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) error{CounterOverflow}!u64 {
@@ -498,7 +471,7 @@ noinline fn countRecordForms(placer: *mods.Placer, cursor: anytype, after_initia
         const found = try placer.countSpan(.{
             .start = span.start,
             .end = span.end,
-            .protein_n = span.start == 0 or (after_initiator and span.start == 1),
+            .protein_n = cleavage.startsProtein(span.start, after_initiator),
             .protein_c = span.end == len,
         });
         counts.peptides += 1;
@@ -516,8 +489,7 @@ const FormWriter = struct {
     max: mass.Mass,
     write: bool,
     wrote_header: bool = false,
-    ordinal_field: [output.max_decimal_digits + 1]u8 = undefined,
-    ordinal_len: usize = 0,
+    ordinal: output.NumberField = .{},
     identifier: []const u8 = "",
     span: cleavage.Window = undefined,
     base: mass.Mass = 0,
@@ -531,10 +503,7 @@ const FormWriter = struct {
 
     fn beginRecord(self: *FormWriter, record: fasta.ProteinRecord) !void {
         try output.checkField(record.identifier);
-        const len = output.decimalLength(record.ordinal);
-        output.writeDecimal(self.ordinal_field[0..len], record.ordinal);
-        self.ordinal_field[len] = '\t';
-        self.ordinal_len = len + 1;
+        self.ordinal.set(record.ordinal);
         self.identifier = record.identifier;
     }
 
@@ -548,11 +517,11 @@ const FormWriter = struct {
     /// Writes the span's shared fields, formatting them on its first row in the window only.
     inline fn writeHead(self: *FormWriter) !void {
         const numbers = [_]usize{ self.span.start, self.span.end, self.span.missed };
-        var needed = self.ordinal_len + self.identifier.len + 1;
+        var needed = self.ordinal.len + self.identifier.len + 1;
         for (numbers) |value| needed += output.decimalLength(value) + 1;
         if (needed > self.head_buffer.len) {
             @branchHint(.unlikely);
-            try self.writer.writeAll(self.ordinal_field[0..self.ordinal_len]);
+            try self.writer.writeAll(self.ordinal.slice());
             try self.writer.writeAll(self.identifier);
             try self.writer.writeByte('\t');
             for (numbers) |value| try self.writer.print("{d}\t", .{value});
@@ -560,7 +529,7 @@ const FormWriter = struct {
         }
         if (self.head_len == 0) {
             var at: usize = 0;
-            for ([_][]const u8{ self.ordinal_field[0..self.ordinal_len], self.identifier, "\t" }) |part| {
+            for ([_][]const u8{ self.ordinal.slice(), self.identifier, "\t" }) |part| {
                 @memcpy(self.head_buffer[at..][0..part.len], part);
                 at += part.len;
             }
@@ -603,18 +572,14 @@ const Emitter = struct {
     writer: *std.Io.Writer,
     counts: *Counts,
     /// The current record's ordinal and a tab, formatted once for all of its TSV rows.
-    ordinal_field: [output.max_decimal_digits + 1]u8 = undefined,
-    ordinal_len: usize = 0,
+    ordinal: output.NumberField = .{},
     wrote_header: bool = false,
 
     /// Checks and formats what every row of `record` shares, once per record.
     fn beginRecord(self: *Emitter, record: fasta.ProteinRecord) !void {
         if (self.format != .tsv) return;
         try output.checkField(record.identifier);
-        const len = output.decimalLength(record.ordinal);
-        output.writeDecimal(self.ordinal_field[0..len], record.ordinal);
-        self.ordinal_field[len] = '\t';
-        self.ordinal_len = len + 1;
+        self.ordinal.set(record.ordinal);
     }
 
     /// Writes every span `cursor` yields for the record passed to the last `beginRecord`.
@@ -641,7 +606,7 @@ const Emitter = struct {
                         try self.writer.writeAll(tsv_header);
                         self.wrote_header = true;
                     }
-                    const head = .{ self.ordinal_field[0..self.ordinal_len], record.identifier, "\t" };
+                    const head = .{ self.ordinal.slice(), record.identifier, "\t" };
                     try output.writeRow(self.writer, 3, head, 3, .{ window.start, window.end, window.missed }, peptide);
                 },
                 .fasta => try output.writeRow(self.writer, 3, .{ ">", record.identifier, "\n" }, 0, .{}, peptide),

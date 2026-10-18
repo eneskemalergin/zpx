@@ -501,8 +501,7 @@ const NaiveSet = struct {
     }
 };
 
-fn naiveMasses(allocator: std.mem.Allocator, set: *const NaiveSet) ![]u64 {
-    const table = mass.Residues.standard();
+fn naiveMasses(allocator: std.mem.Allocator, set: *const NaiveSet, table: mass.Residues) ![]u64 {
     var masses: std.ArrayList(u64) = .empty;
     for (set.items.items) |item| {
         var total: u64 = mass.water;
@@ -537,10 +536,14 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
     const allocator = std.testing.allocator;
     var generator = random.Generator.init(31);
     const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .missed = 1, .min_len = 2, .max_len = 12 };
+    // A fixed modification on K moves the masses of the peptides holding one.
+    var shifted = mass.Residues.standard();
+    shifted.masses['K' - 'A'] += 229_162_932_000;
     for (0..25) |_| {
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var analysis = try decoy.overlap.Analysis.init(allocator, set, &spill_area, true);
+        const residue_masses = if (generator.below(2) == 0) mass.Residues.standard() else shifted;
+        var analysis = try decoy.overlap.Analysis.init(allocator, set, residue_masses, &spill_area, true);
         defer analysis.deinit();
         // Duplicates go through one-record runs and merge rounds.
         for ([_]*spill.Sorter{ &analysis.duplicates.?.names, &analysis.duplicates.?.sequences }) |sorter| {
@@ -622,9 +625,9 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
             }
         }
         try std.testing.expectApproxEqAbs(tvd / 2, found.length_distance.value, 1e-12);
-        const masses_a = try naiveMasses(allocator, &target_side);
+        const masses_a = try naiveMasses(allocator, &target_side, residue_masses);
         defer allocator.free(masses_a);
-        const masses_b = try naiveMasses(allocator, &naive[3]);
+        const masses_b = try naiveMasses(allocator, &naive[3], residue_masses);
         defer allocator.free(masses_b);
         try std.testing.expectApproxEqAbs(naiveKs(masses_a, masses_b), found.mass_distance.value, 1e-12);
 

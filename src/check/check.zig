@@ -129,12 +129,7 @@ pub const Checker = struct {
 
             try self.duplicates.add("", record.identifier, sequence);
             if (self.analysis) |analysis| {
-                const group: overlap.Group = if (tagged or counts.role == .decoy) .decoys else switch (counts.role) {
-                    .target => .targets,
-                    .contaminant => .contaminants,
-                    .entrapment => .entrapment,
-                    .decoy => unreachable,
-                };
+                const group: overlap.Group = if (tagged) .decoys else counts.role.group();
                 try analysis.add(group, "", record.identifier, sequence);
             }
         }

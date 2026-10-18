@@ -70,7 +70,7 @@ zpx stops at the neutral peptide and its mass. It does not read spectra, score m
 
 ## License
 
-Apache 2.0. See [LICENSE](LICENSE). The Unimod table in `src/unimod.zig` is derived from Unimod and distributed under the Design Science License ([DSL.txt](DSL.txt)); [NOTICE](NOTICE) has the details.
+Apache 2.0. See [LICENSE](LICENSE). The Unimod table in `src/mods/unimod.zig` is derived from Unimod and distributed under the Design Science License ([DSL.txt](DSL.txt)); [NOTICE](NOTICE) has the details.
 
 ---
 

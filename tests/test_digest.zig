@@ -617,11 +617,13 @@ test "[unit] - [definition file]: applies every field and the documented default
     const window = masses.set.mass orelse return error.MissingMass;
     try std.testing.expectEqual(@as(mass.Mass, 500_000_000_000), window.min);
     try std.testing.expectEqual(@as(mass.Mass, 4_999_999_999_999), window.max);
+    // Fixed modifications live in the plan; each job applies them to its window.
     const standard = mass.Residues.standard();
-    try std.testing.expectEqual(standard.of('C') + 57_021_464_000, window.residues.of('C'));
-    try std.testing.expectEqual(standard.of('S') - 500_000_000, window.residues.of('S'));
-    try std.testing.expectEqual(standard.of('T') - 500_000_000, window.residues.of('T'));
-    try std.testing.expectEqual(standard.of('K'), window.residues.of('K'));
+    const residues = masses.modifications.residues();
+    try std.testing.expectEqual(standard.of('C') + 57_021_464_000, residues.of('C'));
+    try std.testing.expectEqual(standard.of('S') - 500_000_000, residues.of('S'));
+    try std.testing.expectEqual(standard.of('T') - 500_000_000, residues.of('T'));
+    try std.testing.expectEqual(standard.of('K'), residues.of('K'));
 
     var open = try definition.parse(std.testing.allocator,
         \\{"schema":"zpx.definition.v1","rule":"trypsin","mass":{"max":null}}

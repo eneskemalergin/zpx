@@ -420,7 +420,7 @@ pub const Space = struct {
     stopped: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator, settings: Settings) !Space {
-        if (settings.set.min_len == 0 or settings.set.min_len > settings.set.max_len) return error.InvalidLength;
+        try cleavage.checkLengths(settings.set.min_len, settings.set.max_len);
         const modifications = settings.modifications orelse &empty_plan;
         try modifications.checkResidues();
         const table = modifications.residues();
@@ -746,37 +746,25 @@ pub const Space = struct {
     pub fn writePeptidoform(self: *const Space, entry: Entry, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const plan_value = self.modifications;
         const marks = &entry.placement;
+        const residues = entry.residues;
         var mark: usize = 0;
+        var written: usize = 0;
         if (mark < marks.len and marks.slots[mark] == 0) {
-            try writer.writeByte('[');
-            try writer.writeAll(self.term(marks.ids[mark]));
-            try writer.writeAll("]-");
+            try mods.writeMark(writer, residues, &written, 0, self.term(marks.ids[mark]));
             mark += 1;
         }
-        // Residues without a modification go out in runs.
+        // The placement holds every mark but the fixed ones on residues anywhere.
         const fixed_residue = &plan_value.fixed_residue[0];
-        var run: usize = 0;
-        for (entry.residues, 1..) |letter, slot| {
-            const marked = mark < marks.len and marks.slots[mark] == slot;
-            const fixed = fixed_residue[letter - 'A'];
-            if (!marked and fixed == 0) continue;
-            try writer.writeAll(entry.residues[run..slot]);
-            run = slot;
-            try writer.writeByte('[');
-            if (marked) {
-                try writer.writeAll(self.term(marks.ids[mark]));
+        for (residues, 1..) |letter, slot| {
+            if (mark < marks.len and marks.slots[mark] == slot) {
+                try mods.writeMark(writer, residues, &written, slot, self.term(marks.ids[mark]));
                 mark += 1;
-            } else {
-                try writer.writeAll(plan_value.fixedTerm(fixed - 1));
+            } else if (fixed_residue[letter - 'A'] != 0) {
+                try mods.writeMark(writer, residues, &written, slot, plan_value.fixedTerm(fixed_residue[letter - 'A'] - 1));
             }
-            try writer.writeByte(']');
         }
-        try writer.writeAll(entry.residues[run..]);
-        if (mark < marks.len) {
-            try writer.writeAll("-[");
-            try writer.writeAll(self.term(marks.ids[mark]));
-            try writer.writeByte(']');
-        }
+        if (mark < marks.len) try mods.writeMark(writer, residues, &written, residues.len + 1, self.term(marks.ids[mark]));
+        try writer.writeAll(residues[written..]);
     }
 
     /// Writes the entries `entries` hands out as the `zpx space` table: one row per entry, its
@@ -873,7 +861,7 @@ fn spanContext(spans: *const digest.Spans, span: anytype, protein_len: usize) mo
     return .{
         .start = span.start,
         .end = span.end,
-        .protein_n = span.start == 0 or (spans.options.initiator_start and span.start == 1),
+        .protein_n = cleavage.startsProtein(span.start, spans.options.initiator_start),
         .protein_c = span.end == protein_len,
     };
 }
@@ -965,7 +953,7 @@ const Collector = struct {
         const bucket = bucketOf(slice, base);
         // The plan counted every bucket exactly; a span outside them is a defect.
         if (bucket >= self.buckets or iterator.cursors[bucket] == iterator.starts[bucket + 1]) return error.PlanMismatch;
-        const protein_n = start == 0 or (self.initiator and start == 1);
+        const protein_n = cleavage.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
         iterator.items.items[iterator.cursors[bucket]] = .{
             .key = itemKey(@intCast(base - bucketLow(slice, bucket)), self.role, self.protein[start..end]),
@@ -1391,11 +1379,8 @@ pub const Iterator = struct {
         const plan = self.space.modifications;
         self.candidates.clearRetainingCapacity();
         for (residues, 1..) |letter, slot| {
-            const index = letter - 'A';
-            const variable = plan.variable_residue[0][index];
-            if (variable == 0) continue;
-            const fixed = plan.fixed_residue[0][index];
-            try self.candidates.append(self.space.allocator, .{ .slot = @intCast(slot), .mask = variable, .displaced = if (fixed != 0) plan.fixed[fixed - 1].delta else 0 });
+            const candidate = plan.anywhereCandidate(letter - 'A', @intCast(slot));
+            if (candidate.mask != 0) try self.candidates.append(self.space.allocator, candidate);
         }
     }
 
@@ -1472,7 +1457,7 @@ pub const Iterator = struct {
     /// The order of two runs' residues, I read as L: by prefix, then by residues.
     fn foldedOrder(self: *const Iterator, a: *const Run, b: *const Run) std.math.Order {
         if (a.prefix != b.prefix) return std.math.order(a.prefix, b.prefix);
-        return orderFolded(self.residuesOf(a), self.residuesOf(b));
+        return residue.orderFolded(self.residuesOf(a), self.residuesOf(b));
     }
 
     /// Advances `collision_target` to the first target not below the decoy run, I read as L, and
@@ -1577,10 +1562,7 @@ fn mirroredKey(marks: *const Placement, len: u32, side: rules.Direction) u64 {
     const low = @intFromBool(kept_first);
     while (index > low) {
         index -= 1;
-        slots[count] = switch (side) {
-            .after => len - marks.slots[index],
-            .before => len + 2 - marks.slots[index],
-        };
+        slots[count] = mirroredSlot(side, marks.slots[index], len);
         ids[count] = marks.ids[index];
         count += 1;
     }
@@ -1616,6 +1598,41 @@ const Expansion = struct {
     }
 };
 
+/// The most parts `distribute` takes.
+const max_parts = 2048;
+
+/// Moves every item to its part, `digit.of(item)`, in place, the parts in increasing order: each
+/// item goes straight to its part, the one it displaces taking its turn. `ends` comes back with
+/// where each part ends.
+fn distribute(comptime T: type, items: []T, ends: []u32, digit: anytype) void {
+    std.debug.assert(ends.len <= max_parts);
+    @memset(ends, 0);
+    for (items) |item| ends[digit.of(item)] += 1;
+    var heads_buffer: [max_parts]u32 = undefined;
+    const heads = heads_buffer[0..ends.len];
+    var total: u32 = 0;
+    for (heads, ends) |*head, *end| {
+        head.* = total;
+        total += end.*;
+        end.* = total;
+    }
+    for (0..ends.len) |part| {
+        while (heads[part] < ends[part]) {
+            var value = items[heads[part]];
+            var key = digit.of(value);
+            while (key != part) {
+                const displaced = items[heads[key]];
+                items[heads[key]] = value;
+                heads[key] += 1;
+                value = displaced;
+                key = digit.of(value);
+            }
+            items[heads[part]] = value;
+            heads[part] += 1;
+        }
+    }
+}
+
 /// Sorts span occurrences by `ItemOrder`: in place by key (mass, role, first four residues), a
 /// digit of up to 11 bits at a time from the top, about one part per item, then each part of one
 /// key by its residues past the fourth.
@@ -1632,34 +1649,15 @@ fn sortItems(items: []Item, order: ItemOrder) void {
     const bits: u7 = 64 - @as(u7, @clz(high - low));
     const shift: u6 = if (bits > digit_bits) @intCast(bits - digit_bits) else 0;
     const parts = @as(usize, 1) << @intCast(@min(bits, digit_bits));
-    var heads_buffer: [2048]u32 = undefined;
-    var tails_buffer: [2048]u32 = undefined;
-    const heads = heads_buffer[0..parts];
+    var tails_buffer: [max_parts]u32 = undefined;
     const tails = tails_buffer[0..parts];
-    @memset(heads, 0);
-    for (items) |item| heads[@intCast((item.key - low) >> shift)] += 1;
-    var total: u32 = 0;
-    for (heads, tails) |*head, *tail| {
-        total += head.*;
-        tail.* = total;
-        head.* = total - head.*;
-    }
-    // Each item moves straight to its part, the displaced one taking its turn.
-    for (0..parts) |part| {
-        while (heads[part] < tails[part]) {
-            var value = items[heads[part]];
-            var key: usize = @intCast((value.key - low) >> shift);
-            while (key != part) {
-                const displaced = items[heads[key]];
-                items[heads[key]] = value;
-                heads[key] += 1;
-                value = displaced;
-                key = @intCast((value.key - low) >> shift);
-            }
-            items[heads[part]] = value;
-            heads[part] += 1;
+    distribute(Item, items, tails, struct {
+        low: u64,
+        shift: u6,
+        fn of(self: @This(), item: Item) usize {
+            return @intCast((item.key - self.low) >> self.shift);
         }
-    }
+    }{ .low = low, .shift = shift });
     var start: u32 = 0;
     for (tails) |end| {
         if (end - start > 1) sortItems(items[start..end], order);
@@ -1672,31 +1670,14 @@ fn sortItems(items: []Item, order: ItemOrder) void {
 fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
     if (items.len <= 32) return sortSameKey(items, order, 32);
     // Per role, part 0: peptides that end at `depth`; 1 to 26: the residue there, A to Z.
-    const parts = 27 * 2;
-    var heads: [parts]u32 = @splat(0);
-    for (items) |item| heads[order.digit(item, depth)] += 1;
-    var tails: [parts]u32 = undefined;
-    var total: u32 = 0;
-    for (&heads, &tails) |*head, *tail| {
-        total += head.*;
-        tail.* = total;
-        head.* = total - head.*;
-    }
-    for (0..parts) |part| {
-        while (heads[part] < tails[part]) {
-            var value = items[heads[part]];
-            var key = order.digit(value, depth);
-            while (key != part) {
-                const displaced = items[heads[key]];
-                items[heads[key]] = value;
-                heads[key] += 1;
-                value = displaced;
-                key = order.digit(value, depth);
-            }
-            items[heads[part]] = value;
-            heads[part] += 1;
+    var tails: [27 * 2]u32 = undefined;
+    distribute(Item, items, &tails, struct {
+        order: ItemOrder,
+        depth: usize,
+        fn of(self: @This(), item: Item) usize {
+            return self.order.digit(item, self.depth);
         }
-    }
+    }{ .order = order, .depth = depth });
     var start: u32 = 0;
     for (tails, 0..) |end, part| {
         // Peptides that ended are equal up to I and L: mostly copies of one.
@@ -1748,30 +1729,14 @@ const OffsetOrder = struct {
 fn sortDecoyRuns(runs: []u32, order: DecoyRunOrder, depth: usize) void {
     if (runs.len <= 32) return sort(u32, runs, order);
     // Part 0: residues that end at `depth`; 1 to 26: the residue there, A to Z.
-    var heads: [27]u32 = @splat(0);
-    for (runs) |run| heads[order.digit(run, depth)] += 1;
     var tails: [27]u32 = undefined;
-    var total: u32 = 0;
-    for (&heads, &tails) |*head, *tail| {
-        total += head.*;
-        tail.* = total;
-        head.* = total - head.*;
-    }
-    for (0..27) |part| {
-        while (heads[part] < tails[part]) {
-            var value = runs[heads[part]];
-            var key = order.digit(value, depth);
-            while (key != part) {
-                const displaced = runs[heads[key]];
-                runs[heads[key]] = value;
-                heads[key] += 1;
-                value = displaced;
-                key = order.digit(value, depth);
-            }
-            runs[heads[part]] = value;
-            heads[part] += 1;
+    distribute(u32, runs, &tails, struct {
+        order: DecoyRunOrder,
+        depth: usize,
+        fn of(self: @This(), run: u32) usize {
+            return self.order.digit(run, self.depth);
         }
-    }
+    }{ .order = order, .depth = depth });
     var start: u32 = 0;
     for (tails, 0..) |end, part| {
         if (end - start > 1) {
@@ -1788,26 +1753,9 @@ fn samePeptide(store: []const u8, a: *const Item, b: *const Item) bool {
 
 /// Residues with I read as L, then residue bytes: equal peptides, and I/L variants, side by side.
 fn orderPeptides(a: []const u8, b: []const u8) std.math.Order {
-    const folded = orderFolded(a, b);
+    const folded = residue.orderFolded(a, b);
     if (folded != .eq) return folded;
-    return orderBytes(a, b);
-}
-
-/// Byte order of two residue strings, I read as L; eight residues at a time.
-fn orderFolded(a: []const u8, b: []const u8) std.math.Order {
-    const n = @min(a.len, b.len);
-    var at: usize = 0;
-    while (at + 8 <= n) : (at += 8) {
-        const x = residue.foldWord(std.mem.readInt(u64, a[at..][0..8], .big));
-        const y = residue.foldWord(std.mem.readInt(u64, b[at..][0..8], .big));
-        if (x != y) return std.math.order(x, y);
-    }
-    while (at < n) : (at += 1) {
-        const x = residue.foldLetter(a[at]);
-        const y = residue.foldLetter(b[at]);
-        if (x != y) return std.math.order(x, y);
-    }
-    return std.math.order(a.len, b.len);
+    return residue.orderBytes(a, b);
 }
 
 /// Peptide mass, then role, then residues (I read as L, then bytes), then the occurrence.
@@ -1887,6 +1835,12 @@ fn placement(placer: *const mods.Placer, depth: usize) Placement {
 }
 
 /// A placement moved with its residues into the decoy; group modifications stay.
+/// Where the mark on residue slot `slot` of a peptide of `len` residues goes in its decoy, for a
+/// residue the decoy moves: `Space.decoyPosition` in slots, which count from 1.
+fn mirroredSlot(side: rules.Direction, slot: u32, len: u32) u32 {
+    return @intCast(Space.decoyPosition(side, slot - 1, len) + 1);
+}
+
 fn mirror(source: Placement, len: u32, side: rules.Direction) Placement {
     // Marks come in slot order; the reversed residues' marks come out in reverse.
     var result: Placement = .{};
@@ -1911,11 +1865,7 @@ fn mirror(source: Placement, len: u32, side: rules.Direction) Placement {
     var index = high;
     while (index > low) {
         index -= 1;
-        const slot: u32 = switch (side) {
-            .after => len - slots[index],
-            .before => len + 2 - slots[index],
-        };
-        result.push(slot, source.ids[index]);
+        result.push(mirroredSlot(side, slots[index], len), source.ids[index]);
     }
     if (kept) |mark| result.push(len, source.ids[mark]);
     for (slots[high + @intFromBool(kept != null) ..], high + @intFromBool(kept != null)..) |_, mark| result.push(len + 1, source.ids[mark]);
@@ -2013,21 +1963,6 @@ fn swapValues(comptime T: type, items: []T, a: usize, b: usize) void {
     items[b] = value;
 }
 
-/// Byte order of two strings, eight bytes at a time.
-fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
-    const n = @min(a.len, b.len);
-    var at: usize = 0;
-    while (at + 8 <= n) : (at += 8) {
-        const x = std.mem.readInt(u64, a[at..][0..8], .big);
-        const y = std.mem.readInt(u64, b[at..][0..8], .big);
-        if (x != y) return std.math.order(x, y);
-    }
-    while (at < n) : (at += 1) {
-        if (a[at] != b[at]) return std.math.order(a[at], b[at]);
-    }
-    return std.math.order(a.len, b.len);
-}
-
 /// Writes a decoy's residues: the cleavage-side residue in place, the rest reversed.
 fn writeDecoy(side: rules.Direction, residues: []const u8, out: []u8) void {
     const len = residues.len;
@@ -2103,18 +2038,6 @@ test "[unit] - [search space]: the sort orders any input, duplicates and runs in
     for (values[0..64], 1..) |value, want| try std.testing.expectEqual(@as(u32, @intCast(want)), value);
 }
 
-test "[unit] - [search space]: byte order compares by words and by bytes alike" {
-    const cases = [_][2][]const u8{
-        .{ "", "" },                 .{ "A", "" },                 .{ "PEPTIDEK", "PEPTIDEK" },
-        .{ "PEPTIDEK", "PEPTIDER" }, .{ "PEPTIDEKA", "PEPTIDEK" }, .{ "AAAAAAAAAAAB", "AAAAAAAAAAAA" },
-        .{ "Z", "AAAAAAAAA" },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqual(std.mem.order(u8, case[0], case[1]), orderBytes(case[0], case[1]));
-        try std.testing.expectEqual(std.mem.order(u8, case[1], case[0]), orderBytes(case[1], case[0]));
-    }
-}
-
 test "[unit] - [search space]: occurrences of one key sort as by comparison" {
     // Copies of a few peptides, I/L variants among them, at shuffled offsets in one store.
     const peptides = [_][]const u8{ "PEPTIDEK", "PEPTLDEK", "PEPTIDEI", "PEPTLDEL", "PEPTIDE", "PEPTIDEKA" };
@@ -2137,23 +2060,6 @@ test "[unit] - [search space]: occurrences of one key sort as by comparison" {
         var actual = items;
         sortSameKey(&actual, order, budget);
         for (expected, actual) |want, got| try std.testing.expectEqual(want.offset, got.offset);
-    }
-}
-
-test "[unit] - [search space]: folded order reads I as L, by words and by bytes alike" {
-    const cases = [_][2][]const u8{
-        .{ "PEPTIDEK", "PEPTLDEK" }, .{ "IIIIIIIIIK", "LLLLLLLLLK" }, .{ "IIIIIIIIIA", "LLLLLLLLLK" },
-        .{ "AIK", "ALK" },           .{ "MIKE", "MLKF" },             .{ "ILILILILILIL", "LLLLLLLLLLLM" },
-        .{ "", "I" },                .{ "HIJKLMNOP", "HJJKLMNOP" },
-    };
-    for (cases) |case| {
-        var fa: [16]u8 = undefined;
-        var fb: [16]u8 = undefined;
-        for (case[0], 0..) |letter, at| fa[at] = residue.foldLetter(letter);
-        for (case[1], 0..) |letter, at| fb[at] = residue.foldLetter(letter);
-        const want = std.mem.order(u8, fa[0..case[0].len], fb[0..case[1].len]);
-        try std.testing.expectEqual(want, orderFolded(case[0], case[1]));
-        try std.testing.expectEqual(want.invert(), orderFolded(case[1], case[0]));
     }
 }
 

@@ -18,8 +18,8 @@ const modules = [_]Module{
     .{ .name = "output", .path = "src/output.zig", .tests = true },
     .{ .name = "residue", .path = "src/residue.zig", .tests = true },
     .{ .name = "mass", .path = "src/mass.zig", .tests = true },
-    .{ .name = "unimod", .path = "src/unimod.zig", .imports = &.{"mass"} },
-    .{ .name = "mods", .path = "src/mods.zig", .imports = &.{ "mass", "unimod" }, .tests = true },
+    .{ .name = "unimod", .path = "src/mods/unimod.zig", .imports = &.{"mass"} },
+    .{ .name = "mods", .path = "src/mods/mods.zig", .imports = &.{ "mass", "unimod" }, .tests = true },
     .{ .name = "rules", .path = "src/digest/rules.zig", .imports = &.{"residue"}, .tests = true },
     .{ .name = "cleavage", .path = "src/digest/cleavage.zig", .imports = &.{ "residue", "rules" }, .tests = true },
     .{ .name = "digest", .path = "src/digest/digest.zig", .imports = &.{ "cleavage", "fasta", "mass", "mods", "output", "rules" } },
@@ -36,9 +36,9 @@ const modules = [_]Module{
     .{ .name = "decoy_command", .path = "src/decoy/command.zig", .imports = &.{ "cli", "command", "decoy", "definition", "fasta", "rules", "spill" } },
     .{ .name = "check", .path = "src/check/check.zig", .imports = &.{ "decoy", "fasta", "identity", "spill" } },
     .{ .name = "check_command", .path = "src/check/command.zig", .imports = &.{ "check", "cli", "command", "decoy", "definition", "fasta", "spill" } },
-    .{ .name = "space", .path = "src/space.zig", .imports = &.{ "cleavage", "decoy", "digest", "fasta", "mass", "mods", "output", "residue", "rules" }, .tests = true },
-    .{ .name = "space_command", .path = "src/space_command.zig", .imports = &.{ "cli", "command", "definition", "digest", "mass", "mods", "rules", "space" } },
-    .{ .name = "mods_command", .path = "src/mods_command.zig", .imports = &.{ "cli", "command", "mass", "mods" }, .tests = true },
+    .{ .name = "space", .path = "src/space/space.zig", .imports = &.{ "cleavage", "decoy", "digest", "fasta", "mass", "mods", "output", "residue", "rules" }, .tests = true },
+    .{ .name = "space_command", .path = "src/space/command.zig", .imports = &.{ "cli", "command", "definition", "digest", "mass", "mods", "rules", "space" } },
+    .{ .name = "mods_command", .path = "src/mods/command.zig", .imports = &.{ "cli", "command", "mass", "mods" }, .tests = true },
 };
 
 /// The modules `src/root.zig` gathers into the package.
@@ -99,7 +99,7 @@ pub fn build(b: *std.Build) void {
 
     for (test_files) |file| addTests(b, test_step, createModule(b, &built, file.path, file.imports, target, optimize));
 
-    // Regenerates `src/unimod.zig` from a Unimod snapshot: zig build unimod -- UNIMOD_XML DATE
+    // Regenerates `src/mods/unimod.zig` from a Unimod snapshot: zig build unimod -- UNIMOD_XML DATE
     const unimod_generator = b.addExecutable(.{
         .name = "unimod-generate",
         .root_module = b.createModule(.{
@@ -111,8 +111,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_unimod_generator = b.addRunArtifact(unimod_generator);
     if (b.args) |args| run_unimod_generator.addArgs(args);
-    run_unimod_generator.addArg(b.pathFromRoot("src/unimod.zig"));
-    const unimod_step = b.step("unimod", "Regenerate src/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
+    run_unimod_generator.addArg(b.pathFromRoot("src/mods/unimod.zig"));
+    const unimod_step = b.step("unimod", "Regenerate src/mods/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
     unimod_step.dependOn(&run_unimod_generator.step);
 
     // Each example runs on the digest fixture with trypsin and must print what it states.

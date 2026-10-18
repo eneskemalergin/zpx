@@ -36,6 +36,15 @@ pub fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, sc
     if (from.ptr != items.ptr) @memcpy(items, from);
 }
 
+/// `radix` with its scratch and counts allocated for the one call.
+pub fn radixAlloc(allocator: std.mem.Allocator, comptime T: type, comptime digit_bits: comptime_int, items: []T, comptime keyOf: anytype) error{OutOfMemory}!void {
+    const scratch = try allocator.alloc(T, items.len);
+    defer allocator.free(scratch);
+    const counts = try allocator.alloc(u32, 1 << digit_bits);
+    defer allocator.free(counts);
+    radix(T, digit_bits, items, scratch, counts, keyOf);
+}
+
 // --- Tests ---
 
 test "[property] - [radix sort]: sorts as a stable comparison sort does" {

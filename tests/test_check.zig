@@ -62,7 +62,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         }
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var analysis = try decoy.overlap.Analysis.init(allocator, set, &spill_area, false);
+        var analysis = try decoy.overlap.Analysis.init(allocator, set, .standard(), &spill_area, false);
         defer analysis.deinit();
         var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
         defer checker.deinit();
@@ -185,7 +185,7 @@ const Summary = struct {
 fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const Record) !Summary {
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    var analysis = try decoy.overlap.Analysis.init(allocator, set, &spill_area, false);
+    var analysis = try decoy.overlap.Analysis.init(allocator, set, .standard(), &spill_area, false);
     defer analysis.deinit();
     var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
     defer checker.deinit();
@@ -268,6 +268,16 @@ test "[integration] - [check command]: clean and malformed databases match their
     const malformed = try runCheck(&.{ "tests/data/check-malformed.fa", "--tag", "good" }, &buffer);
     try std.testing.expect(!malformed.valid);
     try std.testing.expectEqualStrings(@embedFile("golden/check/malformed.json"), malformed.output);
+}
+
+test "[integration] - [check command]: a definition's fixed modifications move peptides into its mass window" {
+    // ACK weighs 320.15 Da, and 377.17 Da with carbamidomethyl on C; the window starts at 350.
+    var buffer: [16384]u8 = undefined;
+    const found = try runCheck(&.{ "tests/data/check-fixed.fa", "--definition", "tests/data/check-fixed.json" }, &buffer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
+    defer parsed.deinit();
+    const occurrences = parsed.value.object.get("peptides").?.object.get("occurrences").?;
+    try std.testing.expectEqual(@as(i64, 1), occurrences.object.get("targets").?.integer);
 }
 
 test "[failure] - [check command]: rejects incomplete and repeated requests" {
