@@ -793,7 +793,8 @@ inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
 
 /// The elementary symmetric sums e0 to e5 from the power sums p1 to p5 (Newton's identities):
 /// k e_k = sum over i of (-1)^(i-1) e_(k-i) p_i, exact in signed integers.
-inline fn elementary(comptime T: type, power: [max_variable_limit]u64) [max_variable_limit + 1]T {
+/// Null when a sum does not fit in `T`.
+inline fn elementary(comptime T: type, power: [max_variable_limit]u64) ?[max_variable_limit + 1]T {
     const S = if (T == u64) i128 else i256;
     var e: [max_variable_limit + 1]S = undefined;
     e[0] = 1;
@@ -806,7 +807,7 @@ inline fn elementary(comptime T: type, power: [max_variable_limit]u64) [max_vari
         e[k] = @divExact(sum, k);
     }
     var result: [max_variable_limit + 1]T = undefined;
-    inline for (&result, e) |*slot, value| slot.* = std.math.cast(T, value) orelse std.math.maxInt(T);
+    inline for (&result, e) |*slot, value| slot.* = std.math.cast(T, value) orelse return null;
     return result;
 }
 
@@ -979,7 +980,8 @@ pub const Placer = struct {
     /// ways to choose k candidates, each with one of its modifications, is the k-th elementary
     /// symmetric sum of their choices, which Newton's identities give from the power sums; the
     /// ends and the termini join it by convolution. Valid only for plans without caps.
-    pub inline fn countSpan(self: *Placer, span: SpanContext) SpanCount {
+    /// `CounterOverflow`: the span has more than 2^64 - 1 forms.
+    pub inline fn countSpan(self: *Placer, span: SpanContext) error{CounterOverflow}!SpanCount {
         std.debug.assert(!self.plan.capped);
         const len = span.end - span.start;
         if (self.anywhere_only and self.single_choice and len <= short_span) {
@@ -991,10 +993,11 @@ pub const Placer = struct {
     }
 
     pub const SpanCount = struct { forms: u64, modifiable: bool };
-    /// Spans up to this length count in u64: C(4096 * 32, 5) is below 2^64.
+    /// Spans up to this length count in u64: their power sums stay below 2^37, so Newton's
+    /// identities are exact in i128, and C(4096, 5) is below 2^54.
     const short_span = 4096;
 
-    inline fn countSpanGeneral(self: *Placer, span: SpanContext) SpanCount {
+    inline fn countSpanGeneral(self: *Placer, span: SpanContext) error{CounterOverflow}!SpanCount {
         const len = span.end - span.start;
         if (len > short_span) {
             @branchHint(.unlikely);
@@ -1005,7 +1008,7 @@ pub const Placer = struct {
 
     /// Spans longer than `short_span` residues, which digestion rarely makes: in u128, with the
     /// limit at run time, so this rare path stays one small function.
-    noinline fn countLongSpan(self: *Placer, span: SpanContext) SpanCount {
+    noinline fn countLongSpan(self: *Placer, span: SpanContext) error{CounterOverflow}!SpanCount {
         const plan = self.plan;
         const len = span.end - span.start;
         const limit: usize = plan.max_variable;
@@ -1017,12 +1020,17 @@ pub const Placer = struct {
         if (self.single_choice) {
             const n: u128 = self.prefix.items[interior_end] - self.prefix.items[interior_start];
             if (n > 0) modifiable = true;
-            for (1..limit + 1) |k| interior[k] = interior[k - 1] * (n -| (k - 1)) / k;
+            // Every term is a count of forms, so one past 2^64 - 1 is an overflow; below it, the
+            // next product fits in u128.
+            for (1..limit + 1) |k| {
+                interior[k] = interior[k - 1] * (n -| (k - 1)) / k;
+                if (interior[k] > std.math.maxInt(u64)) return error.CounterOverflow;
+            }
         } else {
             var power: [max_variable_limit]u64 = undefined;
             for (&power, self.sums.items[interior_end], self.sums.items[interior_start]) |*slot, h, l| slot.* = h - l;
             if (power[0] > 0) modifiable = true;
-            interior = elementary(u128, power);
+            interior = elementary(u128, power) orelse return error.CounterOverflow;
         }
         var ends_ways: [max_variable_limit + 1]u128 = .{ 1, 0, 0, 0, 0, 0 };
         if (ends_have_rules) {
@@ -1037,13 +1045,16 @@ pub const Placer = struct {
         }
         var total: u128 = 0;
         for (0..limit + 1) |k| {
-            for (0..k + 1) |i| total +|= interior[i] *| ends_ways[k - i];
+            for (0..k + 1) |i| {
+                const ways = std.math.mul(u128, interior[i], ends_ways[k - i]) catch return error.CounterOverflow;
+                total = std.math.add(u128, total, ways) catch return error.CounterOverflow;
+            }
         }
-        return .{ .forms = std.math.cast(u64, total) orelse std.math.maxInt(u64), .modifiable = modifiable };
+        return .{ .forms = std.math.cast(u64, total) orelse return error.CounterOverflow, .modifiable = modifiable };
     }
 
     /// The count in integers of type `T`: u64 is exact for spans up to `short_span` residues.
-    inline fn countSpanIn(self: *const Placer, comptime T: type, span: SpanContext) SpanCount {
+    inline fn countSpanIn(self: *const Placer, comptime T: type, span: SpanContext) error{CounterOverflow}!SpanCount {
         switch (self.plan.max_variable) {
             inline 0...max_variable_limit => |limit| return self.countSpanUpTo(T, limit, span),
             else => unreachable,
@@ -1051,7 +1062,7 @@ pub const Placer = struct {
     }
 
     /// The count for a limit known at compile time, so every convolution unrolls to its length.
-    inline fn countSpanUpTo(self: *const Placer, comptime T: type, comptime limit: usize, span: SpanContext) SpanCount {
+    inline fn countSpanUpTo(self: *const Placer, comptime T: type, comptime limit: usize, span: SpanContext) error{CounterOverflow}!SpanCount {
         const plan = self.plan;
         const len = span.end - span.start;
         var modifiable = false;
@@ -1078,14 +1089,14 @@ pub const Placer = struct {
                 var power: [max_variable_limit]u64 = undefined;
                 for (&power, high, low) |*slot, h, l| slot.* = h - l;
                 if (power[0] > 0) modifiable = true;
-                const e = elementary(T, power);
+                const e = elementary(T, power) orelse return error.CounterOverflow;
                 inline for (1..limit + 1) |k| interior[k] = e[k];
             }
         }
         if (!ends_have_rules) {
             var total: T = 0;
-            inline for (interior) |value| total +%= value;
-            return .{ .forms = std.math.cast(u64, total) orelse std.math.maxInt(u64), .modifiable = modifiable };
+            inline for (interior) |value| total = std.math.add(T, total, value) catch return error.CounterOverflow;
+            return .{ .forms = std.math.cast(u64, total) orelse return error.CounterOverflow, .modifiable = modifiable };
         }
         var ends_ways: [limit + 1]T = undefined;
         ends_ways[0] = 1;
@@ -1102,9 +1113,12 @@ pub const Placer = struct {
         }
         var total: T = 0;
         inline for (0..limit + 1) |k| {
-            inline for (0..k + 1) |i| total +%= interior[i] *% ends_ways[k - i];
+            inline for (0..k + 1) |i| {
+                const ways = std.math.mul(T, interior[i], ends_ways[k - i]) catch return error.CounterOverflow;
+                total = std.math.add(T, total, ways) catch return error.CounterOverflow;
+            }
         }
-        return .{ .forms = std.math.cast(u64, total) orelse std.math.maxInt(u64), .modifiable = modifiable };
+        return .{ .forms = std.math.cast(u64, total) orelse return error.CounterOverflow, .modifiable = modifiable };
     }
 
     /// The choices of variable modifications on residue `offset` of a span.
@@ -1216,7 +1230,8 @@ pub const Placer = struct {
     /// in `[min, max]` and is positive. When each candidate has one choice, a form's mass depends
     /// only on how many of each (modification, displaced fixed delta) group it carries, so the walk
     /// is over count vectors weighted by binomial coefficients instead of over forms.
-    pub fn countWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) u64 {
+    /// `CounterOverflow`: more than 2^64 - 1 forms lie in the window.
+    pub fn countWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
         var groups: [2 * max_declarations]Group = undefined;
         var len: usize = 0;
         for (self.candidates.items) |candidate| {
@@ -1247,7 +1262,7 @@ pub const Placer = struct {
             const limit: i128 = self.plan.max_variable;
             const low = start + lowest * limit;
             const high = start + highest * limit;
-            if (low > 0 and low >= min and high <= max) {
+            if (low > 0 and low >= min and high <= max and self.candidates.items.len <= short_span) {
                 return binomialSum(u64, self.candidates.items.len, self.plan.max_variable);
             }
             if (high < min or low > max) return 0;
@@ -1257,23 +1272,27 @@ pub const Placer = struct {
 
     const Group = struct { id: u8, delta: Delta, n: u64 };
 
-    fn walk(self: *Placer, groups: []const Group, remaining: usize, total: i128, min: mass.Mass, max: mass.Mass) u64 {
+    fn walk(self: *Placer, groups: []const Group, remaining: usize, total: i128, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
         if (groups.len == 0) return @intFromBool(total > 0 and total >= min and total <= max);
         const group = groups[0];
         const cap = self.plan.variable[group.id].cap;
         var limit: u64 = @min(remaining, group.n);
         if (cap != 0) limit = @min(limit, cap - self.used[group.id]);
         var sum: u64 = 0;
-        var ways: u64 = 1;
+        // C(n, c), or null past 2^64 - 1: an overflow only if some form with c of them is counted.
+        var ways: ?u64 = 1;
         var c: u64 = 0;
         while (true) {
             self.used[group.id] += @intCast(c);
-            const rest = self.walk(groups[1..], remaining - c, total + @as(i128, group.delta) * c, min, max);
+            const rest = try self.walk(groups[1..], remaining - c, total + @as(i128, group.delta) * c, min, max);
             self.used[group.id] -= @intCast(c);
-            sum +|= ways *| rest;
+            if (rest != 0) {
+                const counted = std.math.mul(u64, ways orelse return error.CounterOverflow, rest) catch return error.CounterOverflow;
+                sum = std.math.add(u64, sum, counted) catch return error.CounterOverflow;
+            }
             if (c == limit) break;
             c += 1;
-            ways = ways *| (group.n - c + 1) / c;
+            if (ways) |value| ways = std.math.cast(u64, @as(u128, value) * (group.n - c + 1) / c);
         }
         return sum;
     }
@@ -1721,7 +1740,7 @@ test "[property] - [placements]: spans longer than the u64 path count the same i
             for ([_][2]usize{ .{ 0, 6000 }, .{ 17, 5000 }, .{ 900, 5000 } }) |bounds| {
                 const span = SpanContext{ .start = bounds[0], .end = bounds[1], .protein_n = bounds[0] == 0, .protein_c = bounds[1] == protein.len };
                 try placer.select(span);
-                try std.testing.expectEqual(countByChoices(&placer), counter.countSpan(span).forms);
+                try std.testing.expectEqual(countByChoices(&placer), (try counter.countSpan(span)).forms);
             }
         }
     }

@@ -283,6 +283,37 @@ test "[integration] - [digest]: emits ordered coordinates and borrowed peptides"
     );
 }
 
+test "[failure] - [digest]: span output refuses modifications it cannot write, and applies fixed ones" {
+    var variable = mods.Plan{};
+    try variable.add(.variable, "[Oxidation]@M");
+    try variable.setMaxVariable(1);
+    var fixed = mods.Plan{};
+    try fixed.add(.fixed, "[Carbamidomethyl]@C");
+    const set = digest.SpanSet{ .profile = try rules.resolve("trypsin"), .max_len = 10 };
+    // ACK weighs 320.15 Da, and 377.17 Da with carbamidomethyl on C.
+    var heavy = set;
+    heavy.mass = .{ .min = 350 * mass.per_dalton };
+    const cases = [_]struct { plan: *const mods.Plan, set: digest.SpanSet, format: digest.Format, result: anyerror!usize }{
+        .{ .plan = &variable, .set = heavy, .format = .tsv, .result = error.ModificationsNeedForms },
+        .{ .plan = &variable, .set = heavy, .format = .fasta, .result = error.ModificationsNeedForms },
+        .{ .plan = &fixed, .set = set, .format = .tsv, .result = error.FixedModsWithoutMass },
+        // The window's residue table comes from the plan, so ACK passes only as modified.
+        .{ .plan = &fixed, .set = heavy, .format = .tsv, .result = 1 },
+        .{ .plan = &fixed, .set = heavy, .format = .count, .result = 1 },
+    };
+    for (cases) |case| {
+        var source = std.Io.Reader.fixed(">protein\nACK\n");
+        var reader = fasta.Reader.init(std.testing.allocator, &source, "fixture");
+        defer reader.deinit();
+        var buffer: [256]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        const found = digest.runReader(std.testing.allocator, &reader, .{ .set = case.set, .modifications = case.plan, .format = case.format }, &writer);
+        if (case.result) |peptides| {
+            try std.testing.expectEqual(peptides, (try found).peptides);
+        } else |err| try std.testing.expectError(err, found);
+    }
+}
+
 test "[integration] - [digest]: count mode matches occurrence totals without row output" {
     var reader = std.Io.Reader.fixed(">protein\nAAKRR\n>empty\n");
     var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");

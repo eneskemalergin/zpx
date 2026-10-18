@@ -300,7 +300,17 @@ pub const Cursor = union(enum) {
     }
 };
 
-/// Processes records from a caller-owned FASTA reader.
+/// Span output (TSV, FASTA) carries no modifications: it takes fixed ones on residues anywhere,
+/// which matter only to a mass window.
+pub fn checkFormat(plan: ?*const mods.Plan, has_mass: bool, format: Format) error{ ModificationsNeedForms, FixedModsWithoutMass }!void {
+    const given = plan orelse return;
+    if (given.isEmpty() or format == .forms or format == .count) return;
+    if (!given.onlyResidueFixed()) return error.ModificationsNeedForms;
+    if (!has_mass) return error.FixedModsWithoutMass;
+}
+
+/// Processes records from a caller-owned FASTA reader. `checkFormat` errors come before any
+/// record is read.
 /// On failure, `writer` may contain partial output, which the caller must discard.
 pub fn runReader(
     allocator: std.mem.Allocator,
@@ -308,10 +318,15 @@ pub fn runReader(
     options: Options,
     writer: *std.Io.Writer,
 ) !Counts {
+    try checkFormat(options.modifications, options.set.mass != null, options.format);
     // Fixed modifications on residues anywhere need only the residue table the spans use.
     const modified = if (options.modifications) |plan| !plan.onlyResidueFixed() else false;
     if (options.format == .forms or (options.format == .count and modified)) return runForms(allocator, reader, options, writer);
-    var spans = try Spans.init(allocator, options.set);
+    var span_set = options.set;
+    if (options.modifications) |plan| {
+        if (span_set.mass) |*window| window.residues = plan.residues();
+    }
+    var spans = try Spans.init(allocator, span_set);
     defer spans.deinit();
 
     var counts: Counts = .{};
@@ -422,7 +437,7 @@ fn runForms(
                 forms.beginSpan(span, base);
                 try placer.forEach(&forms);
                 break :found forms.rows;
-            } else std.math.cast(usize, placer.countWithin(base, window.min, window.max)) orelse return error.CounterOverflow;
+            } else std.math.cast(usize, try placer.countWithin(base, window.min, window.max)) orelse return error.CounterOverflow;
             if (found == 0) continue;
             try addCounter(&counts.peptides, 1);
             try addCounter(&counts.forms, found);
@@ -463,7 +478,7 @@ fn countForms(
         var cursor = try spans.cursor();
         // One loop per cursor kind, each with its step inlined.
         const forms = switch (cursor) {
-            inline else => |*inner| countRecordForms(&placer, inner, spans.options.initiator_start, record.sequence.len, &counts),
+            inline else => |*inner| try countRecordForms(&placer, inner, spans.options.initiator_start, record.sequence.len, &counts),
         };
         try addCounter(&counts.forms, std.math.cast(usize, forms) orelse return error.CounterOverflow);
     }
@@ -471,7 +486,7 @@ fn countForms(
     return counts;
 }
 
-noinline fn countRecordForms(placer: *mods.Placer, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) u64 {
+noinline fn countRecordForms(placer: *mods.Placer, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) error{CounterOverflow}!u64 {
     var forms: u64 = 0;
     const Step = @TypeOf(cursor.*);
     while (@call(.always_inline, Step.next, .{cursor})) |span| {
@@ -480,14 +495,14 @@ noinline fn countRecordForms(placer: *mods.Placer, cursor: anytype, after_initia
             counts.skipped += 1;
             continue;
         }
-        const found = placer.countSpan(.{
+        const found = try placer.countSpan(.{
             .start = span.start,
             .end = span.end,
             .protein_n = span.start == 0 or (after_initiator and span.start == 1),
             .protein_c = span.end == len,
         });
         counts.peptides += 1;
-        forms +|= found.forms;
+        forms = std.math.add(u64, forms, found.forms) catch return error.CounterOverflow;
         counts.modifiable += @intFromBool(found.modifiable);
         counts.most_forms = @max(counts.most_forms, std.math.cast(usize, found.forms) orelse std.math.maxInt(usize));
     }

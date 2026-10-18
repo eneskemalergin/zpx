@@ -741,6 +741,12 @@ test "[unit] - [decoy job]: rejects unusable tags and rule-dependent methods wit
         try std.testing.expectError(error.InvalidTag, decoy.Decoyer.init(std.testing.allocator, .{ .tag = tag }));
     }
     try std.testing.expectError(error.MissingDecoyRule, decoy.Decoyer.init(std.testing.allocator, .{ .method = .@"pseudo-reverse" }));
+    // Entrapment generation keeps each rule's sites, so it needs a rule too.
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var failure: fasta.Failure = .{};
+    const job = decoy.Job{ .options = .{ .entrapment_copies = 1 }, .inputs = &.{.{ .path = "tests/data/decoy.fa", .role = .target }} };
+    try std.testing.expectError(error.MissingDecoyRule, decoy.run(std.testing.allocator, std.testing.io, job, &writer, &failure));
 }
 
 test "[unit] - [decoy job]: the report names every setting and count" {

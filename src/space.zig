@@ -922,13 +922,13 @@ const PlanCounter = struct {
         if (self.histogram) |histogram| histogram[binOf(base)] += 1;
         if (!self.count_forms) return;
         const window = cleavage.Window{ .start = start, .end = end, .missed = 0 };
-        const forms: u64 = if (space.single_form) 1 else if (space.every_form) self.placer.countSpan(spanContext(self.spans, window, self.protein_len)).forms else blk: {
+        const forms: u64 = if (space.single_form) 1 else if (space.every_form) (try self.placer.countSpan(spanContext(self.spans, window, self.protein_len))).forms else blk: {
             try self.placer.select(spanContext(self.spans, window, self.protein_len));
-            break :blk self.placer.countWithin(base, space.entry_min, space.entry_max);
+            break :blk try self.placer.countWithin(base, space.entry_min, space.entry_max);
         };
         if (forms == 0) return;
         space.counts.spans += 1;
-        space.counts.forms +|= forms;
+        space.counts.forms = std.math.add(u64, space.counts.forms, forms) catch return error.CounterOverflow;
     }
 };
 

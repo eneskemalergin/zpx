@@ -441,10 +441,10 @@ fn parseOptions(
             return error.ConflictingDefinition;
         }
         const parsed = try loadDefinition(allocator, io, path, owned_definition, diagnostic);
-        if (mode == .digest) try checkModifiedFormat(&parsed.modifications, parsed.set.mass != null, format);
+        if (mode == .digest) try digest.checkFormat(&parsed.modifications, parsed.set.mass != null, format);
         return .{ .input = input_value, .options = .{ .set = parsed.set, .modifications = &parsed.modifications, .format = format } };
     }
-    if (mode == .digest) try checkModifiedFormat(plan, mass_window != null, format);
+    if (mode == .digest) try digest.checkFormat(plan, mass_window != null, format);
     if (mass_window) |*window| window.residues = plan.residues();
     const profile = try rule.resolve(allocator, io, owned_rule, diagnostic) orelse return error.MissingDigest;
     return .{ .input = input_value, .options = .{
@@ -461,14 +461,6 @@ fn parseOptions(
         .modifications = if (plan.isEmpty()) null else plan,
         .format = format,
     } };
-}
-
-/// Span output (TSV, FASTA) carries no modifications: it takes fixed ones on residues anywhere,
-/// which matter only to a mass window.
-fn checkModifiedFormat(plan: *const mods.Plan, has_mass: bool, format: digest.Format) error{ ModificationsNeedForms, FixedModsWithoutMass }!void {
-    if (plan.isEmpty() or format == .forms or format == .count) return;
-    if (!plan.onlyResidueFixed()) return error.ModificationsNeedForms;
-    if (!has_mass) return error.FixedModsWithoutMass;
 }
 
 /// The JSON documents a job reads: a `zpx.rule.v1` rule and a set definition.

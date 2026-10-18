@@ -93,7 +93,7 @@ pub const PeptideSet = struct {
     }
 
     fn build(allocator: std.mem.Allocator, residues: []const u8, spans: []const Span, policy: Policy, owners: ?[]const u32, counting: bool) error{OutOfMemory}!PeptideSet {
-        const keys = try allocator.alloc(Key, spans.len);
+        var keys = try allocator.alloc(Key, spans.len);
         errdefer allocator.free(keys);
         for (keys, spans) |*key, span| key.* = .{ .prefix = storedPrefix(residues, span, policy), .span = span };
         const groups = try allocator.alloc(u64, if (policy == .il_then_exact) (keys.len + 63) / 64 else 0);
@@ -102,9 +102,9 @@ pub const PeptideSet = struct {
         var counts = try allocator.alloc(u32, if (counting) keys.len else 0);
         errdefer allocator.free(counts);
         const kept = try sortUnique(allocator, keys, residues, policy, groups, .{ .counts = counts, .owners = owners });
-        const exact = allocator.realloc(keys, kept) catch keys[0..kept];
-        if (counting) counts = allocator.realloc(counts, kept) catch counts[0..kept];
-        return .{ .allocator = allocator, .residues = residues, .policy = policy, .keys = exact, .groups = groups, .counts = counts };
+        keys = try allocator.realloc(keys, kept);
+        if (counting) counts = try allocator.realloc(counts, kept);
+        return .{ .allocator = allocator, .residues = residues, .policy = policy, .keys = keys, .groups = groups, .counts = counts };
     }
 
     pub fn deinit(self: *PeptideSet) void {
@@ -186,7 +186,7 @@ pub const PeptideSet = struct {
             merged[len] = key;
             len += 1;
         }
-        merged = allocator.realloc(merged, len) catch merged[0..len];
+        merged = try allocator.realloc(merged, len);
         return .{ .allocator = allocator, .residues = first.residues, .policy = first.policy, .keys = merged, .groups = groups };
     }
 
@@ -911,4 +911,35 @@ test "[unit] - [identity]: I and L are one peptide only under the I/L policy" {
     try std.testing.expect(il.contains("PEPTLDEKAAAAAAAAR"));
     try std.testing.expect(!exact.contains("PEPTIDEKAAAAAAAAL"));
     try std.testing.expect(!il.contains("PEPTIDE"));
+}
+
+test "[failure] - [identity]: a set frees what it holds after any shrink or allocation fails" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const spans = [_]Span{
+        .{ .offset = try store.append("PEPTIDEK"), .len = 8 },
+        .{ .offset = try store.append("PEPTLDEK"), .len = 8 },
+        .{ .offset = try store.append("PEPTIDEK"), .len = 8 },
+        .{ .offset = try store.append("AAK"), .len = 3 },
+    };
+    // Every shrink fails in place, so each falls back to a new allocation; then each allocation
+    // fails in turn, until a run needs no failure.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const allocator = failing.allocator();
+        var set = PeptideSet.initCounting(allocator, store.residues.items, &spans, .il_then_exact, null) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer set.deinit();
+        var merged = PeptideSet.merge(allocator, &.{ &set, &set }) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer merged.deinit();
+        try std.testing.expectEqual(@as(usize, 3), set.count());
+        try std.testing.expectEqual(@as(usize, 3), merged.count());
+        if (!failing.has_induced_failure) break;
+    }
 }

@@ -472,7 +472,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     defer if (entrapper) |*generator| generator.deinit();
     if (job.options.entrapment_copies > 0) {
         try checkTag(job.options.entrapment_tag);
-        entrapper = Entrapper.init(allocator, job.options.profile.?.rule, job.options.seed);
+        const profile = job.options.profile orelse return error.MissingDecoyRule;
+        entrapper = Entrapper.init(allocator, profile.rule, job.options.seed);
         // A first pass indexes every target-side piece, which entrapment pieces must not equal.
         for (job.inputs, 0..) |input, index| {
             if (input.role == .decoy) continue;

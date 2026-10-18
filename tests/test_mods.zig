@@ -225,8 +225,8 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 if (!plan.capped) {
                     var counter = mods.Placer.init(allocator, &plan);
                     try counter.prepareCounting(protein[0..protein_len]);
-                    try std.testing.expectEqual(@as(u64, expected.len), counter.countSpan(span).forms);
-                    try std.testing.expectEqual(placer.candidates.items.len > 0, counter.countSpan(span).modifiable);
+                    try std.testing.expectEqual(@as(u64, expected.len), (try counter.countSpan(span)).forms);
+                    try std.testing.expectEqual(placer.candidates.items.len > 0, (try counter.countSpan(span)).modifiable);
                 }
                 for (expected, recorder.forms.items) |want, got| {
                     try std.testing.expectEqualStrings(want.text, got.text);
@@ -237,9 +237,58 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 const high = low + (state >> 19) % 1_500 * mass.per_dalton;
                 var within: u64 = 0;
                 for (expected) |want| within += @intFromBool(want.mass > 0 and want.mass >= low and want.mass <= high);
-                try std.testing.expectEqual(within, placer.countWithin(base, low, high));
+                try std.testing.expectEqual(within, try placer.countWithin(base, low, high));
             }
         }
+    }
+}
+
+test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and one below it is exact" {
+    const allocator = std.testing.allocator;
+    const choices = [_][]const u8{ "[+1]@A", "[+2]@A", "[+3]@A", "[+4]@A", "[+5]@A" };
+    const protein = try allocator.alloc(u8, 100_000);
+    defer allocator.free(protein);
+    @memset(protein, 'A');
+    // Choices per residue, span length, and a peptide N-terminal choice: spans of up to 4,096
+    // residues count in u64, longer ones in u128.
+    const cases = [_]struct { usize, usize, bool }{
+        .{ 4, 4096, false }, .{ 5, 4096, false }, .{ 4, 4096, true },     .{ 5, 4096, true },
+        .{ 1, 5000, false }, .{ 3, 5000, true },  .{ 1, 100_000, false }, .{ 2, 100_000, true },
+    };
+    for (cases) |case| {
+        const per_residue, const len, const terminal = case;
+        var plan = mods.Plan{};
+        for (choices[0..per_residue]) |text| try plan.add(.variable, text);
+        if (terminal) try plan.add(.variable, "[+7]@N-term");
+        try plan.setMaxVariable(5);
+        // The forms with at most five modifications: the coefficients up to x^5 of
+        // (1 + x)^terminal (1 + per_residue x)^len.
+        var ways = [_]u128{ 1, 0, 0, 0, 0, 0 };
+        for (0..len + @intFromBool(terminal)) |index| {
+            const options: u128 = if (index < len) per_residue else 1;
+            var k: usize = 5;
+            while (k > 0) : (k -= 1) ways[k] += ways[k - 1] * options;
+        }
+        var expected: u128 = 0;
+        for (ways) |value| expected += value;
+        const span = mods.SpanContext{ .start = 0, .end = len, .protein_n = true, .protein_c = true };
+
+        var counter = mods.Placer.init(allocator, &plan);
+        defer counter.deinit();
+        try counter.prepareCounting(protein[0..len]);
+        if (std.math.cast(u64, expected)) |forms| {
+            try std.testing.expectEqual(forms, (try counter.countSpan(span)).forms);
+        } else try std.testing.expectError(error.CounterOverflow, counter.countSpan(span));
+
+        // Counting in a window that holds every form gives the same answer.
+        if (per_residue != 1) continue;
+        var placer = mods.Placer.init(allocator, &plan);
+        defer placer.deinit();
+        try placer.prepare(protein[0..len]);
+        try placer.select(span);
+        if (std.math.cast(u64, expected)) |forms| {
+            try std.testing.expectEqual(forms, try placer.countWithin(mass.water, 1, std.math.maxInt(mass.Mass)));
+        } else try std.testing.expectError(error.CounterOverflow, placer.countWithin(mass.water, 1, std.math.maxInt(mass.Mass)));
     }
 }
 
