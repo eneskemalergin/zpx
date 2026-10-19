@@ -77,9 +77,12 @@ pub const Checker = struct {
     duplicates: identity.Duplicates,
     analysis: ?*overlap.Analysis,
 
-    /// `extra_tags` are prefixes, each a valid decoy tag (`decoy.checkTag`). Duplicates spill to
-    /// `scratch`.
-    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag }!Checker {
+    /// `extra_tags` are prefixes, each a valid decoy tag (`decoy.checkTag`). `analysis` needs the
+    /// `records` section. Duplicates spill to `scratch`.
+    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag, AnalysisWithoutRecords }!Checker {
+        if (analysis) |found| {
+            if (found.records == null) return error.AnalysisWithoutRecords;
+        }
         var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis };
         for (common_tags) |tag| checker.addTag(tag);
         for (extra_tags) |tag| {
@@ -87,7 +90,6 @@ pub const Checker = struct {
             if (checker.tag_count == max_tags) return error.TooManyTags;
             checker.addTag(.{ .text = tag });
         }
-        if (analysis) |found| found.records = .{};
         return checker;
     }
 
@@ -106,7 +108,7 @@ pub const Checker = struct {
     /// Reads one input to the end, logging malformed records instead of stopping.
     pub fn readInput(self: *Checker, reader: *fasta.Reader, counts: *InputCounts) !void {
         reader.issues = &self.issues;
-        const role = counts.role.counted();
+        const counted = counts.role.counted();
         while (try reader.next()) |record| {
             const sequence = record.sequence;
             counts.records += 1;
@@ -114,8 +116,8 @@ pub const Checker = struct {
             counts.empty_records += @intFromBool(sequence.len == 0);
             counts.shortest = @min(counts.shortest orelse sequence.len, sequence.len);
             counts.longest = @max(counts.longest, sequence.len);
-            self.role_records.getPtr(role).* += 1;
-            self.role_residues.getPtr(role).* += sequence.len;
+            self.role_records.getPtr(counted).* += 1;
+            self.role_residues.getPtr(counted).* += sequence.len;
 
             var letters: [26]u32 = @splat(0);
             for (sequence) |byte| letters[byte - 'A'] += 1;
@@ -131,8 +133,8 @@ pub const Checker = struct {
 
             try self.duplicates.add("", record.identifier, sequence);
             if (self.analysis) |analysis| {
-                const group: overlap.Group = if (tagged) .decoys else counts.role.group();
-                try analysis.add(group, "", record.identifier, sequence);
+                const role: decoy.InputRole = if (tagged) .decoy else counts.role;
+                try analysis.add(role, "", record.identifier, sequence);
             }
         }
     }
@@ -152,8 +154,9 @@ pub const Checker = struct {
 /// Reads every input to the end, leniently, and writes the `zpx.check-report.v2` document to
 /// `writer`; returns whether no record is malformed. `inputs` are in reading order, at most
 /// `decoy.max_report_inputs`; `extra_tags` are prefixes looked for besides the common tags;
-/// `analysis`, when set, takes every record for the peptide section. Duplicates spill to
-/// `scratch`. When the check stops in an input, `failure` says which and where.
+/// `analysis`, when set, takes every record for the peptide section; it needs the `records`
+/// section. Duplicates spill to `scratch`. When the check stops in an input, `failure` says which
+/// and where.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -225,8 +228,8 @@ const PerRole = struct {
     entrapment: usize,
     decoys: usize,
 
-    fn of(values: [4]usize) PerRole {
-        return .{ .targets = values[0], .contaminants = values[1], .entrapment = values[2], .decoys = values[3] };
+    fn of(values: std.enums.EnumArray(decoy.InputRole, usize)) PerRole {
+        return .{ .targets = values.get(.target), .contaminants = values.get(.contaminant), .entrapment = values.get(.entrapment), .decoys = values.get(.decoy) };
     }
 };
 
@@ -277,9 +280,14 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
         entrapment_ratio: ?overlap.Fixed,
     };
     const peptides: ?Peptides = if (report.overlap) |found| blk: {
-        const distinct = [4]usize{ found.peptides.targets, found.peptides.contaminants, found.peptides.entrapment, found.peptides.decoys };
-        var unique: [4]usize = undefined;
-        for (&unique, distinct, report.records.shared) |*out, all, shared| out.* = all - shared;
+        const distinct = std.enums.EnumArray(decoy.InputRole, usize).init(.{
+            .target = found.peptides.targets,
+            .contaminant = found.peptides.contaminants,
+            .entrapment = found.peptides.entrapment,
+            .decoy = found.peptides.decoys,
+        });
+        var unique = distinct;
+        for (&unique.values, report.records.shared.values) |*out, shared| out.* -= shared;
         break :blk .{
             .occurrences = .of(report.records.occurrences),
             .distinct = .of(distinct),

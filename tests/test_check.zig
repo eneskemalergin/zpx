@@ -62,7 +62,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         }
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var analysis = try decoy.overlap.Analysis.init(allocator, set, .standard(), &spill_area, false);
+        var analysis = try decoy.overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
         defer analysis.deinit();
         var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
         defer checker.deinit();
@@ -124,7 +124,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         }
 
         // Peptides per group, by the job's own grouping: tagged records and decoy inputs are decoys.
-        var spans = try digest.Spans.init(allocator, set);
+        var spans = try digest.Spans.init(allocator, set, .all);
         defer spans.deinit();
         for (0..4) |group| {
             var occurrences: usize = 0;
@@ -155,8 +155,8 @@ test "[property] - [check]: every count equals a naive recount of the records" {
                     }
                 }
             }
-            try std.testing.expectEqual(occurrences, report.records.occurrences[group]);
-            try std.testing.expectEqual(shared, report.records.shared[group]);
+            try std.testing.expectEqual(occurrences, report.records.occurrences.values[group]);
+            try std.testing.expectEqual(shared, report.records.shared.values[group]);
             const found = report.overlap.?.peptides;
             try std.testing.expectEqual(distinct, ([4]usize{ found.targets, found.contaminants, found.entrapment, found.decoys })[group]);
         }
@@ -185,7 +185,7 @@ const Summary = struct {
 fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const Record) !Summary {
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    var analysis = try decoy.overlap.Analysis.init(allocator, set, .standard(), &spill_area, false);
+    var analysis = try decoy.overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
     defer analysis.deinit();
     var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
     defer checker.deinit();
@@ -213,8 +213,8 @@ fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const
         .duplicate_sequences = report.duplicates.sequences,
         .identifier_examples = report.duplicates.identifier_examples.len,
         .sequence_examples = report.duplicates.sequence_examples.len,
-        .occurrences = report.records.occurrences,
-        .shared = report.records.shared,
+        .occurrences = report.records.occurrences.values,
+        .shared = report.records.shared.values,
         .peptides = .{ found.peptides.targets, found.peptides.contaminants, found.peptides.entrapment, found.peptides.decoys },
         .shared_exact = found.shared_exact,
         .shared_il = found.shared_il,
@@ -280,7 +280,7 @@ test "[integration] - [check command]: a definition's fixed modifications move p
     try std.testing.expectEqual(@as(i64, 1), occurrences.object.get("targets").?.integer);
 }
 
-test "[failure] - [check]: refuses an invalid extra tag and standard input twice" {
+test "[failure] - [check]: refuses an invalid extra tag, standard input twice, and an analysis without records" {
     const allocator = std.testing.allocator;
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
@@ -292,6 +292,9 @@ test "[failure] - [check]: refuses an invalid extra tag and standard input twice
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &.{input}, &.{""}, null, &spill_area, &writer, &failure));
     const stdin = decoy.Input{ .path = "-", .role = .target };
     try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &.{ stdin, stdin }, &.{}, null, &spill_area, &writer, &failure));
+    var analysis = try decoy.overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, .{});
+    defer analysis.deinit();
+    try std.testing.expectError(error.AnalysisWithoutRecords, check.run(allocator, std.testing.io, &.{input}, &.{}, &analysis, &spill_area, &writer, &failure));
 }
 
 test "[failure] - [check command]: rejects incomplete and repeated requests" {

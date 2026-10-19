@@ -60,9 +60,6 @@ pub const SpanSet = struct {
     /// Keeps only spans whose peptide mass is in the window; null keeps spans of any mass and
     /// spans with ambiguous residues.
     mass: ?mass.Window = null,
-    /// Whether a non-specific set finds its sites, which only its missed counts and the site
-    /// count read. False skips them: non-specific spans then report no missed cleavages.
-    nonspecific_sites: bool = true,
     ambiguity: Ambiguity = .skip,
 
     /// Whether the set leaves `sequence` out whole: under `reject`, a record holding an
@@ -84,6 +81,7 @@ pub const ambiguity_codes = "BJXZ";
 pub const Spans = struct {
     allocator: std.mem.Allocator,
     set: SpanSet,
+    sites_found: Sites,
     finder: cleavage.SiteFinder,
     /// Per protein: 0, its sites, then its length.
     boundaries_buffer: std.ArrayList(usize) = .empty,
@@ -99,17 +97,18 @@ pub const Spans = struct {
     residue_masses: [256]mass.Mass = @splat(0),
     residue_min: mass.Mass = 0,
     residue_max: mass.Mass = 0,
-    /// The longest protein whose sum cannot overflow, at the heaviest residue in the table.
-    unchecked_len: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator, set: SpanSet) error{ InvalidLength, InvalidMass }!Spans {
+    /// Which sites `prepare` finds: `all`, or only the `bounding` ones, which delimit spans: none
+    /// for a non-specific set, whose spans then report no missed cleavages. Missed counts and the
+    /// site count need `all`.
+    pub const Sites = enum { all, bounding };
+
+    pub fn init(allocator: std.mem.Allocator, set: SpanSet, sites_found: Sites) error{ InvalidLength, InvalidMass }!Spans {
         try cleavage.checkLengths(set.min_len, set.max_len);
-        var self = Spans{ .allocator = allocator, .set = set, .finder = .init(set.profile.rule) };
+        var self = Spans{ .allocator = allocator, .set = set, .sites_found = sites_found, .finder = .init(set.profile.rule) };
         if (set.mass) |window| {
             if (window.min > window.max) return error.InvalidMass;
             for (window.residues.masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
-            const heaviest = @max(std.mem.max(mass.Mass, &window.residues.masses), 1);
-            self.unchecked_len = std.math.cast(usize, (std.math.maxInt(mass.Mass) - mass.water) / heaviest) orelse std.math.maxInt(usize);
             // The window bounds the whole peptide; the spans' sums cover only their residues. Every
             // span has a positive sum, so a window below water's mass holds none.
             const unbounded = std.math.maxInt(mass.Mass);
@@ -128,7 +127,7 @@ pub const Spans = struct {
     /// Finds the sites of `sequence`, a normalized protein. The other calls read this protein
     /// until the next `prepare`, and borrow `sequence` as long.
     pub fn prepare(self: *Spans, sequence: []const u8) !void {
-        const without_sites = self.set.profile.rule == .no_cleavage or (self.set.specificity == .none and !self.set.nonspecific_sites);
+        const without_sites = self.set.profile.rule == .no_cleavage or (self.set.specificity == .none and self.sites_found == .bounding);
         if (without_sites) {
             self.end_boundaries = .{ 0, sequence.len };
             self.boundaries = &self.end_boundaries;
@@ -152,16 +151,6 @@ pub const Spans = struct {
         self.unknown_buffer.clearRetainingCapacity();
         const running = self.running_buffer.items;
         running[0] = 0;
-        // Proteins up to `unchecked_len` cannot overflow, so their loop has no check.
-        if (sequence.len <= self.unchecked_len) {
-            try self.sumMasses(false, sequence, running);
-        } else {
-            try self.sumMasses(true, sequence, running);
-        }
-        self.options.mass = .{ .running = running, .unknown = self.unknown_buffer.items, .min = self.residue_min, .max = self.residue_max };
-    }
-
-    fn sumMasses(self: *Spans, comptime checked: bool, sequence: []const u8, running: []mass.Mass) !void {
         var sum: mass.Mass = 0;
         for (sequence, running[1..], 0..) |residue, *slot, position| {
             const residue_mass = self.residue_masses[residue];
@@ -169,14 +158,11 @@ pub const Spans = struct {
                 @branchHint(.unlikely);
                 try self.unknown_buffer.append(self.allocator, position);
             }
-            if (checked) {
-                sum = std.math.add(mass.Mass, sum, residue_mass) catch return error.InputTooLarge;
-            } else {
-                sum += residue_mass;
-            }
+            sum = std.math.add(mass.Mass, sum, residue_mass) catch return error.InputTooLarge;
             slot.* = sum;
         }
         if (sum > std.math.maxInt(mass.Mass) - mass.water) return error.InputTooLarge;
+        self.options.mass = .{ .running = running, .unknown = self.unknown_buffer.items, .min = self.residue_min, .max = self.residue_max };
     }
 
     /// The neutral mass of a span of this protein, residues plus water. Valid only with a mass window.
@@ -326,7 +312,7 @@ pub fn runReader(
     if (options.modifications) |plan| {
         if (span_set.mass) |*window| window.residues = plan.residues();
     }
-    var spans = try Spans.init(allocator, span_set);
+    var spans = try Spans.init(allocator, span_set, .all);
     defer spans.deinit();
 
     var counts: Counts = .{};
@@ -377,11 +363,10 @@ fn runForms(
         .max = if (window.max == unbounded) unbounded else window.max +| bounds.down,
         .residues = plan.residues(),
     };
-    var spans = try Spans.init(allocator, span_set);
+    var spans = try Spans.init(allocator, span_set, .all);
     defer spans.deinit();
     var placer = mods.Placer.init(allocator, plan);
     defer placer.deinit();
-    placer.record_marks = options.format == .forms;
     var counts: Counts = .{};
     var forms = FormWriter{ .writer = writer, .min = window.min, .max = window.max, .write = options.format == .forms };
     while (try reader.next()) |record| {
@@ -425,18 +410,18 @@ fn countForms(
     plan: *const mods.Plan,
     writer: *std.Io.Writer,
 ) !Counts {
-    var spans = try Spans.init(allocator, set);
+    var spans = try Spans.init(allocator, set, .all);
     defer spans.deinit();
-    var placer = mods.Placer.init(allocator, plan);
-    defer placer.deinit();
+    var counter = mods.Counter.init(allocator, plan);
+    defer counter.deinit();
     var counts: Counts = .{};
     while (try reader.next()) |record| {
         if (!try prepareRecord(&counts, &spans, record)) continue;
-        try placer.prepareCounting(record.sequence);
+        try counter.prepare(record.sequence);
         var cursor = try spans.cursor();
         // One loop per cursor kind, each with its step inlined.
         const forms = switch (cursor) {
-            inline else => |*inner| try countRecordForms(&placer, inner, spans.options.initiator_start, record.sequence.len, &counts),
+            inline else => |*inner| try countRecordForms(&counter, inner, spans.options.initiator_start, record.sequence.len, &counts),
         };
         try addCounter(&counts.forms, std.math.cast(usize, forms) orelse return error.CounterOverflow);
     }
@@ -459,16 +444,16 @@ fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.ProteinRecord) !b
     return true;
 }
 
-noinline fn countRecordForms(placer: *mods.Placer, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) error{CounterOverflow}!u64 {
+noinline fn countRecordForms(counter: *mods.Counter, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) error{CounterOverflow}!u64 {
     var forms: u64 = 0;
     const Step = @TypeOf(cursor.*);
     while (@call(.always_inline, Step.next, .{cursor})) |span| {
-        if (placer.holdsUnknown(span.start, span.end)) {
+        if (counter.holdsUnknown(span.start, span.end)) {
             @branchHint(.unlikely);
             counts.skipped += 1;
             continue;
         }
-        const found = try placer.countSpan(.{
+        const found = try counter.countSpan(.{
             .start = span.start,
             .end = span.end,
             .protein_n = cleavage.startsProtein(span.start, after_initiator),
@@ -545,7 +530,7 @@ const FormWriter = struct {
         try self.writer.writeAll(self.head_buffer[0..self.head_len]);
     }
 
-    pub inline fn form(self: *FormWriter, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
+    pub inline fn form(self: *FormWriter, placer: *mods.Placer, depth: usize, delta: mass.Delta) !void {
         const total = @as(i128, self.base) + delta;
         if (total <= 0 or total < self.min or total > self.max) return;
         self.rows += 1;

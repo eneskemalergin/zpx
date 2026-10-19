@@ -27,7 +27,7 @@ fn oracleReverse(out: []u8, sequence: []const u8, keep_initiator: bool) void {
 
 /// Reverse, then for `after`: each maximal run of cleavage residues with a residue before it
 /// trades places with that residue; for `before`: with the residue after it.
-fn oracleReverseSwitch(out: []u8, sequence: []const u8, cut: []const u8, side: transform.Side) void {
+fn oracleReverseSwitch(out: []u8, sequence: []const u8, cut: []const u8, side: rules.Direction) void {
     const n = sequence.len;
     for (0..n) |i| out[i] = sequence[n - 1 - i];
     const isCut = struct {
@@ -63,7 +63,7 @@ fn oracleReverseSwitch(out: []u8, sequence: []const u8, cut: []const u8, side: t
 }
 
 /// The positions that move are reversed among themselves; the residue at each site stays.
-fn oraclePseudoReverse(out: []u8, sequence: []const u8, sites: []const usize, side: transform.Side) void {
+fn oraclePseudoReverse(out: []u8, sequence: []const u8, sites: []const usize, side: rules.Direction) void {
     const n = sequence.len;
     var fixed: [1024]bool = @splat(false);
     for (sites) |site| fixed[if (side == .after) site - 1 else site] = true;
@@ -88,7 +88,7 @@ fn oraclePseudoReverse(out: []u8, sequence: []const u8, sites: []const usize, si
     }
 }
 
-fn siteOracle(sequence: []const u8, cut: []const u8, side: transform.Side, out: []usize) usize {
+fn siteOracle(sequence: []const u8, cut: []const u8, side: rules.Direction, out: []usize) usize {
     var count: usize = 0;
     if (sequence.len < 2) return 0;
     for (1..sequence.len) |bond| {
@@ -117,7 +117,7 @@ test "[property] - [decoy transforms]: every rule-free and residue-set method eq
     var want: [max_len]u8 = undefined;
     var sites: [max_len]usize = undefined;
     var boundaries: [max_len + 2]usize = undefined;
-    const cases = [_]struct { cut: []const u8, side: transform.Side }{
+    const cases = [_]struct { cut: []const u8, side: rules.Direction }{
         .{ .cut = "KR", .side = .after },
         .{ .cut = "D", .side = .before },
         .{ .cut = "DK", .side = .before },
@@ -213,7 +213,7 @@ test "[property] - [decoy transforms]: long random proteins equal the oracles on
     var want: [900]u8 = undefined;
     var sites: [900]usize = undefined;
     var boundaries: [902]usize = undefined;
-    const cases = [_]struct { cut: []const u8, side: transform.Side }{
+    const cases = [_]struct { cut: []const u8, side: rules.Direction }{
         .{ .cut = "KR", .side = .after },
         .{ .cut = "D", .side = .before },
         .{ .cut = "DK", .side = .before },
@@ -264,7 +264,7 @@ test "[property] - [decoy transforms]: a shuffle reaches every permutation of a 
 // --- Rules ---
 
 test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narrower side of contexts" {
-    const Expect = struct { name: []const u8, side: transform.Side, residues: []const u8 };
+    const Expect = struct { name: []const u8, side: rules.Direction, residues: []const u8 };
     for ([_]Expect{
         .{ .name = "trypsin", .side = .after, .residues = "KR" },
         .{ .name = "trypsin-no-proline", .side = .after, .residues = "KR" },
@@ -363,7 +363,7 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !v
 /// missing from larger ones; then G and A.
 fn namedLetters(rule: rules.Rule, buffer: *[28]u8) []const u8 {
     var seen: [26]bool = @splat(false);
-    const Visit = struct {
+    rule.forEachSet(&seen, struct {
         fn set(into: *[26]bool, members: residue.Set) void {
             var count: usize = 0;
             for (residue.letters) |letter| count += @intFromBool(members.contains(letter));
@@ -371,25 +371,7 @@ fn namedLetters(rule: rules.Rule, buffer: *[28]u8) []const u8 {
                 if (members.contains(letter) == (count <= 13)) into[index] = true;
             }
         }
-        fn pattern(into: *[26]bool, value: rules.Pattern) void {
-            for (value.before) |members| set(into, members);
-            for (value.after) |members| set(into, members);
-        }
-    };
-    switch (rule) {
-        .residue => |r| {
-            Visit.set(&seen, r.cut);
-            Visit.set(&seen, r.restrict);
-        },
-        .context => |c| {
-            for (c.alternatives) |alternative| {
-                Visit.pattern(&seen, alternative.match);
-                for (alternative.reject) |pattern| Visit.pattern(&seen, pattern);
-            }
-            for (c.reject) |pattern| Visit.pattern(&seen, pattern);
-        },
-        .no_cleavage => {},
-    }
+    }.set);
     var len: usize = 0;
     for (residue.letters, seen) |letter, named| {
         if (!named) continue;
@@ -543,7 +525,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
         const residue_masses = if (generator.below(2) == 0) mass.Residues.standard() else shifted;
-        var analysis = try decoy.overlap.Analysis.init(allocator, set, residue_masses, &spill_area, true);
+        var analysis = try decoy.overlap.Analysis.init(allocator, set, residue_masses, &spill_area, .{ .duplicates = true });
         defer analysis.deinit();
         // Duplicates go through one-record runs and merge rounds.
         for ([_]*spill.Sorter{ &analysis.duplicates.?.names, &analysis.duplicates.?.sequences }) |sorter| {
@@ -560,14 +542,14 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         defer names.deinit(allocator);
         defer sequences.deinit(allocator);
         var name_count: usize = 0;
-        var spans = try digest.Spans.init(allocator, set);
+        var spans = try digest.Spans.init(allocator, set, .all);
         defer spans.deinit();
         for (0..@as(usize, @intCast(generator.below(30)))) |_| {
             var sequence: [40]u8 = undefined;
             const len: usize = @intCast(generator.below(sequence.len));
             // Few letters, so groups share peptides, I/L pairs, and whole sequences; X has no mass.
             for (sequence[0..len]) |*byte| byte.* = "AKRILGX"[@intCast(generator.below(7))];
-            const group: decoy.overlap.Group = @enumFromInt(generator.below(4));
+            const group: decoy.InputRole = @enumFromInt(generator.below(4));
             var name: [3]u8 = .{ 'P', 'A' + @as(u8, @intCast(generator.below(4))), 'A' + @as(u8, @intCast(generator.below(4))) };
             try analysis.add(group, "", &name, sequence[0..len]);
             try names.add(allocator, &name, false);
@@ -761,7 +743,7 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
     try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .options = copies, .inputs = &.{input} }, &writer, &failure));
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    var analysis = try decoy.overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, false);
+    var analysis = try decoy.overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, .{});
     defer analysis.deinit();
     try std.testing.expectError(error.AnalysisWithoutDuplicates, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &.{input}, .analysis = &analysis }, &writer, &failure));
     // Standard input is read once, by one pass.

@@ -12,19 +12,13 @@ const residue = @import("residue");
 const sort = @import("sort");
 const spill = @import("spill");
 
-/// How two peptides compare.
+/// How two peptides compare. Both policies order peptides by their bytes with I read as L.
 pub const Policy = enum {
-    /// Equal bytes.
+    /// Equal bytes. Peptides equal under I = L are neighbors, ordered by their bytes, so one set
+    /// answers exact and I = L questions (`ilCount`, `countSharedIl`).
     exact,
     /// Equal after mapping I to L, which mass cannot tell apart.
     il,
-    /// Equal bytes, ordered first as under `il` and then by bytes, so peptides equal under I = L
-    /// are neighbors: one set answers exact and I = L questions (`ilCount`, `countSharedIl`).
-    il_then_exact,
-
-    inline fn fold(self: Policy, byte: u8) u8 {
-        return if (self == .exact) byte else residue.foldLetter(byte);
-    }
 };
 
 /// A span of a residue store.
@@ -66,14 +60,14 @@ const Key = struct {
     }
 };
 
-/// The distinct peptides among some spans of a store, in byte order under the policy.
+/// The distinct peptides among some spans of a store, in the policy's order.
 pub const PeptideSet = struct {
     allocator: std.mem.Allocator,
     residues: []const u8,
     policy: Policy,
     keys: []Key,
-    /// Under `il_then_exact`: bit `i` is set when peptide `i` starts a group of peptides equal
-    /// under I = L. Empty otherwise.
+    /// Under `exact`: bit `i` is set when peptide `i` starts a group of peptides equal under
+    /// I = L. Empty otherwise.
     groups: []u64 = &.{},
     /// From `initCounting`: for each peptide, how many spans it merged, or with owners, how many
     /// distinct owners they came from. Empty otherwise.
@@ -96,8 +90,8 @@ pub const PeptideSet = struct {
     fn build(allocator: std.mem.Allocator, residues: []const u8, spans: []const Span, policy: Policy, owners: ?[]const u32, counting: bool) error{OutOfMemory}!PeptideSet {
         var keys = try allocator.alloc(Key, spans.len);
         errdefer allocator.free(keys);
-        for (keys, spans) |*key, span| key.* = .{ .prefix = storedPrefix(residues, span, policy), .span = span };
-        const groups = try allocator.alloc(u64, if (policy == .il_then_exact) (keys.len + 63) / 64 else 0);
+        for (keys, spans) |*key, span| key.* = .{ .prefix = storedPrefix(residues, span), .span = span };
+        const groups = try allocator.alloc(u64, if (policy == .exact) (keys.len + 63) / 64 else 0);
         errdefer allocator.free(groups);
         @memset(groups, 0);
         var counts = try allocator.alloc(u32, if (counting) keys.len else 0);
@@ -124,17 +118,17 @@ pub const PeptideSet = struct {
         return next;
     }
 
-    /// Under `il_then_exact`: how many distinct peptides the set holds under I = L.
+    /// Under `exact`: how many distinct peptides the set holds under I = L.
     pub fn ilCount(self: *const PeptideSet) usize {
-        std.debug.assert(self.policy == .il_then_exact);
+        std.debug.assert(self.policy == .exact);
         var total: usize = 0;
         for (self.groups) |word| total += @popCount(word);
         return total;
     }
 
-    /// Under `il_then_exact`: how many peptides of `self`, under I = L, are also in `other`.
+    /// Under `exact`: how many peptides of `self`, under I = L, are also in `other`.
     pub fn countSharedIl(self: *const PeptideSet, other: *const PeptideSet) usize {
-        std.debug.assert(self.policy == .il_then_exact and other.policy == .il_then_exact);
+        std.debug.assert(self.policy == .exact and other.policy == .exact);
         var shared: usize = 0;
         var i: usize = 0;
         var j: usize = 0;
@@ -162,7 +156,7 @@ pub const PeptideSet = struct {
         var merged = try allocator.alloc(Key, total);
         errdefer allocator.free(merged);
         const first = sets[0];
-        const groups = try allocator.alloc(u64, if (first.policy == .il_then_exact) (total + 63) / 64 else 0);
+        const groups = try allocator.alloc(u64, if (first.policy == .exact) (total + 63) / 64 else 0);
         errdefer allocator.free(groups);
         @memset(groups, 0);
         var len: usize = 0;
@@ -258,7 +252,7 @@ const Counting = struct {
     }
 };
 
-/// Sorts `keys` into byte order under the policy and keeps one key per distinct peptide at the
+/// Sorts `keys` into the policy's order and keeps one key per distinct peptide at the
 /// front; returns how many. A least-significant-digit radix sort on the prefixes, 16 bits a
 /// digit, skipping digits every key shares, orders all but runs of equal prefixes. Each run's
 /// peptides then read their next 8 bytes once into a run-local array (a run is mostly a site's
@@ -297,8 +291,8 @@ fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, p
         run.clearRetainingCapacity();
         for (keys[start..end]) |key| try run.append(allocator, .{
             .key = key,
-            .suffix = storedSuffix(residues, key.span, policy),
-            .l_positions = if (policy == .il_then_exact) lPositions(residues, key.span) else 0,
+            .suffix = storedSuffix(residues, key.span),
+            .l_positions = if (policy == .exact) lPositions(residues, key.span) else 0,
         });
         if (run.items.len <= 16) {
             for (1..run.items.len) |i| {
@@ -329,8 +323,8 @@ fn sortUnique(allocator: std.mem.Allocator, keys: []Key, residues: []const u8, p
 }
 
 /// A key of a run sharing one prefix, with the peptide's next 8 bytes, folded, and, under
-/// `il_then_exact`, which of its first 16 residues are L rather than I (position 0 the highest
-/// bit): among peptides equal under I = L, byte order is the order of these bits.
+/// `exact`, which of its first 16 residues are L rather than I (position 0 the highest bit):
+/// among peptides equal under I = L, byte order is the order of these bits.
 const RunKey = struct {
     key: Key,
     suffix: u64,
@@ -350,11 +344,11 @@ const RunContext = struct {
     residues: []const u8,
     policy: Policy,
 
-    /// Byte order under the policy for peptides sharing a prefix, as `compareBytes`: the next 8
-    /// bytes (zero past the end), then the bytes after the first 16, then length.
+    /// The policy's order for peptides sharing a prefix, as `compareBytes`: the next 8 bytes
+    /// (zero past the end), then the bytes after the first 16, then length.
     fn order(self: RunContext, a: RunKey, b: RunKey) std.math.Order {
         const folded = self.foldedOrder(a, b);
-        if (folded != .eq or self.policy != .il_then_exact) return folded;
+        if (folded != .eq or self.policy != .exact) return folded;
         if (a.l_positions != b.l_positions) return std.math.order(a.l_positions, b.l_positions);
         const len = a.key.span.len;
         if (len <= 16) return .eq;
@@ -370,8 +364,8 @@ const RunContext = struct {
         const x = self.residues[a.key.span.offset + 16 ..][0 .. a_len - 16];
         const y = self.residues[b.key.span.offset + 16 ..][0 .. b_len - 16];
         for (x[0..@min(x.len, y.len)], y[0..@min(x.len, y.len)]) |p, q| {
-            const fp = self.policy.fold(p);
-            const fq = self.policy.fold(q);
+            const fp = residue.foldLetter(p);
+            const fq = residue.foldLetter(q);
             if (fp != fq) return std.math.order(fp, fq);
         }
         return std.math.order(a_len, b_len);
@@ -383,9 +377,9 @@ const RunContext = struct {
 };
 
 /// Bytes 8 to 15 of a stored peptide, folded, as a big-endian integer padded with zero bytes.
-inline fn storedSuffix(residues: []const u8, span: Span, policy: Policy) u64 {
+inline fn storedSuffix(residues: []const u8, span: Span) u64 {
     if (span.len <= 8) return 0;
-    return storedPrefix(residues, .{ .offset = span.offset + 8, .len = span.len - 8 }, policy);
+    return storedPrefix(residues, .{ .offset = span.offset + 8, .len = span.len - 8 });
 }
 
 /// Membership in three steps, built from a set and independent of it afterwards: a bitmap of the
@@ -467,7 +461,7 @@ pub const Index = struct {
 
     /// Whether the indexed set holds `query` under its policy.
     pub fn contains(self: *const Index, query: []const u8) bool {
-        const prefix = prefixOf(query, self.policy);
+        const prefix = prefixOf(query);
         if (query.len >= 5) {
             if (fiveOf(prefix)) |five| {
                 if (self.present[five / 64] & (@as(u64, 1) << @intCast(five % 64)) == 0) return false;
@@ -505,34 +499,34 @@ pub const Index = struct {
 };
 
 /// `prefixOf` for a span of a store, with one 8-byte load where the store has 8 bytes left.
-inline fn storedPrefix(residues: []const u8, span: Span, policy: Policy) u64 {
-    if (residues.len - span.offset < 8) return prefixOf(residues[span.offset..][0..span.len], policy);
-    const read = std.mem.readInt(u64, residues[span.offset..][0..8], .big);
-    const word = if (policy == .exact) read else residue.foldWord(read);
+inline fn storedPrefix(residues: []const u8, span: Span) u64 {
+    if (residues.len - span.offset < 8) return prefixOf(residues[span.offset..][0..span.len]);
+    const word = residue.foldWord(std.mem.readInt(u64, residues[span.offset..][0..8], .big));
     // Only the span's own bytes; the rest are zero.
     return if (span.len >= 8) word else word & ~(@as(u64, std.math.maxInt(u64)) >> @intCast(8 * span.len));
 }
 
-inline fn prefixOf(bytes: []const u8, policy: Policy) u64 {
+inline fn prefixOf(bytes: []const u8) u64 {
     var prefix: u64 = 0;
     for (0..8) |index| {
-        const byte: u64 = if (index < bytes.len) policy.fold(bytes[index]) else 0;
+        const byte: u64 = if (index < bytes.len) residue.foldLetter(bytes[index]) else 0;
         prefix = (prefix << 8) | byte;
     }
     return prefix;
 }
 
-/// Byte order under the policy: first by prefix, then by the bytes after the first 8.
+/// The policy's order: by folded prefix, then by the folded bytes after the first 8, then,
+/// under `exact`, by bytes.
 fn compareBytes(a_prefix: u64, a: []const u8, b_prefix: u64, b: []const u8, policy: Policy) std.math.Order {
-    const folded = compareFolded(a_prefix, a, b_prefix, b, policy);
-    if (folded != .eq or policy != .il_then_exact) return folded;
+    const folded = compareFolded(a_prefix, a, b_prefix, b);
+    if (folded != .eq or policy != .exact) return folded;
     return residue.orderBytes(a, b);
 }
 
-fn compareFolded(a_prefix: u64, a: []const u8, b_prefix: u64, b: []const u8, policy: Policy) std.math.Order {
+fn compareFolded(a_prefix: u64, a: []const u8, b_prefix: u64, b: []const u8) std.math.Order {
     if (a_prefix != b_prefix) return std.math.order(a_prefix, b_prefix);
     if (a.len <= 8 or b.len <= 8) return std.math.order(a.len, b.len);
-    return if (policy == .exact) residue.orderBytes(a[8..], b[8..]) else residue.orderFolded(a[8..], b[8..]);
+    return residue.orderFolded(a[8..], b[8..]);
 }
 
 fn compareKeys(residues: []const u8, policy: Policy, a: Key, b: Key) std.math.Order {
@@ -563,7 +557,7 @@ pub const Duplicates = struct {
     records: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Duplicates {
-        return .{ .allocator = allocator, .names = .init(allocator, scratch, 0), .sequences = .init(allocator, scratch, 0) };
+        return .{ .allocator = allocator, .names = .init(allocator, scratch), .sequences = .init(allocator, scratch) };
     }
 
     pub fn deinit(self: *Duplicates) void {
@@ -574,11 +568,11 @@ pub const Duplicates = struct {
     /// Adds one record. Its identifier is `prefix` followed by `identifier`, as a decoy's tag
     /// written in front of its target's identifier.
     pub fn add(self: *Duplicates, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
-        try self.names.addParts(&.{ prefix, identifier }, "");
+        try self.names.addParts(&.{ prefix, identifier });
         var record: [9]u8 = undefined;
         record[0] = 0;
         std.mem.writeInt(u64, record[1..9], self.records, .big);
-        try self.sequences.addParts(&.{ sequence, &record, prefix, identifier }, "");
+        try self.sequences.addParts(&.{ sequence, &record, prefix, identifier });
         self.records += 1;
     }
 
@@ -626,7 +620,7 @@ pub const Duplicates = struct {
         var duplicates: u64 = 0;
         while (true) {
             const record = try merger.next();
-            const key: ?[]const u8 = if (record) |found| (if (sequence_keys) found.key[0..std.mem.indexOfScalar(u8, found.key, 0).?] else found.key) else null;
+            const key: ?[]const u8 = if (record) |found| (if (sequence_keys) found[0..std.mem.indexOfScalar(u8, found, 0).?] else found) else null;
             if (key != null and size > 0 and std.mem.eql(u8, key.?, group.items)) {
                 size += 1;
                 continue;
@@ -644,7 +638,7 @@ pub const Duplicates = struct {
             try group.appendSlice(allocator, key.?);
             if (sequence_keys) {
                 label.clearRetainingCapacity();
-                try label.appendSlice(allocator, found.key[key.?.len + 9 ..]);
+                try label.appendSlice(allocator, found[key.?.len + 9 ..]);
             }
             size = 1;
         }
@@ -661,17 +655,23 @@ const OracleSet = struct {
         self.items.deinit(allocator);
     }
 
-    /// Folded copies, sorted and distinct: the plainest form of the set.
+    /// Copies as the policy compares them, in its order and distinct: the plainest form of the
+    /// set.
     fn build(allocator: std.mem.Allocator, residues: []const u8, spans: []const Span, policy: Policy) !OracleSet {
         var set: OracleSet = .{};
         errdefer set.deinit(allocator);
         for (spans) |span| {
             const copy = try allocator.dupe(u8, residues[span.offset..][0..span.len]);
-            for (copy) |*byte| byte.* = policy.fold(byte.*);
+            for (copy) |*byte| byte.* = compared(policy, byte.*);
             try set.items.append(allocator, copy);
         }
         std.mem.sort([]u8, set.items.items, {}, struct {
             fn lessThan(_: void, a: []u8, b: []u8) bool {
+                const len = @min(a.len, b.len);
+                for (a[0..len], b[0..len]) |x, y| {
+                    if (residue.foldLetter(x) != residue.foldLetter(y)) return residue.foldLetter(x) < residue.foldLetter(y);
+                }
+                if (a.len != b.len) return a.len < b.len;
                 return std.mem.order(u8, a, b) == .lt;
             }
         }.lessThan);
@@ -692,14 +692,19 @@ const OracleSet = struct {
         for (self.items.items) |item| {
             if (item.len != query.len) continue;
             var equal = true;
-            for (item, query) |x, y| equal = equal and x == policy.fold(y);
+            for (item, query) |x, y| equal = equal and x == compared(policy, y);
             if (equal) return true;
         }
         return false;
     }
+
+    /// A byte as `policy` compares it.
+    fn compared(policy: Policy, byte: u8) u8 {
+        return if (policy == .il) residue.foldLetter(byte) else byte;
+    }
 };
 
-test "[property] - [identity]: sets, membership, and overlap equal sorted folded copies" {
+test "[property] - [identity]: sets, membership, and overlap equal sorted copies" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x1d);
     const random = prng.random();
@@ -734,7 +739,7 @@ test "[property] - [identity]: sets, membership, and overlap equal sorted folded
             for (oracle_a.items.items, 0..) |item, index| {
                 const got = a.peptide(index);
                 try std.testing.expectEqual(item.len, got.len);
-                for (item, got) |x, y| try std.testing.expectEqual(x, policy.fold(y));
+                for (item, got) |x, y| try std.testing.expectEqual(x, OracleSet.compared(policy, y));
             }
             var both = try PeptideSet.merge(allocator, &.{ &a, &b });
             defer both.deinit();
@@ -756,7 +761,7 @@ test "[property] - [identity]: sets, membership, and overlap equal sorted folded
     }
 }
 
-test "[property] - [identity]: one I/L-then-exact set answers exact and I/L counts, overlaps, and merges" {
+test "[property] - [identity]: one exact set answers exact and I/L counts, overlaps, and merges" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x11e);
     const random = prng.random();
@@ -776,9 +781,9 @@ test "[property] - [identity]: one I/L-then-exact set answers exact and I/L coun
                 span.* = .{ .offset = try store.append(bytes[0..len]), .len = @intCast(len) };
             }
         }
-        var a = try PeptideSet.init(allocator, store.residues.items, spans[0], .il_then_exact);
+        var a = try PeptideSet.init(allocator, store.residues.items, spans[0], .exact);
         defer a.deinit();
-        var b = try PeptideSet.init(allocator, store.residues.items, spans[1], .il_then_exact);
+        var b = try PeptideSet.init(allocator, store.residues.items, spans[1], .exact);
         defer b.deinit();
         var both = try PeptideSet.merge(allocator, &.{ &a, &b });
         defer both.deinit();
@@ -805,7 +810,7 @@ test "[property] - [identity]: one I/L-then-exact set answers exact and I/L coun
         }
         // The order: under I = L first, then by bytes.
         for (1..a.count()) |index| {
-            try std.testing.expect(compareBytes(a.keys[index - 1].prefix, a.peptide(index - 1), a.keys[index].prefix, a.peptide(index), .il_then_exact) == .lt);
+            try std.testing.expect(compareBytes(a.keys[index - 1].prefix, a.peptide(index - 1), a.keys[index].prefix, a.peptide(index), .exact) == .lt);
         }
     }
 }
@@ -838,7 +843,7 @@ test "[property] - [identity]: counts are the spans each peptide merged, or thei
                 try span_owner.append(allocator, @intCast(record));
             }
         }
-        for ([_]Policy{ .exact, .il, .il_then_exact }) |policy| {
+        for ([_]Policy{ .exact, .il }) |policy| {
             for ([_]bool{ false, true }) |with_owners| {
                 var set = try PeptideSet.initCounting(allocator, store.residues.items, spans.items, policy, if (with_owners) owners.items else null);
                 defer set.deinit();
@@ -850,7 +855,7 @@ test "[property] - [identity]: counts are the spans each peptide merged, or thei
                     var distinct: u32 = 0;
                     for (spans.items, span_owner.items) |span, owner| {
                         const other = store.residues.items[span.offset..][0..span.len];
-                        if (compareBytes(prefixOf(peptide, policy), peptide, prefixOf(other, policy), other, policy) != .eq) continue;
+                        if (compareBytes(prefixOf(peptide), peptide, prefixOf(other), other, policy) != .eq) continue;
                         matched += 1;
                         if (!seen[owner]) distinct += 1;
                         seen[owner] = true;
@@ -902,7 +907,7 @@ test "[failure] - [identity]: a set frees what it holds after any shrink or allo
     while (true) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
         const allocator = failing.allocator();
-        var set = PeptideSet.initCounting(allocator, store.residues.items, &spans, .il_then_exact, null) catch |err| {
+        var set = PeptideSet.initCounting(allocator, store.residues.items, &spans, .exact, null) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             continue;
         };

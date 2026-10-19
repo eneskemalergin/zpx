@@ -18,7 +18,7 @@ const HELP_TEXT =
     "       zpx rules --explain --definition PATH\n" ++
     "       zpx rules --compare NAME|FILE NAME|FILE INPUT [--format tsv|count]\n" ++
     "\n" ++
-    "--list writes the profile catalog as TSV: name; shape (residue_set: cuts at listed residues, with optional blocking residues; fixed_context: cuts by patterns of several positions; no_cleavage); a one-line summary; and evidence, the sources the profile was checked against, each as role:source:identity@revision=what it says[agreement, note], separated by ;.\n" ++
+    "--list writes the profile catalog as TSV: name; kind, as a rule file names it (pockets: cuts at listed residues, with optional blocking residues; context: cuts by patterns of several positions; no_cleavage); a one-line summary; and evidence, the sources the profile was checked against, each as role:source:identity@revision=what it says[agreement, note], separated by ;.\n" ++
     "--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting.\n" ++
     "--compare reports the bonds of INPUT where exactly one of the two rules cuts. Each rule is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json; the two need different names.\n" ++
     "INPUT is a FASTA path or - for standard input. --format defaults to tsv.\n" ++

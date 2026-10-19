@@ -528,8 +528,8 @@ test "[cli] - [profile listing]: writes canonical semantic and source metadata" 
     try std.testing.expect(std.mem.startsWith(
         u8,
         result.stdout,
-        "name\tshape\tsummary\tevidence\n" ++
-            "trypsin\tfixed_context\tafter KR; block P; allow WKP and MRP\t",
+        "name\tkind\tsummary\tevidence\n" ++
+            "trypsin\tcontext\tafter KR; block P; allow WKP and MRP\t",
     ));
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -549,10 +549,9 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
     try std.testing.expectEqualStrings("", result.stderr);
     try std.testing.expectEqualStrings(
         "profile: trypsin-no-proline\n" ++
-            "shape: residue_set\n" ++
             "summary: after KR; no next-residue restriction\n" ++
             "rule:\n" ++
-            "  kind: residue_set\n" ++
+            "  kind: pockets\n" ++
             "  direction: after\n" ++
             "  cut: [KR]\n" ++
             "  restrict: []\n" ++
@@ -707,10 +706,10 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
     const prefix =
         \\{"schema":"zpx.rule.v1","name":"inspection","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
     ;
-    const cases = [_]struct { fields: []const u8, shape: []const u8, rule: []const u8 }{
-        .{ .fields = "\"kind\":\"pockets\",\"direction\":\"before\",\"cut\":\"DP\",\"restrict\":\"P\"}", .shape = "residue_set", .rule = "  direction: before\n  cut: [DP]\n  restrict: [P]\n" },
-        .{ .fields = "\"kind\":\"context\",\"accept\":[{\"before\":[\"K\"],\"reject\":[{\"after\":[\"P\"]}]}],\"reject\":[{\"before\":[\"K\",\"D\"]}]}", .shape = "fixed_context", .rule = "  accept[0]: before=[[K]] after=[] anchor=none\n  accept[0].reject[0]: before=[] after=[[P]] anchor=none\n  reject[0]: before=[[K],[D]] after=[] anchor=none\n" },
-        .{ .fields = "\"kind\":\"no_cleavage\"}", .shape = "no_cleavage", .rule = "" },
+    const cases = [_]struct { fields: []const u8, kind: []const u8, rule: []const u8 }{
+        .{ .fields = "\"kind\":\"pockets\",\"direction\":\"before\",\"cut\":\"DP\",\"restrict\":\"P\"}", .kind = "pockets", .rule = "  direction: before\n  cut: [DP]\n  restrict: [P]\n" },
+        .{ .fields = "\"kind\":\"context\",\"accept\":[{\"before\":[\"K\"],\"reject\":[{\"after\":[\"P\"]}]}],\"reject\":[{\"before\":[\"K\",\"D\"]}]}", .kind = "context", .rule = "  accept[0]: before=[[K]] after=[] anchor=none\n  accept[0].reject[0]: before=[] after=[[P]] anchor=none\n  reject[0]: before=[[K],[D]] after=[] anchor=none\n" },
+        .{ .fields = "\"kind\":\"no_cleavage\"}", .kind = "no_cleavage", .rule = "" },
     };
     const policy_and_evidence =
         "policy:\n" ++
@@ -729,7 +728,7 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
         "    source: project\n" ++
         "    selector: custom\n" ++
         "    revision: zpx\n" ++
-        "    expression: bounded residue sets, fixed contexts, or no cleavage\n" ++
+        "    expression: bounded pockets, contexts, or no cleavage\n" ++
         "    note: executable custom input; no comparator is implied\n";
     for (cases) |case| {
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.fields });
@@ -743,12 +742,11 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
         var expected_buffer: [4096]u8 = undefined;
         const expected = try std.fmt.bufPrint(
             &expected_buffer,
-            "profile: inspection\nshape: {s}\nsummary: user-supplied bounded rule\nrule:\n  kind: {s}\n{s}{s}{s}",
+            "profile: inspection\nsummary: user-supplied bounded rule\nrule:\n  kind: {s}\n{s}{s}{s}",
             .{
-                case.shape,
-                case.shape,
+                case.kind,
                 case.rule,
-                if (std.mem.eql(u8, case.shape, "fixed_context"))
+                if (std.mem.eql(u8, case.kind, "context"))
                     "  context order: nearest to the bond first on each side\n" ++
                         "  example: MQD|A uses before=[[D],[Q],[M]] after=[[A]]\n" ++
                         "  anchor=start requires before to reach the protein start\n" ++
@@ -763,7 +761,7 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
     }
 }
 
-test "[cli] - [profile inspection]: renders context and no-cleavage shapes" {
+test "[cli] - [profile inspection]: renders context and no-cleavage rules" {
     var stdout_buffer: [8192]u8 = undefined;
     var stderr_buffer: [256]u8 = undefined;
 
@@ -774,8 +772,8 @@ test "[cli] - [profile inspection]: renders context and no-cleavage shapes" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         context_result.stdout,
-        "shape: fixed_context\nsummary: after KR; block P; allow WKP and MRP\nrule:\n" ++
-            "  kind: fixed_context\n" ++
+        "summary: after KR; block P; allow WKP and MRP\nrule:\n" ++
+            "  kind: context\n" ++
             "  accept[0]: before=[[KR]] after=[] anchor=none\n" ++
             "  accept[0].reject[0]: before=[[KR]] after=[[P]] anchor=none\n",
     ) != null);
@@ -787,7 +785,7 @@ test "[cli] - [profile inspection]: renders context and no-cleavage shapes" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         no_cleavage_result.stdout,
-        "shape: no_cleavage\nsummary: no internal cleavage sites\nrule:\n  kind: no_cleavage\n",
+        "summary: no internal cleavage sites\nrule:\n  kind: no_cleavage\n",
     ) != null);
 }
 
@@ -804,9 +802,9 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
     try std.testing.expect(std.mem.startsWith(
         u8,
         valid.stdout,
-        "profile: custom\nshape: residue_set\n" ++
+        "profile: custom\n" ++
             "summary: user-supplied bounded rule\nrule:\n" ++
-            "  kind: residue_set\n  direction: after\n  cut: [KR]\n  restrict: [P]\n",
+            "  kind: pockets\n  direction: after\n  cut: [KR]\n  restrict: [P]\n",
     ));
     for ([_][]const []const u8{
         &.{ "rules", "--explain", "--cut-before", "D", "input.fa" },

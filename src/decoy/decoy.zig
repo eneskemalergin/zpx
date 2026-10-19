@@ -88,16 +88,6 @@ pub const InputRole = enum {
             .decoy => .decoy_inputs,
         };
     }
-
-    /// The overlap group of the role's records.
-    pub fn group(self: InputRole) overlap.Group {
-        return switch (self) {
-            .target => .targets,
-            .contaminant => .contaminants,
-            .entrapment => .entrapment,
-            .decoy => .decoys,
-        };
-    }
 };
 
 /// The report's record groups.
@@ -142,7 +132,7 @@ pub const Pass = enum {
 /// Where a rule's cleavage residues sit and which residues they are: what `reverse-switch` and
 /// `pseudo-reverse` need from a rule.
 pub const Cleavage = struct {
-    side: transform.Side,
+    side: rules.Direction,
     residues: residue.Set,
 };
 
@@ -155,15 +145,15 @@ pub const Cleavage = struct {
 /// rule that never cuts has no residues.
 pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
     return switch (rule) {
-        .residue => |set_rule| .{ .side = set_rule.direction, .residues = set_rule.cut },
+        .pockets => |pocket_rule| .{ .side = pocket_rule.direction, .residues = pocket_rule.cut },
         .no_cleavage => .{ .side = .after, .residues = .{} },
         .context => |context| {
-            var side: ?transform.Side = null;
+            var side: ?rules.Direction = null;
             for (context.alternatives) |alternative| {
                 const before = nearestWidth(alternative.match.before);
                 const after = nearestWidth(alternative.match.after);
                 if (before == after) continue;
-                const this_side: transform.Side = if (before < after) .after else .before;
+                const this_side: rules.Direction = if (before < after) .after else .before;
                 if (side != null and side.? != this_side) return null;
                 side = this_side;
             }
@@ -350,8 +340,8 @@ pub const Output = struct {
     counts: *Counts,
     analysis: ?*overlap.Analysis = null,
 
-    fn analyze(self: Output, group: overlap.Group, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
-        if (self.analysis) |analysis| try analysis.add(group, prefix, identifier, sequence);
+    fn analyze(self: Output, role: InputRole, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
+        if (self.analysis) |analysis| try analysis.add(role, prefix, identifier, sequence);
     }
 };
 
@@ -373,7 +363,6 @@ pub fn writeReader(
     const counts = output.counts;
     const counting = pass != .targets;
     const decoyed = role != .contaminant or options.contaminant_decoys;
-    const group = role.group();
     while (try reader.next()) |record| {
         if (counting) try counts.add(role.counted(), record.sequence.len);
         if (std.mem.startsWith(u8, record.identifier, options.tag)) {
@@ -384,17 +373,17 @@ pub fn writeReader(
             // Its tag makes it a decoy to an engine.
             if (counting) {
                 counts.tagged += 1;
-                try output.analyze(.decoys, "", record.identifier, record.sequence);
+                try output.analyze(.decoy, "", record.identifier, record.sequence);
             }
             if (pass != .decoys) try fasta.writeRecord(writer, "", record, record.sequence);
             continue;
         }
         if (pass != .decoys) try fasta.writeRecord(writer, "", record, record.sequence);
-        if (counting) try output.analyze(group, "", record.identifier, record.sequence);
+        if (counting) try output.analyze(role, "", record.identifier, record.sequence);
         if (counting and decoyed) {
             const decoy = try decoyer.apply(record);
             try fasta.writeRecord(writer, options.tag, record, decoy);
-            try output.analyze(.decoys, options.tag, record.identifier, decoy);
+            try output.analyze(.decoy, options.tag, record.identifier, decoy);
             counts.roles.getPtr(role.counted()).decoys += 1;
         }
         if (role == .target) {
@@ -429,7 +418,7 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Prote
             const decoy_name = std.fmt.bufPrint(name_buffer[name.len..], "{s}{s}", .{ options.tag, name }) catch unreachable;
             const decoy = try decoyer.apply(entrapment);
             try fasta.writeRecord(output.writer, decoy_name, entrapment, decoy);
-            try output.analyze(.decoys, decoy_name, record.identifier, decoy);
+            try output.analyze(.decoy, decoy_name, record.identifier, decoy);
             counts.roles.getPtr(.generated_entrapment).decoys += 1;
         }
     }
@@ -442,7 +431,7 @@ pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !
         try output.counts.add(.decoy_inputs, record.sequence.len);
         const prefix = if (std.mem.startsWith(u8, record.identifier, tag)) "" else tag;
         try fasta.writeRecord(output.writer, prefix, record, record.sequence);
-        try output.analyze(.decoys, prefix, record.identifier, record.sequence);
+        try output.analyze(.decoy, prefix, record.identifier, record.sequence);
     }
 }
 
@@ -467,8 +456,8 @@ pub const Job = struct {
     /// Standard input (`-`) appears at most once, and only in a job that reads it once: not with
     /// `targets-first` or entrapment generation.
     inputs: []const Input,
-    /// Takes every written record, for the overlap section, when set; it counts duplicates
-    /// (`overlap.Analysis.init` with `count_duplicates`).
+    /// Takes every written record, for the overlap section, when set; it needs the `duplicates`
+    /// section.
     analysis: ?*overlap.Analysis = null,
 };
 

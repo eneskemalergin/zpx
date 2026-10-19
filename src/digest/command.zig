@@ -166,21 +166,6 @@ pub fn parseInspection(
     return (try parseOptions(allocator, io, args, owned_rule, owned_definition, &unused, .inspection, diagnostic)).options;
 }
 
-/// Parses the rule, digestion, and modification options of a job that builds a whole set, such as
-/// `zpx space`: one input and the options `zpx digest` takes, or one definition file, with no
-/// output format. `plan` receives the modifications given as options.
-pub fn parseSetOptions(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    args: *cli.Args,
-    owned_rule: *?rules.OwnedRule,
-    owned_definition: *?definition.Definition,
-    plan: *mods.Plan,
-    diagnostic: ?*Diagnostic,
-) !Request {
-    return parseOptions(allocator, io, args, owned_rule, owned_definition, plan, .set, diagnostic);
-}
-
 /// The options that name a cleavage rule: a profile, a rule file, or a custom residue rule.
 pub const RuleOptions = struct {
     profile_name: ?[]const u8 = null,
@@ -331,7 +316,9 @@ const MAX_RULE_FILE_BYTES: usize = 1 << 20;
 
 /// Which command the options are for: `digest` checks them against its output format,
 /// `inspection` takes a rule alone, and `set` takes a whole set definition for a global job.
-const Mode = enum { digest, inspection, set };
+/// What a request is for: `digest` output, `inspection` of a rule (`zpx rules --explain`), or a
+/// whole `set` with no digest output format (`zpx space`).
+pub const Mode = enum { digest, inspection, set };
 
 fn parseOptions(
     allocator: std.mem.Allocator,
@@ -343,42 +330,53 @@ fn parseOptions(
     mode: Mode,
     diagnostic: ?*Diagnostic,
 ) !Request {
-    var input: ?[]const u8 = null;
-    var rule: RuleOptions = .{};
-    var missed: usize = 0;
-    var min_len: usize = 1;
-    var max_len: usize = std.math.maxInt(usize);
-    var format: digest.Format = .tsv;
-    var specificity: cleavage.Specificity = .full;
-    var specificity_seen = false;
-    var initiator_met = false;
-    var missed_seen = false;
-    var length_seen = false;
-    var format_seen = false;
-    var definition_path: ?[]const u8 = null;
-    var mass_window: ?mass.Window = null;
-    var max_variable: ?usize = null;
-    var strict_sites = false;
-    var ambiguity: ?digest.Ambiguity = null;
+    var options = SetOptions{ .plan = plan };
+    while (args.next()) |arg| try options.take(arg, args, diagnostic);
+    return options.finish(allocator, io, owned_rule, owned_definition, mode, diagnostic);
+}
 
-    while (args.next()) |arg| {
-        if (try rule.take(arg, args)) continue;
+/// The rule, digestion, and modification options of a set and the input they apply to, read one
+/// argument at a time, so a command can take its own options in the same pass. `plan` receives
+/// the modifications given as options.
+pub const SetOptions = struct {
+    plan: *mods.Plan,
+    input: ?[]const u8 = null,
+    rule: RuleOptions = .{},
+    missed: usize = 0,
+    min_len: usize = 1,
+    max_len: usize = std.math.maxInt(usize),
+    format: digest.Format = .tsv,
+    specificity: cleavage.Specificity = .full,
+    specificity_seen: bool = false,
+    initiator_met: bool = false,
+    missed_seen: bool = false,
+    length_seen: bool = false,
+    format_seen: bool = false,
+    definition_path: ?[]const u8 = null,
+    mass_window: ?mass.Window = null,
+    max_variable: ?usize = null,
+    strict_sites: bool = false,
+    ambiguity: ?digest.Ambiguity = null,
+
+    /// Takes `arg`, and its value from `args` when it has one: a set option or the input.
+    pub fn take(self: *SetOptions, arg: []const u8, args: *cli.Args, diagnostic: ?*Diagnostic) !void {
+        if (try self.rule.take(arg, args)) return;
         if (std.mem.eql(u8, arg, "--missed")) {
-            if (missed_seen) return error.RepeatedOption;
-            missed_seen = true;
-            missed = try parseDecimal(usize, try args.requireValue());
+            if (self.missed_seen) return error.RepeatedOption;
+            self.missed_seen = true;
+            self.missed = try parseDecimal(usize, try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--length")) {
-            if (length_seen) return error.RepeatedOption;
-            length_seen = true;
+            if (self.length_seen) return error.RepeatedOption;
+            self.length_seen = true;
             const bounds = try parseLength(try args.requireValue());
-            min_len = bounds.min;
-            max_len = bounds.max;
+            self.min_len = bounds.min;
+            self.max_len = bounds.max;
         } else if (std.mem.eql(u8, arg, "--mass")) {
-            if (mass_window != null) return error.RepeatedOption;
-            mass_window = try parseMass(try args.requireValue());
+            if (self.mass_window != null) return error.RepeatedOption;
+            self.mass_window = try parseMass(try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--fixed") or std.mem.eql(u8, arg, "--variable")) {
             const value = try args.requireValue();
-            plan.add(if (arg[2] == 'f') .fixed else .variable, value) catch |err| {
+            self.plan.add(if (arg[2] == 'f') .fixed else .variable, value) catch |err| {
                 if (diagnostic) |detail| {
                     detail.value = value;
                     detail.rule.message = definition.modificationMessage(err);
@@ -386,77 +384,90 @@ fn parseOptions(
                 return if (err == error.UnknownModification) error.UnknownModification else error.InvalidModification;
             };
         } else if (std.mem.eql(u8, arg, "--strict-sites")) {
-            if (strict_sites) return error.RepeatedOption;
-            strict_sites = true;
+            if (self.strict_sites) return error.RepeatedOption;
+            self.strict_sites = true;
         } else if (std.mem.eql(u8, arg, "--max-variable")) {
-            if (max_variable != null) return error.RepeatedOption;
-            max_variable = try parseDecimal(usize, try args.requireValue());
+            if (self.max_variable != null) return error.RepeatedOption;
+            self.max_variable = try parseDecimal(usize, try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--format")) {
-            if (format_seen) return error.RepeatedOption;
-            format_seen = true;
-            format = std.meta.stringToEnum(digest.Format, try args.requireValue()) orelse return error.InvalidFormat;
+            if (self.format_seen) return error.RepeatedOption;
+            self.format_seen = true;
+            self.format = std.meta.stringToEnum(digest.Format, try args.requireValue()) orelse return error.InvalidFormat;
         } else if (std.mem.eql(u8, arg, "--specificity")) {
-            if (specificity_seen) return error.RepeatedOption;
-            specificity_seen = true;
+            if (self.specificity_seen) return error.RepeatedOption;
+            self.specificity_seen = true;
             const name = try args.requireValue();
-            specificity = std.meta.stringToEnum(cleavage.Specificity, name) orelse return error.InvalidSpecificity;
+            self.specificity = std.meta.stringToEnum(cleavage.Specificity, name) orelse return error.InvalidSpecificity;
         } else if (std.mem.eql(u8, arg, "--definition")) {
-            if (definition_path != null) return error.RepeatedOption;
-            definition_path = try args.requireValue();
+            if (self.definition_path != null) return error.RepeatedOption;
+            self.definition_path = try args.requireValue();
         } else if (std.mem.eql(u8, arg, "--initiator-met")) {
-            if (initiator_met) return error.RepeatedOption;
-            initiator_met = true;
+            if (self.initiator_met) return error.RepeatedOption;
+            self.initiator_met = true;
         } else if (std.mem.eql(u8, arg, "--ambiguity")) {
-            if (ambiguity != null) return error.RepeatedOption;
-            ambiguity = std.meta.stringToEnum(digest.Ambiguity, try args.requireValue()) orelse return error.InvalidAmbiguity;
+            if (self.ambiguity != null) return error.RepeatedOption;
+            self.ambiguity = std.meta.stringToEnum(digest.Ambiguity, try args.requireValue()) orelse return error.InvalidAmbiguity;
         } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
             return error.UnknownOption;
         } else {
-            if (input != null) return error.UnexpectedArgument;
-            input = arg;
+            if (self.input != null) return error.UnexpectedArgument;
+            self.input = arg;
         }
     }
 
-    const mass_seen = mass_window != null or !plan.isEmpty() or max_variable != null or strict_sites;
-    if (mode == .inspection and (input != null or missed_seen or length_seen or format_seen or specificity_seen or initiator_met or mass_seen or ambiguity != null)) {
-        return error.SettingsWithExplain;
-    }
-    plan.finish(max_variable, strict_sites) catch |err| {
-        // Name the declaration at fault.
-        if (diagnostic) |detail| detail.value = switch (err) {
-            error.ResidueWithoutMass => plan.residueWithoutMass(),
-            error.OutsideUnimodSites => plan.outsideUnimodSites(),
-            else => null,
-        };
-        return err;
-    };
-    if (specificity == .none and missed_seen) return error.MissedWithNonSpecific;
-    const input_value = if (mode == .inspection) "" else input orelse return error.MissingInput;
-    if (definition_path) |path| {
-        if (rule.given() or missed_seen or length_seen or specificity_seen or initiator_met or mass_seen or ambiguity != null) {
-            return error.ConflictingDefinition;
+    /// The request, once every argument is taken: the options checked against each other and
+    /// against `mode`, and the rule or definition file loaded.
+    pub fn finish(
+        self: *const SetOptions,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        owned_rule: *?rules.OwnedRule,
+        owned_definition: *?definition.Definition,
+        mode: Mode,
+        diagnostic: ?*Diagnostic,
+    ) !Request {
+        const plan = self.plan;
+        const mass_seen = self.mass_window != null or !plan.isEmpty() or self.max_variable != null or self.strict_sites;
+        if (mode == .inspection and (self.input != null or self.missed_seen or self.length_seen or self.format_seen or self.specificity_seen or self.initiator_met or mass_seen or self.ambiguity != null)) {
+            return error.SettingsWithExplain;
         }
-        const parsed = try loadDefinition(allocator, io, path, owned_definition, diagnostic);
-        if (mode == .digest) try digest.checkFormat(&parsed.modifications, parsed.set.mass != null, format);
-        return .{ .input = input_value, .options = .{ .set = parsed.set, .modifications = &parsed.modifications, .format = format } };
+        plan.finish(self.max_variable, self.strict_sites) catch |err| {
+            // Name the declaration at fault.
+            if (diagnostic) |detail| detail.value = switch (err) {
+                error.ResidueWithoutMass => plan.residueWithoutMass(),
+                error.OutsideUnimodSites => plan.outsideUnimodSites(),
+                else => null,
+            };
+            return err;
+        };
+        if (self.specificity == .none and self.missed_seen) return error.MissedWithNonSpecific;
+        const input_value = if (mode == .inspection) "" else self.input orelse return error.MissingInput;
+        if (self.definition_path) |path| {
+            if (self.rule.given() or self.missed_seen or self.length_seen or self.specificity_seen or self.initiator_met or mass_seen or self.ambiguity != null) {
+                return error.ConflictingDefinition;
+            }
+            const parsed = try loadDefinition(allocator, io, path, owned_definition, diagnostic);
+            if (mode == .digest) try digest.checkFormat(&parsed.modifications, parsed.set.mass != null, self.format);
+            return .{ .input = input_value, .options = .{ .set = parsed.set, .modifications = &parsed.modifications, .format = self.format } };
+        }
+        if (mode == .digest) try digest.checkFormat(plan, self.mass_window != null, self.format);
+        const profile = try self.rule.resolve(allocator, io, owned_rule, diagnostic) orelse return error.MissingDigest;
+        return .{ .input = input_value, .options = .{
+            .set = .{
+                .profile = profile,
+                .specificity = self.specificity,
+                .missed = self.missed,
+                .min_len = self.min_len,
+                .max_len = self.max_len,
+                .initiator_met = self.initiator_met,
+                .mass = self.mass_window,
+                .ambiguity = self.ambiguity orelse .skip,
+            },
+            .modifications = if (plan.isEmpty()) null else plan,
+            .format = self.format,
+        } };
     }
-    if (mode == .digest) try digest.checkFormat(plan, mass_window != null, format);
-    const profile = try rule.resolve(allocator, io, owned_rule, diagnostic) orelse return error.MissingDigest;
-    return .{ .input = input_value, .options = .{
-        .set = .{
-            .profile = profile,
-            .specificity = specificity,
-            .missed = missed,
-            .min_len = min_len,
-            .max_len = max_len,
-            .initiator_met = initiator_met,
-            .mass = mass_window,
-            .ambiguity = ambiguity orelse .skip,
-        },
-        .modifications = if (plan.isEmpty()) null else plan,
-        .format = format,
-    } };
-}
+};
 
 /// The JSON documents a job reads: a `zpx.rule.v1` rule and a set definition.
 const Document = enum { rule_file, definition };

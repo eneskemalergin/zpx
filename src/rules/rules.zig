@@ -12,16 +12,9 @@ pub const Direction = enum {
     before,
 };
 
-/// Execution shape selected for a rule.
-pub const RuleShape = enum {
-    residue_set,
-    fixed_context,
-    no_cleavage,
-};
-
-/// A residue-set rule: a cut after (or before) each residue in `cut`, unless the residue on the
-/// bond's other side is in `restrict`.
-pub const ResidueRule = struct {
+/// A pocket rule: a cut after (or before) each residue in `cut`, unless the residue after the
+/// bond is in `restrict`.
+pub const PocketRule = struct {
     direction: Direction,
     cut: residue.Set,
     restrict: residue.Set = .{},
@@ -55,20 +48,36 @@ pub const ContextRule = struct {
     reject: []const Pattern = &.{},
 };
 
-/// A cleavage rule, independent of profile identity and provenance. `cleavage.SiteFinder` chooses
-/// how to find its sites.
+/// A cleavage rule, independent of profile identity and provenance. Its tag is the rule's kind,
+/// as a `zpx.rule.v1` file names it. `cleavage.SiteFinder` chooses how to find its sites.
 pub const Rule = union(enum) {
-    residue: ResidueRule,
+    pockets: PocketRule,
     context: ContextRule,
     no_cleavage,
 
-    /// The rule's shape.
-    pub fn shape(self: Rule) RuleShape {
-        return switch (self) {
-            .residue => .residue_set,
-            .context => .fixed_context,
-            .no_cleavage => .no_cleavage,
-        };
+    /// Calls `visit(context, set)` for every residue set the rule names: its cut and restrict
+    /// sets; each accepted alternative's positions, then its rejections' positions; then the
+    /// global rejections' positions, each pattern's `before` sets before its `after` sets.
+    pub fn forEachSet(self: Rule, context: anytype, comptime visit: fn (@TypeOf(context), residue.Set) void) void {
+        switch (self) {
+            .no_cleavage => {},
+            .pockets => |rule| {
+                visit(context, rule.cut);
+                visit(context, rule.restrict);
+            },
+            .context => |rule| {
+                for (rule.alternatives) |alternative| {
+                    visitPattern(alternative.match, context, visit);
+                    for (alternative.reject) |pattern| visitPattern(pattern, context, visit);
+                }
+                for (rule.reject) |pattern| visitPattern(pattern, context, visit);
+            },
+        }
+    }
+
+    fn visitPattern(pattern: Pattern, context: anytype, comptime visit: fn (@TypeOf(context), residue.Set) void) void {
+        for (pattern.before) |set| visit(context, set);
+        for (pattern.after) |set| visit(context, set);
     }
 };
 
@@ -158,7 +167,7 @@ const CUSTOM_DEFINITION = RuleDefinition{
         .source = "project",
         .selector = "custom",
         .revision = "zpx",
-        .expression = "bounded residue sets, fixed contexts, or no cleavage",
+        .expression = "bounded pockets, contexts, or no cleavage",
         .note = "executable custom input; no comparator is implied",
     }},
 };
@@ -1342,7 +1351,7 @@ fn sageEvidence(
 }
 
 fn residueSemantic(direction: Direction, cut: []const u8, restrict: []const u8) Rule {
-    return .{ .residue = .{
+    return .{ .pockets = .{
         .direction = direction,
         .cut = residue.Set.init(cut),
         .restrict = residue.Set.init(restrict),
@@ -1410,9 +1419,6 @@ const RULE_FILE_ALPHABET = residue.letters;
 const MAX_RULE_FILE_ALTERNATIVES: usize = 64;
 const MAX_RULE_FILE_PATTERNS: usize = 128;
 const MAX_RULE_FILE_WIDTH: usize = 8;
-
-/// The rule shapes a `zpx.rule.v1` file declares in `kind`.
-const RuleFileKind = enum { pockets, context, no_cleavage };
 
 const RULE_FILE_POCKET_KEYS = [_][]const u8{
     "schema",
@@ -1567,7 +1573,7 @@ fn compileRuleDocument(
     const boundary = try ruleFileString(&object, "boundary", diagnostic);
     if (!std.mem.eql(u8, boundary, "internal")) return invalidRuleField(diagnostic, "boundary", "expected internal");
 
-    const kind = std.meta.stringToEnum(RuleFileKind, try ruleFileString(&object, "kind", diagnostic)) orelse
+    const kind = std.meta.stringToEnum(std.meta.Tag(Rule), try ruleFileString(&object, "kind", diagnostic)) orelse
         return invalidRuleField(diagnostic, "kind", "expected pockets, context, or no_cleavage");
     try validateRuleFileKeys(&object, switch (kind) {
         .pockets => &RULE_FILE_POCKET_KEYS,
@@ -1845,7 +1851,7 @@ fn validateRuleLabel(label: []const u8) ResolveError!void {
 
 /// Writes the canonical rule catalog and its source or peer evidence.
 pub fn writeCatalog(writer: *std.Io.Writer) !void {
-    try writer.writeAll("name\tshape\tsummary\tevidence\n");
+    try writer.writeAll("name\tkind\tsummary\tevidence\n");
     for (RULE_CATALOG) |definition| {
         try writeDefinition(writer, definition);
     }
@@ -1856,7 +1862,6 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile) !void {
     const definition = profile.definition;
 
     try writer.print("profile: {s}\n", .{profile.canonical_id});
-    try writer.print("shape: {s}\n", .{@tagName(profile.rule.shape())});
     try writer.print("summary: {s}\n", .{definition.summary});
     try writer.writeAll("rule:\n");
     try writeRuleExplanation(writer, profile.rule);
@@ -1885,7 +1890,7 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile) !void {
 fn writeDefinition(writer: *std.Io.Writer, definition: RuleDefinition) !void {
     try writer.writeAll(definition.canonical_id);
     try writer.writeAll("\t");
-    try writer.writeAll(@tagName(definition.rule.?.shape()));
+    try writer.writeAll(@tagName(definition.rule.?));
     try writer.writeAll("\t");
     try writer.writeAll(definition.summary);
     try writer.writeAll("\t");
@@ -1906,8 +1911,8 @@ fn writeDefinition(writer: *std.Io.Writer, definition: RuleDefinition) !void {
 
 fn writeRuleExplanation(writer: *std.Io.Writer, compiled: Rule) !void {
     switch (compiled) {
-        .residue => |rule| {
-            try writer.writeAll("  kind: residue_set\n");
+        .pockets => |rule| {
+            try writer.writeAll("  kind: pockets\n");
             try writer.print("  direction: {s}\n", .{@tagName(rule.direction)});
             try writer.writeAll("  cut: ");
             try writeByteSet(writer, rule.cut);
@@ -1917,7 +1922,7 @@ fn writeRuleExplanation(writer: *std.Io.Writer, compiled: Rule) !void {
             try writer.writeByte('\n');
         },
         .context => |rule| {
-            try writer.writeAll("  kind: fixed_context\n");
+            try writer.writeAll("  kind: context\n");
             for (rule.alternatives, 0..) |alternative, index| {
                 try writePatternExplanation(writer, "accept", index, alternative.match);
                 var label_buffer: [32]u8 = undefined;
@@ -2015,8 +2020,8 @@ fn alternativesEql(left: []const ContextAlternative, right: []const ContextAlter
 fn representationEql(left: Rule, right: Rule) bool {
     return switch (left) {
         .no_cleavage => right == .no_cleavage,
-        .residue => |left_rule| switch (right) {
-            .residue => |right_rule| left_rule.direction == right_rule.direction and
+        .pockets => |left_rule| switch (right) {
+            .pockets => |right_rule| left_rule.direction == right_rule.direction and
                 left_rule.cut.eql(right_rule.cut) and left_rule.restrict.eql(right_rule.restrict),
             else => false,
         },
@@ -2070,12 +2075,12 @@ test "[failure] - [custom rule]: rejects empty, conflicting, oversized, and non-
     try std.testing.expectEqualStrings("custom", maximum.canonical_id);
 }
 
-test "[unit] - [profile resolver]: each profile has its rule's shape" {
-    try std.testing.expectEqual(RuleShape.residue_set, (try resolve("lys-c")).definition.rule.?.shape());
-    try std.testing.expectEqual(RuleShape.fixed_context, (try resolve("trypsin")).rule.shape());
-    try std.testing.expectEqual(RuleShape.residue_set, (try resolve("trypsin-no-proline")).rule.shape());
-    try std.testing.expectEqual(RuleShape.fixed_context, (try resolve("formic-acid")).rule.shape());
-    try std.testing.expectEqual(RuleShape.no_cleavage, (try resolve("no-cleavage")).rule.shape());
+test "[unit] - [profile resolver]: each profile has its rule's kind" {
+    try std.testing.expectEqual(.pockets, std.meta.activeTag((try resolve("lys-c")).definition.rule.?));
+    try std.testing.expectEqual(.context, std.meta.activeTag((try resolve("trypsin")).rule));
+    try std.testing.expectEqual(.pockets, std.meta.activeTag((try resolve("trypsin-no-proline")).rule));
+    try std.testing.expectEqual(.context, std.meta.activeTag((try resolve("formic-acid")).rule));
+    try std.testing.expectEqual(.no_cleavage, std.meta.activeTag((try resolve("no-cleavage")).rule));
 }
 
 test "[property] - [rule catalog]: canonical definitions do not duplicate rule representations" {
@@ -2096,8 +2101,8 @@ test "[unit] - [profile catalog]: writes canonical metadata and source evidence"
     try std.testing.expect(std.mem.startsWith(
         u8,
         text,
-        "name\tshape\tsummary\tevidence\n" ++
-            "trypsin\tfixed_context\tafter KR; block P; allow WKP and MRP\t",
+        "name\tkind\tsummary\tevidence\n" ++
+            "trypsin\tcontext\tafter KR; block P; allow WKP and MRP\t",
     ));
     try std.testing.expect(std.mem.indexOf(u8, text, "Pyteomics expasy_rules:pyteomics:trypsin@5.0.1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "OpenMS Enzymes.xml:Trypsin") != null);
@@ -2170,7 +2175,7 @@ test "[unit] - [profile catalog]: keeps source rule representations separate" {
     );
 }
 
-test "[unit] - [custom rule file]: compiles pockets into the canonical semantic shape" {
+test "[unit] - [custom rule file]: compiles pockets into the canonical rule" {
     const document =
         \\{
         \\  "schema": "zpx.rule.v1",

@@ -132,14 +132,14 @@ cmp -- tests/golden/check/malformed.json "$check_dir/check.out"
 "$binary" rules --list >"$check_dir/profiles.out" 2>"$check_dir/profiles.err"
 [[ ! -s $check_dir/profiles.err ]]
 IFS= read -r profile_header <"$check_dir/profiles.out"
-[[ $profile_header == $'name\tshape\tsummary\tevidence' ]]
-grep -Fq $'trypsin\tfixed_context\t' "$check_dir/profiles.out"
+[[ $profile_header == $'name\tkind\tsummary\tevidence' ]]
+grep -Fq $'trypsin\tcontext\t' "$check_dir/profiles.out"
 grep -Fq 'OpenMS Enzymes.xml:Trypsin' "$check_dir/profiles.out"
 
 "$binary" rules --explain trypsin-no-proline >"$check_dir/explain.out" 2>"$check_dir/explain.err"
 [[ ! -s $check_dir/explain.err ]]
 grep -Fqx 'profile: trypsin-no-proline' "$check_dir/explain.out"
-grep -Fqx 'shape: residue_set' "$check_dir/explain.out"
+grep -Fqx '  kind: pockets' "$check_dir/explain.out"
 grep -Fqx '  cut: [KR]' "$check_dir/explain.out"
 grep -Fqx '  coordinates: zero-based half-open [start,end)' "$check_dir/explain.out"
 grep -Fqx '    source: Pyteomics psims_rules' "$check_dir/explain.out"
@@ -285,9 +285,9 @@ for profile in "${core_profiles[@]}"; do
     [[ ! -s $check_dir/max-missed.err ]]
 done
 
-while IFS=$'\t' read -r profile shape _; do
+while IFS=$'\t' read -r profile kind _; do
     [[ $profile == name ]] && continue
-    [[ -n $profile && -n $shape ]] || {
+    [[ -n $profile && -n $kind ]] || {
         printf 'error: malformed profile listing row\n' >&2
         exit 1
     }

@@ -17,10 +17,6 @@ pub const Error = error{
     CounterOverflow,
 };
 
-/// Hot per-protein kernels are compiled out of line and start on a cache-line boundary,
-/// so their code and its placement do not change when the code around their callers does.
-const kernel_alignment = 64;
-
 /// Writes sorted internal cleavage sites for normalized uppercase `sequence`.
 ///
 /// The caller supplies `out.len >= sequence.len`; capacity is not checked here.
@@ -40,8 +36,7 @@ pub const SiteFinder = struct {
 
     /// How `find` scans. Residue rules: one SIMD comparison for cutting after K or after K and R,
     /// chunked comparisons with a few letters per set, or the per-bond scan. Context rules:
-    /// chunked evaluation, a search from anchor residues, the one-residue-and-pairs form many
-    /// trypsin variants take, or the per-bond evaluation.
+    /// chunked evaluation, a search from anchor residues, or the per-bond evaluation.
     pub const Plan = union(enum) {
         none,
         after_k,
@@ -50,19 +45,18 @@ pub const SiteFinder = struct {
         residue,
         context_vector: VectorContext,
         context_anchored: ContextAnchor,
-        context_pairs,
         context,
     };
 
     pub fn init(rule: rules.Rule) SiteFinder {
         return .{ .rule = rule, .plan = switch (rule) {
             .no_cleavage => .none,
-            .residue => |residue_rule| residuePlan(residue_rule),
+            .pockets => |pocket_rule| residuePlan(pocket_rule),
             .context => |context_rule| contextPlan(context_rule),
         } };
     }
 
-    fn residuePlan(rule: rules.ResidueRule) Plan {
+    fn residuePlan(rule: rules.PocketRule) Plan {
         if (rule.direction == .after and rule.restrict.isEmpty()) {
             if (rule.cut.eql(K_SET)) return .after_k;
             if (rule.cut.eql(KR_SET)) return .after_kr;
@@ -77,7 +71,7 @@ pub const SiteFinder = struct {
         const anchor = ContextAnchor.of(rule);
         if (vector != null and (anchor == null or vector.?.cost() < anchor.?.cost(rule))) return .{ .context_vector = vector.? };
         if (anchor) |found| return .{ .context_anchored = found };
-        return if (singleAndPairs(rule)) .context_pairs else .context;
+        return .context;
     }
 
     /// Writes the sites of `sequence` as `findSites` does.
@@ -86,16 +80,15 @@ pub const SiteFinder = struct {
         return @call(.never_inline, findPlanned, .{ self, sequence, out });
     }
 
-    fn findPlanned(self: *const SiteFinder, sequence: []const u8, out: []usize) align(kernel_alignment) usize {
+    fn findPlanned(self: *const SiteFinder, sequence: []const u8, out: []usize) usize {
         return switch (self.plan) {
             .none => 0,
             .after_k => findSitesAfterLetters("K", sequence, out),
             .after_kr => findSitesAfterLetters("KR", sequence, out),
-            .residue_sets => |sets| findSitesSimdSets(self.rule.residue, sets.cut, sets.restrict, sequence, out),
-            .residue => findSitesResidueGeneric(self.rule.residue, sequence, out, 0, 0),
+            .residue_sets => |sets| findSitesSimdSets(self.rule.pockets, sets.cut, sets.restrict, sequence, out),
+            .residue => findSitesResidueGeneric(self.rule.pockets, sequence, out, 0, 0),
             .context_vector => |*vector| findSitesVectorContext(self.rule.context, vector, sequence, out),
             .context_anchored => |anchor| findSitesAnchoredContext(self.rule.context, anchor, sequence, out),
-            .context_pairs => findSitesSingleAndPairContext(self.rule.context, sequence, out),
             .context => findSitesGenericContext(self.rule.context, sequence, out, 1, 0),
         };
     }
@@ -245,65 +238,13 @@ fn WindowCursorOf(comptime with_initiator: bool) type {
     };
 }
 
-/// Counts accepted windows in linear time over the cleavage sites.
-///
-/// The caller supplies strictly increasing sites with `1 <= site < sequence_len`.
-/// Site order and bounds are not validated.
-pub noinline fn countAcceptedWindows(
-    sites: []const usize,
-    sequence_len: usize,
-    missed: usize,
-    min_len: usize,
-    max_len: usize,
-) align(kernel_alignment) Error!usize {
-    try checkLengths(min_len, max_len);
-    if (sequence_len < min_len) return 0;
-    const segment_count = std.math.add(usize, sites.len, 1) catch
-        return error.InputTooLarge;
-    const max_width = maxWidth(missed, segment_count);
-
-    var count: usize = 0;
-    var segment: usize = 0;
-    var first_end: usize = 1;
-    var last_end: usize = 1;
-    while (segment < segment_count) : (segment += 1) {
-        const start = if (segment == 0) 0 else sites[segment - 1];
-        if (sequence_len - start < min_len) break;
-        const end_limit = segment + @min(max_width, segment_count - segment);
-
-        // Both length thresholds move forward as the start advances.
-        first_end = @max(first_end, segment + 1);
-        while (first_end <= end_limit and
-            segmentEnd(sites, sequence_len, first_end) - start < min_len)
-        {
-            first_end += 1;
-        }
-        if (first_end > end_limit or segmentEnd(sites, sequence_len, first_end) - start > max_len) continue;
-
-        last_end = @max(last_end, first_end);
-        while (last_end < end_limit and
-            segmentEnd(sites, sequence_len, last_end + 1) - start <= max_len)
-        {
-            last_end += 1;
-        }
-        count = std.math.add(usize, count, last_end - first_end + 1) catch return error.CounterOverflow;
-    }
-    return count;
-}
-
-/// The widest windows `countBoundaryWindows` counts width by width; larger missed limits use `countAcceptedWindows`.
-const max_counted_widths = 8;
-
 /// Counts accepted windows from a protein's boundaries: 0, then its sites in increasing order,
 /// then its length. Gives the same count as `WindowCursor` over the sites alone.
 pub fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool) Error!usize {
     try checkLengths(min_len, max_len);
     std.debug.assert(boundaries.len >= 2);
     const segments = boundaries.len - 1;
-    var count = if (missed >= max_counted_widths)
-        try countAcceptedWindows(boundaries[1..segments], boundaries[segments], missed, min_len, max_len)
-    else
-        countWindowsByWidth(boundaries, missed + 1, min_len, max_len);
+    var count = countWindowsByWidth(boundaries, missed +| 1, min_len, max_len);
     if (initiatorAdds(initiator_start, boundaries[segments], boundaries[1])) {
         // From bond 1, the ends of segment 0's windows, each one residue shorter.
         for (boundaries[1 .. 1 + @min(missed +| 1, segments)]) |end| {
@@ -314,14 +255,15 @@ pub fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: u
 }
 
 /// One pass per window width: a window of `width` segments starting at boundary `s`
-/// spans `boundaries[s + width] - boundaries[s]` residues. No branches in the inner loop.
-noinline fn countWindowsByWidth(boundaries: []const usize, widths: usize, min_len: usize, max_len: usize) align(kernel_alignment) usize {
+/// spans `boundaries[s + width] - boundaries[s]` residues, at least `width`, so no width past
+/// `max_len` holds a window. No branches in the inner loop.
+noinline fn countWindowsByWidth(boundaries: []const usize, widths: usize, min_len: usize, max_len: usize) usize {
     const segments = boundaries.len - 1;
     // `len - min_len <= spread` holds exactly when `min_len <= len <= max_len`, by unsigned wraparound.
     const spread = max_len - min_len;
     var count: usize = 0;
     var width: usize = 1;
-    while (width <= @min(widths, segments)) : (width += 1) {
+    while (width <= @min(widths, segments, max_len)) : (width += 1) {
         const starts = boundaries[0 .. segments + 1 - width];
         for (starts, boundaries[width..][0..starts.len]) |start, end| {
             count += @intFromBool(end - start -% min_len <= spread);
@@ -466,7 +408,7 @@ pub fn countSpans(sites: []const usize, sequence_len: usize, options: SpanOption
 
 /// Full and semi spans, one start at a time. It checks the length bounds itself as well, which
 /// keeps its compiled loop the same however `countSpans` dispatches to it.
-noinline fn countBoundedSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) align(kernel_alignment) Error!usize {
+noinline fn countBoundedSpans(sites: []const usize, sequence_len: usize, options: SpanOptions) Error!usize {
     try checkLengths(options.min_len, options.max_len);
     var count: usize = 0;
     var at_or_before: usize = 0;
@@ -1070,7 +1012,7 @@ pub fn countMassSpans(boundaries: []const usize, options: SpanOptions) Error!usi
 }
 
 // The scan is a local, so its state stays in registers.
-noinline fn countMassScan(comptime specificity: Specificity, initial: MassScan) align(kernel_alignment) Error!usize {
+noinline fn countMassScan(comptime specificity: Specificity, initial: MassScan) Error!usize {
     var scan = initial;
     var count: usize = 0;
     while (scan.nextFor(specificity, false)) |range| : (scan.start += 1) {
@@ -1168,7 +1110,7 @@ pub const MassWindowCursor = struct {
 };
 
 /// Counts the spans `MassWindowCursor` would return.
-pub noinline fn countMassWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool, bounds: MassBounds) align(kernel_alignment) Error!usize {
+pub noinline fn countMassWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool, bounds: MassBounds) Error!usize {
     _ = try checkMassOptions(boundaries, .{ .specificity = .full, .missed = missed, .min_len = min_len, .max_len = max_len, .mass = bounds });
     const segments = boundaries.len - 1;
     const widths = @min(missed +| 1, segments);
@@ -1218,63 +1160,6 @@ fn findSitesAfterLetters(comptime letters: []const u8, sequence: []const u8, out
             out[count] = site;
             count += 1;
         }
-    }
-    return count;
-}
-
-/// Whether a context rule has the form `findSitesSingleAndPairContext` evaluates: a first
-/// alternative of one residue before the bond, then alternatives of two residues before it and
-/// one after, without rejections of their own.
-fn singleAndPairs(rule: rules.ContextRule) bool {
-    if (rule.alternatives.len != 3) return false;
-    const first = rule.alternatives[0];
-    if (first.match.before.len != 1 or first.match.after.len != 0 or first.match.anchor != .none) return false;
-    for (rule.alternatives[1..]) |alternative| {
-        if (alternative.match.before.len != 2 or alternative.match.after.len != 1) return false;
-        if (alternative.match.anchor != .none or alternative.reject.len != 0) return false;
-    }
-    return true;
-}
-
-fn findSitesSingleAndPairContext(rule: rules.ContextRule, sequence: []const u8, out: []usize) usize {
-    if (sequence.len < 2) return 0;
-
-    const first = rule.alternatives[0];
-    var count: usize = 0;
-    var index: usize = 0;
-    while (index + 1 < sequence.len) : (index += 1) {
-        const bond = index + 1;
-        var accepted = first.match.before[0].contains(sequence[index]);
-        if (accepted) {
-            for (first.reject) |pattern| {
-                if (patternMatches(pattern, sequence, bond)) {
-                    accepted = false;
-                    break;
-                }
-            }
-        }
-        if (!accepted and index > 0) {
-            for (rule.alternatives[1..]) |alternative| {
-                const match = alternative.match;
-                if (match.before[0].contains(sequence[index]) and
-                    match.before[1].contains(sequence[index - 1]) and
-                    match.after[0].contains(sequence[index + 1]))
-                {
-                    accepted = true;
-                    break;
-                }
-            }
-        }
-        if (!accepted) continue;
-        for (rule.reject) |pattern| {
-            if (patternMatches(pattern, sequence, bond)) {
-                accepted = false;
-                break;
-            }
-        }
-        if (!accepted) continue;
-        out[count] = bond;
-        count += 1;
     }
     return count;
 }
@@ -1604,7 +1489,7 @@ fn patternMatches(pattern: rules.Pattern, sequence: []const u8, bond: usize) boo
 }
 
 /// Scans from `from`, with `count` sites already in `out`.
-fn findSitesResidueGeneric(rule: rules.ResidueRule, sequence: []const u8, out: []usize, from: usize, count: usize) usize {
+fn findSitesResidueGeneric(rule: rules.PocketRule, sequence: []const u8, out: []usize, from: usize, count: usize) usize {
     if (LetterMask.of(rule.cut)) |cut| {
         if (LetterMask.of(rule.restrict)) |restrict| {
             return scanResidueSets(rule.direction, cut, restrict, sequence, out, from, count);
@@ -1652,7 +1537,7 @@ inline fn laneMask(lanes: @Vector(SIMD_CHUNK, bool)) u32 {
 }
 
 /// Compares each chunk with every cut and restriction residue, then finishes the tail with the scalar scan.
-fn findSitesSimdSets(rule: rules.ResidueRule, cut: ResidueList, restrict: ResidueList, sequence: []const u8, out: []usize) usize {
+fn findSitesSimdSets(rule: rules.PocketRule, cut: ResidueList, restrict: ResidueList, sequence: []const u8, out: []usize) usize {
     var count: usize = 0;
     var pos: usize = 0;
     switch (rule.direction) {
@@ -1727,12 +1612,10 @@ fn scanResidueSets(direction: rules.Direction, cut: anytype, restrict: @TypeOf(c
 
 // --- Tests ---
 
-test "[unit] - [site finder]: plans a fixed scan for K and KR, and evaluates trypsin's pairs form" {
+test "[unit] - [site finder]: plans a fixed scan for K and KR" {
     try std.testing.expect((SiteFinder.init((try rules.resolve("lys-c")).rule)).plan == .after_k);
     try std.testing.expect((SiteFinder.init((try rules.resolve("trypsin-no-proline")).rule)).plan == .after_kr);
     try std.testing.expect((SiteFinder.init((try rules.resolve("no-cleavage")).rule)).plan == .none);
-    try std.testing.expect(singleAndPairs((try rules.resolve("trypsin")).rule.context));
-    try std.testing.expect(!singleAndPairs((try rules.resolve("formic-acid")).rule.context));
 }
 
 test "[unit] - [context kernel]: applies local rejection before alternatives" {
@@ -1821,13 +1704,13 @@ test "[property] - [residue kernel]: chunked set scans match the scalar scan" {
         const restrict_len = random.uintLessThan(usize, ResidueList.capacity + 1);
         for (restrict_bytes[0..restrict_len]) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
 
-        const rule = rules.ResidueRule{
+        const rule = rules.PocketRule{
             .direction = if (random.boolean()) .after else .before,
             .cut = residue.Set.init(cut_bytes[0..cut_len]),
             .restrict = residue.Set.init(restrict_bytes[0..restrict_len]),
         };
         const want = scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence[0..len], &expected, 0, 0);
-        const got = findSites(.{ .residue = rule }, sequence[0..len], &actual);
+        const got = findSites(.{ .pockets = rule }, sequence[0..len], &actual);
         try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]);
     }
 }
@@ -1868,7 +1751,7 @@ test "[property] - [context sites]: the chunked, anchored, and per-bond paths ag
     for (complements) |rule| try std.testing.expect(try expectContextPathsAgree(rule, random));
 }
 
-/// Checks the chunked, anchored, and one-residue-and-pairs paths, where the rule has them, against the per-bond path on
+/// Checks the chunked and anchored paths, where the rule has them, against the per-bond path on
 /// random proteins; returns whether the chunked path applies.
 fn expectContextPathsAgree(rule: rules.ContextRule, random: std.Random) !bool {
     var sequence: [300]u8 = undefined;
@@ -1890,10 +1773,6 @@ fn expectContextPathsAgree(rule: rules.ContextRule, random: std.Random) !bool {
         }
         if (anchor) |found| {
             const got = findSitesAnchoredContext(rule, found, s, &actual);
-            try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..got]);
-        }
-        if (singleAndPairs(rule)) {
-            const got = findSitesSingleAndPairContext(rule, s, &actual);
             try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..got]);
         }
     }

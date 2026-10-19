@@ -15,8 +15,6 @@ const mass = @import("mass");
 /// Decimal masses are compared as integers in units of 1e-10 Da, the finest Unimod prints.
 const scale_digits = 10;
 
-const Atom = struct { element: mass.Element, count: i32 };
-
 /// Unimod's positions, in the order `src/mods/unimod.zig` declares them.
 const positions = [_][]const u8{ "Anywhere", "Any N-term", "Any C-term", "Protein N-term", "Protein C-term" };
 const position_names = [_][]const u8{ "anywhere", "any_n_term", "any_c_term", "protein_n_term", "protein_c_term" };
@@ -28,7 +26,7 @@ const Record = struct {
     accession: u16,
     name: []const u8,
     tabulated: []const u8,
-    atoms: []const Atom,
+    atoms: []const mass.Atoms,
     sites: []const Site,
 
     fn lessThan(_: void, a: Record, b: Record) bool {
@@ -73,7 +71,7 @@ pub fn main(init: std.process.Init) !void {
         var deltas = Tags.init(body, "<umod:delta ");
         const delta_tag = deltas.next() orelse return fail(accession, "no delta");
         const delta_end = std.mem.indexOfPos(u8, body, deltas.at, "</umod:delta>") orelse return fail(accession, "unclosed delta");
-        var atoms: std.ArrayList(Atom) = .empty;
+        var atoms: std.ArrayList(mass.Atoms) = .empty;
         var element_tags = Tags.init(body[deltas.at..delta_end], "<umod:element ");
         var sum: i128 = 0;
         while (element_tags.next()) |element_tag| {

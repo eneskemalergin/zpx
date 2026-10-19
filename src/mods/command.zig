@@ -32,7 +32,7 @@ pub fn run(
     const Mode = enum { list, explain, mass };
     var mode: ?Mode = null;
     var explained: []const u8 = "";
-    var target: mods.Delta = 0;
+    var target: mass.Delta = 0;
     var tolerance: ?mass.Mass = null;
     var combinations: ?usize = null;
     if (try args.help(writer, HELP_TEXT)) return;
@@ -121,19 +121,12 @@ fn writeExplanation(text: []const u8, writer: *std.Io.Writer, diagnostic: ?*comm
         try writer.print("formula: {s}\n", .{declaration.term["Formula:".len..]});
     }
     if (!is_declaration) return;
-    // The declared positions, as written, and whether Unimod lists each.
-    const at = std.mem.lastIndexOfScalar(u8, text, '@').?;
-    const positions = if (std.mem.lastIndexOfScalar(u8, text, '^')) |caret| text[at + 1 .. caret] else text[at + 1 ..];
-    try writer.print("positions: {s}\n", .{positions});
+    try writer.print("positions: {s}\n", .{declaration.positions});
     if (declaration.cap != 0) try writer.print("cap: {d}\n", .{declaration.cap});
-    if (declaration.record) |record| {
-        var covered = true;
-        for (declaration.targetSlice()) |target| covered = covered and mods.siteCovers(record, target);
-        try writer.print("within_unimod_sites: {}\n", .{covered});
-    }
+    if (declaration.withinUnimodSites()) |within| try writer.print("within_unimod_sites: {}\n", .{within});
 }
 
-fn writeMatches(allocator: std.mem.Allocator, target: mods.Delta, tolerance: mass.Mass, pairs: bool, writer: *std.Io.Writer) !void {
+fn writeMatches(allocator: std.mem.Allocator, target: mass.Delta, tolerance: mass.Mass, pairs: bool, writer: *std.Io.Writer) !void {
     var found = try mods.MassMatches.find(allocator, target, tolerance, pairs);
     defer found.deinit(allocator);
     try writer.writeAll("error\tdelta\taccessions\tnames\n");
@@ -150,7 +143,7 @@ fn writeMatches(allocator: std.mem.Allocator, target: mods.Delta, tolerance: mas
 }
 
 /// Writes a signed number of daltons with nine decimals, `-` for negatives.
-fn writeSigned(value: mods.Delta, writer: *std.Io.Writer) !void {
+fn writeSigned(value: mass.Delta, writer: *std.Io.Writer) !void {
     if (value < 0) try writer.writeByte('-');
     try mass.formatDaltons(@abs(value), writer);
 }

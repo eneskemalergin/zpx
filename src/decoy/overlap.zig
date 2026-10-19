@@ -10,9 +10,7 @@ const mass = @import("mass");
 const sort = @import("sort");
 const spill = @import("spill");
 
-/// Peptide groups: the target side by role, and every decoy (generated, decoy inputs, and
-/// tagged records passed through).
-pub const Group = enum { targets, contaminants, entrapment, decoys };
+const InputRole = @import("decoy.zig").InputRole;
 
 /// Peptides are kept per group and per bucket, the bucket being the first letter with I read as
 /// L: equal peptides, exact or under I = L, always share a bucket, so each bucket is compared on
@@ -67,13 +65,13 @@ const SpanChunks = struct {
     }
 };
 
-/// Per-group counts kept besides the overlap when `Analysis.records` is set.
+/// Per-group counts kept besides the overlap with the `records` section.
 pub const RecordCounts = struct {
     /// Spans before deduplication.
-    occurrences: [4]usize = @splat(0),
+    occurrences: std.enums.EnumArray(InputRole, usize) = .initFill(0),
     /// Distinct peptides found in two or more records of the group; repeats within one record
     /// count once.
-    shared: [4]usize = @splat(0),
+    shared: std.enums.EnumArray(InputRole, usize) = .initFill(0),
 };
 
 pub const Analysis = struct {
@@ -81,34 +79,40 @@ pub const Analysis = struct {
     spans: digest.Spans,
     /// Residue masses with the definition's fixed modifications, for the peptides' masses.
     residue_masses: mass.Residues,
-    /// When set, `finish` also fills it: occurrences and shared peptides per group.
+    /// With the `records` section, `finish` also fills it: occurrences and shared peptides per
+    /// group.
     records: ?RecordCounts = null,
     residues: identity.Store,
-    peptides: [4][buckets]SpanChunks = @splat(@splat(.{})),
-    /// Each record's first residue in the store, ascending, when `records` is set: the owners
-    /// of shared peptides.
+    peptides: std.enums.EnumArray(InputRole, [buckets]SpanChunks) = .initFill(@splat(.{})),
+    /// Each record's first residue in the store, ascending, with the `records` section: the
+    /// owners of shared peptides.
     record_starts: std.ArrayList(u32) = .empty,
-    /// Duplicate identifiers and sequences, when counted (`decoy`'s duplicates section).
+    /// With the `duplicates` section: duplicate identifiers and sequences.
     duplicates: ?identity.Duplicates = null,
 
-    /// Spills to `scratch`; `count_duplicates` adds the duplicates section. `residue_masses` holds
-    /// the definition's fixed modifications on residues anywhere (`mods.Plan.residues`).
-    pub fn init(allocator: std.mem.Allocator, set: digest.SpanSet, residue_masses: mass.Residues, scratch: *spill.Scratch, count_duplicates: bool) !Analysis {
+    /// What an analysis counts besides the overlap: `decoy` needs `duplicates`, `check` needs
+    /// `records`.
+    pub const Sections = struct { duplicates: bool = false, records: bool = false };
+
+    /// Spills to `scratch`. `residue_masses` holds the definition's fixed modifications on
+    /// residues anywhere (`mods.Plan.residues`).
+    pub fn init(allocator: std.mem.Allocator, set: digest.SpanSet, residue_masses: mass.Residues, scratch: *spill.Scratch, sections: Sections) !Analysis {
         var span_set = set;
         if (span_set.mass) |*window| window.residues = residue_masses;
         return .{
             .allocator = allocator,
-            .spans = try digest.Spans.init(allocator, span_set),
+            .spans = try digest.Spans.init(allocator, span_set, .bounding),
             .residue_masses = residue_masses,
             .residues = .init(allocator),
-            .duplicates = if (count_duplicates) identity.Duplicates.init(allocator, scratch) else null,
+            .records = if (sections.records) .{} else null,
+            .duplicates = if (sections.duplicates) identity.Duplicates.init(allocator, scratch) else null,
         };
     }
 
     pub fn deinit(self: *Analysis) void {
         self.spans.deinit();
         self.residues.deinit();
-        for (&self.peptides) |*group| {
+        for (&self.peptides.values) |*group| {
             for (group) |*chunks| chunks.deinit(self.allocator);
         }
         if (self.duplicates) |*duplicates| duplicates.deinit();
@@ -116,8 +120,9 @@ pub const Analysis = struct {
     }
 
     /// Adds one written record: its name (`prefix` and `identifier`), its sequence, and the
-    /// peptides of the sequence under the definition.
-    pub fn add(self: *Analysis, group: Group, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
+    /// peptides of the sequence under the definition, grouped by `role`. Every decoy joins the
+    /// decoy group: generated ones, decoy inputs, and tagged records passed through.
+    pub fn add(self: *Analysis, role: InputRole, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
         if (self.duplicates) |*duplicates| try duplicates.add(prefix, identifier, sequence);
         const offset = try self.residues.append(sequence);
         if (self.records != null) try self.record_starts.append(self.allocator, offset);
@@ -126,7 +131,7 @@ pub const Analysis = struct {
         if (self.spans.set.rejects(stored)) return;
         try self.spans.prepare(stored);
         var cursor = try self.spans.cursor();
-        const lists = &self.peptides[@intFromEnum(group)];
+        const lists = self.peptides.getPtr(role);
         while (cursor.next()) |window| {
             const first = stored[window.start];
             const bucket: usize = if (first == 'I') 'L' - 'A' else first - 'A';
@@ -152,25 +157,25 @@ pub const Analysis = struct {
         var entrapment_shared: usize = 0;
         // The entrapment ratio needs the known peptides of every bucket, but only with entrapment.
         var any_entrapment = false;
-        for (self.peptides[@intFromEnum(Group.entrapment)]) |chunks| any_entrapment = any_entrapment or chunks.count() > 0;
+        for (self.peptides.get(.entrapment)) |chunks| any_entrapment = any_entrapment or chunks.count() > 0;
 
         for (0..buckets) |bucket| {
-            var sets: [4]identity.PeptideSet = undefined;
+            var sets: std.enums.EnumArray(InputRole, identity.PeptideSet) = undefined;
             var made: usize = 0;
-            defer for (sets[0..made]) |*set| set.deinit();
-            for (0..4) |group| {
-                const spans = try self.peptides[group][bucket].take(allocator);
+            defer for (sets.values[0..made]) |*set| set.deinit();
+            for (std.enums.values(InputRole), &sets.values) |role, *set| {
+                const spans = try self.peptides.getPtr(role)[bucket].take(allocator);
                 defer allocator.free(spans);
                 if (self.records) |*records| {
-                    sets[group] = try identity.PeptideSet.initCounting(allocator, residues, spans, .il_then_exact, record_starts);
-                    records.occurrences[group] += spans.len;
-                    for (sets[group].counts) |owners| records.shared[group] += @intFromBool(owners >= 2);
+                    set.* = try identity.PeptideSet.initCounting(allocator, residues, spans, .exact, record_starts);
+                    records.occurrences.getPtr(role).* += spans.len;
+                    for (set.counts) |owners| records.shared.getPtr(role).* += @intFromBool(owners >= 2);
                 } else {
-                    sets[group] = try identity.PeptideSet.init(allocator, residues, spans, .il_then_exact);
+                    set.* = try identity.PeptideSet.init(allocator, residues, spans, .exact);
                 }
                 made += 1;
             }
-            const targets, const contaminants, const entrapment, const decoys = .{ &sets[0], &sets[1], &sets[2], &sets[3] };
+            const targets, const contaminants, const entrapment, const decoys = .{ sets.getPtr(.target), sets.getPtr(.contaminant), sets.getPtr(.entrapment), sets.getPtr(.decoy) };
             result.peptides.targets += targets.count();
             result.peptides.contaminants += contaminants.count();
             result.peptides.entrapment += entrapment.count();
@@ -208,9 +213,8 @@ pub const Analysis = struct {
         return result;
     }
 
-    /// How many records repeat an earlier record's identifier, and its sequence.
-    /// The duplicates section; needs `count_duplicates`.
-    pub fn duplicateCounts(self: *Analysis) !Duplicates {
+    /// The duplicates section; needs the `duplicates` section.
+    pub fn duplicateCounts(self: *Analysis) !DuplicateCounts {
         var result = try self.duplicates.?.finish(0);
         defer result.deinit(self.allocator);
         return .{ .identifiers = result.identifiers, .sequences = result.sequences };
@@ -277,10 +281,11 @@ pub const Overlap = struct {
     entrapment_shared_il: ?usize = null,
     entrapment_ratio: ?Fixed = null,
     /// Filled by `Analysis.duplicateCounts`, which `finish` leaves to the caller that reports it.
-    duplicates: Duplicates = .{},
+    duplicates: DuplicateCounts = .{},
 };
 
-pub const Duplicates = struct { identifiers: usize = 0, sequences: usize = 0 };
+/// How many records repeat an earlier record's identifier, and its sequence.
+pub const DuplicateCounts = struct { identifiers: usize = 0, sequences: usize = 0 };
 
 fn ratio(numerator: usize, denominator: usize) f64 {
     if (denominator == 0) return 0;

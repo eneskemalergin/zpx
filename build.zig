@@ -20,10 +20,10 @@ const modules = [_]Module{
     .{ .name = "mass", .path = "src/mass.zig", .tests = true },
     .{ .name = "unimod", .path = "src/mods/unimod.zig", .imports = &.{"mass"} },
     .{ .name = "mods", .path = "src/mods/mods.zig", .imports = &.{ "mass", "unimod" }, .tests = true },
-    .{ .name = "rules", .path = "src/digest/rules.zig", .imports = &.{"residue"}, .tests = true },
+    .{ .name = "rules", .path = "src/rules/rules.zig", .imports = &.{"residue"}, .tests = true },
     .{ .name = "cleavage", .path = "src/digest/cleavage.zig", .imports = &.{ "residue", "rules" }, .tests = true },
     .{ .name = "digest", .path = "src/digest/digest.zig", .imports = &.{ "cleavage", "fasta", "mass", "mods", "output", "rules" } },
-    .{ .name = "compare", .path = "src/digest/compare.zig", .imports = &.{ "cleavage", "digest", "fasta", "output", "rules" }, .tests = true },
+    .{ .name = "compare", .path = "src/rules/compare.zig", .imports = &.{ "cleavage", "digest", "fasta", "output", "rules" }, .tests = true },
     .{ .name = "definition", .path = "src/digest/definition.zig", .imports = &.{ "cleavage", "digest", "mass", "mods", "rules" } },
     .{ .name = "sort", .path = "src/sort.zig", .tests = true },
     .{ .name = "spill", .path = "src/spill.zig", .imports = &.{"sort"}, .tests = true },
@@ -32,12 +32,12 @@ const modules = [_]Module{
     .{ .name = "transform", .path = "src/transform.zig", .imports = &.{ "random", "residue", "rules" }, .tests = true },
     .{ .name = "decoy", .path = "src/decoy/decoy.zig", .imports = &.{ "cleavage", "digest", "fasta", "identity", "mass", "random", "residue", "rules", "sort", "spill", "transform" } },
     .{ .name = "command", .path = "src/digest/command.zig", .imports = &.{ "cleavage", "cli", "decoy", "definition", "digest", "fasta", "mass", "mods", "rules", "spill" } },
-    .{ .name = "rules_command", .path = "src/digest/rules_command.zig", .imports = &.{ "cli", "command", "compare", "definition", "rules" } },
+    .{ .name = "rules_command", .path = "src/rules/command.zig", .imports = &.{ "cli", "command", "compare", "definition", "rules" } },
     .{ .name = "decoy_command", .path = "src/decoy/command.zig", .imports = &.{ "cli", "command", "decoy", "definition", "fasta", "rules", "spill" } },
     .{ .name = "check", .path = "src/check/check.zig", .imports = &.{ "decoy", "fasta", "identity", "spill" } },
     .{ .name = "check_command", .path = "src/check/command.zig", .imports = &.{ "check", "cli", "command", "decoy", "definition", "fasta", "spill" } },
-    .{ .name = "space", .path = "src/space/space.zig", .imports = &.{ "cleavage", "decoy", "digest", "fasta", "mass", "mods", "output", "residue", "rules" }, .tests = true },
-    .{ .name = "space_command", .path = "src/space/command.zig", .imports = &.{ "cli", "command", "definition", "digest", "mass", "mods", "rules", "space" } },
+    .{ .name = "space", .path = "src/space/space.zig", .imports = &.{ "cleavage", "decoy", "digest", "fasta", "identity", "mass", "mods", "output", "residue", "rules" }, .tests = true },
+    .{ .name = "space_command", .path = "src/space/command.zig", .imports = &.{ "cli", "command", "definition", "digest", "identity", "mass", "mods", "rules", "space" } },
     .{ .name = "mods_command", .path = "src/mods/command.zig", .imports = &.{ "cli", "command", "mass", "mods" }, .tests = true },
 };
 
@@ -53,7 +53,7 @@ const test_files = [_]Module{
     .{ .name = "test_decoy", .path = "tests/test_decoy.zig", .imports = &.{ "cleavage", "cli", "command", "decoy", "decoy_command", "digest", "fasta", "mass", "random", "residue", "rules", "spill", "transform" } },
     .{ .name = "test_check", .path = "tests/test_check.zig", .imports = &.{ "check", "check_command", "cli", "command", "decoy", "digest", "fasta", "fuzz", "random", "rules", "spill" } },
     .{ .name = "test_mods", .path = "tests/test_mods.zig", .imports = &.{ "cli", "command", "definition", "digest", "fasta", "fuzz", "mass", "mods", "mods_command", "rules" } },
-    .{ .name = "test_space", .path = "tests/test_space.zig", .imports = &.{ "cleavage", "cli", "command", "decoy", "fasta", "mass", "mods", "rules", "space", "space_command" } },
+    .{ .name = "test_space", .path = "tests/test_space.zig", .imports = &.{ "cleavage", "cli", "command", "decoy", "fasta", "identity", "mass", "mods", "rules", "space", "space_command" } },
 };
 
 pub fn build(b: *std.Build) void {

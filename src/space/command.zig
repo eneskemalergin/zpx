@@ -7,6 +7,7 @@ const cli = @import("cli");
 const command = @import("command");
 const definition = @import("definition");
 const digest = @import("digest");
+const identity = @import("identity");
 const mass = @import("mass");
 const mods = @import("mods");
 const rules = @import("rules");
@@ -54,31 +55,25 @@ pub fn run(
     if (diagnostic) |detail| detail.* = .{};
     if (try args.help(writer, HELP_TEXT)) return;
 
-    var request = try Request.parse(allocator, args);
-    defer request.deinit(allocator);
     var owned_rule: ?rules.OwnedRule = null;
     defer if (owned_rule) |*rule| rule.deinit();
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
     var plan: mods.Plan = .{};
-    var rest = cli.Args.init(request.rest.items);
-    const parsed = command.parseSetOptions(allocator, io, &rest, &owned_rule, &owned_definition, &plan, diagnostic) catch |err| {
-        // Name the argument from the arguments the set parser read, not this command's.
-        if (diagnostic) |detail| {
-            if (detail.value == null and cli.namesArgument(err)) detail.value = rest.last;
-        }
-        return err;
-    };
+    var request: Request = .{};
+    var set = command.SetOptions{ .plan = &plan };
+    while (args.next()) |arg| {
+        if (!try request.take(arg, args)) try set.take(arg, args, diagnostic);
+    }
+    const parsed = try set.finish(allocator, io, &owned_rule, &owned_definition, .set, diagnostic);
 
     request.inputs.finish(parsed.input);
     if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
-    var built = try space.Space.init(allocator, .{
-        .set = parsed.options.set,
-        .modifications = parsed.options.modifications,
-        .decoys = request.decoys,
-        .identity = request.identity,
-    });
+    var settings = space.Settings{ .set = parsed.options.set, .modifications = parsed.options.modifications };
+    if (request.decoys) |decoys| settings.decoys = decoys;
+    if (request.identity) |policy| settings.identity = policy;
+    var built = try space.Space.init(allocator, settings);
     defer built.deinit();
     for (request.inputs.items()) |input| {
         var reader = try command.openInput(allocator, io, input.path, diagnostic);
@@ -89,13 +84,14 @@ pub fn run(
         };
     }
 
-    if (request.format == .plan) {
+    const format = request.format orelse .tsv;
+    if (format == .plan) {
         const counts = built.plan() catch |err| return describe(&built, &request.inputs, err, diagnostic);
         return writeCounts(writer, counts, parsed.options.set, false);
     }
     var entries = built.iterator() catch |err| return describe(&built, &request.inputs, err, diagnostic);
     defer entries.deinit();
-    if (request.format == .count) {
+    if (format == .count) {
         try entries.finish();
         return writeCounts(writer, built.counts, parsed.options.set, true);
     }
@@ -113,50 +109,34 @@ fn describe(built: *const space.Space, inputs: *const command.Inputs, err: anyer
     if (err == error.PeptideMassTooCrowded) if (diagnostic) |detail| {
         var text = std.Io.Writer.fixed(&overfull_text);
         text.writeAll("peptide mass ") catch {};
-        mass.formatDaltons(built.overfull.min, &text) catch {};
+        mass.formatDaltons(built.overfull.mass, &text) catch {};
         text.print(" Da occurs {d} times; a slice holds {d}", .{ built.overfull.spans, space.slice_capacity }) catch {};
         detail.rule.message = text.buffered();
     };
     return err;
 }
 
-/// The options only `zpx space` takes; every other argument goes to the shared set-definition parser.
+/// The options only `zpx space` takes; every other argument goes to the shared set options.
 const Request = struct {
-    rest: std.ArrayList([]const u8) = .empty,
     inputs: command.Inputs = .{},
-    decoys: space.Decoys = .@"enzyme-reverse",
-    identity: space.Identity = .il,
-    format: Format = .tsv,
+    decoys: ?space.Decoys = null,
+    identity: ?identity.Policy = null,
+    format: ?Format = null,
 
-    fn parse(allocator: std.mem.Allocator, args: *cli.Args) !Request {
-        var request: Request = .{};
-        errdefer request.deinit(allocator);
-        var decoys_seen = false;
-        var identity_seen = false;
-        var format_seen = false;
-        while (args.next()) |arg| {
-            if (try request.inputs.take(arg, args)) continue;
-            if (std.mem.eql(u8, arg, "--decoys")) {
-                if (decoys_seen) return error.RepeatedOption;
-                decoys_seen = true;
-                request.decoys = std.meta.stringToEnum(space.Decoys, try args.requireValue()) orelse return error.InvalidMethod;
-            } else if (std.mem.eql(u8, arg, "--identity")) {
-                if (identity_seen) return error.RepeatedOption;
-                identity_seen = true;
-                request.identity = std.meta.stringToEnum(space.Identity, try args.requireValue()) orelse return error.InvalidIdentity;
-            } else if (std.mem.eql(u8, arg, "--format")) {
-                if (format_seen) return error.RepeatedOption;
-                format_seen = true;
-                request.format = std.meta.stringToEnum(Format, try args.requireValue()) orelse return error.InvalidFormat;
-            } else {
-                try request.rest.append(allocator, arg);
-            }
-        }
-        return request;
-    }
-
-    fn deinit(self: *Request, allocator: std.mem.Allocator) void {
-        self.rest.deinit(allocator);
+    /// Takes `arg` and its value when `arg` is one of these options; false when it is not.
+    fn take(self: *Request, arg: []const u8, args: *cli.Args) !bool {
+        if (try self.inputs.take(arg, args)) return true;
+        if (std.mem.eql(u8, arg, "--decoys")) {
+            if (self.decoys != null) return error.RepeatedOption;
+            self.decoys = std.meta.stringToEnum(space.Decoys, try args.requireValue()) orelse return error.InvalidMethod;
+        } else if (std.mem.eql(u8, arg, "--identity")) {
+            if (self.identity != null) return error.RepeatedOption;
+            self.identity = std.meta.stringToEnum(identity.Policy, try args.requireValue()) orelse return error.InvalidIdentity;
+        } else if (std.mem.eql(u8, arg, "--format")) {
+            if (self.format != null) return error.RepeatedOption;
+            self.format = std.meta.stringToEnum(Format, try args.requireValue()) orelse return error.InvalidFormat;
+        } else return false;
+        return true;
     }
 };
 

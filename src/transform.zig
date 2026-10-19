@@ -10,10 +10,6 @@ const random = @import("random");
 const residue = @import("residue");
 const rules = @import("rules");
 
-/// The side of the bond a rule's cleavage residue sits on: `after` for rules that cut after
-/// their residue (trypsin), so it ends a peptide; `before` for rules that cut before it (Asp-N).
-pub const Side = rules.Direction;
-
 /// Bytes past `sequence.len` in `out` that let transforms write 32 bytes at a time.
 pub const room = 32;
 
@@ -79,7 +75,7 @@ pub fn shuffle(out: []u8, sequence: []const u8, keep_initiator: bool, seed: u64)
 /// on its rule's side (Wright and Choudhary 2016, extended to rules that cut before): for `after`,
 /// past the residue before the run; for `before`, past the residue after it. A run at the protein
 /// end it would move past stays, so the decoy's cleavage residues again end (or start) peptides.
-pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: Side) void {
+pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: rules.Direction) void {
     const n = sequence.len;
     reverseInto(out[0..n], sequence);
     // A swap at position p changes only p and its neighbor on the side already passed, so which
@@ -134,7 +130,7 @@ pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: Sid
 /// cleavage residue stays where it was ("pseudo-reverse"). For `after`, a segment keeps its last
 /// residue unless it ends the protein; for `before`, its first unless it starts the protein.
 /// `boundaries` is 0, the sites in increasing order, then `sequence.len`.
-pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize, side: Side) void {
+pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize, side: rules.Direction) void {
     std.debug.assert(boundaries.len >= 2 and boundaries[0] == 0 and boundaries[boundaries.len - 1] == sequence.len);
     const has_room = out.len >= sequence.len + room;
     for (boundaries[0 .. boundaries.len - 1], boundaries[1..]) |start, end| {
@@ -164,39 +160,27 @@ pub const Classes = struct {
     const fixed: u8 = 0xff;
 
     pub fn init(rule: rules.Rule) Classes {
-        var signatures: [26]u128 = @splat(0);
-        var bit: u8 = 0;
-        var exact = true;
-        const Add = struct {
-            fn set(sig: *[26]u128, index: *u8, ok: *bool, members: residue.Set) void {
-                if (index.* == 128) {
-                    ok.* = false;
+        // Each letter's signature: one bit per set the rule names, set where the letter is a member.
+        const Signatures = struct {
+            of: [26]u128 = @splat(0),
+            bit: u8 = 0,
+            exact: bool = true,
+
+            fn add(self: *@This(), members: residue.Set) void {
+                if (self.bit == 128) {
+                    self.exact = false;
                     return;
                 }
                 for (0..26) |letter| {
-                    if (members.contains(@intCast('A' + letter))) sig[letter] |= @as(u128, 1) << @intCast(index.*);
+                    if (members.contains(@intCast('A' + letter))) self.of[letter] |= @as(u128, 1) << @intCast(self.bit);
                 }
-                index.* += 1;
-            }
-            fn pattern(sig: *[26]u128, index: *u8, ok: *bool, value: rules.Pattern) void {
-                for (value.before) |members| set(sig, index, ok, members);
-                for (value.after) |members| set(sig, index, ok, members);
+                self.bit += 1;
             }
         };
-        switch (rule) {
-            .residue => |set_rule| {
-                Add.set(&signatures, &bit, &exact, set_rule.cut);
-                Add.set(&signatures, &bit, &exact, set_rule.restrict);
-            },
-            .context => |context| {
-                for (context.alternatives) |alternative| {
-                    Add.pattern(&signatures, &bit, &exact, alternative.match);
-                    for (alternative.reject) |pattern| Add.pattern(&signatures, &bit, &exact, pattern);
-                }
-                for (context.reject) |pattern| Add.pattern(&signatures, &bit, &exact, pattern);
-            },
-            .no_cleavage => {},
-        }
+        var collected: Signatures = .{};
+        rule.forEachSet(&collected, Signatures.add);
+        const signatures = collected.of;
+        const exact = collected.exact;
         var classes: Classes = .{ .of = @splat(fixed) };
         var count: u8 = 0;
         for (0..26) |letter| {

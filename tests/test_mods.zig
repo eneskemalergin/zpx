@@ -153,7 +153,7 @@ const Recorder = struct {
     base: mass.Mass,
     forms: std.ArrayList(Reference.Form) = .empty,
 
-    pub fn form(self: *Recorder, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
+    pub fn form(self: *Recorder, placer: *mods.Placer, depth: usize, delta: mass.Delta) !void {
         var text: std.Io.Writer.Allocating = .init(self.allocator);
         try placer.writeForm(depth, &text.writer);
         try self.forms.append(self.allocator, .{ .text = text.written(), .mass = @as(i128, self.base) + delta, .key = &.{} });
@@ -223,8 +223,8 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 const expected = try Reference.forms(allocator, fixed.items, variable.items, plan.max_variable, peptide, span.protein_n, span.protein_c);
                 try std.testing.expectEqual(expected.len, recorder.forms.items.len);
                 if (!plan.capped) {
-                    var counter = mods.Placer.init(allocator, &plan);
-                    try counter.prepareCounting(protein[0..protein_len]);
+                    var counter = mods.Counter.init(allocator, &plan);
+                    try counter.prepare(protein[0..protein_len]);
                     try std.testing.expectEqual(@as(u64, expected.len), (try counter.countSpan(span)).forms);
                     try std.testing.expectEqual(placer.candidates.items.len > 0, (try counter.countSpan(span)).modifiable);
                 }
@@ -273,9 +273,9 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and 
         for (ways) |value| expected += value;
         const span = mods.SpanContext{ .start = 0, .end = len, .protein_n = true, .protein_c = true };
 
-        var counter = mods.Placer.init(allocator, &plan);
+        var counter = mods.Counter.init(allocator, &plan);
         defer counter.deinit();
-        try counter.prepareCounting(protein[0..len]);
+        try counter.prepare(protein[0..len]);
         if (std.math.cast(u64, expected)) |forms| {
             try std.testing.expectEqual(forms, (try counter.countSpan(span)).forms);
         } else try std.testing.expectError(error.CounterOverflow, counter.countSpan(span));

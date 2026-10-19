@@ -193,17 +193,6 @@ fn expectContextPrefixes(
     }
 }
 
-fn scalarWindows(
-    sites: []const usize,
-    sequence_len: usize,
-    missed: usize,
-    min_len: usize,
-    max_len: usize,
-    out: []cleavage.Window,
-) usize {
-    return scalarSpans(.full, false, sites, sequence_len, missed, min_len, max_len, out);
-}
-
 // Non-specific spans ignore the missed-cleavage limit; `missed` still reports their internal sites.
 // The initiator start adds bond 1 as a start boundary only, as `docs/digest.md` defines it.
 fn scalarSpans(
@@ -389,7 +378,7 @@ test "[property] - [windows]: every short site layout matches independent spans"
                         const count = if (initiator)
                             scalarSpans(.full, true, internal_sites, length, missed, min_len, max_len, &expected)
                         else
-                            scalarWindows(internal_sites, length, missed, min_len, max_len, &expected);
+                            scalarSpans(.full, false, internal_sites, length, missed, min_len, max_len, &expected);
                         if (initiator) {
                             var cursor = try cleavage.InitiatorWindowCursor.init(internal_sites, length, missed, min_len, max_len);
                             for (expected[0..count]) |window| {
@@ -405,13 +394,6 @@ test "[property] - [windows]: every short site layout matches independent spans"
                             try std.testing.expect(cursor.next() == null);
                             try std.testing.expect(cursor.next() == null);
                         }
-                        if (!initiator) try std.testing.expectEqual(count, try cleavage.countAcceptedWindows(
-                            internal_sites,
-                            length,
-                            missed,
-                            min_len,
-                            max_len,
-                        ));
                         try std.testing.expectEqual(count, try cleavage.countBoundaryWindows(
                             boundaries[0 .. site_count + 2],
                             missed,
@@ -749,7 +731,7 @@ test "[unit] - [windows]: emits the expected window order with length filtering"
         try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
     }
     try std.testing.expect(cursor.next() == null);
-    try std.testing.expectEqual(expected.len, try cleavage.countAcceptedWindows(&sites, 12, 2, 3, 9));
+    try std.testing.expectEqual(expected.len, try cleavage.countBoundaryWindows(&.{ 0, 3, 6, 9, 12 }, 2, 3, 9, false));
 }
 
 test "[failure] - [windows]: rejects zero and inverted length filters" {
@@ -759,7 +741,7 @@ test "[failure] - [windows]: rejects zero and inverted length filters" {
     };
     for (cases) |case| {
         try std.testing.expectError(error.InvalidLength, cleavage.WindowCursor.init(&.{}, 1, 0, case.min, case.max));
-        try std.testing.expectError(error.InvalidLength, cleavage.countAcceptedWindows(&.{}, 1, 0, case.min, case.max));
+        try std.testing.expectError(error.InvalidLength, cleavage.countBoundaryWindows(&.{ 0, 1 }, 0, case.min, case.max, false));
     }
 }
 
@@ -782,7 +764,7 @@ test "[edge] - [windows]: preserves spans near the coordinate limit" {
         }
         try std.testing.expect(cursor.next() == null);
         try std.testing.expect(cursor.next() == null);
-        try std.testing.expectEqual(case.expected.len, try cleavage.countAcceptedWindows(&sites, limit, limit, case.min, case.max));
+        try std.testing.expectEqual(case.expected.len, try cleavage.countBoundaryWindows(&.{ 0, sites[0], sites[1], limit }, limit, case.min, case.max, false));
     }
 }
 
@@ -2165,9 +2147,9 @@ fn oracleSites(rule: rules.Rule, sequence: []const u8, out: []usize) usize {
     while (bond < sequence.len) : (bond += 1) {
         const site = switch (rule) {
             .no_cleavage => false,
-            .residue => |residue| switch (residue.direction) {
-                .after => setHas(residue.cut, sequence[bond - 1]) and !setHas(residue.restrict, sequence[bond]),
-                .before => setHas(residue.cut, sequence[bond]) and !setHas(residue.restrict, sequence[bond]),
+            .pockets => |pockets| switch (pockets.direction) {
+                .after => setHas(pockets.cut, sequence[bond - 1]) and !setHas(pockets.restrict, sequence[bond]),
+                .before => setHas(pockets.cut, sequence[bond]) and !setHas(pockets.restrict, sequence[bond]),
             },
             .context => |context| oracleContext(context, sequence, bond),
         };
@@ -2212,29 +2194,11 @@ fn setHas(set: ResidueSet, byte: u8) bool {
 /// The letters a rule mentions, so random sequences can be dense in them.
 fn ruleLetters(rule: rules.Rule, letters: *[26]u8) []const u8 {
     var seen = ResidueSet{};
-    const Collect = struct {
-        fn set(into: *ResidueSet, from: ResidueSet) void {
+    rule.forEachSet(&seen, struct {
+        fn add(into: *ResidueSet, from: ResidueSet) void {
             for (&into.words, from.words) |*word, other| word.* |= other;
         }
-        fn pattern(into: *ResidueSet, from: rules.Pattern) void {
-            for (from.before) |item| set(into, item);
-            for (from.after) |item| set(into, item);
-        }
-    };
-    switch (rule) {
-        .no_cleavage => {},
-        .residue => |residue| {
-            Collect.set(&seen, residue.cut);
-            Collect.set(&seen, residue.restrict);
-        },
-        .context => |context| {
-            for (context.reject) |pattern| Collect.pattern(&seen, pattern);
-            for (context.alternatives) |alternative| {
-                Collect.pattern(&seen, alternative.match);
-                for (alternative.reject) |pattern| Collect.pattern(&seen, pattern);
-            }
-        },
-    }
+    }.add);
     var len: usize = 0;
     for ('A'..'Z' + 1) |letter| {
         if (setHas(seen, @intCast(letter))) {
@@ -2309,7 +2273,7 @@ test "[property] - [span API]: prepare, sites, count, and cursor match the refer
                                 .min_len = window[0],
                                 .max_len = window[1],
                                 .initiator_met = initiator_met,
-                            });
+                            }, .all);
                             defer spans.deinit();
                             try spans.prepare(sequence[0..length]);
                             try std.testing.expectEqualSlices(usize, expected_sites[0..site_count], spans.sites());
@@ -2331,10 +2295,10 @@ test "[property] - [span API]: prepare, sites, count, and cursor match the refer
 
 test "[failure] - [span API]: rejects invalid lengths and reuses one buffer across proteins" {
     const profile = try rules.resolve("trypsin");
-    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 0 }));
-    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 5, .max_len = 4 }));
+    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 0 }, .all));
+    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 5, .max_len = 4 }, .all));
 
-    var spans = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .missed = 1 });
+    var spans = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .missed = 1 }, .all);
     defer spans.deinit();
     try spans.prepare("AAKAAKAAR");
     try std.testing.expectEqualSlices(usize, &.{ 3, 6 }, spans.sites());
@@ -2418,7 +2382,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             .max_len = max_len,
             .initiator_met = initiator_met,
             .mass = window,
-        });
+        }, .all);
         defer spans.deinit();
         try spans.prepare(sequence[0..length]);
         try std.testing.expectEqual(skipped, try spans.skipped());
@@ -2443,8 +2407,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
                 .max_len = max_len,
                 .initiator_met = initiator_met,
                 .mass = window,
-                .nonspecific_sites = false,
-            });
+            }, .bounding);
             defer siteless.deinit();
             try siteless.prepare(sequence[0..length]);
             try std.testing.expectEqual(skipped, try siteless.skipped());
@@ -2485,20 +2448,20 @@ fn summedMass(residues: mass.Residues, peptide: []const u8) ?mass.Mass {
 
 test "[failure] - [mass window]: rejects inverted windows and proteins too heavy to sum exactly" {
     const profile = try rules.resolve("trypsin");
-    try std.testing.expectError(error.InvalidMass, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .min = 2, .max = 1 } }));
+    try std.testing.expectError(error.InvalidMass, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .min = 2, .max = 1 } }, .all));
     // A protein heavier than 2^64 nDa, from a residue near the limit.
     var heavy = mass.Residues.standard();
     heavy.masses['G' - 'A'] = std.math.maxInt(mass.Mass) / 2;
-    var too_heavy = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .residues = heavy } });
+    var too_heavy = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .residues = heavy } }, .all);
     defer too_heavy.deinit();
     try too_heavy.prepare("GK");
     try std.testing.expectError(error.InputTooLarge, too_heavy.prepare("GGK"));
     // No upper bound, and a window below water that holds nothing.
-    var open = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{} });
+    var open = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{} }, .all);
     defer open.deinit();
     try open.prepare("PEPTIDEKXAK");
     try std.testing.expectEqual(@as(usize, 1), try open.count());
-    var empty = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .max = mass.water - 1 } });
+    var empty = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .max = mass.water - 1 } }, .all);
     defer empty.deinit();
     try empty.prepare("PEPTIDEK");
     try std.testing.expectEqual(@as(usize, 0), try empty.count());
@@ -2948,7 +2911,7 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
     defer parsed.deinit();
     var letters: [max_fuzz_sequence]u8 = undefined;
     const sequence = fuzzSequence(smith, &letters);
-    var spans = try digest.Spans.init(allocator, parsed.set);
+    var spans = try digest.Spans.init(allocator, parsed.set, .all);
     defer spans.deinit();
     try spans.prepare(sequence);
     var cursor = try spans.cursor();

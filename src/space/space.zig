@@ -22,6 +22,7 @@ const cleavage = @import("cleavage");
 const decoy = @import("decoy");
 const digest = @import("digest");
 const fasta = @import("fasta");
+const identity = @import("identity");
 const mass = @import("mass");
 const mods = @import("mods");
 const output = @import("output");
@@ -39,9 +40,6 @@ pub const Role = enum(u8) { target, decoy };
 /// group modifications stay on their terminus. `none` makes no decoys.
 pub const Decoys = enum { @"enzyme-reverse", none };
 
-/// How a decoy's residues are compared with the targets' for a collision.
-pub const Identity = enum { il, exact };
-
 /// Span occurrences one slice holds: 24 MiB at 16 bytes each. Fixed, so the build's memory does
 /// not grow with the space.
 pub const slice_capacity: usize = 3 << 19;
@@ -56,11 +54,11 @@ const max_peptide_len = std.math.maxInt(u16) - 1;
 pub const Settings = struct {
     /// The rule and every digestion setting. `set.mass` bounds each entry's mass, null keeping
     /// every mass; its `residues` table is not used, as the modifications decide residue masses.
-    /// `set.nonspecific_sites` is not used either: the space reads no missed counts.
     set: digest.SpanSet,
     modifications: ?*const mods.Plan = null,
     decoys: Decoys = .@"enzyme-reverse",
-    identity: Identity = .il,
+    /// How a decoy's residues are compared with the targets' for a collision.
+    identity: identity.Policy = .il,
 };
 
 /// Exact counts. The first group comes from the planning pass; the build fills the second.
@@ -408,7 +406,7 @@ pub const Space = struct {
     /// Span occurrences one slice holds: `slice_capacity`, lowered by tests to exercise slicing.
     capacity: usize = slice_capacity,
     /// After `error.PeptideMassTooCrowded`: the peptide mass and its span occurrences.
-    overfull: Slice = .{ .min = 0, .max = 0, .spans = 0 },
+    overfull: struct { mass: u64 = 0, spans: u64 = 0 } = .{},
     /// After `error.InputTooLarge` (a protein whose mass sum overflows) or `error.PeptideTooLong`
     /// from the planning pass: the stored record it stopped in, for `record`.
     stopped: ?usize = null,
@@ -528,8 +526,6 @@ pub const Space = struct {
     fn spanSet(self: *const Space, min: u64, max: u64) digest.SpanSet {
         var set = self.settings.set;
         set.mass = .{ .min = min, .max = max, .residues = self.modifications.residues() };
-        // The space reads no missed counts.
-        set.nonspecific_sites = false;
         return set;
     }
 
@@ -585,11 +581,12 @@ pub const Space = struct {
     /// `histogram` is given; with `count_forms`, every span's forms in the mass bounds.
     fn countPass(self: *Space, histogram: ?[]u64, count_forms: bool) !void {
         const allocator = self.allocator;
-        var spans = try digest.Spans.init(allocator, self.spanSet(self.span_min, self.span_max));
+        var spans = try digest.Spans.init(allocator, self.spanSet(self.span_min, self.span_max), .bounding);
         defer spans.deinit();
         var placer = mods.Placer.init(allocator, self.modifications);
         defer placer.deinit();
-        placer.record_marks = false;
+        var form_counter = mods.Counter.init(allocator, self.modifications);
+        defer form_counter.deinit();
         const with_placer = count_forms and !self.single_form;
         for (0..self.records.items.len) |index| {
             errdefer |err| if (err == error.InputTooLarge or err == error.PeptideTooLong) {
@@ -600,9 +597,9 @@ pub const Space = struct {
             try spans.prepare(protein);
             if (histogram != null) self.counts.skipped += try spans.skipped();
             if (with_placer) {
-                if (self.every_form) try placer.prepareCounting(protein) else try placer.prepare(protein);
+                if (self.every_form) try form_counter.prepare(protein) else try placer.prepare(protein);
             }
-            var counter = PlanCounter{ .space = self, .spans = &spans, .placer = &placer, .protein_len = protein.len, .histogram = histogram, .count_forms = count_forms };
+            var counter = PlanCounter{ .space = self, .spans = &spans, .placer = &placer, .form_counter = &form_counter, .protein_len = protein.len, .histogram = histogram, .count_forms = count_forms };
             try eachSpan(&spans, self.settings.set.specificity, &counter);
         }
     }
@@ -652,7 +649,7 @@ pub const Space = struct {
         defer allocator.free(parts);
         @memset(parts, 0);
 
-        var spans = try digest.Spans.init(allocator, self.spanSet(low, high));
+        var spans = try digest.Spans.init(allocator, self.spanSet(low, high), .bounding);
         defer spans.deinit();
         for (0..self.records.items.len) |index| {
             const protein = self.sequence(index);
@@ -670,7 +667,7 @@ pub const Space = struct {
             if (count > self.capacity) {
                 try self.flush(&current);
                 if (shift == 0) {
-                    self.overfull = .{ .min = part_low, .max = part_high, .spans = count };
+                    self.overfull = .{ .mass = part_low, .spans = count };
                     return error.PeptideMassTooCrowded;
                 }
                 try self.divide(part_low, part_high);
@@ -730,8 +727,7 @@ pub const Space = struct {
         const starts = try allocator.alloc(u32, bin_count + 1);
         errdefer allocator.free(starts);
         const cursors = try allocator.alloc(u32, bin_count);
-        var expander = mods.Placer.init(allocator, self.modifications);
-        expander.record_marks = false;
+        const expander = mods.Placer.init(allocator, self.modifications);
         return .{ .space = self, .items = items, .starts = starts, .cursors = cursors, .expander = expander };
     }
 
@@ -898,6 +894,7 @@ const PlanCounter = struct {
     space: *Space,
     spans: *const digest.Spans,
     placer: *mods.Placer,
+    form_counter: *mods.Counter,
     protein_len: usize,
     histogram: ?[]u64,
     count_forms: bool,
@@ -910,7 +907,7 @@ const PlanCounter = struct {
         if (self.histogram) |histogram| histogram[binOf(base)] += 1;
         if (!self.count_forms) return;
         const window = cleavage.Window{ .start = start, .end = end, .missed = 0 };
-        const forms: u64 = if (space.single_form) 1 else if (space.every_form) (try self.placer.countSpan(spanContext(self.spans, window, self.protein_len))).forms else blk: {
+        const forms: u64 = if (space.single_form) 1 else if (space.every_form) (try self.form_counter.countSpan(spanContext(self.spans, window, self.protein_len))).forms else blk: {
             try self.placer.select(spanContext(self.spans, window, self.protein_len));
             break :blk try self.placer.countWithin(base, space.entry_min, space.entry_max);
         };
@@ -1154,7 +1151,7 @@ pub const Iterator = struct {
         self.position = 0;
         if (self.spans) |*spans| spans.deinit();
         self.spans = null;
-        self.spans = try digest.Spans.init(space.allocator, space.spanSet(slice.min, slice.max));
+        self.spans = try digest.Spans.init(space.allocator, space.spanSet(slice.min, slice.max), .bounding);
         const spans = &self.spans.?;
         for (space.records.items, 0..) |stored, index| {
             const protein = space.sequence(index);
@@ -1488,7 +1485,7 @@ const AnywhereWalk = struct {
     /// Some form's placement did not fit a packed key.
     wide: bool = false,
 
-    fn visit(self: *AnywhereWalk, depth: usize, from: usize, delta: mods.Delta, marks: Placement, key: u64) !void {
+    fn visit(self: *AnywhereWalk, depth: usize, from: usize, delta: mass.Delta, marks: Placement, key: u64) !void {
         const iterator = self.iterator;
         const space = iterator.space;
         const plan = space.modifications;
@@ -1565,14 +1562,7 @@ fn mirroredKey(marks: *const Placement, len: u32, side: rules.Direction) u64 {
         ids[count] = marks.ids[marks.len - 1];
         count += 1;
     }
-    var key: u64 = 0;
-    for (0..4) |at| {
-        key <<= 15;
-        if (at >= count) continue;
-        if (slots[at] >= 511) return wide_key;
-        key |= (@as(u64, slots[at]) + 1) << 6 | ids[at];
-    }
-    return key;
+    return packMarks(&slots, &ids, count);
 }
 
 /// Receives the forms of one peptide from `mods.Placer.forEach`.
@@ -1584,7 +1574,7 @@ const Expansion = struct {
     max: u64,
     mask: u8 = 0,
 
-    pub fn form(self: *Expansion, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
+    pub fn form(self: *Expansion, placer: *mods.Placer, depth: usize, delta: mass.Delta) !void {
         const total = @as(i128, self.base) + delta;
         if (total <= 0 or total < self.min or total > self.max) return;
         const marks = placement(placer, depth);
@@ -1870,14 +1860,19 @@ fn mirror(source: Placement, len: u32, side: rules.Direction) Placement {
 /// 511: each mark `(slot + 1) << 6 | id` in 15 bits, the first highest, zero past the last.
 /// Others get `wide_key`, above every packed key, and compare as placements.
 fn placementKey(placement_value: *const Placement) u64 {
-    if (placement_value.len > 4) return wide_key;
+    return packMarks(&placement_value.slots, &placement_value.ids, placement_value.len);
+}
+
+/// The first `len` marks of `slots` and `ids`, in placement order, packed as `placementKey`
+/// describes.
+inline fn packMarks(slots: anytype, ids: anytype, len: usize) u64 {
+    if (len > 4) return wide_key;
     var key: u64 = 0;
     for (0..4) |index| {
         key <<= 15;
-        if (index >= placement_value.len) continue;
-        const slot = placement_value.slots[index];
-        if (slot >= 511) return wide_key;
-        key |= (@as(u64, slot) + 1) << 6 | placement_value.ids[index];
+        if (index >= len) continue;
+        if (slots[index] >= 511) return wide_key;
+        key |= (@as(u64, slots[index]) + 1) << 6 | ids[index];
     }
     return key;
 }

@@ -8,6 +8,7 @@ const cli = @import("cli");
 const command = @import("command");
 const decoy = @import("decoy");
 const fasta = @import("fasta");
+const identity = @import("identity");
 const mass = @import("mass");
 const mods = @import("mods");
 const rules = @import("rules");
@@ -193,7 +194,7 @@ const Visitor = struct {
     max: u64,
     forms: std.ArrayList(struct { text: []const u8, mass: u64 }),
 
-    pub fn form(self: *Visitor, placer: *mods.Placer, depth: usize, delta: mods.Delta) !void {
+    pub fn form(self: *Visitor, placer: *mods.Placer, depth: usize, delta: mass.Delta) !void {
         const total = self.base + delta;
         if (total <= 0 or total < self.min or total > self.max) return;
         var text: std.Io.Writer.Allocating = .init(self.allocator);
@@ -202,9 +203,9 @@ const Visitor = struct {
     }
 };
 
-fn fold(allocator: std.mem.Allocator, residues: []const u8, identity: space.Identity) ![]const u8 {
+fn fold(allocator: std.mem.Allocator, residues: []const u8, policy: identity.Policy) ![]const u8 {
     const copy = try allocator.dupe(u8, residues);
-    if (identity == .il) for (copy) |*letter| {
+    if (policy == .il) for (copy) |*letter| {
         if (letter.* == 'I') letter.* = 'L';
     };
     return copy;

@@ -189,9 +189,8 @@ pub const Reader = struct {
     /// Returns the next record. The record borrows `self` until the next call.
     /// Validating the next header can fail before the current record is returned.
     /// After any error, later calls return that error without reading or returning records.
-    /// Compiled out of line on a cache-line boundary, so the read loop's code and placement
-    /// do not change with the loop that calls it.
-    pub noinline fn next(self: *Reader) align(64) !?ProteinRecord {
+    /// Compiled out of line, so the read loop's code does not change with the loop that calls it.
+    pub noinline fn next(self: *Reader) !?ProteinRecord {
         if (self.failure) |err| return err;
         errdefer |err| self.failure = err;
 
