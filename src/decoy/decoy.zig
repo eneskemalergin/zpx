@@ -6,7 +6,8 @@ const std = @import("std");
 const cleavage = @import("cleavage");
 const fasta = @import("fasta");
 const identity = @import("identity");
-pub const overlap = @import("overlap.zig");
+const inputs = @import("inputs");
+const overlap = @import("overlap");
 const random = @import("random");
 const residue = @import("residue");
 const rules = @import("rules");
@@ -70,28 +71,18 @@ pub const Options = struct {
 /// The most entrapment copies per target.
 pub const max_entrapment_copies = 16;
 
-/// The role an input is declared with.
-pub const InputRole = enum {
-    target,
-    contaminant,
-    /// A foreign proteome known to be absent from the sample.
-    entrapment,
-    /// A database that already holds decoys: written as decoys, never transformed.
-    decoy,
-
-    /// Where the role's records are counted.
-    pub fn counted(self: InputRole) Role {
-        return switch (self) {
-            .target => .targets,
-            .contaminant => .contaminants,
-            .entrapment => .entrapment,
-            .decoy => .decoy_inputs,
-        };
-    }
-};
-
 /// The report's record groups.
 pub const Role = enum { targets, contaminants, entrapment, generated_entrapment, decoy_inputs };
+
+/// The report group an input's records are counted in.
+pub fn countedAs(role: inputs.Role) Role {
+    return switch (role) {
+        .target => .targets,
+        .contaminant => .contaminants,
+        .entrapment => .entrapment,
+        .decoy => .decoy_inputs,
+    };
+}
 
 pub const RoleCounts = struct {
     records: usize = 0,
@@ -129,59 +120,11 @@ pub const Pass = enum {
     decoys,
 };
 
-/// Where a rule's cleavage residues sit and which residues they are: what `reverse-switch` and
-/// `pseudo-reverse` need from a rule.
-pub const Cleavage = struct {
-    side: rules.Direction,
-    residues: residue.Set,
-};
-
-/// A residue-set rule's direction and cut residues, without its restriction. For a context rule,
-/// an accepted alternative points to the side of the bond it constrains more narrowly next to the
-/// bond (an unconstrained side is the widest): chymotrypsin's F, W, or Y before the bond rather
-/// than any residue but P after it. Alternatives that constrain both sides equally (trypsin's
-/// W-K|P) do not point. Every other alternative must point to the same side, at least one must,
-/// and every alternative must constrain that side; the residues are the union of those sets. A
-/// rule that never cuts has no residues.
-pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
-    return switch (rule) {
-        .pockets => |pocket_rule| .{ .side = pocket_rule.direction, .residues = pocket_rule.cut },
-        .no_cleavage => .{ .side = .after, .residues = .{} },
-        .context => |context| {
-            var side: ?rules.Direction = null;
-            for (context.alternatives) |alternative| {
-                const before = nearestWidth(alternative.match.before);
-                const after = nearestWidth(alternative.match.after);
-                if (before == after) continue;
-                const this_side: rules.Direction = if (before < after) .after else .before;
-                if (side != null and side.? != this_side) return null;
-                side = this_side;
-            }
-            const chosen = side orelse return null;
-            var residues: residue.Set = .{};
-            for (context.alternatives) |alternative| {
-                const sets = if (chosen == .after) alternative.match.before else alternative.match.after;
-                if (sets.len == 0) return null;
-                for (&residues.words, sets[0].words) |*word, add| word.* |= add;
-            }
-            return .{ .side = chosen, .residues = residues };
-        },
-    };
-}
-
-/// How many letters the set next to the bond admits; more than any set when there is none.
-fn nearestWidth(sets: []const residue.Set) usize {
-    if (sets.len == 0) return residue.letters.len + 1;
-    var width: usize = 0;
-    for (residue.letters) |letter| width += @intFromBool(sets[0].contains(letter));
-    return width;
-}
-
 /// Makes each record's decoy. Holds the decoy and the rule's sites for the longest protein so far.
 pub const Decoyer = struct {
     allocator: std.mem.Allocator,
     options: Options,
-    cleavage: Cleavage = .{ .side = .after, .residues = .{} },
+    cleavage: transform.Cleavage = .{ .side = .after, .residues = .{} },
     cut: transform.Cut = .init(.{}),
     finder: cleavage.SiteFinder = .init(.no_cleavage),
     out: std.ArrayList(u8) = .empty,
@@ -192,7 +135,7 @@ pub const Decoyer = struct {
         var self = Decoyer{ .allocator = allocator, .options = options };
         if (options.method.usesRule()) {
             const profile = options.profile orelse return error.MissingDecoyRule;
-            self.cleavage = cleavageOf(profile.rule) orelse return error.RuleWithoutCleavageSide;
+            self.cleavage = transform.cleavageOf(profile.rule) orelse return error.RuleWithoutCleavageSide;
             self.cut = .init(self.cleavage.residues);
             self.finder = .init(profile.rule);
         }
@@ -340,7 +283,7 @@ pub const Output = struct {
     counts: *Counts,
     analysis: ?*overlap.Analysis = null,
 
-    fn analyze(self: Output, role: InputRole, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
+    fn analyze(self: Output, role: inputs.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
         if (self.analysis) |analysis| try analysis.add(role, prefix, identifier, sequence);
     }
 };
@@ -352,7 +295,7 @@ pub fn writeReader(
     decoyer: *Decoyer,
     entrapper: ?*Entrapper,
     reader: *fasta.Reader,
-    role: InputRole,
+    role: inputs.Role,
     pass: Pass,
     output: Output,
     failed_record: ?*usize,
@@ -364,7 +307,7 @@ pub fn writeReader(
     const counting = pass != .targets;
     const decoyed = role != .contaminant or options.contaminant_decoys;
     while (try reader.next()) |record| {
-        if (counting) try counts.add(role.counted(), record.sequence.len);
+        if (counting) try counts.add(countedAs(role), record.sequence.len);
         if (std.mem.startsWith(u8, record.identifier, options.tag)) {
             if (options.tagged == .fail) {
                 if (failed_record) |slot| slot.* = record.ordinal;
@@ -384,7 +327,7 @@ pub fn writeReader(
             const decoy = try decoyer.apply(record);
             try fasta.writeRecord(writer, options.tag, record, decoy);
             try output.analyze(.decoy, options.tag, record.identifier, decoy);
-            counts.roles.getPtr(role.counted()).decoys += 1;
+            counts.roles.getPtr(countedAs(role)).decoys += 1;
         }
         if (role == .target) {
             if (entrapper) |generator| try writeEntrapment(decoyer, generator, record, pass, output);
@@ -435,27 +378,13 @@ pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !
     }
 }
 
-/// One input file and its role.
-pub const Input = struct {
-    path: []const u8,
-    role: InputRole,
-};
-
-/// How many of `inputs` read standard input (`-`).
-pub fn standardInputs(inputs: []const Input) usize {
-    var count: usize = 0;
-    for (inputs) |input| count += @intFromBool(std.mem.eql(u8, input.path, "-"));
-    return count;
-}
-
 /// One decoy job: how to make decoys, the order to write in, and the inputs.
 pub const Job = struct {
     options: Options,
     order: Order = .interleaved,
-    /// The inputs in reading order: targets, contaminants, entrapment, then decoy inputs.
     /// Standard input (`-`) appears at most once, and only in a job that reads it once: not with
     /// `targets-first` or entrapment generation.
-    inputs: []const Input,
+    inputs: *const inputs.Inputs,
     /// Takes every written record, for the overlap section, when set; it needs the `duplicates`
     /// section.
     analysis: ?*overlap.Analysis = null,
@@ -471,12 +400,10 @@ pub const Result = struct {
 /// for `interleaved` and `decoys-only`, twice for `targets-first`, and once more first to index
 /// target-side pieces for entrapment generation. When the job stops in an input, `failure` says
 /// which and where.
-pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *fasta.Failure) !Result {
-    // The report names every input, and the overlap section counts duplicates.
-    if (job.inputs.len > max_report_inputs) return error.TooManyInputs;
+pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *inputs.Failure) !Result {
     if (job.options.entrapment_copies > max_entrapment_copies) return error.InvalidEntrapmentCopies;
     // Standard input can be read once, and only by a single pass.
-    const stdin_inputs = standardInputs(job.inputs);
+    const stdin_inputs = job.inputs.standardInputs();
     if (stdin_inputs > 0 and job.order == .@"targets-first") return error.TargetsFirstFromStdin;
     if (stdin_inputs > 0 and job.options.entrapment_copies > 0) return error.EntrapmentFromStdin;
     if (stdin_inputs > 1) return error.RepeatedStandardInput;
@@ -493,12 +420,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         const profile = job.options.profile orelse return error.MissingDecoyRule;
         entrapper = Entrapper.init(allocator, profile.rule, job.options.seed);
         // A first pass indexes every target-side piece, which entrapment pieces must not equal.
-        for (job.inputs, 0..) |input, index| {
+        for (job.inputs.items(), 0..) |input, index| {
             if (input.role == .decoy) continue;
-            var reader = try fasta.openInput(allocator, io, input.path, index, failure);
-            defer reader.deinit();
-            while (reader.next() catch |err| {
-                reader.recordFailure(index, failure);
+            var opened = try inputs.open(allocator, io, job.inputs, index, failure);
+            defer opened.deinit();
+            while (opened.reader.next() catch |err| {
+                opened.recordFailure(index, failure);
                 return err;
             }) |record| try entrapper.?.addTargetSide(record.sequence);
         }
@@ -512,24 +439,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         .@"decoys-only" => &.{.decoys},
     };
     for (passes) |pass| {
-        for (job.inputs, 0..) |input, index| {
+        for (job.inputs.items(), 0..) |input, index| {
             if (input.role == .decoy) continue;
-            var reader = try fasta.openInput(allocator, io, input.path, index, failure);
-            defer reader.deinit();
+            var opened = try inputs.open(allocator, io, job.inputs, index, failure);
+            defer opened.deinit();
             var failed_record: usize = 0;
-            writeReader(&decoyer, if (entrapper) |*generator| generator else null, &reader, input.role, pass, output, &failed_record) catch |err| {
+            writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed_record) catch |err| {
                 if (err == error.TaggedInput) failure.* = .{ .input = index, .record = failed_record };
-                reader.recordFailure(index, failure);
+                opened.recordFailure(index, failure);
                 return err;
             };
         }
     }
-    for (job.inputs, 0..) |input, index| {
+    for (job.inputs.items(), 0..) |input, index| {
         if (input.role != .decoy) continue;
-        var reader = try fasta.openInput(allocator, io, input.path, index, failure);
-        defer reader.deinit();
-        writeDecoyInput(&reader, job.options.tag, output) catch |err| {
-            reader.recordFailure(index, failure);
+        var opened = try inputs.open(allocator, io, job.inputs, index, failure);
+        defer opened.deinit();
+        writeDecoyInput(&opened.reader, job.options.tag, output) catch |err| {
+            opened.recordFailure(index, failure);
             return err;
         };
     }
@@ -543,16 +470,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
 /// The `zpx.decoy-report.v2` document: the request and the counts of the passes that read every
 /// record. It holds nothing about time or host, so equal runs give equal reports. The rule is
 /// named when the method or entrapment generation uses it.
-pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Options, order: Order, counts: Counts, overlap_definition: ?[]const u8, found: ?overlap.Overlap) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
+pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, options: Options, order: Order, counts: Counts, overlap_definition: ?[]const u8, found: ?overlap.Overlap) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
     const uses_rule = options.method.usesRule() or options.entrapment_copies > 0;
     const rule = if (uses_rule) (options.profile orelse return error.MissingDecoyRule).canonical_id else null;
     const ReportInput = struct { path: []const u8, role: []const u8 };
-    var listed: [max_report_inputs]ReportInput = undefined;
-    for (inputs[0..@min(inputs.len, max_report_inputs)], 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
+    var listed: [inputs.max_inputs]ReportInput = undefined;
+    for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
         .schema = "zpx.decoy-report.v2",
         .settings = .{
-            .inputs = listed[0..@min(inputs.len, max_report_inputs)],
+            .inputs = listed[0..job_inputs.len],
             .method = @tagName(options.method),
             .rule = rule,
             .seed = if (options.method.usesSeed() or options.entrapment_copies > 0) options.seed else null,
@@ -578,6 +505,3 @@ pub fn writeReport(writer: *std.Io.Writer, inputs: []const Input, options: Optio
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
 }
-
-/// The most inputs a report lists; the command accepts no more.
-pub const max_report_inputs = 64;

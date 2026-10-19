@@ -7,6 +7,8 @@ const command = @import("command");
 const decoy = @import("decoy");
 const definition = @import("definition");
 const fasta = @import("fasta");
+const inputs = @import("inputs");
+const overlap = @import("overlap");
 const spill = @import("spill");
 const rules = @import("rules");
 
@@ -62,11 +64,11 @@ pub fn run(
     defer scratch.deinit();
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
-    var analysis: ?decoy.overlap.Analysis = null;
+    var analysis: ?overlap.Analysis = null;
     defer if (analysis) |*found| found.deinit();
     if (request.overlap) |path| {
         const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set, parsed.modifications.residues(), &scratch, .{ .duplicates = true });
+        analysis = try overlap.Analysis.init(allocator, parsed.set, parsed.modifications.residues(), &scratch, .{ .duplicates = true });
     }
 
     // The job checks its tags too; here a bad one is named in the diagnostic.
@@ -78,15 +80,15 @@ pub fn run(
         };
     }
 
-    var failure: fasta.Failure = .{};
+    var failure: inputs.Failure = .{};
     const job = decoy.Job{
         .options = request.options,
         .order = request.order,
-        .inputs = request.inputs.items(),
+        .inputs = &request.inputs,
         .analysis = if (analysis) |*found| found else null,
     };
     const result = decoy.run(allocator, io, job, writer, &failure) catch |err| {
-        if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, job.inputs, diagnostic);
+        if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, request.inputs.items(), diagnostic);
         if (err == error.TaggedInput) if (diagnostic) |detail| {
             detail.value = request.options.tag;
         };
@@ -96,9 +98,7 @@ pub fn run(
 }
 
 const Request = struct {
-    /// The inputs in reading order: the target, then contaminants, entrapment, and decoy inputs,
-    /// each role's in argument order.
-    inputs: command.Inputs = .{},
+    inputs: inputs.Inputs = .{},
     options: decoy.Options,
     order: decoy.Order,
     report: ?[]const u8,
@@ -108,7 +108,7 @@ const Request = struct {
     in_memory: bool = false,
 };
 
-fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts: decoy.Counts, found: ?decoy.overlap.Overlap, diagnostic: ?*command.Diagnostic) !void {
+fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts: decoy.Counts, found: ?overlap.Overlap, diagnostic: ?*command.Diagnostic) !void {
     errdefer if (diagnostic) |detail| {
         detail.source = path;
     };
@@ -149,12 +149,12 @@ fn parse(
     var entrapment_copies: ?u8 = null;
     var entrapment_tag: ?[]const u8 = null;
     var overlap_path: ?[]const u8 = null;
-    var inputs: command.Inputs = .{};
+    var job_inputs: inputs.Inputs = .{};
     var in_memory = false;
 
     while (args.next()) |arg| {
         if (try rule.take(arg, args)) continue;
-        if (try inputs.take(arg, args)) continue;
+        if (try command.takeRoleInput(&job_inputs, arg, args)) continue;
         if (std.mem.eql(u8, arg, "--entrapment-copies")) {
             if (entrapment_copies != null) return error.RepeatedOption;
             const copies = command.parseDecimal(u8, try args.requireValue()) catch return error.InvalidEntrapmentCopies;
@@ -224,10 +224,10 @@ fn parse(
     const chosen_order = order orelse .interleaved;
 
     if (overlap_path != null and report == null) return error.OverlapWithoutReport;
-    inputs.finish(input_value);
-    var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = inputs, .in_memory = in_memory };
+    try job_inputs.add(.{ .path = input_value, .role = .target });
+    var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = job_inputs, .in_memory = in_memory };
     // Standard input can be read once, and only by a single pass.
-    const stdin_inputs = inputs.standardInputs();
+    const stdin_inputs = job_inputs.standardInputs();
     if (stdin_inputs > 0 and chosen_order == .@"targets-first") return error.TargetsFirstFromStdin;
     if (stdin_inputs > 0 and generates_entrapment) return error.EntrapmentFromStdin;
     if (stdin_inputs > 1) return error.RepeatedStandardInput;

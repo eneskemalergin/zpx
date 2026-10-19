@@ -15,9 +15,9 @@ pub fn main(init: std.process.Init) !void {
 
     var space = try zpx.space.Space.init(init.gpa, .{ .set = .{ .profile = try zpx.rules.resolve(args[2]) } });
     defer space.deinit();
-    var reader = try zpx.fasta.Reader.open(init.gpa, init.io, args[1]);
-    defer reader.deinit();
-    try space.add(&reader, .target);
+    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1]);
+    defer input.deinit();
+    try space.add(&input.reader, .target);
 
     // Entries come in peptide-mass order; each decoy follows the targets of its mass.
     var targets: usize = 0;

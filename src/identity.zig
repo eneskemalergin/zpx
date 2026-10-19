@@ -1,5 +1,4 @@
-//! Peptide identity: sorted sets of distinct peptides under an identity policy, and the count of
-//! duplicate record identifiers and sequences.
+//! Peptide identity: sorted sets of distinct peptides under an identity policy.
 //!
 //! Peptides are spans of one residue store, so a set costs 16 bytes per peptide besides the
 //! residues it borrows. A set is sorted once and answers overlap by merging; an `Index` over it
@@ -10,7 +9,6 @@ const std = @import("std");
 
 const residue = @import("residue");
 const sort = @import("sort");
-const spill = @import("spill");
 
 /// How two peptides compare. Both policies order peptides by their bytes with I read as L.
 pub const Policy = enum {
@@ -536,114 +534,6 @@ fn compareKeys(residues: []const u8, policy: Policy, a: Key, b: Key) std.math.Or
 fn compareAcross(a: *const PeptideSet, i: usize, b: *const PeptideSet, j: usize) std.math.Order {
     return compareBytes(a.keys[i].prefix, a.peptide(i), b.keys[j].prefix, b.peptide(j), a.policy);
 }
-
-/// A duplicated identifier or sequence: the identifier, or the identifier of the first record
-/// holding the sequence, and how many records hold it.
-pub const Example = struct {
-    identifier: []const u8,
-    records: u32,
-};
-
-/// Records whose identifier, or whose sequence, equals an earlier record's, counted in fixed
-/// memory through `spill`: identifiers and sequences are sorted, and each run of equal keys counts
-/// beyond its first. Disk use is one copy of every identifier and sequence.
-pub const Duplicates = struct {
-    allocator: std.mem.Allocator,
-    names: spill.Sorter,
-    /// Keyed by sequence, a zero byte, the record number (big-endian), then the identifier: equal
-    /// sequences sort together in input order, the first record's identifier in its key.
-    /// Sequences hold only letters, so the zero byte ends the sequence.
-    sequences: spill.Sorter,
-    records: u64 = 0,
-
-    pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Duplicates {
-        return .{ .allocator = allocator, .names = .init(allocator, scratch), .sequences = .init(allocator, scratch) };
-    }
-
-    pub fn deinit(self: *Duplicates) void {
-        self.names.deinit();
-        self.sequences.deinit();
-    }
-
-    /// Adds one record. Its identifier is `prefix` followed by `identifier`, as a decoy's tag
-    /// written in front of its target's identifier.
-    pub fn add(self: *Duplicates, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
-        try self.names.addParts(&.{ prefix, identifier });
-        var record: [9]u8 = undefined;
-        record[0] = 0;
-        std.mem.writeInt(u64, record[1..9], self.records, .big);
-        try self.sequences.addParts(&.{ sequence, &record, prefix, identifier });
-        self.records += 1;
-    }
-
-    pub const Result = struct {
-        identifiers: u64 = 0,
-        sequences: u64 = 0,
-        /// The first duplicated identifiers and sequences, in byte order; owned.
-        identifier_examples: []Example = &.{},
-        sequence_examples: []Example = &.{},
-
-        pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
-            for (self.identifier_examples) |example| allocator.free(example.identifier);
-            for (self.sequence_examples) |example| allocator.free(example.identifier);
-            allocator.free(self.identifier_examples);
-            allocator.free(self.sequence_examples);
-        }
-    };
-
-    /// The counts, and up to `max_examples` examples of each kind.
-    pub fn finish(self: *Duplicates, max_examples: usize) spill.Error!Result {
-        var result: Result = .{};
-        errdefer result.deinit(self.allocator);
-        var identifier_examples: std.ArrayList(Example) = .empty;
-        defer identifier_examples.deinit(self.allocator);
-        var sequence_examples: std.ArrayList(Example) = .empty;
-        defer sequence_examples.deinit(self.allocator);
-        result.identifiers = try countRuns(self.allocator, &self.names, max_examples, &identifier_examples, false);
-        result.sequences = try countRuns(self.allocator, &self.sequences, max_examples, &sequence_examples, true);
-        result.identifier_examples = try identifier_examples.toOwnedSlice(self.allocator);
-        result.sequence_examples = try sequence_examples.toOwnedSlice(self.allocator);
-        return result;
-    }
-
-    /// Counts keys beyond the first of each run of equal keys, listing the first runs of two or
-    /// more. With `sequence_keys`, keys compare up to their zero byte, and an example is labeled by
-    /// the identifier at the end of its first key.
-    fn countRuns(allocator: std.mem.Allocator, sorter: *spill.Sorter, max_examples: usize, examples: *std.ArrayList(Example), sequence_keys: bool) spill.Error!u64 {
-        var merger = try sorter.finish();
-        defer merger.deinit();
-        var group: std.ArrayList(u8) = .empty;
-        defer group.deinit(allocator);
-        var label: std.ArrayList(u8) = .empty;
-        defer label.deinit(allocator);
-        var size: u32 = 0;
-        var duplicates: u64 = 0;
-        while (true) {
-            const record = try merger.next();
-            const key: ?[]const u8 = if (record) |found| (if (sequence_keys) found[0..std.mem.indexOfScalar(u8, found, 0).?] else found) else null;
-            if (key != null and size > 0 and std.mem.eql(u8, key.?, group.items)) {
-                size += 1;
-                continue;
-            }
-            if (size >= 2) {
-                duplicates += size - 1;
-                if (examples.items.len < max_examples) {
-                    const text = try allocator.dupe(u8, if (sequence_keys) label.items else group.items);
-                    errdefer allocator.free(text);
-                    try examples.append(allocator, .{ .identifier = text, .records = size });
-                }
-            }
-            const found = record orelse return duplicates;
-            group.clearRetainingCapacity();
-            try group.appendSlice(allocator, key.?);
-            if (sequence_keys) {
-                label.clearRetainingCapacity();
-                try label.appendSlice(allocator, found[key.?.len + 9 ..]);
-            }
-            size = 1;
-        }
-    }
-};
 
 // --- Tests ---
 

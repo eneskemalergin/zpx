@@ -8,6 +8,8 @@ const command = @import("command");
 const decoy = @import("decoy");
 const definition = @import("definition");
 const fasta = @import("fasta");
+const inputs = @import("inputs");
+const overlap = @import("overlap");
 const spill = @import("spill");
 
 const HELP_TEXT =
@@ -35,7 +37,7 @@ pub fn run(
     if (diagnostic) |detail| detail.* = .{};
     if (try args.help(writer, HELP_TEXT)) return true;
 
-    var inputs: command.Inputs = .{};
+    var job_inputs: inputs.Inputs = .{};
     // `Checker.init` refuses more extra tags than it has room for.
     var tags: std.ArrayList([]const u8) = .empty;
     defer tags.deinit(allocator);
@@ -43,7 +45,7 @@ pub fn run(
     var target: ?[]const u8 = null;
     var in_memory = false;
     while (args.next()) |arg| {
-        if (try inputs.take(arg, args)) continue;
+        if (try command.takeRoleInput(&job_inputs, arg, args)) continue;
         if (std.mem.eql(u8, arg, "--tag")) {
             const tag = try args.requireValue();
             decoy.checkTag(tag) catch |err| {
@@ -64,23 +66,23 @@ pub fn run(
             target = arg;
         }
     }
-    inputs.finish(target orelse return error.MissingInput);
-    if (inputs.standardInputs() > 1) return error.RepeatedStandardInput;
+    try job_inputs.add(.{ .path = target orelse return error.MissingInput, .role = .target });
+    if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
     var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(in_memory));
     defer scratch.deinit();
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
-    var analysis: ?decoy.overlap.Analysis = null;
+    var analysis: ?overlap.Analysis = null;
     defer if (analysis) |*found| found.deinit();
     if (definition_path) |path| {
         const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-        analysis = try decoy.overlap.Analysis.init(allocator, parsed.set, parsed.modifications.residues(), &scratch, .{ .records = true });
+        analysis = try overlap.Analysis.init(allocator, parsed.set, parsed.modifications.residues(), &scratch, .{ .records = true });
     }
 
-    var failure: fasta.Failure = .{};
-    return check.run(allocator, io, inputs.items(), tags.items, if (analysis) |*found| found else null, &scratch, writer, &failure) catch |err| {
-        if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, inputs.items(), diagnostic);
+    var failure: inputs.Failure = .{};
+    return check.run(allocator, io, &job_inputs, tags.items, if (analysis) |*found| found else null, &scratch, writer, &failure) catch |err| {
+        if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, job_inputs.items(), diagnostic);
         return err;
     };
 }

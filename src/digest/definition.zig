@@ -8,6 +8,7 @@
 const std = @import("std");
 
 const cleavage = @import("cleavage");
+const document = @import("document");
 const digest = @import("digest");
 const mass = @import("mass");
 const mods = @import("mods");
@@ -43,7 +44,7 @@ const MASS_KEYS = LENGTH_KEYS;
 pub fn parse(
     allocator: std.mem.Allocator,
     bytes: []const u8,
-    diagnostic: ?*rules.RuleFileDiagnostic,
+    diagnostic: ?*document.Diagnostic,
 ) Error!Definition {
     if (diagnostic) |detail| detail.* = .{};
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -87,10 +88,10 @@ pub fn parse(
             .profile = rules.resolve(name) catch return invalid(diagnostic, "rule", "expected a supported profile name"),
         } },
         .object => blk: {
-            const owned = rules.compileRuleValue(allocator, &rule_value, diagnostic) catch |err| switch (err) {
+            const owned = rules.file.compileValue(allocator, &rule_value, diagnostic) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    rules.prependRuleKey(diagnostic, "rule", null);
+                    document.prependKey(diagnostic, "rule", null);
                     return error.InvalidDefinitionFile;
                 },
             };
@@ -181,7 +182,7 @@ pub fn parse(
 /// Reads `fixed`, `variable`, `max_variable`, and `strict_sites`: arrays of `[TERM]@POSITIONS`
 /// strings, the limit, which is required with variable modifications and refused without them,
 /// and whether positions must be within Unimod's sites.
-fn parseModifications(object: *const std.json.ObjectMap, plan: *mods.Plan, diagnostic: ?*rules.RuleFileDiagnostic) error{InvalidDefinitionFile}!void {
+fn parseModifications(object: *const std.json.ObjectMap, plan: *mods.Plan, diagnostic: ?*document.Diagnostic) error{InvalidDefinitionFile}!void {
     for ([_]struct { []const u8, mods.Kind }{ .{ "fixed", .fixed }, .{ "variable", .variable } }) |field| {
         const value = object.get(field[0]) orelse continue;
         const list = switch (value) {
@@ -223,7 +224,7 @@ pub fn modificationMessage(err: mods.PlanError) []const u8 {
     };
 }
 
-fn daltons(value: std.json.Value, key: []const u8, diagnostic: ?*rules.RuleFileDiagnostic) error{InvalidDefinitionFile}!mass.Mass {
+fn daltons(value: std.json.Value, key: []const u8, diagnostic: ?*document.Diagnostic) error{InvalidDefinitionFile}!mass.Mass {
     const message = "expected a non-negative number of daltons with at most nine decimal places";
     const text = switch (value) {
         .number_string => |text| text,
@@ -237,7 +238,7 @@ fn unsigned(
     parent: ?[]const u8,
     key: []const u8,
     minimum: usize,
-    diagnostic: ?*rules.RuleFileDiagnostic,
+    diagnostic: ?*document.Diagnostic,
 ) error{InvalidDefinitionFile}!usize {
     const message = if (minimum == 0) "expected a non-negative integer" else "expected a positive integer";
     // An integer that fits i64, written without a fraction or exponent; -0 is not one.
@@ -256,23 +257,23 @@ fn rejectUnknownKeys(
     object: *const std.json.ObjectMap,
     allowed: []const []const u8,
     parent: ?[]const u8,
-    diagnostic: ?*rules.RuleFileDiagnostic,
+    diagnostic: ?*document.Diagnostic,
 ) error{InvalidDefinitionFile}!void {
-    if (rules.unknownKey(object, allowed)) |key| return invalidIn(diagnostic, parent, key, "unknown field");
+    if (document.unknownKey(object, allowed)) |key| return invalidIn(diagnostic, parent, key, "unknown field");
 }
 
-fn invalid(diagnostic: ?*rules.RuleFileDiagnostic, key: []const u8, message: []const u8) error{InvalidDefinitionFile} {
+fn invalid(diagnostic: ?*document.Diagnostic, key: []const u8, message: []const u8) error{InvalidDefinitionFile} {
     return invalidIn(diagnostic, null, key, message);
 }
 
 // Records `key` (under `parent` when nested) so the reported path reads like `length.max`.
 fn invalidIn(
-    diagnostic: ?*rules.RuleFileDiagnostic,
+    diagnostic: ?*document.Diagnostic,
     parent: ?[]const u8,
     key: []const u8,
     message: []const u8,
 ) error{InvalidDefinitionFile} {
-    rules.recordRuleField(diagnostic, key, message);
-    if (parent) |name| rules.prependRuleKey(diagnostic, name, null);
+    document.recordField(diagnostic, key, message);
+    if (parent) |name| document.prependKey(diagnostic, name, null);
     return error.InvalidDefinitionFile;
 }

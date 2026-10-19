@@ -7,6 +7,9 @@ const cli = @import("cli");
 const command = @import("command");
 const compare = @import("compare");
 const definition = @import("definition");
+const digest = @import("digest");
+const mass = @import("mass");
+const mods = @import("mods");
 const rules = @import("rules");
 
 const HELP_TEXT =
@@ -19,7 +22,7 @@ const HELP_TEXT =
     "       zpx rules --compare NAME|FILE NAME|FILE INPUT [--format tsv|count]\n" ++
     "\n" ++
     "--list writes the profile catalog as TSV: name; kind, as a rule file names it (pockets: cuts at listed residues, with optional blocking residues; context: cuts by patterns of several positions; no_cleavage); a one-line summary; and evidence, the sources the profile was checked against, each as role:source:identity@revision=what it says[agreement, note], separated by ;.\n" ++
-    "--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting.\n" ++
+    "--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting, which replaces the policy lines about settings chosen per run (specificity, missed, length).\n" ++
     "--compare reports the bonds of INPUT where exactly one of the two rules cuts. Each rule is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json; the two need different names.\n" ++
     "INPUT is a FASTA path or - for standard input. --format defaults to tsv.\n" ++
     "TSV rows give the record, the identifier, the bond (zero-based: between residues bond - 1 and bond), the rule that cuts it, and up to four residues on each side of it.\n" ++
@@ -57,13 +60,62 @@ fn explain(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *s
     const next = args.peek() orelse return error.MissingOptionValue;
     if (std.mem.startsWith(u8, next, "--")) {
         const options = try command.parseInspection(allocator, io, args, &owned_rule, &owned_definition, diagnostic);
-        try rules.writeExplanation(writer, options.set.profile);
-        if (owned_definition != null) try command.writeSettings(writer, options);
-        return;
+        return writeExplanation(writer, options.set.profile, if (owned_definition != null) options else null);
     }
     const name = try args.requireValue();
     try args.requireEnd();
-    try rules.writeExplanation(writer, try resolve(name, diagnostic));
+    try writeExplanation(writer, try resolve(name, diagnostic), null);
+}
+
+/// Writes the profile's rule, how a digest applies it, and its sources; with a definition's
+/// `settings`, also every digestion setting the definition fixes, in place of the per-run lines.
+fn writeExplanation(writer: *std.Io.Writer, profile: rules.Profile, settings: ?digest.Options) !void {
+    try rules.writeRule(writer, profile);
+    try writer.writeAll("policy:\n");
+    if (settings == null) try writer.writeAll("  specificity: selected per run: full (default), semi, or none\n");
+    try writer.writeAll("  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n");
+    if (settings == null) {
+        try writer.writeAll("  missed: maximum N; emits spans with 0 through N internal sites; not applied to non-specific spans\n");
+        try writer.writeAll("  length: inclusive bounds supplied to the digest command\n");
+    }
+    try writer.writeAll("  normalization: ASCII lowercase is uppercased\n");
+    try writer.writeAll("  alphabet: literal A-Z residues; ambiguity is not expanded\n");
+    try writer.writeAll("  coordinates: zero-based half-open [start,end)\n");
+    try writer.writeAll("  order: input record, then increasing start, then increasing end\n");
+    try rules.writeEvidence(writer, profile);
+    if (settings) |options| try writeSettings(writer, options);
+}
+
+/// Writes the digestion settings a definition sets, every default made explicit.
+fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
+    const set = options.set;
+    try writer.writeAll("settings:\n");
+    try writer.print("  specificity: {s}\n", .{@tagName(set.specificity)});
+    if (set.specificity == .none) {
+        try writer.writeAll("  missed: not applied\n");
+    } else {
+        try writer.print("  missed: {d}\n", .{set.missed});
+    }
+    if (set.max_len == std.math.maxInt(usize)) {
+        try writer.print("  length: {d}:\n", .{set.min_len});
+    } else {
+        try writer.print("  length: {d}:{d}\n", .{ set.min_len, set.max_len });
+    }
+    try writer.print("  initiator_met: {}\n", .{set.initiator_met});
+    try writer.print("  ambiguity: {s}\n", .{@tagName(set.ambiguity)});
+    if (set.mass) |window| {
+        try writer.writeAll("  mass: ");
+        try mass.formatDaltons(window.min, writer);
+        try writer.writeAll(":");
+        if (window.max != std.math.maxInt(mass.Mass)) try mass.formatDaltons(window.max, writer);
+        try writer.writeAll("\n");
+    }
+    const plan = options.modifications orelse return;
+    var texts: [2 * mods.max_declarations][]const u8 = undefined;
+    for (plan.declarationTexts(.fixed, &texts)) |text| try writer.print("  fixed: {s}\n", .{text});
+    for (plan.declarationTexts(.variable, &texts)) |text| try writer.print("  variable: {s}\n", .{text});
+    if (plan.hasVariable()) try writer.print("  max_variable: {d}\n", .{plan.max_variable});
+    if (!plan.isEmpty()) try writer.print("  strict_sites: {}\n", .{plan.strict_sites});
 }
 
 fn compareRules(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *std.Io.Writer, diagnostic: ?*command.Diagnostic) !void {
@@ -94,10 +146,10 @@ fn compareRules(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, write
         }
     }
     const path = input orelse return error.MissingInput;
-    var reader = try command.openInput(allocator, io, path, diagnostic);
-    defer reader.deinit();
-    _ = compare.compareReader(allocator, &reader, profiles[0], profiles[1], format orelse .tsv, writer) catch |err| {
-        command.recordInputFailure(&reader, path, err, diagnostic);
+    var opened = try command.openInput(allocator, io, path, diagnostic);
+    defer opened.deinit();
+    _ = compare.compareReader(allocator, &opened.reader, profiles[0], profiles[1], format orelse .tsv, writer) catch |err| {
+        command.recordInputFailure(&opened, path, err, diagnostic);
         return err;
     };
 }

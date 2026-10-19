@@ -6,14 +6,15 @@ const std = @import("std");
 const cleavage = @import("cleavage");
 const cli = @import("cli");
 const command = @import("command");
-const decoy = @import("decoy");
 const fasta = @import("fasta");
 const identity = @import("identity");
 const mass = @import("mass");
 const mods = @import("mods");
 const rules = @import("rules");
+const InputRole = @import("inputs").Role;
 const space = @import("space");
 const space_command = @import("space_command");
+const transform = @import("transform");
 
 /// One entry as text, so the oracle and the space compare without sharing code.
 const Row = struct {
@@ -30,7 +31,7 @@ const Row = struct {
 };
 
 const Input = struct {
-    role: space.InputRole,
+    role: InputRole,
     text: []const u8,
 };
 
@@ -92,7 +93,7 @@ fn buildSliced(allocator: std.mem.Allocator, settings: space.Settings, inputs: [
 // --- The oracle ---
 
 /// A protein as the oracle sees it: role and normalized residues.
-const Protein = struct { role: space.InputRole, sequence: []const u8 };
+const Protein = struct { role: InputRole, sequence: []const u8 };
 
 const Expected = struct {
     role: space.Role,
@@ -168,7 +169,7 @@ fn oracle(allocator: std.mem.Allocator, settings: space.Settings, proteins: []co
 
     var collisions: u64 = 0;
     if (settings.decoys == .@"enzyme-reverse") {
-        const side = decoy.cleavageOf(settings.set.profile.rule).?.side;
+        const side = transform.cleavageOf(settings.set.profile.rule).?.side;
         const targets = try allocator.dupe(Expected, entries.values());
         for (targets) |target| {
             const reversed = try reverseForm(allocator, target.text, side);
@@ -397,7 +398,7 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
                 if (random.boolean()) try text.appendSlice(allocator, "AIKSLR");
                 try text.append(allocator, '\n');
             }
-            const role: space.InputRole = if (index == 0) .target else if (decoy_input and index == 1) .decoy else if (random.boolean()) .contaminant else .entrapment;
+            const role: InputRole = if (index == 0) .target else if (decoy_input and index == 1) .decoy else if (random.boolean()) .contaminant else .entrapment;
             try inputs.append(allocator, .{ .role = role, .text = text.items });
         }
 

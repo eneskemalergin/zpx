@@ -9,12 +9,14 @@ const command = @import("command");
 const decoy = @import("decoy");
 const digest = @import("digest");
 const fasta = @import("fasta");
+const inputs = @import("inputs");
+const overlap = @import("overlap");
 const fuzz = @import("fuzz");
 const random = @import("random");
 const rules = @import("rules");
 const spill = @import("spill");
 
-const Record = struct { identifier: []const u8, sequence: []const u8, role: decoy.InputRole };
+const Record = struct { identifier: []const u8, sequence: []const u8, role: inputs.Role };
 
 fn naiveCount(items: []const []const u8, item: []const u8) usize {
     var count: usize = 0;
@@ -57,12 +59,12 @@ test "[property] - [check]: every count equals a naive recount of the records" {
                 generator.below(8),
                 ([_][]const u8{ "", "", "_REVERSED" })[@intCast(generator.below(3))],
             });
-            const role: decoy.InputRole = @enumFromInt(generator.below(4));
+            const role: inputs.Role = @enumFromInt(generator.below(4));
             try records.append(scratch, .{ .identifier = identifier, .sequence = sequence, .role = role });
         }
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var analysis = try decoy.overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
+        var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
         defer analysis.deinit();
         var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
         defer checker.deinit();
@@ -71,8 +73,8 @@ test "[property] - [check]: every count equals a naive recount of the records" {
             sorter.capacity = 1;
             sorter.merge_width = 2;
         }
-        var inputs: [4]check.InputCounts = undefined;
-        for (std.enums.values(decoy.InputRole), 0..) |role, index| {
+        var input_counts: [4]check.InputCounts = undefined;
+        for (std.enums.values(inputs.Role), 0..) |role, index| {
             var text: std.ArrayList(u8) = .empty;
             for (records.items) |record| {
                 if (record.role != role) continue;
@@ -81,15 +83,15 @@ test "[property] - [check]: every count equals a naive recount of the records" {
             var source = std.Io.Reader.fixed(text.items);
             var reader = fasta.Reader.init(allocator, &source, "test");
             defer reader.deinit();
-            inputs[index] = .{ .path = "test", .role = role };
-            try checker.readInput(&reader, &inputs[index]);
+            input_counts[index] = .{ .path = "test", .role = role };
+            try checker.readInput(&reader, &input_counts[index]);
         }
-        var report = try checker.finish(&inputs);
+        var report = try checker.finish(&input_counts);
         defer report.deinit(allocator);
 
         // Records are read role by role, so recount in that order.
         var ordered: std.ArrayList(Record) = .empty;
-        for (std.enums.values(decoy.InputRole)) |role| {
+        for (std.enums.values(inputs.Role)) |role| {
             for (records.items) |record| {
                 if (record.role == role) try ordered.append(scratch, record);
             }
@@ -185,12 +187,12 @@ const Summary = struct {
 fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const Record) !Summary {
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    var analysis = try decoy.overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
+    var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
     defer analysis.deinit();
     var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
     defer checker.deinit();
-    var inputs: [4]check.InputCounts = undefined;
-    for (std.enums.values(decoy.InputRole), 0..) |role, index| {
+    var input_counts: [4]check.InputCounts = undefined;
+    for (std.enums.values(inputs.Role), 0..) |role, index| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(allocator);
         for (records) |record| {
@@ -199,10 +201,10 @@ fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const
         var source = std.Io.Reader.fixed(text.items);
         var reader = fasta.Reader.init(allocator, &source, "test");
         defer reader.deinit();
-        inputs[index] = .{ .path = "test", .role = role };
-        try checker.readInput(&reader, &inputs[index]);
+        input_counts[index] = .{ .path = "test", .role = role };
+        try checker.readInput(&reader, &input_counts[index]);
     }
-    var report = try checker.finish(&inputs);
+    var report = try checker.finish(&input_counts);
     defer report.deinit(allocator);
     const found = report.overlap.?;
     return .{
@@ -286,15 +288,15 @@ test "[failure] - [check]: refuses an invalid extra tag, standard input twice, a
     defer spill_area.deinit();
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: fasta.Failure = .{};
-    const input = decoy.Input{ .path = "tests/data/decoy.fa", .role = .target };
+    var failure: inputs.Failure = .{};
+    const input = inputs.Input{ .path = "tests/data/decoy.fa", .role = .target };
     // An empty prefix would make every record a tagged one.
-    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &.{input}, &.{""}, null, &spill_area, &writer, &failure));
-    const stdin = decoy.Input{ .path = "-", .role = .target };
-    try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &.{ stdin, stdin }, &.{}, null, &spill_area, &writer, &failure));
-    var analysis = try decoy.overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, .{});
+    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{""}, null, &spill_area, &writer, &failure));
+    const stdin = inputs.Input{ .path = "-", .role = .target };
+    try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{ stdin, stdin })), &.{}, null, &spill_area, &writer, &failure));
+    var analysis = try overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, .{});
     defer analysis.deinit();
-    try std.testing.expectError(error.AnalysisWithoutRecords, check.run(allocator, std.testing.io, &.{input}, &.{}, &analysis, &spill_area, &writer, &failure));
+    try std.testing.expectError(error.AnalysisWithoutRecords, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{}, &analysis, &spill_area, &writer, &failure));
 }
 
 test "[failure] - [check command]: rejects incomplete and repeated requests" {

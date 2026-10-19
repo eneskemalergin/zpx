@@ -4,8 +4,11 @@ const std = @import("std");
 
 const cli = @import("cli");
 const fasta = @import("fasta");
+const inputs = @import("inputs");
 const fuzz = @import("fuzz");
+const DocumentDiagnostic = @import("document").Diagnostic;
 const digest = @import("digest");
+const digest_command = @import("digest_command");
 const command = @import("command");
 const compare = @import("compare");
 const definition = @import("definition");
@@ -537,7 +540,7 @@ test "[integration] - [digest]: specificity and initiator rows match the reviewe
         var row_args = cli.Args.init(case.args);
         var row_buffer: [4096]u8 = undefined;
         var row_writer = std.Io.Writer.fixed(&row_buffer);
-        const rows = try command.run(std.testing.allocator, std.testing.io, &row_args, &row_writer, null);
+        const rows = try digest_command.run(std.testing.allocator, std.testing.io, &row_args, &row_writer, null);
         try std.testing.expectEqualStrings(case.golden, row_writer.buffered());
 
         var count_arg_values: [16][]const u8 = undefined;
@@ -547,7 +550,7 @@ test "[integration] - [digest]: specificity and initiator rows match the reviewe
         var count_args = cli.Args.init(count_arg_values[0 .. case.args.len + 2]);
         var count_buffer: [128]u8 = undefined;
         var count_writer = std.Io.Writer.fixed(&count_buffer);
-        const counts = try command.run(std.testing.allocator, std.testing.io, &count_args, &count_writer, null);
+        const counts = try digest_command.run(std.testing.allocator, std.testing.io, &count_args, &count_writer, null);
         try std.testing.expectEqual(rows.peptides, counts.peptides);
         try std.testing.expectEqual(std.mem.count(u8, case.golden, "\n") - 1, counts.peptides);
     }
@@ -664,7 +667,7 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
         .{ .document = "{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",\"ambiguity\":\"keep\"}", .field = "ambiguity", .message = "expected skip or reject" },
     };
     for (cases) |case| {
-        var detail: rules.RuleFileDiagnostic = .{};
+        var detail: DocumentDiagnostic = .{};
         try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, case.document, &detail));
         if (case.field) |field| {
             try std.testing.expectEqualStrings(field, detail.field() orelse return error.MissingField);
@@ -674,7 +677,7 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
         }
     }
 
-    var syntax: rules.RuleFileDiagnostic = .{};
+    var syntax: DocumentDiagnostic = .{};
     try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, "{\n  \"schema\": ,", &syntax));
     try std.testing.expectEqual(@as(u64, 2), syntax.line);
     try std.testing.expect(syntax.cause != null);
@@ -696,7 +699,7 @@ test "[integration] - [digest]: a definition file reproduces the rows of the equ
     var args = cli.Args.init(&.{ "tests/data/digest.fa", "--definition", definition_path });
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    _ = try command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
+    _ = try digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
     try std.testing.expectEqualStrings(@embedFile("golden/digest/semi.tsv"), writer.buffered());
 
     for ([_][]const []const u8{
@@ -708,7 +711,7 @@ test "[integration] - [digest]: a definition file reproduces the rows of the equ
     }) |conflict| {
         var conflict_args = cli.Args.init(conflict);
         var conflict_writer = std.Io.Writer.fixed(&buffer);
-        try std.testing.expectError(error.ConflictingDefinition, command.run(std.testing.allocator, std.testing.io, &conflict_args, &conflict_writer, null));
+        try std.testing.expectError(error.ConflictingDefinition, digest_command.run(std.testing.allocator, std.testing.io, &conflict_args, &conflict_writer, null));
         try std.testing.expectEqualStrings("", conflict_writer.buffered());
     }
 }
@@ -895,7 +898,7 @@ test "[failure] - [digest command]: a protein whose mass sum overflows names its
     var buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     var diagnostic: command.Diagnostic = .{};
-    try std.testing.expectError(error.InputTooLarge, command.run(std.testing.allocator, std.testing.io, &args, &writer, &diagnostic));
+    try std.testing.expectError(error.InputTooLarge, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &diagnostic));
     try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", diagnostic.source.?);
     try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
 }
@@ -918,7 +921,7 @@ fn runCustomFileWithAllocator(
     if (inspection) {
         try rules_command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
     } else {
-        const counts = try command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
+        const counts = try digest_command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
         try std.testing.expectEqual(digest.Counts{
             .records = 3,
             .residues = 11,
@@ -966,11 +969,11 @@ test "[integration] - [custom rule file]: preserves allocation errors and frees 
 }
 
 fn readPathWithAllocator(allocator: std.mem.Allocator, path: []const u8) !void {
-    var reader = try fasta.Reader.open(allocator, std.testing.io, path);
-    defer reader.deinit();
-    const record = (try reader.next()).?;
+    var opened = try inputs.openPath(allocator, std.testing.io, path);
+    defer opened.deinit();
+    const record = (try opened.reader.next()).?;
     try std.testing.expectEqualStrings("AAK", record.sequence);
-    try std.testing.expect((try reader.next()) == null);
+    try std.testing.expect((try opened.reader.next()) == null);
 }
 
 test "[integration] - [protein reader]: releases owned file buffers on allocation failure" {
@@ -1541,7 +1544,7 @@ test "[integration] - [custom rule file]: generated contexts match independent p
         }, .{ .emit_null_optional_fields = false });
         defer std.testing.allocator.free(document);
         errdefer std.debug.print("seed={d}, iteration={d}, rule={s}\n", .{ std.testing.random_seed, iteration, document });
-        var owned = try rules.compileRuleFile(std.testing.allocator, document, null);
+        var owned = try rules.file.compile(std.testing.allocator, document, null);
         defer owned.deinit();
 
         var sequence: [64]u8 = undefined;
@@ -1586,7 +1589,7 @@ test "[integration] - [custom rule file]: documented examples produce the stated
         .{ .document = @embedFile("data/digest-rule-no-cleavage.json"), .sequence = "CKDAKPAWKP", .sites = &.{} },
     };
     for (cases) |case| {
-        var owned = try rules.compileRuleFile(std.testing.allocator, case.document, null);
+        var owned = try rules.file.compile(std.testing.allocator, case.document, null);
         defer owned.deinit();
         var sites: [16]usize = undefined;
         const count = cleavage.findSites(owned.rule, case.sequence, &sites);
@@ -1615,7 +1618,7 @@ test "[integration] - [custom rule file]: fixed contexts execute through the dig
         \\  ]
         \\}
     ;
-    var owned = try rules.compileRuleFile(std.testing.allocator, document, null);
+    var owned = try rules.file.compile(std.testing.allocator, document, null);
     defer owned.deinit();
 
     const profile = owned.profile();
@@ -1635,7 +1638,7 @@ test "[integration] - [custom rule file]: distinguishes local and global rejecti
     for (cases) |case| {
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.suffix });
         defer std.testing.allocator.free(document);
-        var owned = try rules.compileRuleFile(std.testing.allocator, document, null);
+        var owned = try rules.file.compile(std.testing.allocator, document, null);
         defer owned.deinit();
         var sites: [3]usize = undefined;
         const count = cleavage.findSites(owned.rule, "WKP", &sites);
@@ -1658,7 +1661,7 @@ test "[integration] - [profile inspection]: emits only rule source fields" {
         const name = row[0 .. std.mem.indexOfScalar(u8, row, '\t') orelse return error.TestUnexpectedResult];
         var buffer: [8192]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try rules.writeExplanation(&writer, try rules.resolve(name));
+        try rules.writeEvidence(&writer, try rules.resolve(name));
         const text = writer.buffered();
         const start = std.mem.indexOf(u8, text, "evidence:\n") orelse return error.TestUnexpectedResult;
         var lines = std.mem.splitScalar(u8, text[start + "evidence:\n".len ..], '\n');
@@ -1688,7 +1691,7 @@ test "[integration] - [custom rule file]: owns its label and contexts after inpu
     var document =
         \\{"schema":"zpx.rule.v1","name":"owned","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]}],"reject":[{"before":["K","D"]}]}
     .*;
-    var owned = try rules.compileRuleFile(std.testing.allocator, &document, null);
+    var owned = try rules.file.compile(std.testing.allocator, &document, null);
     defer owned.deinit();
     @memset(&document, 0xdd);
 
@@ -1697,16 +1700,20 @@ test "[integration] - [custom rule file]: owns its label and contexts after inpu
     try std.testing.expectEqualSlices(usize, &.{2}, sites[0..count]);
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try rules.writeExplanation(&writer, owned.profile());
+    try rules.writeRule(&writer, owned.profile());
     try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "profile: owned\n"));
 }
 
-test "[unit] - [definition file]: an explanation writes every modification setting, strict sites included" {
+test "[unit] - [definition file]: an explanation writes every setting once, modifications and strict sites included" {
     var args = cli.Args.init(&.{ "--explain", "--definition", "tests/data/digest-definition-strict.json" });
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try rules_command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
     try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "  variable: [Oxidation]@M\n  max_variable: 1\n  strict_sites: true\n"));
+    // The definition's own settings replace the lines about settings chosen per run.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.buffered(), "specificity:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.buffered(), "missed:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.buffered(), "length:"));
 }
 
 test "[failure] - [custom rule file]: refuses a catalog profile's name, and a comparison of two rules with one name" {
@@ -1715,8 +1722,8 @@ test "[failure] - [custom rule file]: refuses a catalog profile's name, and a co
             \\{{"schema":"zpx.rule.v1","name":"{s}","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}}
         , .{name});
         defer std.testing.allocator.free(document);
-        var diagnostic: rules.RuleFileDiagnostic = .{};
-        try std.testing.expectError(error.InvalidRuleFile, rules.compileRuleFile(std.testing.allocator, document, &diagnostic));
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.file.compile(std.testing.allocator, document, &diagnostic));
         try std.testing.expectEqualStrings("name", diagnostic.field().?);
     }
     var source = std.Io.Reader.fixed(">p\nAAKAARAAKPAA\n");
@@ -1749,7 +1756,7 @@ test "[failure] - [custom rule file]: rejects nested exclusion fields" {
     for (bodies) |body| {
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, body });
         defer std.testing.allocator.free(document);
-        var owned = rules.compileRuleFile(std.testing.allocator, document, null) catch |err| {
+        var owned = rules.file.compile(std.testing.allocator, document, null) catch |err| {
             try std.testing.expectEqual(error.InvalidRuleFile, err);
             continue;
         };
@@ -1838,13 +1845,13 @@ test "[failure] - [custom rule file]: identifies nested fields and array element
     for (cases) |case| {
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body });
         defer std.testing.allocator.free(document);
-        var diagnostic: rules.RuleFileDiagnostic = .{};
-        try std.testing.expectError(error.InvalidRuleFile, rules.compileRuleFile(std.testing.allocator, document, &diagnostic));
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.file.compile(std.testing.allocator, document, &diagnostic));
         try std.testing.expectEqualStrings(case.field, diagnostic.field().?);
         try std.testing.expectEqualStrings(case.message, diagnostic.message.?);
         try std.testing.expectEqual(case.truncated, diagnostic.field_truncated);
         try std.testing.expect(diagnostic.cause == null);
-        try std.testing.expectError(error.InvalidRuleFile, rules.compileRuleFile(std.testing.allocator, document, null));
+        try std.testing.expectError(error.InvalidRuleFile, rules.file.compile(std.testing.allocator, document, null));
     }
 }
 
@@ -1910,8 +1917,8 @@ test "[edge] - [custom rule file]: enforces alternative, pattern, width, and nam
         }
         try writer.writeAll("]}");
 
-        var diagnostic: rules.RuleFileDiagnostic = .{};
-        var owned = rules.compileRuleFile(std.testing.allocator, writer.buffered(), &diagnostic) catch |err| {
+        var diagnostic: DocumentDiagnostic = .{};
+        var owned = rules.file.compile(std.testing.allocator, writer.buffered(), &diagnostic) catch |err| {
             if (case.valid) return err;
             try std.testing.expectEqual(error.InvalidRuleFile, err);
             try std.testing.expect(diagnostic.field() != null);
@@ -1951,10 +1958,10 @@ test "[integration] - [custom rule file]: bounds bytes read through EOF" {
         var writer = std.Io.Writer.fixed(&buffer);
         if (length == 0 or length > limit) {
             const expected = if (length == 0) error.InvalidRuleFile else error.RuleFileTooLarge;
-            try std.testing.expectError(expected, command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
+            try std.testing.expectError(expected, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
             try std.testing.expectEqualStrings("", writer.buffered());
         } else {
-            _ = try command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
+            _ = try digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
             try std.testing.expectEqualStrings("records=1\tresidues=2\tsites=0\tpeptides=1\n", writer.buffered());
         }
     }
@@ -2360,7 +2367,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             }
             // `maxInt` means no upper bound; as a lower bound it is out of range.
             const low = @min(bounds[0], bounds[1]);
-            break :mass_window mass.Window{ .min = if (low == std.math.maxInt(mass.Mass)) 0 else low, .max = @max(bounds[0], bounds[1]), .residues = residues };
+            break :mass_window mass.Window{ .min = if (low == std.math.maxInt(mass.Mass)) 0 else low, .max = @max(bounds[0], bounds[1]) };
         };
         var count: usize = 0;
         var skipped: usize = 0;
@@ -2382,6 +2389,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             .max_len = max_len,
             .initiator_met = initiator_met,
             .mass = window,
+            .residues = residues,
         }, .all);
         defer spans.deinit();
         try spans.prepare(sequence[0..length]);
@@ -2407,6 +2415,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
                 .max_len = max_len,
                 .initiator_met = initiator_met,
                 .mass = window,
+                .residues = residues,
             }, .bounding);
             defer siteless.deinit();
             try siteless.prepare(sequence[0..length]);
@@ -2452,7 +2461,7 @@ test "[failure] - [mass window]: rejects inverted windows and proteins too heavy
     // A protein heavier than 2^64 nDa, from a residue near the limit.
     var heavy = mass.Residues.standard();
     heavy.masses['G' - 'A'] = std.math.maxInt(mass.Mass) / 2;
-    var too_heavy = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .residues = heavy } }, .all);
+    var too_heavy = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{}, .residues = heavy }, .all);
     defer too_heavy.deinit();
     try too_heavy.prepare("GK");
     try std.testing.expectError(error.InputTooLarge, too_heavy.prepare("GGK"));
@@ -2469,7 +2478,7 @@ test "[failure] - [mass window]: rejects inverted windows and proteins too heavy
 
 // The rows of `tsv` whose peptide's summed mass is in `window`, header included; counts the
 // rows whose peptide has no mass in `skipped`.
-fn filterRowsByMass(tsv: []const u8, window: mass.Window, out: *std.Io.Writer, skipped: *usize) !usize {
+fn filterRowsByMass(tsv: []const u8, window: mass.Window, residues: mass.Residues, out: *std.Io.Writer, skipped: *usize) !usize {
     var lines = std.mem.splitScalar(u8, tsv, '\n');
     try out.print("{s}\n", .{lines.next().?});
     var rows: usize = 0;
@@ -2477,7 +2486,7 @@ fn filterRowsByMass(tsv: []const u8, window: mass.Window, out: *std.Io.Writer, s
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         const peptide = line[std.mem.lastIndexOfScalar(u8, line, '\t').? + 1 ..];
-        const peptide_mass = summedMass(window.residues, peptide) orelse {
+        const peptide_mass = summedMass(residues, peptide) orelse {
             skipped.* += 1;
             continue;
         };
@@ -2502,20 +2511,20 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
     var unfiltered_buffer: [16384]u8 = undefined;
     var unfiltered_writer = std.Io.Writer.fixed(&unfiltered_buffer);
     var unfiltered_args = cli.Args.init(&base_args);
-    _ = try command.run(std.testing.allocator, std.testing.io, &unfiltered_args, &unfiltered_writer, null);
+    _ = try digest_command.run(std.testing.allocator, std.testing.io, &unfiltered_args, &unfiltered_writer, null);
 
     const fixed = try residuesWith("[+57.021464]@C");
-    const cases = [_]struct { mass: []const u8, fixed: ?[]const u8, window: mass.Window }{
+    const cases = [_]struct { mass: []const u8, fixed: ?[]const u8, window: mass.Window, residues: mass.Residues = .standard() }{
         .{ .mass = "400:800", .fixed = null, .window = .{ .min = 400_000_000_000, .max = 800_000_000_000 } },
-        .{ .mass = "400:800", .fixed = "[+57.021464]@C", .window = .{ .min = 400_000_000_000, .max = 800_000_000_000, .residues = fixed } },
+        .{ .mass = "400:800", .fixed = "[+57.021464]@C", .window = .{ .min = 400_000_000_000, .max = 800_000_000_000 }, .residues = fixed },
         .{ .mass = "0:", .fixed = null, .window = .{} },
-        .{ .mass = "700.5:", .fixed = "[+57.021464]@C", .window = .{ .min = 700_500_000_000, .residues = fixed } },
+        .{ .mass = "700.5:", .fixed = "[+57.021464]@C", .window = .{ .min = 700_500_000_000 }, .residues = fixed },
     };
     for (cases) |case| {
         var expected_buffer: [16384]u8 = undefined;
         var expected_writer = std.Io.Writer.fixed(&expected_buffer);
         var skipped: usize = 0;
-        const rows = try filterRowsByMass(unfiltered_writer.buffered(), case.window, &expected_writer, &skipped);
+        const rows = try filterRowsByMass(unfiltered_writer.buffered(), case.window, case.residues, &expected_writer, &skipped);
         try std.testing.expect(rows > 0);
         try std.testing.expect(skipped > 0);
 
@@ -2533,7 +2542,7 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
         var buffer: [16384]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         var args = cli.Args.init(arg_values[0..len]);
-        const counts = try command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
+        const counts = try digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
         try std.testing.expectEqualStrings(expected_writer.buffered(), writer.buffered());
         try std.testing.expectEqual(rows, counts.peptides);
 
@@ -2542,7 +2551,7 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
         var count_args = cli.Args.init(arg_values[0 .. len + 2]);
         var count_buffer: [128]u8 = undefined;
         var count_writer = std.Io.Writer.fixed(&count_buffer);
-        const count_only = try command.run(std.testing.allocator, std.testing.io, &count_args, &count_writer, null);
+        const count_only = try digest_command.run(std.testing.allocator, std.testing.io, &count_args, &count_writer, null);
         try std.testing.expectEqual(rows, count_only.peptides);
         try std.testing.expectEqual(skipped, count_only.skipped);
         try std.testing.expectEqual(skipped, counts.skipped);
@@ -2567,12 +2576,12 @@ test "[integration] - [mass window]: a definition file with masses matches the o
     var from_file_buffer: [4096]u8 = undefined;
     var from_file = std.Io.Writer.fixed(&from_file_buffer);
     var file_args = cli.Args.init(&.{ "tests/data/digest.fa", "--definition", definition_path });
-    _ = try command.run(std.testing.allocator, std.testing.io, &file_args, &from_file, null);
+    _ = try digest_command.run(std.testing.allocator, std.testing.io, &file_args, &from_file, null);
 
     var from_options_buffer: [4096]u8 = undefined;
     var from_options = std.Io.Writer.fixed(&from_options_buffer);
     var option_args = cli.Args.init(&.{ "tests/data/digest.fa", "--digest", "trypsin", "--missed", "2", "--mass", "200:900.25", "--fixed", "[+57.021464]@C" });
-    _ = try command.run(std.testing.allocator, std.testing.io, &option_args, &from_options, null);
+    _ = try digest_command.run(std.testing.allocator, std.testing.io, &option_args, &from_options, null);
     try std.testing.expectEqualStrings(from_options.buffered(), from_file.buffered());
 
     var explain_buffer: [4096]u8 = undefined;
@@ -2583,7 +2592,7 @@ test "[integration] - [mass window]: a definition file with masses matches the o
 
     var conflict_args = cli.Args.init(&.{ "tests/data/digest.fa", "--definition", definition_path, "--mass", "1:2" });
     var conflict = std.Io.Writer.fixed(&explain_buffer);
-    try std.testing.expectError(error.ConflictingDefinition, command.run(std.testing.allocator, std.testing.io, &conflict_args, &conflict, null));
+    try std.testing.expectError(error.ConflictingDefinition, digest_command.run(std.testing.allocator, std.testing.io, &conflict_args, &conflict, null));
 }
 
 test "[failure] - [mass window]: rejects malformed mass options" {
@@ -2612,7 +2621,7 @@ test "[failure] - [mass window]: rejects malformed mass options" {
         var args = cli.Args.init(case.args);
         var buffer: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try std.testing.expectError(case.err, command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
+        try std.testing.expectError(case.err, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
         try std.testing.expectEqualStrings("", writer.buffered());
     }
     // A rule explanation takes no mass window.
@@ -2878,8 +2887,8 @@ fn fuzzSequence(smith: *std.testing.Smith, out: *[max_fuzz_sequence]u8) []const 
 fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
     var document: [fuzz.max_part]u8 = undefined;
     const bytes = document[0..smith.slice(&document)];
-    var diagnostic: rules.RuleFileDiagnostic = .{};
-    var owned = rules.compileRuleFile(std.testing.allocator, bytes, &diagnostic) catch |err| switch (err) {
+    var diagnostic: DocumentDiagnostic = .{};
+    var owned = rules.file.compile(std.testing.allocator, bytes, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             try std.testing.expect(diagnostic.cause != null or diagnostic.message != null);
@@ -2900,7 +2909,7 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
     const allocator = std.testing.allocator;
     var document: [fuzz.max_part]u8 = undefined;
     const bytes = document[0..smith.slice(&document)];
-    var diagnostic: rules.RuleFileDiagnostic = .{};
+    var diagnostic: DocumentDiagnostic = .{};
     var parsed = definition.parse(allocator, bytes, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.InvalidDefinitionFile => {
@@ -2983,7 +2992,7 @@ fn digestFile(allocator: std.mem.Allocator, directory: std.Io.Dir, name: []const
     values[settings.len + 2] = format;
     var output: std.Io.Writer.Allocating = .init(allocator);
     var args = cli.Args.init(values[0 .. settings.len + 3]);
-    _ = try command.run(allocator, std.testing.io, &args, &output.writer, null);
+    _ = try digest_command.run(allocator, std.testing.io, &args, &output.writer, null);
     return output.written();
 }
 

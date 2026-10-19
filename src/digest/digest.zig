@@ -23,7 +23,7 @@ pub const Options = struct {
     /// The rule and every digestion setting.
     set: SpanSet,
     /// Modifications. With `forms` or `count` every peptidoform is placed or counted; `tsv` and
-    /// `fasta` take only fixed modifications on residues anywhere, through `set.mass.residues`.
+    /// `fasta` take only fixed modifications on residues anywhere, through `set.residues`.
     modifications: ?*const mods.Plan = null,
     format: Format = .tsv,
 };
@@ -60,6 +60,9 @@ pub const SpanSet = struct {
     /// Keeps only spans whose peptide mass is in the window; null keeps spans of any mass and
     /// spans with ambiguous residues.
     mass: ?mass.Window = null,
+    /// Residue masses, fixed modifications on residues anywhere included: what the mass window
+    /// weighs a span by.
+    residues: mass.Residues = .standard(),
     ambiguity: Ambiguity = .skip,
 
     /// Whether the set leaves `sequence` out whole: under `reject`, a record holding an
@@ -108,7 +111,7 @@ pub const Spans = struct {
         var self = Spans{ .allocator = allocator, .set = set, .sites_found = sites_found, .finder = .init(set.profile.rule) };
         if (set.mass) |window| {
             if (window.min > window.max) return error.InvalidMass;
-            for (window.residues.masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
+            for (set.residues.masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
             // The window bounds the whole peptide; the spans' sums cover only their residues. Every
             // span has a positive sum, so a window below water's mass holds none.
             const unbounded = std.math.maxInt(mass.Mass);
@@ -309,9 +312,7 @@ pub fn runReader(
     const modified = if (options.modifications) |plan| !plan.onlyResidueFixed() else false;
     if (options.format == .forms or (options.format == .count and modified)) return runForms(allocator, reader, options, writer);
     var span_set = options.set;
-    if (options.modifications) |plan| {
-        if (span_set.mass) |*window| window.residues = plan.residues();
-    }
+    if (options.modifications) |plan| span_set.residues = plan.residues();
     var spans = try Spans.init(allocator, span_set, .all);
     defer spans.deinit();
 
@@ -361,8 +362,8 @@ fn runForms(
     span_set.mass = .{
         .min = window.min -| bounds.up,
         .max = if (window.max == unbounded) unbounded else window.max +| bounds.down,
-        .residues = plan.residues(),
     };
+    span_set.residues = plan.residues();
     var spans = try Spans.init(allocator, span_set, .all);
     defer spans.deinit();
     var placer = mods.Placer.init(allocator, plan);

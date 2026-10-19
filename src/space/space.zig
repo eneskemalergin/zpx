@@ -19,17 +19,17 @@
 const std = @import("std");
 
 const cleavage = @import("cleavage");
-const decoy = @import("decoy");
 const digest = @import("digest");
 const fasta = @import("fasta");
 const identity = @import("identity");
+const inputs = @import("inputs");
 const mass = @import("mass");
 const mods = @import("mods");
 const output = @import("output");
 const residue = @import("residue");
 const rules = @import("rules");
-
-pub const InputRole = decoy.InputRole;
+const sort = @import("sort");
+const transform = @import("transform");
 
 /// Whether an entry is a target or a decoy.
 pub const Role = enum(u8) { target, decoy };
@@ -158,7 +158,7 @@ const Record = struct {
     name_offset: u32,
     ordinal: u32,
     input: u16,
-    role: InputRole,
+    role: inputs.Role,
 
     comptime {
         std.debug.assert(@sizeOf(Record) == 16);
@@ -172,7 +172,7 @@ pub const RecordView = struct {
     /// The record's zero-based number within its input.
     ordinal: usize,
     identifier: []const u8,
-    role: InputRole,
+    role: inputs.Role,
 };
 
 /// Where an entry occurs: a record of the store and the span, zero-based and half-open.
@@ -261,7 +261,7 @@ pub const OccurrenceIterator = struct {
 /// The records an entry occurs in, the roles of their inputs, and its representative occurrence.
 pub const Spread = struct {
     records: usize,
-    sources: std.EnumSet(InputRole),
+    sources: std.EnumSet(inputs.Role),
     first: Occurrence,
 };
 
@@ -282,15 +282,6 @@ pub const Entry = struct {
 };
 
 const empty_plan = mods.Plan{};
-
-/// The header of `writeTable`.
-const table_header = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
-
-/// Writes `value` in decimal straight into the writer's buffer.
-fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
-    const digits = output.decimalLength(value);
-    output.writeDecimal(try writer.writableSlice(digits), value);
-}
 
 // --- Mass bins ---
 
@@ -417,7 +408,7 @@ pub const Space = struct {
         try modifications.checkResidues();
         const table = modifications.residues();
         if (settings.identity == .il and table.of('I') != table.of('L')) return error.IlMassMismatch;
-        const side: rules.Direction = if (settings.decoys == .none) .after else (decoy.cleavageOf(settings.set.profile.rule) orelse return error.RuleWithoutCleavageSide).side;
+        const side: rules.Direction = if (settings.decoys == .none) .after else (transform.cleavageOf(settings.set.profile.rule) orelse return error.RuleWithoutCleavageSide).side;
         const window = settings.set.mass orelse mass.Window{};
         if (window.min > window.max) return error.InvalidMass;
         const bounds = modifications.deltaBounds();
@@ -451,7 +442,7 @@ pub const Space = struct {
     /// Reads every record of one input into the store. Inputs are numbered in the order they are
     /// added. A decoy input, a database that already holds decoys, needs `decoys = none`. Inputs
     /// come before the plan: once `plan` or `iterator` has run, `add` fails with `AlreadyPlanned`.
-    pub fn add(self: *Space, reader: *fasta.Reader, role: InputRole) !void {
+    pub fn add(self: *Space, reader: *fasta.Reader, role: inputs.Role) !void {
         if (self.planned) return error.AlreadyPlanned;
         if (role == .decoy and self.settings.decoys != .none) return error.DecoyInputWithDecoys;
         if (self.inputs == std.math.maxInt(u16)) return error.TooManyInputs;
@@ -525,7 +516,8 @@ pub const Space = struct {
     /// The settings' spans whose peptide mass is `min` to `max`.
     fn spanSet(self: *const Space, min: u64, max: u64) digest.SpanSet {
         var set = self.settings.set;
-        set.mass = .{ .min = min, .max = max, .residues = self.modifications.residues() };
+        set.mass = .{ .min = min, .max = max };
+        set.residues = self.modifications.residues();
         return set;
     }
 
@@ -755,66 +747,6 @@ pub const Space = struct {
         }
         if (mark < marks.len) try mods.writeMark(writer, residues, &written, residues.len + 1, self.term(marks.ids[mark]));
         try writer.writeAll(residues[written..]);
-    }
-
-    /// Writes the entries `entries` hands out as the `zpx space` table: one row per entry, its
-    /// id, role, peptidoform, mass, pair, collision flag, records, occurrences, source roles, and
-    /// representative occurrence (input, record, identifier, start, end). The header waits for the
-    /// first entry, so a build failing early writes nothing; an empty space writes the header
-    /// alone. On failure the writer may hold part of the table, which the caller discards.
-    pub fn writeTable(self: *Space, entries: *Iterator, writer: *std.Io.Writer) !void {
-        var wrote_header = false;
-        var spread: Spread = undefined;
-        var last: ?Occurrences = null;
-        // Each row's fields, written straight into the output buffer.
-        while (try entries.next()) |entry| {
-            if (!wrote_header) {
-                try writer.writeAll(table_header);
-                wrote_header = true;
-            }
-            try writeDecimal(writer, entry.id);
-            try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
-            try self.writePeptidoform(entry, writer);
-            try writer.writeByte('\t');
-            try mass.formatDaltons(entry.mass, writer);
-            try writer.writeByte('\t');
-            if (entry.pair) |pair| try writeDecimal(writer, pair);
-            try writer.writeAll(if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
-
-            // A decoy shares its target's occurrences: the spread is reused, not walked again.
-            const occurrences = entry.occurrences;
-            if (last == null or !last.?.same(occurrences)) {
-                spread = occurrences.spread();
-                last = occurrences;
-            }
-            try writer.writeByte('\t');
-            try writeDecimal(writer, spread.records);
-            try writer.writeByte('\t');
-            try writeDecimal(writer, occurrences.len());
-            try writer.writeByte('\t');
-            var first_source = true;
-            for ([_]InputRole{ .target, .contaminant, .entrapment, .decoy }) |role| {
-                if (!spread.sources.contains(role)) continue;
-                if (!first_source) try writer.writeByte(',');
-                first_source = false;
-                try writer.writeAll(@tagName(role));
-            }
-            const first = spread.first;
-            const holder = self.record(first.record);
-            try writer.writeByte('\t');
-            try writeDecimal(writer, holder.input);
-            try writer.writeByte('\t');
-            try writeDecimal(writer, holder.ordinal);
-            try writer.writeByte('\t');
-            try writer.writeAll(holder.identifier);
-            try writer.writeByte('\t');
-            try writeDecimal(writer, first.start);
-            try writer.writeByte('\t');
-            try writeDecimal(writer, first.end);
-            try writer.writeByte('\n');
-        }
-        // The header waits for the first entry so that a build failing early writes nothing.
-        if (!wrote_header) try writer.writeAll(table_header);
     }
 
     fn term(self: *const Space, id: u8) []const u8 {
@@ -1277,7 +1209,7 @@ pub const Iterator = struct {
                         const target = &self.forms.items[source.forms_start + at];
                         pair.* = .{ .key = mirroredKey(&target.placement, source.residues_len, space.side), .target = @intCast(at) };
                     }
-                    if (pairs.len > 1) sort(KeyPair, pairs, KeyPairOrder{});
+                    if (pairs.len > 1) sort.introsort(KeyPair, pairs, KeyPairOrder{});
                     decoy_run.forms_start = @intCast(first);
                     try self.forms.ensureUnusedCapacity(allocator, pairs.len);
                     for (pairs, 0..) |pair, at| {
@@ -1306,7 +1238,7 @@ pub const Iterator = struct {
                     });
                 }
                 const generated = self.forms.items[first..];
-                if (generated.len > 1) sort(Form, generated, FormOrder{});
+                if (generated.len > 1) sort.introsort(Form, generated, FormOrder{});
                 for (generated, 0..) |form, at| {
                     self.forms.items[source.forms_start + (form.pair - source.first)].pair = self.runs.items[run].first + @as(u32, @intCast(at));
                 }
@@ -1419,7 +1351,7 @@ pub const Iterator = struct {
             run.forms_len = @intCast(forms.len);
             return;
         }
-        sort(Form, forms, FormOrder{});
+        sort.introsort(Form, forms, FormOrder{});
         // Forms equal across `ends` values are one entry.
         var kept: usize = 0;
         for (forms) |form| {
@@ -1517,7 +1449,7 @@ const AnywhereWalk = struct {
 const KeyPair = struct { key: u64, target: u32 };
 
 const KeyPairOrder = struct {
-    fn lessThan(_: KeyPairOrder, a: *const KeyPair, b: *const KeyPair) bool {
+    pub fn lessThan(_: KeyPairOrder, a: *const KeyPair, b: *const KeyPair) bool {
         return a.key < b.key;
     }
 };
@@ -1582,46 +1514,11 @@ const Expansion = struct {
     }
 };
 
-/// The most parts `distribute` takes.
-const max_parts = 2048;
-
-/// Moves every item to its part, `digit.of(item)`, in place, the parts in increasing order: each
-/// item goes straight to its part, the one it displaces taking its turn. `ends` comes back with
-/// where each part ends.
-fn distribute(comptime T: type, items: []T, ends: []u32, digit: anytype) void {
-    std.debug.assert(ends.len <= max_parts);
-    @memset(ends, 0);
-    for (items) |item| ends[digit.of(item)] += 1;
-    var heads_buffer: [max_parts]u32 = undefined;
-    const heads = heads_buffer[0..ends.len];
-    var total: u32 = 0;
-    for (heads, ends) |*head, *end| {
-        head.* = total;
-        total += end.*;
-        end.* = total;
-    }
-    for (0..ends.len) |part| {
-        while (heads[part] < ends[part]) {
-            var value = items[heads[part]];
-            var key = digit.of(value);
-            while (key != part) {
-                const displaced = items[heads[key]];
-                items[heads[key]] = value;
-                heads[key] += 1;
-                value = displaced;
-                key = digit.of(value);
-            }
-            items[heads[part]] = value;
-            heads[part] += 1;
-        }
-    }
-}
-
 /// Sorts span occurrences by `ItemOrder`: in place by key (mass, role, first four residues), a
 /// digit of up to 11 bits at a time from the top, about one part per item, then each part of one
 /// key by its residues past the fourth.
 fn sortItems(items: []Item, order: ItemOrder) void {
-    if (items.len <= 32) return sort(Item, items, order);
+    if (items.len <= 32) return sort.introsort(Item, items, order);
     var low: u64 = std.math.maxInt(u64);
     var high: u64 = 0;
     for (items) |item| {
@@ -1633,12 +1530,12 @@ fn sortItems(items: []Item, order: ItemOrder) void {
     const bits: u7 = 64 - @as(u7, @clz(high - low));
     const shift: u6 = if (bits > digit_bits) @intCast(bits - digit_bits) else 0;
     const parts = @as(usize, 1) << @intCast(@min(bits, digit_bits));
-    var tails_buffer: [max_parts]u32 = undefined;
+    var tails_buffer: [sort.max_parts]u32 = undefined;
     const tails = tails_buffer[0..parts];
-    distribute(Item, items, tails, struct {
+    sort.distribute(Item, items, tails, struct {
         low: u64,
         shift: u6,
-        fn of(self: @This(), item: Item) usize {
+        pub fn of(self: @This(), item: Item) usize {
             return @intCast((item.key - self.low) >> self.shift);
         }
     }{ .low = low, .shift = shift });
@@ -1655,10 +1552,10 @@ fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
     if (items.len <= 32) return sortSameKey(items, order, 32);
     // Per role, part 0: peptides that end at `depth`; 1 to 26: the residue there, A to Z.
     var tails: [27 * 2]u32 = undefined;
-    distribute(Item, items, &tails, struct {
+    sort.distribute(Item, items, &tails, struct {
         order: ItemOrder,
         depth: usize,
-        fn of(self: @This(), item: Item) usize {
+        pub fn of(self: @This(), item: Item) usize {
             return self.order.digit(item, self.depth);
         }
     }{ .order = order, .depth = depth });
@@ -1677,7 +1574,7 @@ fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
 /// offsets alone, and each side is sorted the same way, by comparison past `budget` partitions.
 fn sortSameKey(items: []Item, order: ItemOrder, budget: usize) void {
     if (items.len < 2) return;
-    if (budget == 0) return sort(Item, items, order);
+    if (budget == 0) return sort.introsort(Item, items, order);
     const pivot = items[items.len / 2];
     const residues = order.residues[pivot.offset..][0..pivot.len];
     var less: usize = 0;
@@ -1697,13 +1594,13 @@ fn sortSameKey(items: []Item, order: ItemOrder, budget: usize) void {
             },
         }
     }
-    sort(Item, items[less..greater], OffsetOrder{});
+    sort.introsort(Item, items[less..greater], OffsetOrder{});
     sortSameKey(items[0..less], order, budget - 1);
     sortSameKey(items[greater..], order, budget - 1);
 }
 
 const OffsetOrder = struct {
-    fn lessThan(_: OffsetOrder, a: *const Item, b: *const Item) bool {
+    pub fn lessThan(_: OffsetOrder, a: *const Item, b: *const Item) bool {
         return a.offset < b.offset;
     }
 };
@@ -1711,20 +1608,20 @@ const OffsetOrder = struct {
 /// Sorts generated decoy runs by `DecoyRunOrder`, whose first `depth` residues, I read as L, are
 /// equal: in place by the residue at `depth`, then each part by comparison once it is small.
 fn sortDecoyRuns(runs: []u32, order: DecoyRunOrder, depth: usize) void {
-    if (runs.len <= 32) return sort(u32, runs, order);
+    if (runs.len <= 32) return sort.introsort(u32, runs, order);
     // Part 0: residues that end at `depth`; 1 to 26: the residue there, A to Z.
     var tails: [27]u32 = undefined;
-    distribute(u32, runs, &tails, struct {
+    sort.distribute(u32, runs, &tails, struct {
         order: DecoyRunOrder,
         depth: usize,
-        fn of(self: @This(), run: u32) usize {
+        pub fn of(self: @This(), run: u32) usize {
             return self.order.digit(run, self.depth);
         }
     }{ .order = order, .depth = depth });
     var start: u32 = 0;
     for (tails, 0..) |end, part| {
         if (end - start > 1) {
-            if (part == 0) sort(u32, runs[start..end], order) else sortDecoyRuns(runs[start..end], order, depth + 1);
+            if (part == 0) sort.introsort(u32, runs[start..end], order) else sortDecoyRuns(runs[start..end], order, depth + 1);
         }
         start = end;
     }
@@ -1746,7 +1643,7 @@ fn orderPeptides(a: []const u8, b: []const u8) std.math.Order {
 const ItemOrder = struct {
     residues: []const u8,
 
-    fn lessThan(self: ItemOrder, a: *const Item, b: *const Item) bool {
+    pub fn lessThan(self: ItemOrder, a: *const Item, b: *const Item) bool {
         if (a.key != b.key) return a.key < b.key;
         switch (orderPeptides(self.residues[a.offset..][0..a.len], self.residues[b.offset..][0..b.len])) {
             .lt => return true,
@@ -1780,7 +1677,7 @@ const DecoyRunOrder = struct {
         return residue.foldLetter(self.scratch[run.offset + depth]) - 'A' + 1;
     }
 
-    fn lessThan(self: DecoyRunOrder, a: *const u32, b: *const u32) bool {
+    pub fn lessThan(self: DecoyRunOrder, a: *const u32, b: *const u32) bool {
         const x = self.runs[a.*].prefix;
         const y = self.runs[b.*].prefix;
         if (x != y) return x < y;
@@ -1789,7 +1686,7 @@ const DecoyRunOrder = struct {
 };
 
 const FormOrder = struct {
-    fn lessThan(_: FormOrder, a: *const Form, b: *const Form) bool {
+    pub fn lessThan(_: FormOrder, a: *const Form, b: *const Form) bool {
         if (a.key != wide_key and b.key != wide_key) return a.key < b.key;
         return Placement.order(&a.placement, &b.placement) == .lt;
     }
@@ -1879,79 +1776,6 @@ inline fn packMarks(slots: anytype, ids: anytype, len: usize) u64 {
 
 const wide_key = std.math.maxInt(u64);
 
-/// Sorts `items` by `order.lessThan`: an introsort that moves whole values and inserts by
-/// shifting. Values here are wide, and `std.sort` swaps them byte by byte.
-fn sort(comptime T: type, items: []T, order: anytype) void {
-    if (items.len < 2) return;
-    introsort(T, items, order, 2 * std.math.log2_int(usize, items.len));
-}
-
-fn introsort(comptime T: type, all: []T, order: anytype, depth_limit: usize) void {
-    var items = all;
-    var depth = depth_limit;
-    while (items.len > 16) {
-        if (depth == 0) {
-            const Context = struct {
-                items: []T,
-                order: @TypeOf(order),
-
-                pub fn lessThan(self: @This(), a: usize, b: usize) bool {
-                    return self.order.lessThan(&self.items[a], &self.items[b]);
-                }
-
-                pub fn swap(self: @This(), a: usize, b: usize) void {
-                    std.mem.swap(T, &self.items[a], &self.items[b]);
-                }
-            };
-            std.sort.heapContext(0, items.len, Context{ .items = items, .order = order });
-            return;
-        }
-        depth -= 1;
-        // Median of three to the front as the pivot, then a Hoare partition around it.
-        const middle = items.len / 2;
-        const last = items.len - 1;
-        if (order.lessThan(&items[middle], &items[0])) swapValues(T, items, middle, 0);
-        if (order.lessThan(&items[last], &items[middle])) {
-            swapValues(T, items, last, middle);
-            if (order.lessThan(&items[middle], &items[0])) swapValues(T, items, middle, 0);
-        }
-        swapValues(T, items, 0, middle);
-        var low: usize = 1;
-        var high: usize = last;
-        while (true) {
-            while (order.lessThan(&items[low], &items[0])) low += 1;
-            while (order.lessThan(&items[0], &items[high])) high -= 1;
-            if (low >= high) break;
-            swapValues(T, items, low, high);
-            low += 1;
-            high -= 1;
-        }
-        swapValues(T, items, 0, high);
-        // Recurse into the smaller side, loop on the larger.
-        if (high < items.len - high) {
-            introsort(T, items[0..high], order, depth);
-            items = items[high + 1 ..];
-        } else {
-            introsort(T, items[high + 1 ..], order, depth);
-            items = items[0..high];
-        }
-    }
-    if (items.len < 2) return;
-    for (1..items.len) |i| {
-        if (!order.lessThan(&items[i], &items[i - 1])) continue;
-        const value = items[i];
-        var j = i;
-        while (j > 0 and order.lessThan(&value, &items[j - 1])) : (j -= 1) items[j] = items[j - 1];
-        items[j] = value;
-    }
-}
-
-fn swapValues(comptime T: type, items: []T, a: usize, b: usize) void {
-    const value = items[a];
-    items[a] = items[b];
-    items[b] = value;
-}
-
 /// Writes a decoy's residues: the cleavage-side residue in place, the rest reversed.
 fn writeDecoy(side: rules.Direction, residues: []const u8, out: []u8) void {
     const len = residues.len;
@@ -1997,36 +1821,6 @@ test "[unit] - [search space]: decoy positions keep the cleavage-side residue an
     }
 }
 
-test "[unit] - [search space]: the sort orders any input, duplicates and runs included" {
-    const Order = struct {
-        fn lessThan(_: @This(), a: *const u32, b: *const u32) bool {
-            return a.* < b.*;
-        }
-    };
-    var prng = std.Random.DefaultPrng.init(0x5017);
-    const random = prng.random();
-    var values: [3000]u32 = undefined;
-    var expected: [3000]u32 = undefined;
-    for (0..300) |trial| {
-        const len = random.uintLessThan(usize, values.len);
-        const spread = 1 + random.uintLessThan(u32, 50) * @as(u32, @intCast(trial % 3));
-        for (values[0..len], 0..) |*value, index| value.* = switch (trial % 4) {
-            0 => random.uintLessThan(u32, spread + 1),
-            1 => @intCast(index),
-            2 => @intCast(len - index),
-            else => random.int(u32),
-        };
-        @memcpy(expected[0..len], values[0..len]);
-        std.sort.pdq(u32, expected[0..len], {}, std.sort.asc(u32));
-        sort(u32, values[0..len], Order{});
-        try std.testing.expectEqualSlices(u32, expected[0..len], values[0..len]);
-    }
-    // The depth limit sends a hostile input to the heap sort; it still sorts.
-    for (values[0..64], 0..) |*value, index| value.* = @intCast(64 - index);
-    introsort(u32, values[0..64], Order{}, 0);
-    for (values[0..64], 1..) |value, want| try std.testing.expectEqual(@as(u32, @intCast(want)), value);
-}
-
 test "[unit] - [search space]: occurrences of one key sort as by comparison" {
     // Copies of a few peptides, I/L variants among them, at shuffled offsets in one store.
     const peptides = [_][]const u8{ "PEPTIDEK", "PEPTLDEK", "PEPTIDEI", "PEPTLDEL", "PEPTIDE", "PEPTIDEKA" };
@@ -2044,7 +1838,7 @@ test "[unit] - [search space]: occurrences of one key sort as by comparison" {
     random.shuffle(Item, &items);
     const order = ItemOrder{ .residues = &store };
     var expected = items;
-    sort(Item, &expected, order);
+    sort.introsort(Item, &expected, order);
     for ([_]usize{ 32, 1, 0 }) |budget| {
         var actual = items;
         sortSameKey(&actual, order, budget);
@@ -2092,7 +1886,7 @@ test "[unit] - [search space]: placement keys order as placements, and mirroring
                     moved[at] = .{ to, id };
                 }
                 std.mem.sort(struct { u32, u8 }, moved[0..a.len], {}, struct {
-                    fn lessThan(_: void, x: struct { u32, u8 }, y: struct { u32, u8 }) bool {
+                    pub fn lessThan(_: void, x: struct { u32, u8 }, y: struct { u32, u8 }) bool {
                         return x[0] < y[0];
                     }
                 }.lessThan);

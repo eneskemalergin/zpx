@@ -10,6 +10,8 @@ const decoy_command = @import("decoy_command");
 const digest = @import("digest");
 const mass = @import("mass");
 const fasta = @import("fasta");
+const inputs = @import("inputs");
+const overlap = @import("overlap");
 const random = @import("random");
 const residue = @import("residue");
 const rules = @import("rules");
@@ -274,7 +276,7 @@ test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narr
         .{ .name = "lys-n-before-k", .side = .before, .residues = "K" },
         .{ .name = "no-cleavage", .side = .after, .residues = "" },
     }) |expected| {
-        const found = decoy.cleavageOf((try rules.resolve(expected.name)).rule).?;
+        const found = transform.cleavageOf((try rules.resolve(expected.name)).rule).?;
         try std.testing.expectEqual(expected.side, found.side);
         try std.testing.expect(found.residues.eql(residue.Set.init(expected.residues)));
     }
@@ -287,7 +289,7 @@ test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narr
         .{ .name = "lysarginase", .side = .before, .residues = "KR" },
         .{ .name = "caspase-3", .side = .after, .residues = "D" },
     }) |expected| {
-        const found = decoy.cleavageOf((try rules.resolve(expected.name)).rule).?;
+        const found = transform.cleavageOf((try rules.resolve(expected.name)).rule).?;
         try std.testing.expectEqual(expected.side, found.side);
         try std.testing.expect(found.residues.eql(residue.Set.init(expected.residues)));
     }
@@ -297,7 +299,7 @@ test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narr
     defer without_side.deinit(std.testing.allocator);
     for (rules.catalogIds()) |name| {
         const profile = rules.resolve(name) catch continue;
-        if (decoy.cleavageOf(profile.rule) == null) try without_side.append(std.testing.allocator, name);
+        if (transform.cleavageOf(profile.rule) == null) try without_side.append(std.testing.allocator, name);
     }
     const expected_without = [_][]const u8{ "hydroxylamine", "pepsin-ph2", "pepsin-ph2-start-anchored", "pepsin-1-3", "formic-acid" };
     try std.testing.expectEqual(expected_without.len, without_side.items.len);
@@ -525,7 +527,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
         const residue_masses = if (generator.below(2) == 0) mass.Residues.standard() else shifted;
-        var analysis = try decoy.overlap.Analysis.init(allocator, set, residue_masses, &spill_area, .{ .duplicates = true });
+        var analysis = try overlap.Analysis.init(allocator, set, residue_masses, &spill_area, .{ .duplicates = true });
         defer analysis.deinit();
         // Duplicates go through one-record runs and merge rounds.
         for ([_]*spill.Sorter{ &analysis.duplicates.?.names, &analysis.duplicates.?.sequences }) |sorter| {
@@ -549,7 +551,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
             const len: usize = @intCast(generator.below(sequence.len));
             // Few letters, so groups share peptides, I/L pairs, and whole sequences; X has no mass.
             for (sequence[0..len]) |*byte| byte.* = "AKRILGX"[@intCast(generator.below(7))];
-            const group: decoy.InputRole = @enumFromInt(generator.below(4));
+            const group: inputs.Role = @enumFromInt(generator.below(4));
             var name: [3]u8 = .{ 'P', 'A' + @as(u8, @intCast(generator.below(4))), 'A' + @as(u8, @intCast(generator.below(4))) };
             try analysis.add(group, "", &name, sequence[0..len]);
             try names.add(allocator, &name, false);
@@ -635,7 +637,7 @@ fn runJob(input: []const u8, options: decoy.Options, pass: decoy.Pass, buffer: [
     return runRole(input, .target, options, pass, buffer);
 }
 
-fn runRole(input: []const u8, role: decoy.InputRole, options: decoy.Options, pass: decoy.Pass, buffer: []u8) !JobRun {
+fn runRole(input: []const u8, role: inputs.Role, options: decoy.Options, pass: decoy.Pass, buffer: []u8) !JobRun {
     var source = std.Io.Reader.fixed(input);
     var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
     defer reader.deinit();
@@ -735,21 +737,21 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
     const allocator = std.testing.allocator;
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: fasta.Failure = .{};
-    const input = decoy.Input{ .path = "tests/data/decoy.fa", .role = .target };
-    const many = [_]decoy.Input{input} ** (decoy.max_report_inputs + 1);
-    try std.testing.expectError(error.TooManyInputs, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &many }, &writer, &failure));
+    var failure: inputs.Failure = .{};
+    const input = inputs.Input{ .path = "tests/data/decoy.fa", .role = .target };
+    const many = [_]inputs.Input{input} ** (inputs.max_inputs + 1);
+    try std.testing.expectError(error.TooManyInputs, inputs.Inputs.init(&many));
     const copies: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = decoy.max_entrapment_copies + 1 };
-    try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .options = copies, .inputs = &.{input} }, &writer, &failure));
+    try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .options = copies, .inputs = &(try inputs.Inputs.init(&.{input})) }, &writer, &failure));
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    var analysis = try decoy.overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, .{});
+    var analysis = try overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, .{});
     defer analysis.deinit();
-    try std.testing.expectError(error.AnalysisWithoutDuplicates, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &.{input}, .analysis = &analysis }, &writer, &failure));
+    try std.testing.expectError(error.AnalysisWithoutDuplicates, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &(try inputs.Inputs.init(&.{input})), .analysis = &analysis }, &writer, &failure));
     // Standard input is read once, by one pass.
-    const stdin = decoy.Input{ .path = "-", .role = .target };
-    try std.testing.expectError(error.RepeatedStandardInput, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &.{ stdin, stdin } }, &writer, &failure));
-    try std.testing.expectError(error.TargetsFirstFromStdin, decoy.run(allocator, std.testing.io, .{ .options = .{}, .order = .@"targets-first", .inputs = &.{stdin} }, &writer, &failure));
+    const stdin = inputs.Input{ .path = "-", .role = .target };
+    try std.testing.expectError(error.RepeatedStandardInput, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &(try inputs.Inputs.init(&.{ stdin, stdin })) }, &writer, &failure));
+    try std.testing.expectError(error.TargetsFirstFromStdin, decoy.run(allocator, std.testing.io, .{ .options = .{}, .order = .@"targets-first", .inputs = &(try inputs.Inputs.init(&.{stdin})) }, &writer, &failure));
 }
 
 test "[edge] - [decoy job]: entrapment names keep their copy numbers with the longest tags" {
@@ -762,8 +764,8 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
     };
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var failure: fasta.Failure = .{};
-    _ = try decoy.run(allocator, std.testing.io, .{ .options = options, .inputs = &.{.{ .path = "tests/data/decoy.fa", .role = .target }} }, &output.writer, &failure);
+    var failure: inputs.Failure = .{};
+    _ = try decoy.run(allocator, std.testing.io, .{ .options = options, .inputs = &(try inputs.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }})) }, &output.writer, &failure);
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(allocator);
     var lines = std.mem.splitScalar(u8, output.written(), '\n');
@@ -791,20 +793,20 @@ test "[unit] - [decoy job]: rejects unusable tags and rule-dependent methods wit
     // Entrapment generation keeps each rule's sites, so it needs a rule too.
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: fasta.Failure = .{};
-    const job = decoy.Job{ .options = .{ .entrapment_copies = 1 }, .inputs = &.{.{ .path = "tests/data/decoy.fa", .role = .target }} };
+    var failure: inputs.Failure = .{};
+    const job = decoy.Job{ .options = .{ .entrapment_copies = 1 }, .inputs = &(try inputs.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }})) };
     try std.testing.expectError(error.MissingDecoyRule, decoy.run(std.testing.allocator, std.testing.io, job, &writer, &failure));
 }
 
 test "[unit] - [decoy job]: the report names the rule entrapment generation uses" {
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    const inputs = [_]decoy.Input{.{ .path = "in.fa", .role = .target }};
+    const listed = [_]inputs.Input{.{ .path = "in.fa", .role = .target }};
     const options: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = 1 };
-    try decoy.writeReport(&writer, &inputs, options, .interleaved, .{}, null, null);
+    try decoy.writeReport(&writer, &listed, options, .interleaved, .{}, null, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"rule\": \"trypsin\"") != null);
     const without: decoy.Options = .{ .entrapment_copies = 1 };
-    try std.testing.expectError(error.MissingDecoyRule, decoy.writeReport(&writer, &inputs, without, .interleaved, .{}, null, null));
+    try std.testing.expectError(error.MissingDecoyRule, decoy.writeReport(&writer, &listed, without, .interleaved, .{}, null, null));
 }
 
 test "[unit] - [decoy job]: the report names every setting and count" {
@@ -814,8 +816,8 @@ test "[unit] - [decoy job]: the report names every setting and count" {
     var counts: decoy.Counts = .{ .tagged = 1 };
     counts.roles.set(.targets, .{ .records = 4, .residues = 9, .decoys = 3 });
     counts.roles.set(.contaminants, .{ .records = 1, .residues = 2 });
-    const inputs = [_]decoy.Input{ .{ .path = "in\"put.fa", .role = .target }, .{ .path = "crap.fa", .role = .contaminant } };
-    try decoy.writeReport(&writer, &inputs, options, .@"targets-first", counts, null, null);
+    const listed = [_]inputs.Input{ .{ .path = "in\"put.fa", .role = .target }, .{ .path = "crap.fa", .role = .contaminant } };
+    try decoy.writeReport(&writer, &listed, options, .@"targets-first", counts, null, null);
     try std.testing.expectEqualStrings(
         \\{
         \\  "schema": "zpx.decoy-report.v2",

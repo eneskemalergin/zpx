@@ -6,7 +6,9 @@ const std = @import("std");
 
 const cli = @import("cli");
 const command = @import("command");
+const document = @import("document");
 const digest = @import("digest");
+const digest_command = @import("digest_command");
 const fasta = @import("fasta");
 const fuzz = @import("fuzz");
 const mass = @import("mass");
@@ -143,7 +145,7 @@ fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u
     var output: std.Io.Writer.Allocating = .init(allocator);
     var cursor = cli.Args.init(args);
     errdefer output.deinit();
-    _ = try command.run(allocator, std.testing.io, &cursor, &output.writer, null);
+    _ = try digest_command.run(allocator, std.testing.io, &cursor, &output.writer, null);
     return output.toOwnedSlice();
 }
 
@@ -483,7 +485,7 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
     };
     const definition = @import("definition");
     for (cases) |case| {
-        var detail: rules.RuleFileDiagnostic = .{};
+        var detail: document.Diagnostic = .{};
         try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, case.document, &detail));
         try std.testing.expectEqualStrings(case.field, detail.field().?);
         try std.testing.expectEqualStrings(case.message, detail.message.?);

@@ -13,7 +13,7 @@ const HELP_TEXT =
     "       zpx mods --explain MOD\n" ++
     "       zpx mods --mass DELTA [--tolerance DA] [--combinations 1|2]\n" ++
     "\n" ++
-    "The Unimod snapshot of " ++ mods.unimod_snapshot ++ ", every record compiled in; deltas sum AME2020 element masses over each composition.\n" ++
+    "The Unimod snapshot of " ++ mods.catalog.snapshot ++ ", every record compiled in; deltas sum AME2020 element masses over each composition.\n" ++
     "--list writes TSV: accession, name, delta, unimod_delta (as Unimod tabulates it), formula (usable as Formula:), and sites (Unimod's specificities as positions, ; between them).\n" ++
     "--explain MOD explains a declaration ([Oxidation]@M^2) or a bare term (Oxidation, UNIMOD:35, Formula:C2H3NO, +15.994915), one key per line: term, accession, name, delta, unimod_delta, formula, and unimod_sites, then for a declaration positions, cap, and within_unimod_sites (whether Unimod's sites cover every position).\n" ++
     "--mass DELTA writes TSV of every record whose delta is within --tolerance daltons of DELTA (default 0.01); --combinations 2 (default 1) adds every unordered pair of records whose summed delta is.\n" ++
@@ -80,11 +80,11 @@ pub fn run(
 
 fn writeList(writer: *std.Io.Writer) !void {
     try writer.writeAll("accession\tname\tdelta\tunimod_delta\tformula\tsites\n");
-    for (0..mods.unimod_count) |index| {
-        try writer.print("{d}\t{s}\t", .{ mods.unimodAccession(index), mods.unimodName(index) });
-        try writeSigned(mods.unimodDelta(index), writer);
-        try writer.print("\t{s}\t", .{mods.unimodTabulated(index)});
-        try mods.writeUnimodFormula(index, writer);
+    for (0..mods.catalog.count) |index| {
+        try writer.print("{d}\t{s}\t", .{ mods.catalog.accession(index), mods.catalog.name(index) });
+        try writeSigned(mods.catalog.delta(index), writer);
+        try writer.print("\t{s}\t", .{mods.catalog.tabulated(index)});
+        try mods.catalog.writeFormula(index, writer);
         try writer.writeByte('\t');
         try writeSites(index, ";", writer);
         try writer.writeByte('\n');
@@ -92,9 +92,9 @@ fn writeList(writer: *std.Io.Writer) !void {
 }
 
 fn writeSites(index: usize, separator: []const u8, writer: *std.Io.Writer) !void {
-    for (mods.unimodSites(index), 0..) |site, at| {
+    for (mods.catalog.sites(index), 0..) |site, at| {
         if (at > 0) try writer.writeAll(separator);
-        try mods.writeSite(site, writer);
+        try mods.catalog.writeSite(site, writer);
     }
 }
 
@@ -106,14 +106,14 @@ fn writeExplanation(text: []const u8, writer: *std.Io.Writer, diagnostic: ?*comm
     };
     try writer.print("term: {s}\n", .{declaration.term});
     if (declaration.record) |record| {
-        try writer.print("accession: UNIMOD:{d}\nname: {s}\n", .{ mods.unimodAccession(record), mods.unimodName(record) });
+        try writer.print("accession: UNIMOD:{d}\nname: {s}\n", .{ mods.catalog.accession(record), mods.catalog.name(record) });
     }
     try writer.writeAll("delta: ");
     try writeSigned(declaration.delta, writer);
     try writer.writeByte('\n');
     if (declaration.record) |record| {
-        try writer.print("unimod_delta: {s}\nformula: ", .{mods.unimodTabulated(record)});
-        try mods.writeUnimodFormula(record, writer);
+        try writer.print("unimod_delta: {s}\nformula: ", .{mods.catalog.tabulated(record)});
+        try mods.catalog.writeFormula(record, writer);
         try writer.writeAll("\nunimod_sites: ");
         try writeSites(record, ", ", writer);
         try writer.writeByte('\n');
@@ -127,17 +127,17 @@ fn writeExplanation(text: []const u8, writer: *std.Io.Writer, diagnostic: ?*comm
 }
 
 fn writeMatches(allocator: std.mem.Allocator, target: mass.Delta, tolerance: mass.Mass, pairs: bool, writer: *std.Io.Writer) !void {
-    var found = try mods.MassMatches.find(allocator, target, tolerance, pairs);
+    var found = try mods.catalog.MassMatches.find(allocator, target, tolerance, pairs);
     defer found.deinit(allocator);
     try writer.writeAll("error\tdelta\taccessions\tnames\n");
     for (found.matches.items) |match| {
         try writeSigned(match.error_nda, writer);
         try writer.writeByte('\t');
         try writeSigned(match.error_nda + target, writer);
-        try writer.print("\t{d}", .{mods.unimodAccession(match.first)});
-        if (match.second) |second| try writer.print("+{d}", .{mods.unimodAccession(second)});
-        try writer.print("\t{s}", .{mods.unimodName(match.first)});
-        if (match.second) |second| try writer.print("+{s}", .{mods.unimodName(second)});
+        try writer.print("\t{d}", .{mods.catalog.accession(match.first)});
+        if (match.second) |second| try writer.print("+{d}", .{mods.catalog.accession(second)});
+        try writer.print("\t{s}", .{mods.catalog.name(match.first)});
+        if (match.second) |second| try writer.print("+{s}", .{mods.catalog.name(second)});
         try writer.writeByte('\n');
     }
 }

@@ -7,6 +7,7 @@ const cli = @import("cli");
 const command = @import("command");
 const check_command = @import("check_command");
 const decoy_command = @import("decoy_command");
+const digest_command = @import("digest_command");
 const mods_command = @import("mods_command");
 const rules_command = @import("rules_command");
 const space_command = @import("space_command");
@@ -113,7 +114,7 @@ fn run(
 /// The commands by name. Each takes the allocator, I/O, its arguments, standard output, and a
 /// diagnostic to fill on failure.
 const commands = .{
-    .{ "digest", command.run },
+    .{ "digest", digest_command.run },
     .{ "rules", rules_command.run },
     .{ "decoy", decoy_command.run },
     .{ "check", check_command.run },

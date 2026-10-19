@@ -6,7 +6,6 @@
 
 const std = @import("std");
 
-const READ_BUFFER_BYTES: usize = 64 * 1024;
 const SIMD_CHUNK: usize = 32;
 const SimdBytes = @Vector(SIMD_CHUNK, u8);
 
@@ -64,38 +63,10 @@ pub const IssueLog = struct {
     }
 };
 
-/// Where a job stopped in one of its inputs, kept after the input's reader is gone.
-pub const Failure = struct {
-    /// The input's index in the job's list; null while nothing has failed in an input.
-    input: ?usize = null,
-    /// One-based line and byte column, zero when the input could not be opened.
-    line: usize = 0,
-    column: usize = 0,
-    byte: ?u8 = null,
-    /// The error from opening or reading the file, when there was one.
-    cause: ?anyerror = null,
-    /// The zero-based record the job refused, when it refused one.
-    record: ?usize = null,
-};
-
-/// Opens input `index` of a job, one path or `-` for standard input. When it cannot, `failure`
-/// names the input and the cause.
-pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, index: usize, failure: *Failure) error{ OutOfMemory, InputOpenFailed }!Reader {
-    return Reader.open(allocator, io, path) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        failure.* = .{ .input = index, .cause = err };
-        return error.InputOpenFailed;
-    };
-}
-
 /// Reads one FASTA input and returns borrowed protein records.
 pub const Reader = struct {
     allocator: std.mem.Allocator,
-    io: ?std.Io = null,
     reader: *std.Io.Reader,
-    owned_file_reader: ?*std.Io.File.Reader = null,
-    owned_file: ?std.Io.File = null,
-    read_buffer: []u8 = &[_]u8{},
     line: std.ArrayList(u8) = .empty,
     header: std.ArrayList(u8) = .empty,
     pending_header: std.ArrayList(u8) = .empty,
@@ -118,37 +89,6 @@ pub const Reader = struct {
     /// With a log, malformed records are logged and read past instead of failing (`IssueKind`).
     issues: ?*IssueLog = null,
 
-    /// Opens one path or standard input when `path` is `-`. The reader borrows `path`.
-    pub fn open(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        path: []const u8,
-    ) (std.Io.File.OpenError || std.mem.Allocator.Error)!Reader {
-        const is_stdin = std.mem.eql(u8, path, "-");
-        const file = if (is_stdin)
-            std.Io.File.stdin()
-        else
-            try std.Io.Dir.cwd().openFile(io, path, .{});
-        errdefer if (!is_stdin) file.close(io);
-
-        const read_buffer = try allocator.alloc(u8, READ_BUFFER_BYTES);
-        errdefer allocator.free(read_buffer);
-
-        const file_reader = try allocator.create(std.Io.File.Reader);
-        errdefer allocator.destroy(file_reader);
-
-        file_reader.* = std.Io.File.readerStreaming(file, io, read_buffer);
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .reader = &file_reader.interface,
-            .owned_file_reader = file_reader,
-            .owned_file = if (is_stdin) null else file,
-            .read_buffer = read_buffer,
-            .source_id = path,
-        };
-    }
-
     /// Creates a reader over caller-owned input and source identity. Both remain borrowed.
     /// Buffered and unbuffered input are accepted; unbuffered input is read one byte at a time.
     pub fn init(
@@ -163,27 +103,12 @@ pub const Reader = struct {
         };
     }
 
-    /// Releases owned buffers and closes a file opened by `open`. It does not close a caller-owned reader.
+    /// Releases the reader's buffers. It does not close the input.
     pub fn deinit(self: *Reader) void {
-        if (self.owned_file_reader) |file_reader| self.allocator.destroy(file_reader);
-        if (self.owned_file) |file| file.close(self.io.?);
-        if (self.read_buffer.len != 0) self.allocator.free(self.read_buffer);
         self.line.deinit(self.allocator);
         self.header.deinit(self.allocator);
         self.pending_header.deinit(self.allocator);
         self.sequence.deinit(self.allocator);
-    }
-
-    /// Records in `failure` where this reader, input `index` of a job, failed, when it did.
-    pub fn recordFailure(self: *const Reader, index: usize, failure: *Failure) void {
-        if (self.failure == null) return;
-        failure.* = .{
-            .input = index,
-            .line = self.line_number,
-            .column = self.failure_column,
-            .byte = self.failure_byte,
-            .cause = if (self.owned_file_reader) |file_reader| file_reader.err else null,
-        };
     }
 
     /// Returns the next record. The record borrows `self` until the next call.

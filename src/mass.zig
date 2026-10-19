@@ -278,8 +278,6 @@ pub const Window = struct {
     min: Mass = 0,
     /// `maxInt` sets no upper bound.
     max: Mass = std.math.maxInt(Mass),
-    /// Residue masses with any fixed modifications applied.
-    residues: Residues = .standard(),
 };
 
 /// Residue masses for 'A' to 'Z', fixed modifications included; 0 means the residue has no mass.

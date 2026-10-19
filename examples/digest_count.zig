@@ -14,10 +14,10 @@ pub fn main(init: std.process.Init) !void {
 
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);
-    var reader = try zpx.fasta.Reader.open(init.gpa, init.io, args[1]);
-    defer reader.deinit();
+    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1]);
+    defer input.deinit();
 
-    _ = try zpx.digest.runReader(init.gpa, &reader, .{
+    _ = try zpx.digest.runReader(init.gpa, &input.reader, .{
         .set = .{ .profile = try zpx.rules.resolve(args[2]) },
         .format = .count,
     }, &stdout.interface);

@@ -10,6 +10,54 @@ const random = @import("random");
 const residue = @import("residue");
 const rules = @import("rules");
 
+/// Where a rule's cleavage residues sit and which residues they are: what `reverse-switch` and
+/// `pseudo-reverse` need from a rule.
+pub const Cleavage = struct {
+    side: rules.Direction,
+    residues: residue.Set,
+};
+
+/// A residue-set rule's direction and cut residues, without its restriction. For a context rule,
+/// an accepted alternative points to the side of the bond it constrains more narrowly next to the
+/// bond (an unconstrained side is the widest): chymotrypsin's F, W, or Y before the bond rather
+/// than any residue but P after it. Alternatives that constrain both sides equally (trypsin's
+/// W-K|P) do not point. Every other alternative must point to the same side, at least one must,
+/// and every alternative must constrain that side; the residues are the union of those sets. A
+/// rule that never cuts has no residues.
+pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
+    return switch (rule) {
+        .pockets => |pocket_rule| .{ .side = pocket_rule.direction, .residues = pocket_rule.cut },
+        .no_cleavage => .{ .side = .after, .residues = .{} },
+        .context => |context| {
+            var side: ?rules.Direction = null;
+            for (context.alternatives) |alternative| {
+                const before = nearestWidth(alternative.match.before);
+                const after = nearestWidth(alternative.match.after);
+                if (before == after) continue;
+                const this_side: rules.Direction = if (before < after) .after else .before;
+                if (side != null and side.? != this_side) return null;
+                side = this_side;
+            }
+            const chosen = side orelse return null;
+            var residues: residue.Set = .{};
+            for (context.alternatives) |alternative| {
+                const sets = if (chosen == .after) alternative.match.before else alternative.match.after;
+                if (sets.len == 0) return null;
+                for (&residues.words, sets[0].words) |*word, add| word.* |= add;
+            }
+            return .{ .side = chosen, .residues = residues };
+        },
+    };
+}
+
+/// How many letters the set next to the bond admits; more than any set when there is none.
+fn nearestWidth(sets: []const residue.Set) usize {
+    if (sets.len == 0) return residue.letters.len + 1;
+    var width: usize = 0;
+    for (residue.letters) |letter| width += @intFromBool(sets[0].contains(letter));
+    return width;
+}
+
 /// Bytes past `sequence.len` in `out` that let transforms write 32 bytes at a time.
 pub const room = 32;
 
