@@ -33,7 +33,8 @@ pub const Counts = struct {
     records: usize = 0,
     residues: usize = 0,
     sites: usize = 0,
-    peptides: usize = 0,
+    /// Spans written, one per record and span.
+    occurrences: usize = 0,
     /// With a mass window: spans of the set left out because they hold a residue without a
     /// mass (B, J, X, or Z). They pass every other condition; having no mass, they are in no window.
     skipped: usize = 0,
@@ -41,7 +42,7 @@ pub const Counts = struct {
     rejected: usize = 0,
     /// With modifications: peptidoforms, spans with a slot a variable modification may take, and
     /// the most peptidoforms of one span.
-    forms: usize = 0,
+    peptidoforms: usize = 0,
     modifiable: usize = 0,
     most_forms: usize = 0,
 };
@@ -326,7 +327,7 @@ pub fn runReader(
         try addCounter(&counts.skipped, try spans.skipped());
 
         if (options.format == .count) {
-            try addCounter(&counts.peptides, try spans.count());
+            try addCounter(&counts.occurrences, try spans.count());
             continue;
         }
 
@@ -393,8 +394,8 @@ fn runForms(
                 break :found forms.rows;
             } else std.math.cast(usize, try placer.countWithin(base, window.min, window.max)) orelse return error.CounterOverflow;
             if (found == 0) continue;
-            try addCounter(&counts.peptides, 1);
-            try addCounter(&counts.forms, found);
+            try addCounter(&counts.occurrences, 1);
+            try addCounter(&counts.peptidoforms, found);
             if (placer.candidates.items.len > 0) try addCounter(&counts.modifiable, 1);
             counts.most_forms = @max(counts.most_forms, found);
         }
@@ -426,7 +427,7 @@ fn countForms(
         const forms = switch (cursor) {
             inline else => |*inner| try countRecordForms(&counter, inner, spans.options.initiator_start, record.sequence.len, &counts),
         };
-        try addCounter(&counts.forms, std.math.cast(usize, forms) orelse return error.CounterOverflow);
+        try addCounter(&counts.peptidoforms, std.math.cast(usize, forms) orelse return error.CounterOverflow);
     }
     try writeCount(writer, counts, set, true);
     return counts;
@@ -462,7 +463,7 @@ noinline fn countRecordForms(counter: *mods.Counter, cursor: anytype, after_init
             .protein_n = cleavage.startsProtein(span.start, after_initiator),
             .protein_c = span.end == len,
         });
-        counts.peptides += 1;
+        counts.occurrences += 1;
         forms = std.math.add(u64, forms, found.forms) catch return error.CounterOverflow;
         counts.modifiable += @intFromBool(found.modifiable);
         counts.most_forms = @max(counts.most_forms, std.math.cast(usize, found.forms) orelse std.math.maxInt(usize));
@@ -607,7 +608,7 @@ const Emitter = struct {
             }
             rows += 1;
         }
-        try addCounter(&self.counts.peptides, rows);
+        try addCounter(&self.counts.occurrences, rows);
     }
 };
 
@@ -615,15 +616,15 @@ const Emitter = struct {
 /// form counts with forms.
 fn writeCount(writer: *std.Io.Writer, counts: Counts, set: SpanSet, with_forms: bool) !void {
     var buffer: [160]u8 = undefined;
-    const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\tpeptides={d}", .{
+    const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\toccurrences={d}", .{
         counts.records,
         counts.residues,
         counts.sites,
-        counts.peptides,
+        counts.occurrences,
     });
     try writer.writeAll(line);
     if (set.mass != null or with_forms) try writer.print("\tskipped={d}", .{counts.skipped});
     if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
-    if (with_forms) try writer.print("\tpeptidoforms={d}\tmodifiable={d}\tmost_forms={d}", .{ counts.forms, counts.modifiable, counts.most_forms });
+    if (with_forms) try writer.print("\tpeptidoforms={d}\tmodifiable={d}\tmost_forms={d}", .{ counts.peptidoforms, counts.modifiable, counts.most_forms });
     try writer.writeAll("\n");
 }

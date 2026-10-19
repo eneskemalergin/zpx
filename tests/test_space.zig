@@ -85,8 +85,8 @@ fn buildSliced(allocator: std.mem.Allocator, settings: space.Settings, inputs: [
     // The plan's own count, span by span with the placer, equals the build's.
     const built_counts = built.counts;
     const planned = try built.plan();
-    try std.testing.expectEqual(built_counts.spans, planned.spans);
-    try std.testing.expectEqual(built_counts.forms, planned.forms);
+    try std.testing.expectEqual(built_counts.occurrences, planned.occurrences);
+    try std.testing.expectEqual(built_counts.peptidoforms, planned.peptidoforms);
     return .{ .rows = rows.items, .counts = built_counts };
 }
 
@@ -288,7 +288,7 @@ fn expectMatchesOracle(allocator: std.mem.Allocator, settings: space.Settings, i
     const expected = try oracle(allocator, settings, proteins);
     const rows = built.rows;
     try std.testing.expectEqual(expected.entries.count(), rows.len);
-    try std.testing.expectEqual(expected.forms, built.counts.forms);
+    try std.testing.expectEqual(expected.forms, built.counts.peptidoforms);
     try std.testing.expectEqual(expected.collisions, built.counts.collisions);
     const table = settings.modifications.?.residues();
     var previous: ?struct { base: u64, role: space.Role, residues: []const u8, placement: space.Placement } = null;
@@ -515,7 +515,7 @@ test "[property] - [search space]: every slice size gives the same entries" {
         const whole = try build(allocator, settings, &inputs);
         // Slices of about a half, a quarter, and a sixteenth of the spans, then a few spans each,
         // which divides crowded bins down to single masses.
-        const spans = whole.counts.spans;
+        const spans = whole.counts.occurrences;
         for ([_]u64{ spans / 2, spans / 4, spans / 16, 8, 3 }) |requested| {
             const capacity = @max(requested, 1);
             const sliced = buildSliced(allocator, settings, &inputs, @intCast(capacity)) catch |err| switch (err) {
@@ -646,8 +646,8 @@ test "[integration] - [search space]: a second iteration gives the same entries 
     try std.testing.expectEqual(@as(u64, entries[0]), totals[0].targets + totals[0].decoys);
     // The plan's own count, span by span with the placer, equals the build's.
     const planned = try built.plan();
-    try std.testing.expectEqual(totals[0].spans, planned.spans);
-    try std.testing.expectEqual(totals[0].forms, planned.forms);
+    try std.testing.expectEqual(totals[0].occurrences, planned.occurrences);
+    try std.testing.expectEqual(totals[0].peptidoforms, planned.peptidoforms);
 }
 
 test "[failure] - [search space]: refuses definitions it cannot build, inputs after the plan, and a mass too crowded for a slice" {
@@ -713,10 +713,10 @@ test "[integration] - [space command]: writes the reviewed rows, counts, and pla
     );
     const counts = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "count" });
     defer allocator.free(counts);
-    try std.testing.expectEqualStrings("records=4\tresidues=19\tspans=7\tskipped=0\tforms=7\tslices=1\tlargest=7\ttargets=5\tdecoys=5\tcollisions=4\n", counts);
+    try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\tslices=1\tlargest=7\ttargets=5\tdecoys=5\tcollisions=4\n", counts);
     const planned = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "plan" });
     defer allocator.free(planned);
-    try std.testing.expectEqualStrings("records=4\tresidues=19\tspans=7\tskipped=0\tforms=7\tslices=1\tlargest=7\n", planned);
+    try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\tslices=1\tlargest=7\n", planned);
     // A definition file gives the same space as its options.
     const from_file = try runCommand(allocator, &.{ "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--format", "count" });
     defer allocator.free(from_file);

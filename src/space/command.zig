@@ -90,8 +90,8 @@ const HELP_TEXT =
     "\n" ++
     "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
     "--format tsv writes one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
-    "--format count writes the exact counts after the build: records, residues, spans (peptide occurrences), skipped, forms (peptidoform occurrences), slices, largest (span occurrences in the largest slice), rejected under --ambiguity reject, targets, decoys, collisions.\n" ++
-    "--format plan writes the counts known before the build, from one counting pass that builds nothing: records, residues, spans, skipped, forms, slices, largest, and rejected under --ambiguity reject.\n" ++
+    "--format count writes the exact counts after the build: records, residues, occurrences (spans with a form in the mass bounds), skipped, peptidoforms (their forms in the bounds, before deduplication), slices, largest (occurrences in the largest slice), rejected under --ambiguity reject, targets, decoys, collisions.\n" ++
+    "--format plan writes the counts known before the build, from one counting pass that builds nothing: records, residues, occurrences, skipped, peptidoforms, slices, largest, and rejected under --ambiguity reject.\n" ++
     "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
     "Output from a failed command may be partial and must be discarded.\n";
 
@@ -143,8 +143,8 @@ const Request = struct {
 };
 
 fn writeCounts(writer: *std.Io.Writer, counts: space.Counts, set: digest.SpanSet, built: bool) !void {
-    try writer.print("records={d}\tresidues={d}\tspans={d}\tskipped={d}\tforms={d}\tslices={d}\tlargest={d}", .{
-        counts.records, counts.residues, counts.spans, counts.skipped, counts.forms, counts.slices, counts.largest,
+    try writer.print("records={d}\tresidues={d}\toccurrences={d}\tskipped={d}\tpeptidoforms={d}\tslices={d}\tlargest={d}", .{
+        counts.records, counts.residues, counts.occurrences, counts.skipped, counts.peptidoforms, counts.slices, counts.largest,
     });
     if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
     if (built) try writer.print("\ttargets={d}\tdecoys={d}\tcollisions={d}", .{ counts.targets, counts.decoys, counts.collisions });

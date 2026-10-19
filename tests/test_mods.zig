@@ -375,7 +375,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
 
         var expected: std.Io.Writer.Allocating = .init(allocator);
         var expected_forms: usize = 0;
-        var expected_peptides: usize = 0;
+        var expected_occurrences: usize = 0;
         var rows = std.mem.splitScalar(u8, spans_tsv, '\n');
         _ = rows.next();
         while (rows.next()) |row| {
@@ -400,7 +400,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
                 try expected.writer.writeByte('\n');
             }
             expected_forms += kept;
-            expected_peptides += @intFromBool(kept > 0);
+            expected_occurrences += @intFromBool(kept > 0);
         }
         try args.appendSlice(allocator, &.{ "--format", "forms" });
         const got = try runCommand(allocator, args.items);
@@ -416,8 +416,8 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
         args.items[args.items.len - 1] = "count";
         const count_line = try runCommand(allocator, args.items);
         if (!plan.onlyResidueFixed()) {
-            const forms_field = try std.fmt.allocPrint(allocator, "\tpeptides={d}\tskipped=", .{expected_peptides});
-            try std.testing.expect(std.mem.indexOf(u8, count_line, forms_field) != null);
+            const occurrences_field = try std.fmt.allocPrint(allocator, "\toccurrences={d}\tskipped=", .{expected_occurrences});
+            try std.testing.expect(std.mem.indexOf(u8, count_line, occurrences_field) != null);
             const peptidoforms = try std.fmt.allocPrint(allocator, "\tpeptidoforms={d}\t", .{expected_forms});
             try std.testing.expect(std.mem.indexOf(u8, count_line, peptidoforms) != null);
         }

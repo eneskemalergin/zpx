@@ -1,6 +1,6 @@
-//! Counts the peptides one enzyme profile produces from a FASTA file, through the `zpx` package,
+//! Counts the spans one enzyme profile produces from a FASTA file, through the `zpx` package,
 //! with the digest's defaults: full specificity, no missed cleavage, any length. It prints the
-//! count line of `zpx digest --format count`: records, residues, sites, peptides.
+//! count line of `zpx digest --format count`: records, residues, sites, occurrences.
 //!
 //! usage: digest_count FASTA PROFILE
 

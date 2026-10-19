@@ -59,14 +59,14 @@ pub const Settings = struct {
 pub const Counts = struct {
     records: usize = 0,
     residues: usize = 0,
-    /// Spans of the set with at least one peptidoform in the mass bounds.
-    spans: u64 = 0,
+    /// Spans of the set with at least one peptidoform in the mass bounds, one per record and span.
+    occurrences: u64 = 0,
     /// Spans of the set left out because they hold B, J, X, or Z, which have no mass.
     skipped: u64 = 0,
     /// Under the `reject` ambiguity policy: records left out because they hold B, J, X, or Z.
     rejected: usize = 0,
     /// Peptidoform occurrences in the mass bounds, before deduplication.
-    forms: u64 = 0,
+    peptidoforms: u64 = 0,
     /// Mass slices the build runs in, and the span occurrences of the largest.
     slices: usize = 0,
     largest: u64 = 0,
@@ -393,7 +393,7 @@ pub const Space = struct {
     bins: []u64 = &.{},
     part_counts: std.ArrayList(u64) = .empty,
     planned: bool = false,
-    /// `counts.spans` and `counts.forms` come from a counting pass, not only from a build.
+    /// `counts.occurrences` and `counts.peptidoforms` come from a counting pass, not only from a build.
     forms_counted: bool = false,
     /// Span occurrences one slice holds: `SLICE_CAPACITY`, lowered by tests to exercise slicing.
     capacity: usize = SLICE_CAPACITY,
@@ -606,8 +606,8 @@ pub const Space = struct {
 
     /// Counts the spans and forms in the mass bounds after a plan without them.
     fn countForms(self: *Space) !void {
-        self.counts.spans = 0;
-        self.counts.forms = 0;
+        self.counts.occurrences = 0;
+        self.counts.peptidoforms = 0;
         try self.countPass(null, true);
         self.forms_counted = true;
     }
@@ -715,8 +715,8 @@ pub const Space = struct {
     pub fn iterator(self: *Space) !Iterator {
         _ = try self.planWith(false);
         // The built totals count this iteration alone.
-        self.counts.spans = 0;
-        self.counts.forms = 0;
+        self.counts.occurrences = 0;
+        self.counts.peptidoforms = 0;
         self.counts.targets = 0;
         self.counts.decoys = 0;
         self.counts.collisions = 0;
@@ -1126,8 +1126,8 @@ pub const Iterator = struct {
         for (self.runs.items) |*run| {
             if (run.forms_len == 0) continue;
             if (run.single) {
-                counts.spans += run.len;
-                counts.forms += run.len;
+                counts.occurrences += run.len;
+                counts.peptidoforms += run.len;
                 continue;
             }
             const forms = self.forms.items[run.forms_start..][0..run.forms_len];
@@ -1138,9 +1138,9 @@ pub const Iterator = struct {
                 for (forms) |form| everywhere = everywhere and form.mask == run.ends_present;
             }
             if (everywhere) {
-                counts.spans += run.len;
+                counts.occurrences += run.len;
                 const held = std.math.mul(u64, run.len, run.forms_len) catch return error.CounterOverflow;
-                counts.forms = std.math.add(u64, counts.forms, held) catch return error.CounterOverflow;
+                counts.peptidoforms = std.math.add(u64, counts.peptidoforms, held) catch return error.CounterOverflow;
                 continue;
             }
             // Forms that need protein ends: each occurrence counts the forms it holds.
@@ -1148,8 +1148,8 @@ pub const Iterator = struct {
                 var held: u64 = 0;
                 for (forms) |form| held += (form.mask >> @intCast(item.ends)) & 1;
                 if (held == 0) continue;
-                counts.spans += 1;
-                counts.forms = std.math.add(u64, counts.forms, held) catch return error.CounterOverflow;
+                counts.occurrences += 1;
+                counts.peptidoforms = std.math.add(u64, counts.peptidoforms, held) catch return error.CounterOverflow;
             }
         }
     }
@@ -1326,8 +1326,8 @@ const PlanCounter = struct {
             break :blk try self.placer.countWithin(base, space.entry_min, space.entry_max);
         };
         if (forms == 0) return;
-        space.counts.spans += 1;
-        space.counts.forms = std.math.add(u64, space.counts.forms, forms) catch return error.CounterOverflow;
+        space.counts.occurrences += 1;
+        space.counts.peptidoforms = std.math.add(u64, space.counts.peptidoforms, forms) catch return error.CounterOverflow;
     }
 };
 

@@ -147,13 +147,13 @@ grep -Fqx '    expression: (?<=[KR])' "$check_dir/explain.out"
 
 "$binary" digest tests/data/digest.fa --digest trypsin-no-proline --missed 1 --format count \
     >"$check_dir/count-path.out" 2>"$check_dir/count-path.err"
-printf '%s\n' 'records=4	residues=19	sites=7	peptides=17' >"$check_dir/count.expected"
+printf '%s\n' 'records=4	residues=19	sites=7	occurrences=17' >"$check_dir/count.expected"
 cmp -- "$check_dir/count.expected" "$check_dir/count-path.out"
 [[ ! -s $check_dir/count-path.err ]]
 
 "$binary" digest tests/data/digest.fa --cut-after K --format count \
     >"$check_dir/custom-count.out" 2>"$check_dir/custom-count.err"
-printf '%s\n' 'records=4	residues=19	sites=4	peptides=7' >"$check_dir/custom-count.expected"
+printf '%s\n' 'records=4	residues=19	sites=4	occurrences=7' >"$check_dir/custom-count.expected"
 cmp -- "$check_dir/custom-count.expected" "$check_dir/custom-count.out"
 [[ ! -s $check_dir/custom-count.err ]]
 
@@ -269,7 +269,7 @@ expect_error 2 'missed cleavages do not apply to non-specific digestion' digest 
 
 printf '>dense\r\nKKKK\r\n> \t\r\nKKKK\r\n' > "$check_dir/empty-id.fa"
 printf '>dense\nKKKK\n' > "$check_dir/dense.fa"
-printf 'records=1\tresidues=4\tsites=3\tpeptides=6\n' > "$check_dir/max-missed.expected"
+printf 'records=1\tresidues=4\tsites=3\toccurrences=6\n' > "$check_dir/max-missed.expected"
 core_profiles=(
     trypsin trypsin-with-exceptions trypsin-no-proline
     trypsin-with-x trypsin-with-x-no-proline
@@ -298,7 +298,7 @@ done < "$check_dir/profiles.out"
 # --- Search space checks ---
 
 "$binary" space tests/data/digest.fa --digest trypsin --format count > "$check_dir/space-count.out"
-printf '%s\n' $'records=4\tresidues=19\tspans=7\tskipped=0\tforms=7\tslices=1\tlargest=7\ttargets=5\tdecoys=5\tcollisions=4' \
+printf '%s\n' $'records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\tslices=1\tlargest=7\ttargets=5\tdecoys=5\tcollisions=4' \
     > "$check_dir/space-count.expected"
 cmp -- "$check_dir/space-count.expected" "$check_dir/space-count.out"
 

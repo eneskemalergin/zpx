@@ -264,7 +264,7 @@ test "[integration] - [digest]: emits ordered coordinates and borrowed peptides"
         .format = .tsv,
     }, &writer);
 
-    try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 5, .sites = 2, .peptides = 5 }, stats);
+    try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 5, .sites = 2, .occurrences = 5 }, stats);
     try std.testing.expectEqualStrings(
         "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
             "0\tprotein\t0\t3\t0\tAAK\n" ++
@@ -301,8 +301,8 @@ test "[failure] - [digest]: span output refuses modifications it cannot write, a
         var buffer: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         const found = digest.runReader(std.testing.allocator, &reader, .{ .set = case.set, .modifications = case.plan, .format = case.format }, &writer);
-        if (case.result) |peptides| {
-            try std.testing.expectEqual(peptides, (try found).peptides);
+        if (case.result) |occurrences| {
+            try std.testing.expectEqual(occurrences, (try found).occurrences);
         } else |err| try std.testing.expectError(err, found);
     }
 }
@@ -324,9 +324,9 @@ test "[integration] - [digest]: count mode matches occurrence totals without row
         .format = .count,
     }, &writer);
 
-    try std.testing.expectEqual(digest.Counts{ .records = 2, .residues = 5, .sites = 2, .peptides = 3 }, stats);
+    try std.testing.expectEqual(digest.Counts{ .records = 2, .residues = 5, .sites = 2, .occurrences = 3 }, stats);
     try std.testing.expectEqualStrings(
-        "records=2\tresidues=5\tsites=2\tpeptides=3\n",
+        "records=2\tresidues=5\tsites=2\toccurrences=3\n",
         writer.buffered(),
     );
 }
@@ -344,10 +344,10 @@ test "[integration] - [no-cleavage]: emits records without allocating site scrat
             },
             .format = format,
         }, &writer);
-        try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 4, .peptides = 1 }, counts);
+        try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 4, .occurrences = 1 }, counts);
         const expected = switch (format) {
             .forms => unreachable,
-            .count => "records=1\tresidues=4\tsites=0\tpeptides=1\n",
+            .count => "records=1\tresidues=4\tsites=0\toccurrences=1\n",
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tprotein\t0\t4\t0\tAKRP\n",
             .fasta => ">protein\nAKRP\n",
         };
@@ -551,8 +551,8 @@ test "[integration] - [digest]: specificity and initiator rows match the reviewe
         var count_buffer: [128]u8 = undefined;
         var count_writer = std.Io.Writer.fixed(&count_buffer);
         const counts = try digest_command.run(std.testing.allocator, std.testing.io, &count_args, &count_writer, null);
-        try std.testing.expectEqual(rows.peptides, counts.peptides);
-        try std.testing.expectEqual(std.mem.count(u8, case.golden, "\n") - 1, counts.peptides);
+        try std.testing.expectEqual(rows.occurrences, counts.occurrences);
+        try std.testing.expectEqual(std.mem.count(u8, case.golden, "\n") - 1, counts.occurrences);
     }
 }
 
@@ -787,7 +787,7 @@ test "[integration] - [digest]: preserves duplicate records and normalizes seque
         .format = .tsv,
     }, &writer);
 
-    try std.testing.expectEqual(digest.Counts{ .records = 4, .residues = 19, .sites = 4, .peptides = 7 }, stats);
+    try std.testing.expectEqual(digest.Counts{ .records = 4, .residues = 19, .sites = 4, .occurrences = 7 }, stats);
     try std.testing.expectEqualStrings(
         "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
             "0\talpha\t0\t2\t0\tMK\n" ++
@@ -818,7 +818,7 @@ test "[integration] - [digest]: emits one FASTA record per accepted occurrence" 
         .format = .fasta,
     }, &writer);
 
-    try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 5, .sites = 2, .peptides = 5 }, stats);
+    try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 5, .sites = 2, .occurrences = 5 }, stats);
     try std.testing.expectEqualStrings(
         ">protein\nAAK\n" ++
             ">protein\nAAKR\n" ++
@@ -851,7 +851,7 @@ test "[integration] - [digest]: propagates failures in headers, rows, and count 
         }, &writer));
         const expected = switch (case.format) {
             .forms => unreachable,
-            .count => "records=1\tresidues=5\tsites=2\tpeptides=3\n",
+            .count => "records=1\tresidues=5\tsites=2\toccurrences=3\n",
             .fasta => ">protein\nAAK\n>protein\nR\n>protein\nR\n",
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
                 "0\tprotein\t0\t3\t0\tAAK\n" ++
@@ -926,7 +926,7 @@ fn runCustomFileWithAllocator(
             .records = 3,
             .residues = 11,
             .sites = sites,
-            .peptides = sites + 2,
+            .occurrences = sites + 2,
         }, counts);
     }
     try std.testing.expect(writer.buffered().len != 0);
@@ -1184,7 +1184,7 @@ test "[integration] - [digest]: empty or filtered records emit no TSV header" {
                 .forms => unreachable,
                 .count => try std.fmt.bufPrint(
                     &expected_buffer,
-                    "records={d}\tresidues={d}\tsites=0\tpeptides=0\n",
+                    "records={d}\tresidues={d}\tsites=0\toccurrences=0\n",
                     .{ case.records, case.residues },
                 ),
                 .fasta, .tsv => "",
@@ -1293,7 +1293,7 @@ test "[integration] - [digest profiles]: preserves canonical profile differences
         }, &writer);
 
         try std.testing.expectEqual(
-            digest.Counts{ .records = 3, .residues = 23, .sites = case.sites, .peptides = case.peptides },
+            digest.Counts{ .records = 3, .residues = 23, .sites = case.sites, .occurrences = case.peptides },
             stats,
         );
     }
@@ -1962,7 +1962,7 @@ test "[integration] - [custom rule file]: bounds bytes read through EOF" {
             try std.testing.expectEqualStrings("", writer.buffered());
         } else {
             _ = try digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
-            try std.testing.expectEqualStrings("records=1\tresidues=2\tsites=0\tpeptides=1\n", writer.buffered());
+            try std.testing.expectEqualStrings("records=1\tresidues=2\tsites=0\toccurrences=1\n", writer.buffered());
         }
     }
 }
@@ -2100,7 +2100,7 @@ test "[integration] - [unspecific-cleavage]: retains the command missed-cleavage
             .records = 1,
             .residues = 4,
             .sites = 3,
-            .peptides = case.peptides,
+            .occurrences = case.peptides,
         }, counts);
     }
 }
@@ -2544,7 +2544,7 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
         var args = cli.Args.init(arg_values[0..len]);
         const counts = try digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
         try std.testing.expectEqualStrings(expected_writer.buffered(), writer.buffered());
-        try std.testing.expectEqual(rows, counts.peptides);
+        try std.testing.expectEqual(rows, counts.occurrences);
 
         arg_values[len] = "--format";
         arg_values[len + 1] = "count";
@@ -2552,11 +2552,11 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
         var count_buffer: [128]u8 = undefined;
         var count_writer = std.Io.Writer.fixed(&count_buffer);
         const count_only = try digest_command.run(std.testing.allocator, std.testing.io, &count_args, &count_writer, null);
-        try std.testing.expectEqual(rows, count_only.peptides);
+        try std.testing.expectEqual(rows, count_only.occurrences);
         try std.testing.expectEqual(skipped, count_only.skipped);
         try std.testing.expectEqual(skipped, counts.skipped);
         var line_buffer: [160]u8 = undefined;
-        const line = try std.fmt.bufPrint(&line_buffer, "records=4\tresidues={d}\tsites={d}\tpeptides={d}\tskipped={d}\n", .{ count_only.residues, count_only.sites, rows, skipped });
+        const line = try std.fmt.bufPrint(&line_buffer, "records=4\tresidues={d}\tsites={d}\toccurrences={d}\tskipped={d}\n", .{ count_only.residues, count_only.sites, rows, skipped });
         try std.testing.expectEqualStrings(line, count_writer.buffered());
     }
 }

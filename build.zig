@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
 
     // Each example runs on the digest fixture with trypsin and must print what it states.
     const examples = [_]struct { []const u8, []const u8 }{
-        .{ "digest_count", "records=4\tresidues=19\tsites=4\tpeptides=7\n" },
+        .{ "digest_count", "records=4\tresidues=19\tsites=4\toccurrences=7\n" },
         .{ "space_count", "targets=5\tdecoys=5\tlightest=271.164439549\n" },
     };
     for (examples) |example| {

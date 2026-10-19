@@ -7,7 +7,7 @@ Carbamidomethyl fixed on C and Oxidation variable on M, at most MAX_VARIABLE per
 Peptides come from Pyteomics' Expasy trypsin rule (zpx's `trypsin`), one occurrence per span as
 `parser.icleave` yields them. Pyteomics enumerates each one's forms with `parser.isoforms`,
 pyOpenMS with `ModifiedPeptideGenerator`. A peptide holding B, J, X, or Z has no mass and no
-forms, as in zpx. Writes `peptides=P<TAB>peptidoforms=F`.
+forms, as in zpx. Writes `occurrences=P<TAB>peptidoforms=F`, the keys of `zpx digest --format count`.
 """
 
 import sys
@@ -48,7 +48,7 @@ def main():
             modified = []
             generator.applyVariableModifications(variable, sequence, limit, modified, True)
             forms += len(modified)
-    print(f"peptides={peptides}\tpeptidoforms={forms}")
+    print(f"occurrences={peptides}\tpeptidoforms={forms}")
 
 
 if __name__ == "__main__":

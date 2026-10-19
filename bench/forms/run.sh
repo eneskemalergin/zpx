@@ -48,7 +48,7 @@ py=("$PYTHON" -I -B -W ignore::UserWarning "$ADAPTERS/forms.py")
 
 if $agreement; then
     : > "$results/agreement.log"
-    ours=$("${zpx[@]}" --format count | tr '\t' '\n' | awk -F= '$1 == "peptides" || $1 == "peptidoforms"' | paste -sd'\t')
+    ours=$("${zpx[@]}" --format count | tr '\t' '\n' | awk -F= '$1 == "occurrences" || $1 == "peptidoforms"' | paste -sd'\t')
     written=$("${zpx[@]}" --format forms | awk 'NR > 1' | wc -l)
     printf '%s: zpx counts %s\n' "$(basename "$proteome")" "$ours" | tee -a "$results/agreement.log"
     [[ ${ours#*peptidoforms=} == "$written" ]] || bench_fail "zpx writes $written forms but counts ${ours#*peptidoforms=}"

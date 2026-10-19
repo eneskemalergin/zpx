@@ -500,7 +500,7 @@ test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
     var stderr_buffer: [512]u8 = undefined;
     const counts = try runForTest(&.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--format", "count" }, &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, counts.exit_code);
-    try std.testing.expectEqualStrings("records=3\tresidues=50\tspans=9\tskipped=0\tforms=9\tslices=1\tlargest=9\ttargets=7\tdecoys=7\tcollisions=3\n", counts.stdout);
+    try std.testing.expectEqualStrings("records=3\tresidues=50\toccurrences=9\tskipped=0\tpeptidoforms=9\tslices=1\tlargest=9\ttargets=7\tdecoys=7\tcollisions=3\n", counts.stdout);
     try std.testing.expectEqualStrings("", counts.stderr);
 
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
@@ -835,7 +835,7 @@ test "[cli] - [digest]: executes and rejects bounded custom rules" {
     };
     const custom_result = try runForTest(custom_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, custom_result.exit_code);
-    try std.testing.expectEqualStrings("records=4\tresidues=19\tsites=4\tpeptides=7\n", custom_result.stdout);
+    try std.testing.expectEqualStrings("records=4\tresidues=19\tsites=4\toccurrences=7\n", custom_result.stdout);
     try std.testing.expectEqualStrings("", custom_result.stderr);
 
     const conflict_args = [_][]const u8{
@@ -896,7 +896,7 @@ test "[cli] - [digest]: loads a bounded versioned rule file" {
 
     try std.testing.expectEqual(cli.Status.success, result.exit_code);
     try std.testing.expectEqualStrings(
-        "records=1\tresidues=5\tsites=2\tpeptides=3\n",
+        "records=1\tresidues=5\tsites=2\toccurrences=3\n",
         result.stdout,
     );
     try std.testing.expectEqualStrings("", result.stderr);

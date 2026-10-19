@@ -68,7 +68,7 @@ const HELP_TEXT =
     "--format tsv writes one row per peptide occurrence: record, identifier, start, end, missed, peptide.\n" ++
     "--format fasta writes one record per peptide occurrence, headed by the protein's identifier.\n" ++
     "--format forms writes one row per peptidoform: record, identifier, start, end, missed, the ProForma 2.1 peptidoform with every modification inline, and its mass with nine decimals; --mass applies to that mass.\n" ++
-    "--format count writes one line: records, residues, sites (internal cleavage sites), and peptides (occurrences written); with --mass, skipped (peptides left out for B, J, X, or Z); with --ambiguity reject, rejected (records). Modifications other than fixed ones on residues anywhere add skipped, peptidoforms, modifiable (peptides a variable modification may take), and most_forms (the most forms of one peptide).\n" ++
+    "--format count writes one line: records, residues, sites (internal cleavage sites), and occurrences (spans written); with --mass, skipped (occurrences left out for B, J, X, or Z); with --ambiguity reject, rejected (records). Modifications other than fixed ones on residues anywhere add skipped, peptidoforms, modifiable (occurrences a variable modification may take), and most_forms (the most forms of one occurrence).\n" ++
     "tsv and fasta write peptides, not peptidoforms: they take fixed modifications on residues anywhere, and only with --mass, whose masses those modifications shift. Other modifications need forms or count.\n" ++
     "Rows come in input order, then by start, then by end; a peptide that occurs twice is written twice.\n" ++
     "Lowercase letters are read as uppercase; A-Z are literal residues, not wildcards.\n" ++
