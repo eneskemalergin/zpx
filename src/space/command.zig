@@ -15,37 +15,6 @@ const output = @import("output");
 const rules = @import("rules");
 const space = @import("space");
 
-const HELP_TEXT =
-    "Usage: zpx space INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
-    "                 [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
-    "                 [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
-    "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan]\n" ++
-    "       zpx space INPUT --definition PATH [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
-    "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan]\n" ++
-    "\n" ++
-    "Writes the search space of one set definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, and its decoy.\n" ++
-    "RULE is --digest NAME, --rule-file PATH, or --cut-after RESIDUES|--cut-before RESIDUES with optional --restrict RESIDUES; RULE and the digestion and modification options are those of zpx digest (see zpx digest --help).\n" ++
-    "--mass bounds each peptidoform's mass, its modifications included.\n" ++
-    "INPUT holds the targets; --contaminants and --entrapment add target-side inputs, and --decoy-input a database that already holds decoys (it needs --decoys none). Each may repeat. One input may be - for standard input.\n" ++
-    "Defaults: --decoys enzyme-reverse --identity il --format tsv\n" ++
-    "\n" ++
-    "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side. --decoys none makes no decoys.\n" ++
-    "A decoy whose residues equal a target's is kept and flagged as a collision; modifications are not compared. --identity il reads I as L in that comparison, exact compares the residues as written; entries stay distinct by their residues as written either way.\n" ++
-    "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped; under --ambiguity reject, the records holding them are left out whole and counted as rejected. A peptide longer than 65,534 residues fails the build; bound --length to avoid one.\n" ++
-    "Memory holds the input proteins (one byte per residue, their identifiers, and 16 bytes per record) and a working set of fixed size; a larger space is built in more slices of peptide mass, with the same output.\n" ++
-    "\n" ++
-    "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
-    "--format tsv writes one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
-    "--format count writes the exact counts after the build: records, residues, spans (peptide occurrences), skipped, forms (peptidoform occurrences), slices, largest (span occurrences in the largest slice), rejected under --ambiguity reject, targets, decoys, collisions.\n" ++
-    "--format plan writes the counts known before the build, from one counting pass that builds nothing: records, residues, spans, skipped, forms, slices, largest, and rejected under --ambiguity reject.\n" ++
-    "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
-    "Output from a failed command may be partial and must be discarded.\n";
-
-const Format = enum { tsv, count, plan };
-
-/// The peptide mass that did not fit one slice, for the diagnostic.
-var overfull_text: [160]u8 = undefined;
-
 /// Runs one `zpx space` request. Resets `diagnostic` and fills it on failure.
 pub fn run(
     allocator: std.mem.Allocator,
@@ -100,6 +69,37 @@ pub fn run(
     try writeTable(&built, &entries, writer);
 }
 
+const HELP_TEXT =
+    "Usage: zpx space INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
+    "                 [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
+    "                 [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
+    "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan]\n" ++
+    "       zpx space INPUT --definition PATH [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
+    "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan]\n" ++
+    "\n" ++
+    "Writes the search space of one set definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, and its decoy.\n" ++
+    "RULE is --digest NAME, --rule-file PATH, or --cut-after RESIDUES|--cut-before RESIDUES with optional --restrict RESIDUES; RULE and the digestion and modification options are those of zpx digest (see zpx digest --help).\n" ++
+    "--mass bounds each peptidoform's mass, its modifications included.\n" ++
+    "INPUT holds the targets; --contaminants and --entrapment add target-side inputs, and --decoy-input a database that already holds decoys (it needs --decoys none). Each may repeat. One input may be - for standard input.\n" ++
+    "Defaults: --decoys enzyme-reverse --identity il --format tsv\n" ++
+    "\n" ++
+    "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side. --decoys none makes no decoys.\n" ++
+    "A decoy whose residues equal a target's is kept and flagged as a collision; modifications are not compared. --identity il reads I as L in that comparison, exact compares the residues as written; entries stay distinct by their residues as written either way.\n" ++
+    "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped; under --ambiguity reject, the records holding them are left out whole and counted as rejected. A peptide longer than 65,534 residues fails the build; bound --length to avoid one.\n" ++
+    "Memory holds the input proteins (one byte per residue, their identifiers, and 16 bytes per record) and a working set of fixed size; a larger space is built in more slices of peptide mass, with the same output.\n" ++
+    "\n" ++
+    "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
+    "--format tsv writes one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
+    "--format count writes the exact counts after the build: records, residues, spans (peptide occurrences), skipped, forms (peptidoform occurrences), slices, largest (span occurrences in the largest slice), rejected under --ambiguity reject, targets, decoys, collisions.\n" ++
+    "--format plan writes the counts known before the build, from one counting pass that builds nothing: records, residues, spans, skipped, forms, slices, largest, and rejected under --ambiguity reject.\n" ++
+    "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
+    "Output from a failed command may be partial and must be discarded.\n";
+
+const Format = enum { tsv, count, plan };
+
+/// The peptide mass that did not fit one slice, for the diagnostic.
+var overfull_text: [160]u8 = undefined;
+
 /// Names the crowded peptide mass, or the record the build stopped in, in the diagnostic, then
 /// returns `err`.
 fn describe(built: *const space.Space, job_inputs: *const inputs.Inputs, err: anyerror, diagnostic: ?*command.Diagnostic) anyerror {
@@ -112,7 +112,7 @@ fn describe(built: *const space.Space, job_inputs: *const inputs.Inputs, err: an
         var text = std.Io.Writer.fixed(&overfull_text);
         text.writeAll("peptide mass ") catch {};
         mass.formatDaltons(built.overfull.mass, &text) catch {};
-        text.print(" Da occurs {d} times; a slice holds {d}", .{ built.overfull.spans, space.slice_capacity }) catch {};
+        text.print(" Da occurs {d} times; a slice holds {d}", .{ built.overfull.spans, space.SLICE_CAPACITY }) catch {};
         detail.rule.message = text.buffered();
     };
     return err;
@@ -152,7 +152,7 @@ fn writeCounts(writer: *std.Io.Writer, counts: space.Counts, set: digest.SpanSet
 }
 
 /// The header of `writeTable`.
-const table_header = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
+const TABLE_HEADER = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
 
 /// Writes `value` in decimal straight into the writer's buffer.
 fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
@@ -172,7 +172,7 @@ fn writeTable(built: *const space.Space, entries: *space.Iterator, writer: *std.
     // Each row's fields, written straight into the output buffer.
     while (try entries.next()) |entry| {
         if (!wrote_header) {
-            try writer.writeAll(table_header);
+            try writer.writeAll(TABLE_HEADER);
             wrote_header = true;
         }
         try writeDecimal(writer, entry.id);
@@ -217,5 +217,5 @@ fn writeTable(built: *const space.Space, entries: *space.Iterator, writer: *std.
         try writer.writeByte('\n');
     }
     // The header waits for the first entry so that a build failing early writes nothing.
-    if (!wrote_header) try writer.writeAll(table_header);
+    if (!wrote_header) try writer.writeAll(TABLE_HEADER);
 }

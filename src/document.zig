@@ -55,6 +55,17 @@ pub fn recordField(diagnostic: ?*Diagnostic, key: ?[]const u8, message: []const 
     }
 }
 
+/// The first key of `object` that `allowed` does not list, or null.
+pub fn unknownKey(object: *const std.json.ObjectMap, allowed: []const []const u8) ?[]const u8 {
+    var iterator = object.iterator();
+    while (iterator.next()) |entry| {
+        for (allowed) |key| {
+            if (std.mem.eql(u8, entry.key_ptr.*, key)) break;
+        } else return entry.key_ptr.*;
+    }
+    return null;
+}
+
 fn writeField(writer: *std.Io.Writer, key: []const u8) std.Io.Writer.Error!void {
     const plain = blk: {
         if (std.mem.eql(u8, key, "$")) break :blk true;
@@ -68,15 +79,4 @@ fn writeField(writer: *std.Io.Writer, key: []const u8) std.Io.Writer.Error!void 
     try writer.writeByte('[');
     try std.json.Stringify.value(key, .{}, writer);
     try writer.writeByte(']');
-}
-
-/// The first key of `object` that `allowed` does not list, or null.
-pub fn unknownKey(object: *const std.json.ObjectMap, allowed: []const []const u8) ?[]const u8 {
-    var iterator = object.iterator();
-    while (iterator.next()) |entry| {
-        for (allowed) |key| {
-            if (std.mem.eql(u8, entry.key_ptr.*, key)) break;
-        } else return entry.key_ptr.*;
-    }
-    return null;
 }

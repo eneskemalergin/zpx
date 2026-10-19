@@ -68,7 +68,7 @@ pub const SpanSet = struct {
     /// Whether the set leaves `sequence` out whole: under `reject`, a record holding an
     /// ambiguity code.
     pub fn rejects(self: SpanSet, sequence: []const u8) bool {
-        return self.ambiguity == .reject and std.mem.indexOfAny(u8, sequence, ambiguity_codes) != null;
+        return self.ambiguity == .reject and std.mem.indexOfAny(u8, sequence, AMBIGUITY_CODES) != null;
     }
 };
 
@@ -76,7 +76,7 @@ pub const SpanSet = struct {
 /// each span that needs a mass and holds one; `reject` leaves out every record holding one.
 pub const Ambiguity = enum { skip, reject };
 
-pub const ambiguity_codes = "BJXZ";
+pub const AMBIGUITY_CODES = "BJXZ";
 
 /// The spans of one protein at a time, as coordinates into its sequence: no text, and no
 /// allocation per protein once the site buffer has grown to the longest protein.
@@ -106,6 +106,8 @@ pub const Spans = struct {
     /// site count need `all`.
     pub const Sites = enum { all, bounding };
 
+    /// Fails on length bounds that admit no span (`InvalidLength`) and an inverted mass window
+    /// (`InvalidMass`). Allocates nothing until `prepare`.
     pub fn init(allocator: std.mem.Allocator, set: SpanSet, sites_found: Sites) error{ InvalidLength, InvalidMass }!Spans {
         try cleavage.checkLengths(set.min_len, set.max_len);
         var self = Spans{ .allocator = allocator, .set = set, .sites_found = sites_found, .finder = .init(set.profile.rule) };
@@ -115,8 +117,8 @@ pub const Spans = struct {
             // The window bounds the whole peptide; the spans' sums cover only their residues. Every
             // span has a positive sum, so a window below water's mass holds none.
             const unbounded = std.math.maxInt(mass.Mass);
-            self.residue_min = window.min -| mass.water;
-            self.residue_max = if (window.max == unbounded) unbounded else window.max -| mass.water;
+            self.residue_min = window.min -| mass.WATER;
+            self.residue_max = if (window.max == unbounded) unbounded else window.max -| mass.WATER;
         }
         return self;
     }
@@ -164,14 +166,14 @@ pub const Spans = struct {
             sum = std.math.add(mass.Mass, sum, residue_mass) catch return error.InputTooLarge;
             slot.* = sum;
         }
-        if (sum > std.math.maxInt(mass.Mass) - mass.water) return error.InputTooLarge;
+        if (sum > std.math.maxInt(mass.Mass) - mass.WATER) return error.InputTooLarge;
         self.options.mass = .{ .running = running, .unknown = self.unknown_buffer.items, .min = self.residue_min, .max = self.residue_max };
     }
 
     /// The neutral mass of a span of this protein, residues plus water. Valid only with a mass window.
     pub fn peptideMass(self: *const Spans, window: cleavage.Window) mass.Mass {
         const running = self.options.mass.?.running;
-        return running[window.end] - running[window.start] + mass.water;
+        return running[window.end] - running[window.start] + mass.WATER;
     }
 
     /// The protein's internal sites, increasing.
@@ -551,7 +553,12 @@ const FormWriter = struct {
 
 // --- Digest output ---
 
-const tsv_header = "record\tidentifier\tstart\tend\tmissed\tpeptide\n";
+/// Adds `amount` to a count, failing instead of wrapping.
+pub fn addCounter(target: *usize, amount: usize) error{CounterOverflow}!void {
+    target.* = std.math.add(usize, target.*, amount) catch return error.CounterOverflow;
+}
+
+const TSV_HEADER = "record\tidentifier\tstart\tend\tmissed\tpeptide\n";
 
 const Emitter = struct {
     format: Format,
@@ -589,7 +596,7 @@ const Emitter = struct {
                 .tsv => {
                     if (!self.wrote_header) {
                         @branchHint(.unlikely);
-                        try self.writer.writeAll(tsv_header);
+                        try self.writer.writeAll(TSV_HEADER);
                         self.wrote_header = true;
                     }
                     const head = .{ self.ordinal.slice(), record.identifier, "\t" };
@@ -619,9 +626,4 @@ fn writeCount(writer: *std.Io.Writer, counts: Counts, set: SpanSet, with_forms: 
     if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
     if (with_forms) try writer.print("\tpeptidoforms={d}\tmodifiable={d}\tmost_forms={d}", .{ counts.forms, counts.modifiable, counts.most_forms });
     try writer.writeAll("\n");
-}
-
-/// Adds `amount` to a count, failing instead of wrapping.
-pub fn addCounter(target: *usize, amount: usize) error{CounterOverflow}!void {
-    target.* = std.math.add(usize, target.*, amount) catch return error.CounterOverflow;
 }

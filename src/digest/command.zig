@@ -9,6 +9,33 @@ const digest = @import("digest");
 const mods = @import("mods");
 const rules = @import("rules");
 
+pub fn run(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: *cli.Args,
+    writer: *std.Io.Writer,
+    diagnostic: ?*command.Diagnostic,
+) !digest.Counts {
+    if (diagnostic) |detail| detail.* = .{};
+    var owned_rule: ?rules.OwnedRule = null;
+    defer if (owned_rule) |*rule| rule.deinit();
+    var owned_definition: ?definition.Definition = null;
+    defer if (owned_definition) |*parsed| parsed.deinit();
+    var plan: mods.Plan = .{};
+
+    if (try args.help(writer, HELP_TEXT)) return .{};
+
+    var set = command.SetOptions{ .plan = &plan };
+    while (args.next()) |arg| try set.take(arg, args, diagnostic);
+    const request = try set.finish(allocator, io, &owned_rule, &owned_definition, .digest, diagnostic);
+    var opened = try command.openInput(allocator, io, request.input, diagnostic);
+    defer opened.deinit();
+    return digest.runReader(allocator, &opened.reader, request.options, writer) catch |err| {
+        command.recordInputFailure(&opened, request.input, err, diagnostic);
+        return err;
+    };
+}
+
 const HELP_TEXT =
     "Usage: zpx digest INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
     "                  [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
@@ -52,30 +79,3 @@ const HELP_TEXT =
     "For --cut-after, --restrict blocks a cut when the next residue is one of its residues; for --cut-before, when the cut residue is.\n" ++
     "--rule-file PATH reads a zpx.rule.v1 JSON rule: residue pockets, or contexts of several positions with exceptions. Regular expressions are not accepted.\n" ++
     "--definition PATH reads the rule and every digestion setting from one zpx.definition.v2 (or v1) JSON file; only --format may accompany it.\n";
-
-pub fn run(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    args: *cli.Args,
-    writer: *std.Io.Writer,
-    diagnostic: ?*command.Diagnostic,
-) !digest.Counts {
-    if (diagnostic) |detail| detail.* = .{};
-    var owned_rule: ?rules.OwnedRule = null;
-    defer if (owned_rule) |*rule| rule.deinit();
-    var owned_definition: ?definition.Definition = null;
-    defer if (owned_definition) |*parsed| parsed.deinit();
-    var plan: mods.Plan = .{};
-
-    if (try args.help(writer, HELP_TEXT)) return .{};
-
-    var set = command.SetOptions{ .plan = &plan };
-    while (args.next()) |arg| try set.take(arg, args, diagnostic);
-    const request = try set.finish(allocator, io, &owned_rule, &owned_definition, .digest, diagnostic);
-    var opened = try command.openInput(allocator, io, request.input, diagnostic);
-    defer opened.deinit();
-    return digest.runReader(allocator, &opened.reader, request.options, writer) catch |err| {
-        command.recordInputFailure(&opened, request.input, err, diagnostic);
-        return err;
-    };
-}

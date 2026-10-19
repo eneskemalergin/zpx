@@ -46,13 +46,46 @@ pub fn radixAlloc(allocator: std.mem.Allocator, comptime T: type, comptime digit
     radix(T, digit_bits, items, scratch, counts, keyOf);
 }
 
-// --- Tests ---
-
 /// Sorts `items` by `order.lessThan`: an introsort that moves whole values and inserts by
 /// shifting. Values here are wide, and `std.sort` swaps them byte by byte.
 pub fn introsort(comptime T: type, items: []T, order: anytype) void {
     if (items.len < 2) return;
     introsortDepth(T, items, order, 2 * std.math.log2_int(usize, items.len));
+}
+
+/// The most parts `distribute` takes.
+pub const MAX_PARTS = 2048;
+
+/// Moves every item to its part, `digit.of(item)`, in place, the parts in increasing order: each
+/// item goes straight to its part, the one it displaces taking its turn. `ends` comes back with
+/// where each part ends.
+pub fn distribute(comptime T: type, items: []T, ends: []u32, digit: anytype) void {
+    std.debug.assert(ends.len <= MAX_PARTS);
+    @memset(ends, 0);
+    for (items) |item| ends[digit.of(item)] += 1;
+    var heads_buffer: [MAX_PARTS]u32 = undefined;
+    const heads = heads_buffer[0..ends.len];
+    var total: u32 = 0;
+    for (heads, ends) |*head, *end| {
+        head.* = total;
+        total += end.*;
+        end.* = total;
+    }
+    for (0..ends.len) |part| {
+        while (heads[part] < ends[part]) {
+            var value = items[heads[part]];
+            var key = digit.of(value);
+            while (key != part) {
+                const displaced = items[heads[key]];
+                items[heads[key]] = value;
+                heads[key] += 1;
+                value = displaced;
+                key = digit.of(value);
+            }
+            items[heads[part]] = value;
+            heads[part] += 1;
+        }
+    }
 }
 
 fn introsortDepth(comptime T: type, all: []T, order: anytype, depth_limit: usize) void {
@@ -121,40 +154,7 @@ fn swapValues(comptime T: type, items: []T, a: usize, b: usize) void {
     items[b] = value;
 }
 
-/// The most parts `distribute` takes.
-pub const max_parts = 2048;
-
-/// Moves every item to its part, `digit.of(item)`, in place, the parts in increasing order: each
-/// item goes straight to its part, the one it displaces taking its turn. `ends` comes back with
-/// where each part ends.
-pub fn distribute(comptime T: type, items: []T, ends: []u32, digit: anytype) void {
-    std.debug.assert(ends.len <= max_parts);
-    @memset(ends, 0);
-    for (items) |item| ends[digit.of(item)] += 1;
-    var heads_buffer: [max_parts]u32 = undefined;
-    const heads = heads_buffer[0..ends.len];
-    var total: u32 = 0;
-    for (heads, ends) |*head, *end| {
-        head.* = total;
-        total += end.*;
-        end.* = total;
-    }
-    for (0..ends.len) |part| {
-        while (heads[part] < ends[part]) {
-            var value = items[heads[part]];
-            var key = digit.of(value);
-            while (key != part) {
-                const displaced = items[heads[key]];
-                items[heads[key]] = value;
-                heads[key] += 1;
-                value = displaced;
-                key = digit.of(value);
-            }
-            items[heads[part]] = value;
-            heads[part] += 1;
-        }
-    }
-}
+// --- Tests ---
 
 test "[property] - [radix sort]: sorts as a stable comparison sort does" {
     const Pair = struct { key: u32, index: u32 };

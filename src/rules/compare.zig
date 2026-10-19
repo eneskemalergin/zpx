@@ -26,7 +26,7 @@ pub const Counts = struct {
 };
 
 /// Residues shown on each side of a differing bond.
-pub const context_width = 4;
+pub const CONTEXT_WIDTH = 4;
 
 /// A bond where exactly one rule cuts.
 pub const Difference = struct {
@@ -106,8 +106,8 @@ pub fn compareReader(
                 wrote_header = true;
             }
             const bond = difference.bond;
-            const left = sequence[bond -| context_width..bond];
-            const right = sequence[bond..@min(sequence.len, bond + context_width)];
+            const left = sequence[bond -| CONTEXT_WIDTH..bond];
+            const right = sequence[bond..@min(sequence.len, bond + CONTEXT_WIDTH)];
             const rule = if (difference.first) first.canonical_id else second.canonical_id;
             try writer.print("{d}\t{s}\t{d}\t{s}\t{s}|{s}\n", .{ record.ordinal, record.identifier, bond, rule, left, right });
         }

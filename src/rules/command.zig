@@ -12,24 +12,6 @@ const mass = @import("mass");
 const mods = @import("mods");
 const rules = @import("rules");
 
-const HELP_TEXT =
-    "Usage: zpx rules --list\n" ++
-    "       zpx rules --explain NAME\n" ++
-    "       zpx rules --explain --digest NAME\n" ++
-    "       zpx rules --explain --rule-file PATH\n" ++
-    "       zpx rules --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]\n" ++
-    "       zpx rules --explain --definition PATH\n" ++
-    "       zpx rules --compare NAME|FILE NAME|FILE INPUT [--format tsv|count]\n" ++
-    "\n" ++
-    "--list writes the profile catalog as TSV: name; kind, as a rule file names it (pockets: cuts at listed residues, with optional blocking residues; context: cuts by patterns of several positions; no_cleavage); a one-line summary; and evidence, the sources the profile was checked against, each as role:source:identity@revision=what it says[agreement, note], separated by ;.\n" ++
-    "--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting, which replaces the policy lines about settings chosen per run (specificity, missed, length).\n" ++
-    "--compare reports the bonds of INPUT where exactly one of the two rules cuts. Each rule is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json; the two need different names.\n" ++
-    "INPUT is a FASTA path or - for standard input. --format defaults to tsv.\n" ++
-    "TSV rows give the record, the identifier, the bond (zero-based: between residues bond - 1 and bond), the rule that cuts it, and up to four residues on each side of it.\n" ++
-    "--format count writes one line: records, residues, first_sites and second_sites (each rule's sites), and first_only and second_only (the bonds only that rule cuts).\n" ++
-    "Profile names are case-sensitive: trypsin, not Trypsin.\n" ++
-    "Output from a failed command may be partial and must be discarded.\n";
-
 /// Runs one `zpx rules` request. Resets `diagnostic` and fills it on failure.
 pub fn run(
     allocator: std.mem.Allocator,
@@ -50,6 +32,24 @@ pub fn run(
     if (request.len > 0 and request[0] == '-') return error.UnknownOption;
     return error.UnexpectedArgument;
 }
+
+const HELP_TEXT =
+    "Usage: zpx rules --list\n" ++
+    "       zpx rules --explain NAME\n" ++
+    "       zpx rules --explain --digest NAME\n" ++
+    "       zpx rules --explain --rule-file PATH\n" ++
+    "       zpx rules --explain --cut-after RESIDUES|--cut-before RESIDUES [--restrict RESIDUES]\n" ++
+    "       zpx rules --explain --definition PATH\n" ++
+    "       zpx rules --compare NAME|FILE NAME|FILE INPUT [--format tsv|count]\n" ++
+    "\n" ++
+    "--list writes the profile catalog as TSV: name; kind, as a rule file names it (pockets: cuts at listed residues, with optional blocking residues; context: cuts by patterns of several positions; no_cleavage); a one-line summary; and evidence, the sources the profile was checked against, each as role:source:identity@revision=what it says[agreement, note], separated by ;.\n" ++
+    "--explain writes the compiled rule, its policy, and its sources; with --definition, also every digestion setting, which replaces the policy lines about settings chosen per run (specificity, missed, length).\n" ++
+    "--compare reports the bonds of INPUT where exactly one of the two rules cuts. Each rule is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json; the two need different names.\n" ++
+    "INPUT is a FASTA path or - for standard input. --format defaults to tsv.\n" ++
+    "TSV rows give the record, the identifier, the bond (zero-based: between residues bond - 1 and bond), the rule that cuts it, and up to four residues on each side of it.\n" ++
+    "--format count writes one line: records, residues, first_sites and second_sites (each rule's sites), and first_only and second_only (the bonds only that rule cuts).\n" ++
+    "Profile names are case-sensitive: trypsin, not Trypsin.\n" ++
+    "Output from a failed command may be partial and must be discarded.\n";
 
 fn explain(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *std.Io.Writer, diagnostic: ?*command.Diagnostic) !void {
     var owned_rule: ?rules.OwnedRule = null;
@@ -111,7 +111,7 @@ fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
         try writer.writeAll("\n");
     }
     const plan = options.modifications orelse return;
-    var texts: [2 * mods.max_declarations][]const u8 = undefined;
+    var texts: [2 * mods.MAX_DECLARATIONS][]const u8 = undefined;
     for (plan.declarationTexts(.fixed, &texts)) |text| try writer.print("  fixed: {s}\n", .{text});
     for (plan.declarationTexts(.variable, &texts)) |text| try writer.print("  variable: {s}\n", .{text});
     if (plan.hasVariable()) try writer.print("  max_variable: {d}\n", .{plan.max_variable});

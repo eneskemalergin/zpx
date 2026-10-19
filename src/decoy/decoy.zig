@@ -52,13 +52,17 @@ pub const Tagged = enum {
     pass,
 };
 
+/// How a decoy job makes decoys: the method, the rule and seed some methods use, the tag a decoy's
+/// identifier starts with, what becomes of records that already carry it, and entrapment.
 pub const Options = struct {
     method: Method = .reverse,
     /// Required by methods that use a rule; ignored by the others.
     profile: ?rules.Profile = null,
     /// Used by methods that draw from a generator.
     seed: u64 = 0,
+    /// Keeps a leading M first; `reverse` and `shuffle` apply it.
     keep_initiator: bool = false,
+    /// Starts every decoy's identifier; `checkTag` says which tags are valid.
     tag: []const u8 = "rev_",
     tagged: Tagged = .fail,
     /// Whether contaminant records get decoys.
@@ -69,7 +73,7 @@ pub const Options = struct {
 };
 
 /// The most entrapment copies per target.
-pub const max_entrapment_copies = 16;
+pub const MAX_ENTRAPMENT_COPIES = 16;
 
 /// The report's record groups.
 pub const Role = enum { targets, contaminants, entrapment, generated_entrapment, decoy_inputs };
@@ -100,6 +104,8 @@ pub const EntrapmentCounts = struct {
     pieces_kept: usize = 0,
 };
 
+/// What the passes that read every record count: records, residues, and decoys written per report
+/// group, tagged records passed through, and entrapment pieces.
 pub const Counts = struct {
     roles: std.enums.EnumArray(Role, RoleCounts) = .initFill(.{}),
     /// Already-tagged target-side records passed through with `Tagged.pass`.
@@ -151,7 +157,7 @@ pub const Decoyer = struct {
     pub fn apply(self: *Decoyer, record: fasta.ProteinRecord) ![]const u8 {
         const sequence = record.sequence;
         // The transforms' room past the decoy lets them write 32 bytes at a time.
-        try self.out.resize(self.allocator, std.math.add(usize, sequence.len, transform.room) catch return error.InputTooLarge);
+        try self.out.resize(self.allocator, std.math.add(usize, sequence.len, transform.ROOM) catch return error.InputTooLarge);
         const out = self.out.items;
         switch (self.options.method) {
             .reverse => transform.reverse(out, sequence, self.options.keep_initiator),
@@ -266,12 +272,12 @@ pub const Entrapper = struct {
 };
 
 /// The longest tag.
-pub const max_tag_len = 64;
+pub const MAX_TAG_LEN = 64;
 
-/// A tag must be nonempty, at most `max_tag_len` bytes, and fit in an identifier: no space, tab,
+/// A tag must be nonempty, at most `MAX_TAG_LEN` bytes, and fit in an identifier: no space, tab,
 /// or control byte.
 pub fn checkTag(tag: []const u8) error{InvalidTag}!void {
-    if (tag.len == 0 or tag.len > max_tag_len) return error.InvalidTag;
+    if (tag.len == 0 or tag.len > MAX_TAG_LEN) return error.InvalidTag;
     for (tag) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidTag;
     }
@@ -335,38 +341,6 @@ pub fn writeReader(
     }
 }
 
-/// Writes the entrapment copies of one target record and their decoys, after the target.
-fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.ProteinRecord, pass: Pass, output: Output) !void {
-    const options = decoyer.options;
-    const counts = output.counts;
-    const counting = pass != .targets;
-    // Every pass makes the same proteins; only the counting pass counts their pieces.
-    var discarded: EntrapmentCounts = .{};
-    for (1..@as(usize, options.entrapment_copies) + 1) |copy| {
-        // The copy's name (entrapment tag, copy number, `_`), then its decoy's (tag, copy's name).
-        var name_buffer: [3 * max_tag_len + 8]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buffer, "{s}{d}_", .{ options.entrapment_tag, copy }) catch unreachable;
-        const sequence = try entrapper.make(record, @intCast(copy), if (counting) &counts.entrapment else &discarded);
-        const entrapment = fasta.ProteinRecord{
-            .source_id = record.source_id,
-            .ordinal = record.ordinal,
-            .identifier = record.identifier,
-            .description = record.description,
-            .sequence = sequence,
-        };
-        if (pass != .decoys) try fasta.writeRecord(output.writer, name, entrapment, sequence);
-        if (counting) {
-            try counts.add(.generated_entrapment, sequence.len);
-            try output.analyze(.entrapment, name, record.identifier, sequence);
-            const decoy_name = std.fmt.bufPrint(name_buffer[name.len..], "{s}{s}", .{ options.tag, name }) catch unreachable;
-            const decoy = try decoyer.apply(entrapment);
-            try fasta.writeRecord(output.writer, decoy_name, entrapment, decoy);
-            try output.analyze(.decoy, decoy_name, record.identifier, decoy);
-            counts.roles.getPtr(.generated_entrapment).decoys += 1;
-        }
-    }
-}
-
 /// Writes every record of a decoy input as a decoy: unchanged when its identifier starts with
 /// `tag`, else with `tag` in front.
 pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !void {
@@ -390,6 +364,7 @@ pub const Job = struct {
     analysis: ?*overlap.Analysis = null,
 };
 
+/// What `run` returns.
 pub const Result = struct {
     counts: Counts = .{},
     /// The overlap section, when the job has an analysis.
@@ -401,7 +376,7 @@ pub const Result = struct {
 /// target-side pieces for entrapment generation. When the job stops in an input, `failure` says
 /// which and where.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *inputs.Failure) !Result {
-    if (job.options.entrapment_copies > max_entrapment_copies) return error.InvalidEntrapmentCopies;
+    if (job.options.entrapment_copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
     // Standard input can be read once, and only by a single pass.
     const stdin_inputs = job.inputs.standardInputs();
     if (stdin_inputs > 0 and job.order == .@"targets-first") return error.TargetsFirstFromStdin;
@@ -474,7 +449,7 @@ pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, opt
     const uses_rule = options.method.usesRule() or options.entrapment_copies > 0;
     const rule = if (uses_rule) (options.profile orelse return error.MissingDecoyRule).canonical_id else null;
     const ReportInput = struct { path: []const u8, role: []const u8 };
-    var listed: [inputs.max_inputs]ReportInput = undefined;
+    var listed: [inputs.MAX_INPUTS]ReportInput = undefined;
     for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
         .schema = "zpx.decoy-report.v2",
@@ -504,4 +479,36 @@ pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, opt
         .overlap = found,
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
+}
+
+/// Writes the entrapment copies of one target record and their decoys, after the target.
+fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.ProteinRecord, pass: Pass, output: Output) !void {
+    const options = decoyer.options;
+    const counts = output.counts;
+    const counting = pass != .targets;
+    // Every pass makes the same proteins; only the counting pass counts their pieces.
+    var discarded: EntrapmentCounts = .{};
+    for (1..@as(usize, options.entrapment_copies) + 1) |copy| {
+        // The copy's name (entrapment tag, copy number, `_`), then its decoy's (tag, copy's name).
+        var name_buffer: [3 * MAX_TAG_LEN + 8]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buffer, "{s}{d}_", .{ options.entrapment_tag, copy }) catch unreachable;
+        const sequence = try entrapper.make(record, @intCast(copy), if (counting) &counts.entrapment else &discarded);
+        const entrapment = fasta.ProteinRecord{
+            .source_id = record.source_id,
+            .ordinal = record.ordinal,
+            .identifier = record.identifier,
+            .description = record.description,
+            .sequence = sequence,
+        };
+        if (pass != .decoys) try fasta.writeRecord(output.writer, name, entrapment, sequence);
+        if (counting) {
+            try counts.add(.generated_entrapment, sequence.len);
+            try output.analyze(.entrapment, name, record.identifier, sequence);
+            const decoy_name = std.fmt.bufPrint(name_buffer[name.len..], "{s}{s}", .{ options.tag, name }) catch unreachable;
+            const decoy = try decoyer.apply(entrapment);
+            try fasta.writeRecord(output.writer, decoy_name, entrapment, decoy);
+            try output.analyze(.decoy, decoy_name, record.identifier, decoy);
+            counts.roles.getPtr(.generated_entrapment).decoys += 1;
+        }
+    }
 }

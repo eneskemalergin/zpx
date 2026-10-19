@@ -33,12 +33,8 @@ pub const Definition = struct {
     }
 };
 
+/// A definition file refused, the diagnostic naming the field and why, or memory exhausted.
 pub const Error = error{InvalidDefinitionFile} || std.mem.Allocator.Error;
-
-const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable", "strict_sites", "ambiguity" };
-const KEYS_V1 = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed_mods" };
-const LENGTH_KEYS = [_][]const u8{ "min", "max" };
-const MASS_KEYS = LENGTH_KEYS;
 
 /// Parses one definition document. Resets `diagnostic` and fills it on invalid input.
 pub fn parse(
@@ -179,6 +175,24 @@ pub fn parse(
     return result;
 }
 
+/// What is wrong with a modification, for diagnostics.
+pub fn modificationMessage(err: mods.PlanError) []const u8 {
+    return switch (err) {
+        error.InvalidModification => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
+        error.UnknownModification => "names no Unimod record",
+        error.ConflictingFixedModifications => "two fixed modifications on one position",
+        error.CappedFixedModification => "a fixed modification takes no cap",
+        error.RepeatedModification => "declared twice",
+        error.TooManyModifications => "too many modifications",
+        error.InvalidVariableLimit => "expected 0 to 5",
+    };
+}
+
+const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable", "strict_sites", "ambiguity" };
+const KEYS_V1 = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed_mods" };
+const LENGTH_KEYS = [_][]const u8{ "min", "max" };
+const MASS_KEYS = LENGTH_KEYS;
+
 /// Reads `fixed`, `variable`, `max_variable`, and `strict_sites`: arrays of `[TERM]@POSITIONS`
 /// strings, the limit, which is required with variable modifications and refused without them,
 /// and whether positions must be within Unimod's sites.
@@ -208,19 +222,6 @@ fn parseModifications(object: *const std.json.ObjectMap, plan: *mods.Plan, diagn
         error.InvalidVariableLimit => invalid(diagnostic, "max_variable", "expected 0 to 5"),
         error.ResidueWithoutMass => invalid(diagnostic, "fixed", "leaves a residue weighing zero or less"),
         error.OutsideUnimodSites => invalid(diagnostic, "strict_sites", "a modification is declared outside its Unimod sites"),
-    };
-}
-
-/// What is wrong with a modification, for diagnostics.
-pub fn modificationMessage(err: mods.PlanError) []const u8 {
-    return switch (err) {
-        error.InvalidModification => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
-        error.UnknownModification => "names no Unimod record",
-        error.ConflictingFixedModifications => "two fixed modifications on one position",
-        error.CappedFixedModification => "a fixed modification takes no cap",
-        error.RepeatedModification => "declared twice",
-        error.TooManyModifications => "too many modifications",
-        error.InvalidVariableLimit => "expected 0 to 5",
     };
 }
 

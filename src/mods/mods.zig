@@ -11,18 +11,18 @@
 const std = @import("std");
 
 const mass = @import("mass");
-
 /// The Unimod catalog.
 pub const catalog = @import("catalog.zig");
 
+/// The most modifications of each kind one plan holds.
+pub const MAX_DECLARATIONS = 32;
+/// The most variable modifications one peptidoform carries, as MSFragger and Comet allow.
+pub const MAX_VARIABLE_LIMIT = 5;
+
 const Delta = mass.Delta;
 
-/// The most modifications of each kind one plan holds.
-pub const max_declarations = 32;
 /// The most positions one declaration lists.
-const max_targets = 32;
-/// The most variable modifications one peptidoform carries, as MSFragger and Comet allow.
-pub const max_variable_limit = 5;
+const MAX_TARGETS = 32;
 
 // --- Declarations ---
 
@@ -61,7 +61,7 @@ pub const Declaration = struct {
     /// The Unimod record when the term names one.
     record: ?usize = null,
     positions: []const u8 = "",
-    targets: [max_targets]Target = undefined,
+    targets: [MAX_TARGETS]Target = undefined,
     target_count: usize = 0,
     /// The most of this modification one peptidoform carries; 0 for no cap of its own.
     cap: u8 = 0,
@@ -104,7 +104,7 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     var rest = text[close + 2 ..];
     if (std.mem.lastIndexOfScalar(u8, rest, '^')) |caret| {
         const cap = decimal(u8, rest[caret + 1 ..]) orelse return error.InvalidModification;
-        if (cap == 0 or cap > max_variable_limit) return error.InvalidModification;
+        if (cap == 0 or cap > MAX_VARIABLE_LIMIT) return error.InvalidModification;
         declaration.cap = cap;
         rest = rest[0..caret];
     }
@@ -115,7 +115,7 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
         for (declaration.targetSlice()) |seen| {
             if (seen.where == target.where and seen.residue == target.residue) return error.InvalidModification;
         }
-        if (declaration.target_count == max_targets) return error.InvalidModification;
+        if (declaration.target_count == MAX_TARGETS) return error.InvalidModification;
         declaration.targets[declaration.target_count] = target;
         declaration.target_count += 1;
     }
@@ -227,30 +227,22 @@ pub const PlanError = DeclarationError || error{
     CappedFixedModification,
 };
 
-const Entry = struct {
-    delta: Delta,
-    term_start: u16,
-    term_len: u16,
-    record: ?usize,
-    cap: u8 = 0,
-};
-
 /// The modifications of one set definition, compiled into per-slot rules. Plain data: copy it
 /// freely; it owns the text of its terms.
 pub const Plan = struct {
     max_variable: u8 = 0,
     /// Whether `finish` held every Unimod modification to its Unimod sites.
     strict_sites: bool = false,
-    fixed: [max_declarations]Entry = undefined,
+    fixed: [MAX_DECLARATIONS]Entry = undefined,
     fixed_count: u8 = 0,
-    variable: [max_declarations]Entry = undefined,
+    variable: [MAX_DECLARATIONS]Entry = undefined,
     variable_count: u8 = 0,
     /// Whether some variable modification has a cap of its own below `max_variable`.
     capped: bool = false,
     /// Every declaration's text, for rendering and explaining.
     text: [4096]u8 = undefined,
     text_len: u16 = 0,
-    declarations: [2 * max_declarations]struct { kind: Kind, start: u16, len: u16, outside_unimod_sites: bool } = undefined,
+    declarations: [2 * MAX_DECLARATIONS]struct { kind: Kind, start: u16, len: u16, outside_unimod_sites: bool } = undefined,
     declaration_count: u8 = 0,
     /// Per `Where` and residue letter: the fixed modification's index plus one, or 0.
     fixed_residue: [5][26]u8 = @splat(@splat(0)),
@@ -286,7 +278,7 @@ pub const Plan = struct {
         const entry = Entry{ .delta = declaration.delta, .term_start = term_start, .term_len = @intCast(declaration.term.len), .record = declaration.record, .cap = declaration.cap };
         switch (kind) {
             .fixed => {
-                if (next.fixed_count == max_declarations) return error.TooManyModifications;
+                if (next.fixed_count == MAX_DECLARATIONS) return error.TooManyModifications;
                 const id = next.fixed_count;
                 next.fixed[id] = entry;
                 next.fixed_count += 1;
@@ -307,7 +299,7 @@ pub const Plan = struct {
                 }
             },
             .variable => {
-                if (next.variable_count == max_declarations) return error.TooManyModifications;
+                if (next.variable_count == MAX_DECLARATIONS) return error.TooManyModifications;
                 const bit = @as(u32, 1) << @intCast(next.variable_count);
                 next.variable[next.variable_count] = entry;
                 next.variable_count += 1;
@@ -415,7 +407,7 @@ pub const Plan = struct {
     }
 
     pub fn setMaxVariable(self: *Plan, limit: usize) PlanError!void {
-        if (limit > max_variable_limit) return error.InvalidVariableLimit;
+        if (limit > MAX_VARIABLE_LIMIT) return error.InvalidVariableLimit;
         self.max_variable = @intCast(limit);
         self.updateCapped();
     }
@@ -557,7 +549,7 @@ pub const Plan = struct {
             if (plain == 0) continue;
             lightest = @min(lightest, plain, fixed);
         }
-        const least = @as(u128, mass.water) + @as(u128, min_len) * lightest;
+        const least = @as(u128, mass.WATER) + @as(u128, min_len) * lightest;
         const lowered = @as(u128, self.endBounds().down) + @as(u128, self.variableBounds().down) * self.max_variable;
         return least > lowered;
     }
@@ -598,6 +590,14 @@ pub const Plan = struct {
     }
 };
 
+const Entry = struct {
+    delta: Delta,
+    term_start: u16,
+    term_len: u16,
+    record: ?usize,
+    cap: u8 = 0,
+};
+
 // --- Peptidoforms of one span ---
 
 /// A slot a variable modification may take, with a bit per allowed variable modification, and
@@ -617,48 +617,6 @@ pub const SpanContext = struct {
     protein_c: bool,
 };
 
-/// The sum of C(n, k) for k from 0 to `limit`, with every divisor known at compile time.
-inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
-    switch (limit) {
-        inline 0...max_variable_limit => |top| {
-            var total: T = 1;
-            var term: T = 1;
-            // Below `short_span` residues nothing overflows; once k passes n the term is 0 and
-            // stays 0, so wrapping on n - (k - 1) is harmless.
-            inline for (1..top + 1) |k| {
-                term = term *% (n -% (k - 1)) / k;
-                total +%= term;
-            }
-            return total;
-        },
-        else => unreachable,
-    }
-}
-
-/// The elementary symmetric sums e0 to e5 from the power sums p1 to p5 (Newton's identities):
-/// k e_k = sum over i of (-1)^(i-1) e_(k-i) p_i, exact in signed integers.
-/// Null when a sum does not fit in `T`.
-inline fn elementary(comptime T: type, power: [max_variable_limit]u64) ?[max_variable_limit + 1]T {
-    const S = if (T == u64) i128 else i256;
-    var e: [max_variable_limit + 1]S = undefined;
-    e[0] = 1;
-    inline for (1..max_variable_limit + 1) |k| {
-        var sum: S = 0;
-        inline for (1..k + 1) |i| {
-            const term = e[k - i] * @as(S, power[i - 1]);
-            sum = if (i % 2 == 1) sum + term else sum - term;
-        }
-        e[k] = @divExact(sum, k);
-    }
-    var result: [max_variable_limit + 1]T = undefined;
-    inline for (&result, e) |*slot, value| slot.* = std.math.cast(T, value) orelse return null;
-    return result;
-}
-
-/// Spans up to this length count in u64: their power sums stay below 2^37, so Newton's identities
-/// are exact in i128, and C(4096, 5) is below 2^54.
-const short_span = 4096;
-
 /// Counts the peptidoforms of spans in constant time from per-protein prefix sums, for plans
 /// without caps. One `Counter` serves a whole input.
 pub const Counter = struct {
@@ -670,7 +628,7 @@ pub const Counter = struct {
     prefix: std.ArrayList(u32) = .empty,
     /// Per protein, otherwise: prefix sums of the choices at each such residue and of their
     /// powers up to the fifth.
-    sums: std.ArrayList([max_variable_limit]u64) = .empty,
+    sums: std.ArrayList([MAX_VARIABLE_LIMIT]u64) = .empty,
     /// Per protein: the residues without a mass before each position.
     unknown: std.ArrayList(u32) = .empty,
     /// Every rule is a residue anywhere: a span's count needs only its prefix sums.
@@ -709,7 +667,7 @@ pub const Counter = struct {
         try self.unknown.resize(self.allocator, sequence.len + 1);
         const anywhere = &self.plan.variable_residue[0];
         const standard = mass.Residues.standard();
-        var sum: [max_variable_limit]u64 = @splat(0);
+        var sum: [MAX_VARIABLE_LIMIT]u64 = @splat(0);
         var unknown: u32 = 0;
         for (sequence, self.sums.items[0..sequence.len], self.unknown.items[0..sequence.len]) |letter, *sum_slot, *unknown_slot| {
             sum_slot.* = sum;
@@ -764,7 +722,7 @@ pub const Counter = struct {
     pub inline fn countSpan(self: *Counter, span: SpanContext) error{CounterOverflow}!SpanCount {
         std.debug.assert(!self.plan.capped);
         const len = span.end - span.start;
-        if (self.anywhere_only and self.single_choice and len <= short_span) {
+        if (self.anywhere_only and self.single_choice and len <= SHORT_SPAN) {
             // Each candidate has one choice: k of n candidates in C(n, k) ways.
             const n: u64 = self.prefix.items[span.end] - self.prefix.items[span.start];
             return .{ .forms = binomialSum(u64, n, self.plan.max_variable), .modifiable = n > 0 };
@@ -776,23 +734,23 @@ pub const Counter = struct {
 
     inline fn countSpanGeneral(self: *Counter, span: SpanContext) error{CounterOverflow}!SpanCount {
         const len = span.end - span.start;
-        if (len > short_span) {
+        if (len > SHORT_SPAN) {
             @branchHint(.unlikely);
             return self.countLongSpan(span);
         }
         return self.countSpanIn(u64, span);
     }
 
-    /// Spans longer than `short_span` residues, which digestion rarely makes: in u128, out of
+    /// Spans longer than `SHORT_SPAN` residues, which digestion rarely makes: in u128, out of
     /// line, so the common path stays small.
     noinline fn countLongSpan(self: *Counter, span: SpanContext) error{CounterOverflow}!SpanCount {
         return self.countSpanIn(u128, span);
     }
 
-    /// The count in integers of type `T`: u64 is exact for spans up to `short_span` residues.
+    /// The count in integers of type `T`: u64 is exact for spans up to `SHORT_SPAN` residues.
     inline fn countSpanIn(self: *const Counter, comptime T: type, span: SpanContext) error{CounterOverflow}!SpanCount {
         switch (self.plan.max_variable) {
-            inline 0...max_variable_limit => |limit| return self.countSpanUpTo(T, limit, span),
+            inline 0...MAX_VARIABLE_LIMIT => |limit| return self.countSpanUpTo(T, limit, span),
             else => unreachable,
         }
     }
@@ -825,7 +783,7 @@ pub const Counter = struct {
             } else {
                 const high = self.sums.items[interior_end];
                 const low = self.sums.items[interior_start];
-                var power: [max_variable_limit]u64 = undefined;
+                var power: [MAX_VARIABLE_LIMIT]u64 = undefined;
                 for (&power, high, low) |*slot, h, l| slot.* = h - l;
                 if (power[0] > 0) modifiable = true;
                 const e = elementary(T, power) orelse return error.CounterOverflow;
@@ -892,13 +850,14 @@ pub const Placer = struct {
     conditional_count: u8 = 0,
     span: SpanContext = undefined,
     /// Enumeration state: the chosen modifications, and how many of each so far.
-    chosen: [max_variable_limit]Choice = undefined,
-    used: [max_declarations]u8 = @splat(0),
+    chosen: [MAX_VARIABLE_LIMIT]Choice = undefined,
+    used: [MAX_DECLARATIONS]u8 = @splat(0),
 
     pub const Choice = struct { candidate: u32, id: u8 };
     pub const Conditional = struct { slot: u32, id: u8 };
     const Mark = struct { slot: u32, term: []const u8 };
 
+    /// Borrows `plan` for the placer's lifetime; allocates nothing until `prepare`.
     pub fn init(allocator: std.mem.Allocator, plan: *const Plan) Placer {
         return .{ .allocator = allocator, .plan = plan };
     }
@@ -1032,7 +991,7 @@ pub const Placer = struct {
     /// is over count vectors weighted by binomial coefficients instead of over forms.
     /// `CounterOverflow`: more than 2^64 - 1 forms lie in the window.
     pub fn countWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
-        var groups: [2 * max_declarations]Group = undefined;
+        var groups: [2 * MAX_DECLARATIONS]Group = undefined;
         var len: usize = 0;
         for (self.candidates.items) |candidate| {
             if (@popCount(candidate.mask) != 1) return self.countWithinByForms(base, min, max);
@@ -1062,7 +1021,7 @@ pub const Placer = struct {
             const limit: i128 = self.plan.max_variable;
             const low = start + lowest * limit;
             const high = start + highest * limit;
-            if (low > 0 and low >= min and high <= max and self.candidates.items.len <= short_span) {
+            if (low > 0 and low >= min and high <= max and self.candidates.items.len <= SHORT_SPAN) {
                 return binomialSum(u64, self.candidates.items.len, self.plan.max_variable);
             }
             if (high < min or low > max) return 0;
@@ -1166,7 +1125,7 @@ pub const Placer = struct {
         const chosen = self.chosen[0..depth];
         // Fixed marks and chosen variable ones, merged by slot; a chosen one replaces a fixed
         // one on its slot.
-        var chosen_slots: [max_variable_limit + 1]u32 = undefined;
+        var chosen_slots: [MAX_VARIABLE_LIMIT + 1]u32 = undefined;
         for (chosen, chosen_slots[0..depth]) |choice, *slot| slot.* = self.candidates.items[choice.candidate].slot;
         chosen_slots[depth] = std.math.maxInt(u32);
         var mark_at: usize = 0;
@@ -1209,6 +1168,48 @@ pub inline fn writeMark(writer: *std.Io.Writer, peptide: []const u8, written: *u
     try writer.writeAll(term);
     try writer.writeByte(']');
 }
+
+/// The sum of C(n, k) for k from 0 to `limit`, with every divisor known at compile time.
+inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
+    switch (limit) {
+        inline 0...MAX_VARIABLE_LIMIT => |top| {
+            var total: T = 1;
+            var term: T = 1;
+            // Below `SHORT_SPAN` residues nothing overflows; once k passes n the term is 0 and
+            // stays 0, so wrapping on n - (k - 1) is harmless.
+            inline for (1..top + 1) |k| {
+                term = term *% (n -% (k - 1)) / k;
+                total +%= term;
+            }
+            return total;
+        },
+        else => unreachable,
+    }
+}
+
+/// The elementary symmetric sums e0 to e5 from the power sums p1 to p5 (Newton's identities):
+/// k e_k = sum over i of (-1)^(i-1) e_(k-i) p_i, exact in signed integers.
+/// Null when a sum does not fit in `T`.
+inline fn elementary(comptime T: type, power: [MAX_VARIABLE_LIMIT]u64) ?[MAX_VARIABLE_LIMIT + 1]T {
+    const S = if (T == u64) i128 else i256;
+    var e: [MAX_VARIABLE_LIMIT + 1]S = undefined;
+    e[0] = 1;
+    inline for (1..MAX_VARIABLE_LIMIT + 1) |k| {
+        var sum: S = 0;
+        inline for (1..k + 1) |i| {
+            const term = e[k - i] * @as(S, power[i - 1]);
+            sum = if (i % 2 == 1) sum + term else sum - term;
+        }
+        e[k] = @divExact(sum, k);
+    }
+    var result: [MAX_VARIABLE_LIMIT + 1]T = undefined;
+    inline for (&result, e) |*slot, value| slot.* = std.math.cast(T, value) orelse return null;
+    return result;
+}
+
+/// Spans up to this length count in u64: their power sums stay below 2^37, so Newton's identities
+/// are exact in i128, and C(4096, 5) is below 2^54.
+const SHORT_SPAN = 4096;
 
 // --- Tests ---
 
@@ -1360,7 +1361,7 @@ test "[unit] - [unimod]: formulas and sites are written so they parse back" {
     try catalog.writeFormula(catalog.byName("TMTpro").?, &writer);
     try std.testing.expectEqualStrings("H25C8[13C7]N[15N2]O3", writer.buffered());
     // The written formula gives the record's delta again, for every record.
-    for (0..catalog.count) |index| {
+    for (0..catalog.COUNT) |index| {
         writer = std.Io.Writer.fixed(&buffer);
         try catalog.writeFormula(index, &writer);
         var atoms: [64]mass.Atoms = undefined;
@@ -1400,7 +1401,7 @@ test "[edge] - [placements]: counting within a window includes forms exactly at 
     defer placer.deinit();
     try placer.prepare("MK");
     try placer.select(.{ .start = 0, .end = 2, .protein_n = true, .protein_c = true });
-    const base = mass.water + mass.Residues.standard().of('M') + mass.Residues.standard().of('K');
+    const base = mass.WATER + mass.Residues.standard().of('M') + mass.Residues.standard().of('K');
     const oxidized = base + @as(mass.Mass, @intCast(catalog.delta(catalog.byName("Oxidation").?)));
     // The heaviest form exactly at the lower bound, the lightest exactly at the upper bound.
     try std.testing.expectEqual(@as(u64, 1), placer.countWithin(base, oxidized, oxidized + 1));
@@ -1414,7 +1415,7 @@ test "[edge] - [placements]: counting within a window includes forms exactly at 
 /// choose up to `max_variable` of them, each in any of its modifications.
 fn countByChoices(placer: *const Placer) u64 {
     std.debug.assert(!placer.plan.capped);
-    var ways: [max_variable_limit + 1]u64 = @splat(0);
+    var ways: [MAX_VARIABLE_LIMIT + 1]u64 = @splat(0);
     ways[0] = 1;
     const limit = placer.plan.max_variable;
     for (placer.candidates.items) |candidate| {
@@ -1441,7 +1442,7 @@ test "[property] - [placements]: spans longer than the u64 path count the same i
         letter.* = "MSTKAGPE"[(state >> 33) % 8];
     }
     for (plans) |declarations| {
-        for (0..max_variable_limit + 1) |limit| {
+        for (0..MAX_VARIABLE_LIMIT + 1) |limit| {
             var plan = Plan{};
             for (declarations) |text| try plan.add(.variable, text);
             try plan.setMaxVariable(limit);

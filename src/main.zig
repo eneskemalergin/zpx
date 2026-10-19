@@ -13,23 +13,6 @@ const rules_command = @import("rules_command");
 const space_command = @import("space_command");
 const zpx = @import("zpx");
 
-const HELP_TEXT =
-    "Usage: zpx COMMAND [OPTIONS]\n" ++
-    "       zpx --help | --version\n" ++
-    "\n" ++
-    "Turns protein FASTA into exactly defined peptide sets.\n" ++
-    "\n" ++
-    "Commands:\n" ++
-    "  digest   digest proteins into peptides or peptidoforms under one rule and its limits\n" ++
-    "  rules    list the cleavage rules, explain one, or compare two on a database\n" ++
-    "  decoy    write a target-decoy protein database, with entrapment proteins and a report\n" ++
-    "  check    report a database's records, residues, malformed records, duplicates, and decoy tags\n" ++
-    "  mods     look up Unimod modifications by name, accession, or mass\n" ++
-    "  space    build the target-decoy search space of one set definition\n" ++
-    "\n" ++
-    "Run zpx COMMAND --help for its options.\n" ++
-    "Exit status: 0 success, 1 failure, 2 usage error, 3 when check finds malformed records, 141 when the reader closes the output early.\n";
-
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var cursor = cli.Args.init(args);
@@ -69,6 +52,23 @@ pub fn main(init: std.process.Init) !void {
     if (exit_code != .success) std.process.exit(@intFromEnum(exit_code));
 }
 
+const HELP_TEXT =
+    "Usage: zpx COMMAND [OPTIONS]\n" ++
+    "       zpx --help | --version\n" ++
+    "\n" ++
+    "Turns protein FASTA into exactly defined peptide sets.\n" ++
+    "\n" ++
+    "Commands:\n" ++
+    "  digest   digest proteins into peptides or peptidoforms under one rule and its limits\n" ++
+    "  rules    list the cleavage rules, explain one, or compare two on a database\n" ++
+    "  decoy    write a target-decoy protein database, with entrapment proteins and a report\n" ++
+    "  check    report a database's records, residues, malformed records, duplicates, and decoy tags\n" ++
+    "  mods     look up Unimod modifications by name, accession, or mass\n" ++
+    "  space    build the target-decoy search space of one set definition\n" ++
+    "\n" ++
+    "Run zpx COMMAND --help for its options.\n" ++
+    "Exit status: 0 success, 1 failure, 2 usage error, 3 when check finds malformed records, 141 when the reader closes the output early.\n";
+
 // --- Command dispatch ---
 
 fn run(
@@ -93,7 +93,7 @@ fn run(
         return .success;
     }
 
-    inline for (commands) |entry| {
+    inline for (COMMANDS) |entry| {
         if (std.mem.eql(u8, first, entry[0])) {
             var diagnostic: command.Diagnostic = .{};
             const outcome = entry[1](allocator, io, args, stdout, &diagnostic) catch |err| {
@@ -113,7 +113,7 @@ fn run(
 
 /// The commands by name. Each takes the allocator, I/O, its arguments, standard output, and a
 /// diagnostic to fill on failure.
-const commands = .{
+const COMMANDS = .{
     .{ "digest", digest_command.run },
     .{ "rules", rules_command.run },
     .{ "decoy", decoy_command.run },
@@ -144,7 +144,7 @@ fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: command.Diagno
 
 /// What each error says, and whether it is a usage error (status 2) or the job's failure
 /// (status 1). An error not listed fails with its name.
-const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
+const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.MissingInput, .usage, "missing FASTA input" },
     .{ error.MissingDigest, .usage, "missing rule: --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES" },
     .{ error.MissingOptionValue, .usage, "missing option value" },
@@ -230,14 +230,14 @@ const failures = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
 };
 
 fn isUsageError(err: anyerror) bool {
-    inline for (failures) |entry| {
+    inline for (FAILURES) |entry| {
         if (err == entry[0]) return entry[1] == .usage;
     }
     return false;
 }
 
 fn errorText(err: anyerror) []const u8 {
-    inline for (failures) |entry| {
+    inline for (FAILURES) |entry| {
         if (err == entry[0]) return entry[2];
     }
     return @errorName(err);
@@ -480,11 +480,11 @@ test "[cli] - [mods]: explains a modification, and reports usage errors with sta
     var stderr_buffer: [256]u8 = undefined;
     const explained = try runForTest(&.{ "mods", "--explain", "UNIMOD:21" }, &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, explained.exit_code);
-    try std.testing.expect(std.mem.startsWith(u8, explained.stdout, "term: UNIMOD:21\naccession: UNIMOD:21\nname: Phospho\ndelta: 79.966330887\n"));
+    try std.testing.expect(std.mem.startsWith(u8, explained.stdout, "term: UNIMOD:21\naccession: 21\nname: Phospho\ndelta: 79.966330887\n"));
     try std.testing.expectEqualStrings("", explained.stderr);
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
         .{ .args = &.{"mods"}, .message = "error: missing --list, --explain, or --mass\n" },
-        .{ .args = &.{ "mods", "--mass", "1", "--combinations", "3" }, .message = "error: --combinations must be 1 or 2\n" },
+        .{ .args = &.{ "mods", "--mass", "1", "--combinations", "3" }, .message = "error: --combinations must be 1 or 2: \"3\"\n" },
         .{ .args = &.{ "mods", "--explain", "Oxidised" }, .message = "error: unknown modification: \"Oxidised\"\n" },
     };
     for (cases) |case| {

@@ -22,35 +22,11 @@ pub const Tag = struct {
     }
 };
 
-/// Decoy tags looked for besides those the caller adds. The suffixes are the long ones decoy
-/// tools append (SearchGUI's `-REVERSED`, OpenMS's affixes): a short one such as `_REV` could be
-/// the species code that ends a UniProt entry name.
-const common_tags = [_]Tag{
-    .{ .text = "rev_" },
-    .{ .text = "REV_" },
-    .{ .text = "DECOY_" },
-    .{ .text = "decoy_" },
-    .{ .text = "XXX_" },
-    .{ .text = "##" },
-    .{ .text = "shuffled_" },
-    .{ .text = "random_" },
-    .{ .text = "_REVERSED", .position = .suffix },
-    .{ .text = "-REVERSED", .position = .suffix },
-    .{ .text = "_reversed", .position = .suffix },
-    .{ .text = "_DECOY", .position = .suffix },
-    .{ .text = "_decoy", .position = .suffix },
-    .{ .text = "_shuffled", .position = .suffix },
-    .{ .text = "_random", .position = .suffix },
-};
-
 /// The most tags looked for.
-pub const max_tags = common_tags.len + 16;
+pub const MAX_TAGS = COMMON_TAGS.len + 16;
 
 /// Letters counted per record: rare residues and ambiguity codes.
-pub const rare_letters = "BJOUXZ";
-
-/// The most examples listed per kind of duplicate.
-const max_examples = 20;
+pub const RARE_LETTERS = "BJOUXZ";
 
 pub const InputCounts = struct {
     path: []const u8,
@@ -62,14 +38,16 @@ pub const InputCounts = struct {
     longest: usize = 0,
 };
 
+/// One check in progress: what the records read so far add to the report. `readInput` each input in
+/// reading order, then `finish` once.
 pub const Checker = struct {
     allocator: std.mem.Allocator,
     issues: fasta.IssueLog = .{},
-    tags: [max_tags]Tag = undefined,
+    tags: [MAX_TAGS]Tag = undefined,
     tag_count: usize = 0,
-    tag_records: [max_tags]usize = @splat(0),
+    tag_records: [MAX_TAGS]usize = @splat(0),
     residues: [26]u64 = @splat(0),
-    records_with: [rare_letters.len]u64 = @splat(0),
+    records_with: [RARE_LETTERS.len]u64 = @splat(0),
     role_records: std.enums.EnumArray(decoy.Role, usize) = .initFill(0),
     role_residues: std.enums.EnumArray(decoy.Role, usize) = .initFill(0),
     /// Duplicate identifiers and sequences, spilled to the job's scratch.
@@ -83,10 +61,10 @@ pub const Checker = struct {
             if (found.records == null) return error.AnalysisWithoutRecords;
         }
         var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis };
-        for (common_tags) |tag| checker.addTag(tag);
+        for (COMMON_TAGS) |tag| checker.addTag(tag);
         for (extra_tags) |tag| {
             try decoy.checkTag(tag);
-            if (checker.tag_count == max_tags) return error.TooManyTags;
+            if (checker.tag_count == MAX_TAGS) return error.TooManyTags;
             checker.addTag(.{ .text = tag });
         }
         return checker;
@@ -121,7 +99,7 @@ pub const Checker = struct {
             var letters: [26]u32 = @splat(0);
             for (sequence) |byte| letters[byte - 'A'] += 1;
             for (&self.residues, letters) |*total, count| total.* += count;
-            for (rare_letters, &self.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
+            for (RARE_LETTERS, &self.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
 
             var tagged = false;
             for (self.tags[0..self.tag_count], self.tag_records[0..self.tag_count]) |tag, *records| {
@@ -140,7 +118,7 @@ pub const Checker = struct {
 
     /// The finished report's contents.
     pub fn finish(self: *Checker, input_counts: []const InputCounts) !Report {
-        var report = Report{ .checker = self, .inputs = input_counts, .duplicates = try self.duplicates.finish(max_examples) };
+        var report = Report{ .checker = self, .inputs = input_counts, .duplicates = try self.duplicates.finish(MAX_EXAMPLES) };
         errdefer report.deinit(self.allocator);
         if (self.analysis) |analysis| {
             report.overlap = try analysis.finish();
@@ -168,7 +146,7 @@ pub fn run(
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
     var checker = try Checker.init(allocator, extra_tags, analysis, scratch);
     defer checker.deinit();
-    var counts: [inputs.max_inputs]InputCounts = undefined;
+    var counts: [inputs.MAX_INPUTS]InputCounts = undefined;
     for (job_inputs.items(), 0..) |input, index| {
         counts[index] = .{ .path = input.path, .role = input.role };
         var opened = try inputs.open(allocator, io, job_inputs, index, failure);
@@ -183,9 +161,6 @@ pub fn run(
     try writeReport(writer, &report);
     return report.valid();
 }
-
-/// A duplicated identifier, or an identifier of the first record holding a duplicated sequence.
-pub const Example = overlap.Example;
 
 pub const Report = struct {
     checker: *const Checker,
@@ -203,38 +178,11 @@ pub const Report = struct {
     }
 };
 
-/// Letter counts written as an object keyed by letter.
-fn LetterCounts(comptime letters: []const u8) type {
-    return struct {
-        counts: *const [letters.len]u64,
-
-        pub fn jsonStringify(self: @This(), writer: anytype) !void {
-            try writer.beginObject();
-            for (letters, self.counts) |letter, count| {
-                try writer.objectField(&.{letter});
-                try writer.write(count);
-            }
-            try writer.endObject();
-        }
-    };
-}
-
-const PerRole = struct {
-    targets: usize,
-    contaminants: usize,
-    entrapment: usize,
-    decoys: usize,
-
-    fn of(values: std.enums.EnumArray(inputs.Role, usize)) PerRole {
-        return .{ .targets = values.get(.target), .contaminants = values.get(.contaminant), .entrapment = values.get(.entrapment), .decoys = values.get(.decoy) };
-    }
-};
-
 /// Writes the `zpx.check-report.v2` document.
 pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     const checker = report.checker;
     const ReportInput = struct { path: []const u8, role: []const u8, records: usize, residues: usize, empty_records: usize, shortest: ?usize, longest: usize };
-    var listed: [inputs.max_inputs]ReportInput = undefined;
+    var listed: [inputs.MAX_INPUTS]ReportInput = undefined;
     for (report.inputs, 0..) |input, index| listed[index] = .{
         .path = input.path,
         .role = @tagName(input.role),
@@ -256,7 +204,7 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
     };
     const counts = checker.issues.counts;
     const TagCount = struct { tag: []const u8, position: []const u8, records: usize };
-    var tags: [max_tags]TagCount = undefined;
+    var tags: [MAX_TAGS]TagCount = undefined;
     var tag_len: usize = 0;
     for (checker.tags[0..checker.tag_count], checker.tag_records[0..checker.tag_count]) |tag, records| {
         if (records == 0) continue;
@@ -309,7 +257,7 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
             .decoy_inputs = RoleCounts{ .records = checker.role_records.get(.decoy_inputs), .residues = checker.role_residues.get(.decoy_inputs) },
         },
         .residues = LetterCounts("ABCDEFGHIJKLMNOPQRSTUVWXYZ"){ .counts = &checker.residues },
-        .records_with = LetterCounts(rare_letters){ .counts = &checker.records_with },
+        .records_with = LetterCounts(RARE_LETTERS){ .counts = &checker.records_with },
         .malformed = .{
             .count = .{
                 .sequence_before_header = counts.get(.sequence_before_header),
@@ -330,3 +278,54 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
 }
+
+/// Decoy tags looked for besides those the caller adds. The suffixes are the long ones decoy
+/// tools append (SearchGUI's `-REVERSED`, OpenMS's affixes): a short one such as `_REV` could be
+/// the species code that ends a UniProt entry name.
+const COMMON_TAGS = [_]Tag{
+    .{ .text = "rev_" },
+    .{ .text = "REV_" },
+    .{ .text = "DECOY_" },
+    .{ .text = "decoy_" },
+    .{ .text = "XXX_" },
+    .{ .text = "##" },
+    .{ .text = "shuffled_" },
+    .{ .text = "random_" },
+    .{ .text = "_REVERSED", .position = .suffix },
+    .{ .text = "-REVERSED", .position = .suffix },
+    .{ .text = "_reversed", .position = .suffix },
+    .{ .text = "_DECOY", .position = .suffix },
+    .{ .text = "_decoy", .position = .suffix },
+    .{ .text = "_shuffled", .position = .suffix },
+    .{ .text = "_random", .position = .suffix },
+};
+
+/// The most examples listed per kind of duplicate.
+const MAX_EXAMPLES = 20;
+
+/// Letter counts written as an object keyed by letter.
+fn LetterCounts(comptime letters: []const u8) type {
+    return struct {
+        counts: *const [letters.len]u64,
+
+        pub fn jsonStringify(self: @This(), writer: anytype) !void {
+            try writer.beginObject();
+            for (letters, self.counts) |letter, count| {
+                try writer.objectField(&.{letter});
+                try writer.write(count);
+            }
+            try writer.endObject();
+        }
+    };
+}
+
+const PerRole = struct {
+    targets: usize,
+    contaminants: usize,
+    entrapment: usize,
+    decoys: usize,
+
+    fn of(values: std.enums.EnumArray(inputs.Role, usize)) PerRole {
+        return .{ .targets = values.get(.target), .contaminants = values.get(.contaminant), .entrapment = values.get(.entrapment), .decoys = values.get(.decoy) };
+    }
+};

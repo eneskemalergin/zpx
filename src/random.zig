@@ -5,17 +5,6 @@
 
 const std = @import("std");
 
-const golden_gamma: u64 = 0x9e3779b97f4a7c15;
-
-/// SplitMix64's output function (Steele, Lea, Flood 2014) applied to `value + golden_gamma`:
-/// the first SplitMix64 output from state `value`.
-fn mix(value: u64) u64 {
-    var z = value +% golden_gamma;
-    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
-    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
-    return z ^ (z >> 31);
-}
-
 /// A seed from content. Starting from `h = mix(seed)`, each part folds in its length by
 /// `h = mix(h ^ len)`, then its bytes as little-endian 64-bit words, the last one zero-padded,
 /// each by `h = mix(h ^ word)`.
@@ -45,7 +34,7 @@ pub const Generator = struct {
     pub fn init(seed: u64) Generator {
         var words: [4]u64 = undefined;
         for (&words, 0..) |*word, k| {
-            word.* = mix(seed +% golden_gamma *% k);
+            word.* = mix(seed +% GOLDEN_GAMMA *% k);
             // Each word in a general register: computed side by side in one vector register, the
             // state stays there through the caller's loop, and moving words in and out of it
             // doubles the cost of every draw.
@@ -84,13 +73,24 @@ pub const Generator = struct {
     }
 };
 
+const GOLDEN_GAMMA: u64 = 0x9e3779b97f4a7c15;
+
+/// SplitMix64's output function (Steele, Lea, Flood 2014) applied to `value + GOLDEN_GAMMA`:
+/// the first SplitMix64 output from state `value`.
+fn mix(value: u64) u64 {
+    var z = value +% GOLDEN_GAMMA;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
 // --- Tests ---
 
 test "[unit] - [random]: SplitMix64 and xoshiro256** equal their reference outputs" {
     // SplitMix64 from state 0, from the reference implementation.
     try std.testing.expectEqual(@as(u64, 0xe220a8397b1dcdaf), mix(0));
-    try std.testing.expectEqual(@as(u64, 0x6e789e6aa1b965f4), mix(golden_gamma));
-    try std.testing.expectEqual(@as(u64, 0x06c45d188009454f), mix(golden_gamma *% 2));
+    try std.testing.expectEqual(@as(u64, 0x6e789e6aa1b965f4), mix(GOLDEN_GAMMA));
+    try std.testing.expectEqual(@as(u64, 0x06c45d188009454f), mix(GOLDEN_GAMMA *% 2));
 
     // xoshiro256** from state {1, 2, 3, 4}, from the reference implementation.
     var generator = Generator{ .s0 = 1, .s1 = 2, .s2 = 3, .s3 = 4 };

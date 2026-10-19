@@ -6,7 +6,7 @@
 const std = @import("std");
 
 /// The letters a normalized protein holds.
-pub const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+pub const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 /// A set of bytes, one bit each; rules use it for residues.
 pub const Set = struct {
@@ -52,7 +52,7 @@ pub const Set = struct {
 };
 
 /// Every letter.
-pub const all = Set.init(letters);
+pub const ALL = Set.init(LETTERS);
 
 /// `letter` with I read as L: the two weigh the same, so no mass tells them apart.
 pub inline fn foldLetter(letter: u8) u8 {
@@ -119,9 +119,9 @@ test "[property] - [residue]: a word folds as its letters do" {
 test "[unit] - [residue]: the alphabet is the 26 uppercase letters" {
     for (0..256) |value| {
         const byte: u8 = @intCast(value);
-        try std.testing.expectEqual(byte >= 'A' and byte <= 'Z', all.contains(byte));
+        try std.testing.expectEqual(byte >= 'A' and byte <= 'Z', ALL.contains(byte));
     }
-    try std.testing.expect(all.without(Set.init(letters)).isEmpty());
+    try std.testing.expect(ALL.without(Set.init(LETTERS)).isEmpty());
     try std.testing.expect(!Set.init("A").eql(Set.init("B")));
 }
 

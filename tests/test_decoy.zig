@@ -173,7 +173,7 @@ test "[property] - [decoy transforms]: random proteins keep length and compositi
     const table = transform.Cut.init(residue.Set.init("KR"));
     for (0..3000) |_| {
         const len: usize = @intCast(generator.below(sequence.len + 1));
-        for (sequence[0..len]) |*byte| byte.* = residue.letters[@intCast(generator.below(26))];
+        for (sequence[0..len]) |*byte| byte.* = residue.LETTERS[@intCast(generator.below(26))];
         if (len > 0 and generator.below(2) == 0) sequence[0] = 'M';
         const s = sequence[0..len];
 
@@ -211,7 +211,7 @@ test "[property] - [decoy transforms]: long random proteins equal the oracles on
     // the output has room past the decoy, as the job gives it. Nine cut letters take the table path.
     var generator = random.Generator.init(77);
     var sequence: [900]u8 = undefined;
-    var got: [900 + transform.room]u8 = undefined;
+    var got: [900 + transform.ROOM]u8 = undefined;
     var want: [900]u8 = undefined;
     var sites: [900]usize = undefined;
     var boundaries: [902]usize = undefined;
@@ -332,7 +332,7 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !v
     // Proteins over the letters the rule names, plus two it does not, so its contexts, its
     // exceptions, and its rejects all occur.
     var named: [28]u8 = undefined;
-    const alphabets = [_][]const u8{ residue.letters, namedLetters(rule, &named) };
+    const alphabets = [_][]const u8{ residue.LETTERS, namedLetters(rule, &named) };
     var entrapper = decoy.Entrapper.init(allocator, rule, 9);
     defer entrapper.deinit();
     const finder = cleavage.SiteFinder.init(rule);
@@ -368,14 +368,14 @@ fn namedLetters(rule: rules.Rule, buffer: *[28]u8) []const u8 {
     rule.forEachSet(&seen, struct {
         fn set(into: *[26]bool, members: residue.Set) void {
             var count: usize = 0;
-            for (residue.letters) |letter| count += @intFromBool(members.contains(letter));
-            for (residue.letters, 0..) |letter, index| {
+            for (residue.LETTERS) |letter| count += @intFromBool(members.contains(letter));
+            for (residue.LETTERS, 0..) |letter, index| {
                 if (members.contains(letter) == (count <= 13)) into[index] = true;
             }
         }
     }.set);
     var len: usize = 0;
-    for (residue.letters, seen) |letter, named| {
+    for (residue.LETTERS, seen) |letter, named| {
         if (!named) continue;
         buffer[len] = letter;
         len += 1;
@@ -488,7 +488,7 @@ const NaiveSet = struct {
 fn naiveMasses(allocator: std.mem.Allocator, set: *const NaiveSet, table: mass.Residues) ![]u64 {
     var masses: std.ArrayList(u64) = .empty;
     for (set.items.items) |item| {
-        var total: u64 = mass.water;
+        var total: u64 = mass.WATER;
         var known = true;
         for (item) |byte| {
             known = known and table.masses[byte - 'A'] != 0;
@@ -739,9 +739,9 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
     var writer = std.Io.Writer.fixed(&buffer);
     var failure: inputs.Failure = .{};
     const input = inputs.Input{ .path = "tests/data/decoy.fa", .role = .target };
-    const many = [_]inputs.Input{input} ** (inputs.max_inputs + 1);
+    const many = [_]inputs.Input{input} ** (inputs.MAX_INPUTS + 1);
     try std.testing.expectError(error.TooManyInputs, inputs.Inputs.init(&many));
-    const copies: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = decoy.max_entrapment_copies + 1 };
+    const copies: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = decoy.MAX_ENTRAPMENT_COPIES + 1 };
     try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .options = copies, .inputs = &(try inputs.Inputs.init(&.{input})) }, &writer, &failure));
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
@@ -758,9 +758,9 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
     const allocator = std.testing.allocator;
     const options: decoy.Options = .{
         .profile = try rules.resolve("trypsin"),
-        .tag = "t" ** decoy.max_tag_len,
-        .entrapment_tag = "e" ** decoy.max_tag_len,
-        .entrapment_copies = decoy.max_entrapment_copies,
+        .tag = "t" ** decoy.MAX_TAG_LEN,
+        .entrapment_tag = "e" ** decoy.MAX_TAG_LEN,
+        .entrapment_copies = decoy.MAX_ENTRAPMENT_COPIES,
     };
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
@@ -779,7 +779,7 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
     }.lessThan);
     for (names.items[1..], names.items[0 .. names.items.len - 1]) |name, previous| try std.testing.expect(!std.mem.eql(u8, name, previous));
     // The last copy's decoy: the tag, then the copy's own name.
-    const last = "t" ** decoy.max_tag_len ++ "e" ** decoy.max_tag_len ++ "16_";
+    const last = "t" ** decoy.MAX_TAG_LEN ++ "e" ** decoy.MAX_TAG_LEN ++ "16_";
     var found = false;
     for (names.items) |name| found = found or std.mem.startsWith(u8, name, last);
     try std.testing.expect(found);

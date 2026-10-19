@@ -6,18 +6,8 @@ const std = @import("std");
 const residue = @import("residue");
 const rules = @import("rules.zig");
 
-const ContextAlternative = rules.ContextAlternative;
-const Direction = rules.Direction;
-const Evidence = rules.Evidence;
-const EvidenceClass = rules.EvidenceClass;
-const EvidenceRelation = rules.EvidenceRelation;
-const Pattern = rules.Pattern;
-const PatternAnchor = rules.PatternAnchor;
-const Rule = rules.Rule;
-const RuleDefinition = rules.RuleDefinition;
-
-/// The definition of flag rules, named `custom`.
-pub const custom = RuleDefinition{
+/// The definition of flag rules, named `CUSTOM`.
+pub const CUSTOM = RuleDefinition{
     .canonical_id = "custom",
     .summary = "user-supplied bounded rule",
     .rule = null,
@@ -32,7 +22,17 @@ pub const custom = RuleDefinition{
     }},
 };
 
-const ALL_RESIDUES = residue.all;
+const ContextAlternative = rules.ContextAlternative;
+const Direction = rules.Direction;
+const Evidence = rules.Evidence;
+const EvidenceClass = rules.EvidenceClass;
+const EvidenceRelation = rules.EvidenceRelation;
+const Pattern = rules.Pattern;
+const PatternAnchor = rules.PatternAnchor;
+const Rule = rules.Rule;
+const RuleDefinition = rules.RuleDefinition;
+
+const ALL_RESIDUES = residue.ALL;
 const NOT_P = ALL_RESIDUES.without(residue.Set.init("P"));
 const NOT_R = ALL_RESIDUES.without(residue.Set.init("R"));
 const NOT_HKR = ALL_RESIDUES.without(residue.Set.init("HKR"));
@@ -494,7 +494,7 @@ const OPENMS_REVISION = "release/3.5.0@c49149d";
 // --- Rule catalog ---
 
 /// Every catalog profile, in listing order.
-pub const definitions = [_]RuleDefinition{
+pub const DEFINITIONS = [_]RuleDefinition{
     define(
         "trypsin",
         "after KR; block P; allow WKP and MRP",
@@ -1086,6 +1086,14 @@ pub const definitions = [_]RuleDefinition{
 
 // --- Rule construction ---
 
+pub fn residueSemantic(direction: Direction, cut: []const u8, restrict: []const u8) Rule {
+    return .{ .pockets = .{
+        .direction = direction,
+        .cut = residue.Set.init(cut),
+        .restrict = residue.Set.init(restrict),
+    } };
+}
+
 fn define(
     canonical_id: []const u8,
     summary: []const u8,
@@ -1209,14 +1217,6 @@ fn sageEvidence(
         expression,
         note,
     );
-}
-
-pub fn residueSemantic(direction: Direction, cut: []const u8, restrict: []const u8) Rule {
-    return .{ .pockets = .{
-        .direction = direction,
-        .cut = residue.Set.init(cut),
-        .restrict = residue.Set.init(restrict),
-    } };
 }
 
 fn contextSemantic(

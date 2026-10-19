@@ -73,7 +73,7 @@ const Reference = struct {
         // Caps: drop the forms with more of a modification than its cap.
         var kept: usize = 0;
         for (result.items) |form| {
-            var counts: [mods.max_declarations]usize = @splat(0);
+            var counts: [mods.MAX_DECLARATIONS]usize = @splat(0);
             for (form.key) |key| counts[key % 64] += 1;
             const within = for (variable, 0..) |declaration, id| {
                 if (declaration.cap != 0 and counts[id] > declaration.cap) break false;
@@ -108,7 +108,7 @@ const Reference = struct {
         if (slot == choice.len) {
             var text: std.ArrayList(u8) = .empty;
             var key: std.ArrayList(u32) = .empty;
-            var total: i128 = mass.water;
+            var total: i128 = mass.WATER;
             for (peptide) |letter| total += mass.Residues.standard().of(letter);
             for (0..choice.len) |at| {
                 const term: ?[]const u8 = if (choice[at]) |id| blk: {
@@ -218,7 +218,7 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 const span = mods.SpanContext{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein_len };
                 const peptide = protein[start..end];
                 try placer.select(span);
-                var base: mass.Mass = mass.water;
+                var base: mass.Mass = mass.WATER;
                 for (peptide) |letter| base += plan.residues().of(letter);
                 var recorder = Recorder{ .allocator = allocator, .base = base };
                 try placer.forEach(&recorder);
@@ -235,8 +235,8 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                     try std.testing.expectEqual(want.mass, got.mass);
                 }
                 // Counting within a window, from count vectors, equals the forms in it.
-                const low: mass.Mass = (state >> 7) % 2_000 * mass.per_dalton;
-                const high = low + (state >> 19) % 1_500 * mass.per_dalton;
+                const low: mass.Mass = (state >> 7) % 2_000 * mass.PER_DALTON;
+                const high = low + (state >> 19) % 1_500 * mass.PER_DALTON;
                 var within: u64 = 0;
                 for (expected) |want| within += @intFromBool(want.mass > 0 and want.mass >= low and want.mass <= high);
                 try std.testing.expectEqual(within, try placer.countWithin(base, low, high));
@@ -289,8 +289,8 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and 
         try placer.prepare(protein[0..len]);
         try placer.select(span);
         if (std.math.cast(u64, expected)) |forms| {
-            try std.testing.expectEqual(forms, try placer.countWithin(mass.water, 1, std.math.maxInt(mass.Mass)));
-        } else try std.testing.expectError(error.CounterOverflow, placer.countWithin(mass.water, 1, std.math.maxInt(mass.Mass)));
+            try std.testing.expectEqual(forms, try placer.countWithin(mass.WATER, 1, std.math.maxInt(mass.Mass)));
+        } else try std.testing.expectError(error.CounterOverflow, placer.countWithin(mass.WATER, 1, std.math.maxInt(mass.Mass)));
     }
 }
 
@@ -357,9 +357,9 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
         const effective_limit = if (variable.items.len > 0) limit else 0;
         var window = mass.Window{};
         if (random.boolean()) {
-            window.min = random.intRangeAtMost(u64, 0, 1500) * mass.per_dalton;
-            window.max = window.min + random.intRangeAtMost(u64, 0, 1500) * mass.per_dalton;
-            try args.appendSlice(allocator, &.{ "--mass", try std.fmt.allocPrint(allocator, "{d}:{d}", .{ window.min / mass.per_dalton, window.max / mass.per_dalton }) });
+            window.min = random.intRangeAtMost(u64, 0, 1500) * mass.PER_DALTON;
+            window.max = window.min + random.intRangeAtMost(u64, 0, 1500) * mass.PER_DALTON;
+            try args.appendSlice(allocator, &.{ "--mass", try std.fmt.allocPrint(allocator, "{d}:{d}", .{ window.min / mass.PER_DALTON, window.max / mass.PER_DALTON }) });
         }
 
         // The spans, from plain TSV output of the same rule and options.
@@ -515,21 +515,21 @@ test "[integration] - [mods command]: the table, an explanation, and a mass look
     const allocator = std.testing.allocator;
     const list = try runMods(allocator, &.{"--list"});
     defer allocator.free(list);
-    try std.testing.expect(std.mem.startsWith(u8, list, "accession\tname\tdelta\tunimod_delta\tformula\tsites\n" ++
-        "1\tAcetyl\t42.010564683\t42.010565\tH2C2O\tT;Protein-N-term;S;C;N-term;K;Y;H;R\n" ++
-        "2\tAmidated\t-0.984015583\t-0.984016\tHNO-1\tC-term;Protein-C-term\n"));
+    try std.testing.expect(std.mem.startsWith(u8, list, "accession\tname\tdelta\tunimod_delta\tformula\tunimod_sites\n" ++
+        "1\tAcetyl\t42.010564683\t42.010565\tH2C2O\tT,Protein-N-term,S,C,N-term,K,Y,H,R\n" ++
+        "2\tAmidated\t-0.984015583\t-0.984016\tHNO-1\tC-term,Protein-C-term\n"));
     try std.testing.expectEqual(@as(usize, 1561), std.mem.count(u8, list, "\n"));
 
     const explained = try runMods(allocator, &.{ "--explain", "[TMTpro]@K,N-term^1" });
     defer allocator.free(explained);
     try std.testing.expectEqualStrings(
         \\term: TMTpro
-        \\accession: UNIMOD:2016
+        \\accession: 2016
         \\name: TMTpro
         \\delta: 304.207145303
         \\unimod_delta: 304.207146
         \\formula: H25C8[13C7]N[15N2]O3
-        \\unimod_sites: T, S, H, Protein-N-term, N-term, K, Y
+        \\unimod_sites: T,S,H,Protein-N-term,N-term,K,Y
         \\positions: K,N-term
         \\cap: 1
         \\within_unimod_sites: true
@@ -619,7 +619,7 @@ fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
         for (start + 1..protein.len + 1) |end| {
             const span = mods.SpanContext{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein.len };
             try placer.select(span);
-            var base: mass.Mass = mass.water;
+            var base: mass.Mass = mass.WATER;
             for (protein[start..end]) |letter| base += plan.residues().of(letter);
             var recorder = Recorder{ .allocator = allocator, .base = base };
             try placer.forEach(&recorder);

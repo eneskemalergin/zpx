@@ -58,18 +58,6 @@ pub fn describeFailure(failure: inputs.Failure, job_inputs: []const inputs.Input
     describeInput(failure, job_inputs[index].path, diagnostic);
 }
 
-/// Fills `diagnostic` from where a job stopped in the input at `path`, when it stopped in one.
-fn describeInput(failure: inputs.Failure, path: []const u8, diagnostic: ?*Diagnostic) void {
-    if (failure.input == null) return;
-    const detail = diagnostic orelse return;
-    detail.source = path;
-    detail.line = failure.line;
-    detail.column = failure.column;
-    detail.byte = failure.byte;
-    detail.cause = failure.cause;
-    detail.record = failure.record;
-}
-
 /// Records where `opened` failed, when the failure was in the input. `InputTooLarge` from a
 /// record the reader returned (a protein whose mass sum overflows) names that record.
 pub fn recordInputFailure(opened: *const inputs.Opened, path: []const u8, err: anyerror, diagnostic: ?*Diagnostic) void {
@@ -210,28 +198,23 @@ pub fn loadDefinition(
     return &owned.*.?;
 }
 
-// --- Option parsing ---
+/// Fills `diagnostic` from where a job stopped in the input at `path`, when it stopped in one.
+fn describeInput(failure: inputs.Failure, path: []const u8, diagnostic: ?*Diagnostic) void {
+    if (failure.input == null) return;
+    const detail = diagnostic orelse return;
+    detail.source = path;
+    detail.line = failure.line;
+    detail.column = failure.column;
+    detail.byte = failure.byte;
+    detail.cause = failure.cause;
+    detail.record = failure.record;
+}
 
-const MAX_RULE_FILE_BYTES: usize = 1 << 20;
+// --- Option parsing ---
 
 /// What a request is for: `digest` output, `inspection` of a rule (`zpx rules --explain`), or a
 /// whole `set` with no digest output format (`zpx space`).
 pub const Mode = enum { digest, inspection, set };
-
-fn parseOptions(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    args: *cli.Args,
-    owned_rule: *?rules.OwnedRule,
-    owned_definition: *?definition.Definition,
-    plan: *mods.Plan,
-    mode: Mode,
-    diagnostic: ?*Diagnostic,
-) !Request {
-    var options = SetOptions{ .plan = plan };
-    while (args.next()) |arg| try options.take(arg, args, diagnostic);
-    return options.finish(allocator, io, owned_rule, owned_definition, mode, diagnostic);
-}
 
 /// The rule, digestion, and modification options of a set and the input they apply to, read one
 /// argument at a time, so a command can take its own options in the same pass. `plan` receives
@@ -367,6 +350,30 @@ pub const SetOptions = struct {
     }
 };
 
+/// `text` as a decimal number: digits alone, no sign or separator, and fitting `T`.
+pub fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
+    if (text.len == 0) return error.InvalidValue;
+    for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidValue;
+    return std.fmt.parseUnsigned(T, text, 10) catch error.InvalidValue;
+}
+
+const MAX_RULE_FILE_BYTES: usize = 1 << 20;
+
+fn parseOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: *cli.Args,
+    owned_rule: *?rules.OwnedRule,
+    owned_definition: *?definition.Definition,
+    plan: *mods.Plan,
+    mode: Mode,
+    diagnostic: ?*Diagnostic,
+) !Request {
+    var options = SetOptions{ .plan = plan };
+    while (args.next()) |arg| try options.take(arg, args, diagnostic);
+    return options.finish(allocator, io, owned_rule, owned_definition, mode, diagnostic);
+}
+
 /// The JSON documents a job reads: a `zpx.rule.v1` rule and a set definition.
 const Document = enum { rule_file, definition };
 
@@ -444,11 +451,4 @@ fn parseLength(text: []const u8) error{InvalidLength}!LengthBounds {
         parseDecimal(usize, text[colon + 1 ..]) catch return error.InvalidLength;
     try cleavage.checkLengths(min, max);
     return .{ .min = min, .max = max };
-}
-
-/// `text` as a decimal number: digits alone, no sign or separator, and fitting `T`.
-pub fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
-    if (text.len == 0) return error.InvalidValue;
-    for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidValue;
-    return std.fmt.parseUnsigned(T, text, 10) catch error.InvalidValue;
 }

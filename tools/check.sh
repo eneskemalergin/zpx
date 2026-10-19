@@ -97,7 +97,7 @@ cmp -- tests/golden/mods/forms.tsv "$check_dir/forms.out"
 expect_help mods 'Usage: zpx mods --list'
 
 "$binary" mods --explain '[Oxidation]@M^2' >"$check_dir/mods-explain.out" 2>"$check_dir/mods-explain.err"
-grep -Fqx 'accession: UNIMOD:35' "$check_dir/mods-explain.out"
+grep -Fqx 'accession: 35' "$check_dir/mods-explain.out"
 grep -Fqx 'delta: 15.994914619' "$check_dir/mods-explain.out"
 grep -Fqx 'cap: 2' "$check_dir/mods-explain.out"
 [[ ! -s $check_dir/mods-explain.err ]]

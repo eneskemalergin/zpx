@@ -11,7 +11,8 @@ pub const Mass = u64;
 /// A mass difference in nanodaltons, such as a modification that removes atoms.
 pub const Delta = i64;
 
-pub const per_dalton: Mass = 1_000_000_000;
+/// Nanodaltons per dalton: masses are whole nanodaltons.
+pub const PER_DALTON: Mass = 1_000_000_000;
 
 pub const ParseError = error{InvalidMass};
 
@@ -60,51 +61,6 @@ pub const Element = enum(u8) {
     Hg,
 };
 
-/// Atomic masses in picodaltons (1e-12 Da), from the 2020 Atomic Mass Evaluation (AME2020: Wang et
-/// al., Chinese Physics C 45, 030003, 2021): 1H, 14N, and 16O from its table of the most precise
-/// masses, every other nuclide from its main table (`mass_1.mas20`) exactly as printed.
-const element_picodaltons = std.enums.EnumArray(Element, u64).init(.{
-    .H = 1_007_825_031_898,
-    .@"2H" = 2_014_101_777_844,
-    .Li = 7_016_003_434_260,
-    .B = 11_009_305_166_000,
-    .C = 12_000_000_000_000,
-    .@"13C" = 13_003_354_835_340,
-    .N = 14_003_074_004_251,
-    .@"15N" = 15_000_108_898_270,
-    .O = 15_994_914_619_257,
-    .@"18O" = 17_999_159_612_140,
-    .F = 18_998_403_162_070,
-    .Na = 22_989_769_281_950,
-    .Mg = 23_985_041_689_000,
-    .Al = 26_981_538_408_000,
-    .Si = 27_976_926_534_420,
-    .P = 30_973_761_997_680,
-    .S = 31_972_071_173_540,
-    .Cl = 34_968_852_694_000,
-    .K = 38_963_706_484_820,
-    .Ca = 39_962_590_850_000,
-    .Cr = 51_940_504_714_000,
-    .Mn = 54_938_043_040_000,
-    .Fe = 55_934_935_537_000,
-    .Co = 58_933_193_524_000,
-    .Ni = 57_935_341_650_000,
-    .Cu = 62_929_597_119_000,
-    .Zn = 63_929_141_776_000,
-    .As = 74_921_594_562_000,
-    .Se = 79_916_521_761_000,
-    .Br = 78_918_337_574_000,
-    .Mo = 97_905_403_609_000,
-    .Ru = 101_904_340_312_000,
-    .Pd = 105_903_480_287_000,
-    .Ag = 106_905_091_509_000,
-    .Cd = 113_903_364_998_000,
-    .I = 126_904_472_592_000,
-    .Pt = 194_964_794_325_000,
-    .Au = 196_966_570_103_000,
-    .Hg = 201_970_643_604_000,
-});
-
 /// A signed number of atoms of one nuclide; a composition is a list of them, repeats allowed.
 pub const Atoms = struct { element: Element, count: i32 };
 
@@ -117,70 +73,13 @@ pub fn deltaOf(composition: []const Atoms) CompositionError!Delta {
     var total: i128 = 0;
     for (composition) |atoms| {
         if (atoms.count == 0) return error.InvalidComposition;
-        total += @as(i128, atoms.count) * element_picodaltons.get(atoms.element);
+        total += @as(i128, atoms.count) * ELEMENT_PICODALTONS.get(atoms.element);
     }
     if (composition.len == 0) return error.InvalidComposition;
     const magnitude = (@abs(total) + 500) / 1000;
     if (magnitude > std.math.maxInt(Delta)) return error.InvalidComposition;
     const rounded: Delta = @intCast(magnitude);
     return if (total < 0) -rounded else rounded;
-}
-
-/// Each element's symbol and the mass number of the nuclide its plain symbol names.
-const symbols = std.enums.EnumArray(Element, struct { []const u8, u16 }).init(.{
-    .H = .{ "H", 1 },
-    .@"2H" = .{ "H", 2 },
-    .Li = .{ "Li", 7 },
-    .B = .{ "B", 11 },
-    .C = .{ "C", 12 },
-    .@"13C" = .{ "C", 13 },
-    .N = .{ "N", 14 },
-    .@"15N" = .{ "N", 15 },
-    .O = .{ "O", 16 },
-    .@"18O" = .{ "O", 18 },
-    .F = .{ "F", 19 },
-    .Na = .{ "Na", 23 },
-    .Mg = .{ "Mg", 24 },
-    .Al = .{ "Al", 27 },
-    .Si = .{ "Si", 28 },
-    .P = .{ "P", 31 },
-    .S = .{ "S", 32 },
-    .Cl = .{ "Cl", 35 },
-    .K = .{ "K", 39 },
-    .Ca = .{ "Ca", 40 },
-    .Cr = .{ "Cr", 52 },
-    .Mn = .{ "Mn", 55 },
-    .Fe = .{ "Fe", 56 },
-    .Co = .{ "Co", 59 },
-    .Ni = .{ "Ni", 58 },
-    .Cu = .{ "Cu", 63 },
-    .Zn = .{ "Zn", 64 },
-    .As = .{ "As", 75 },
-    .Se = .{ "Se", 80 },
-    .Br = .{ "Br", 79 },
-    .Mo = .{ "Mo", 98 },
-    .Ru = .{ "Ru", 102 },
-    .Pd = .{ "Pd", 106 },
-    .Ag = .{ "Ag", 107 },
-    .Cd = .{ "Cd", 114 },
-    .I = .{ "I", 127 },
-    .Pt = .{ "Pt", 195 },
-    .Au = .{ "Au", 197 },
-    .Hg = .{ "Hg", 202 },
-});
-
-/// The nuclide `symbol` names, with `mass_number` when given: the plain symbol's nuclide, or a
-/// named isotope.
-fn nuclide(symbol: []const u8, mass_number: ?u16) ?Element {
-    for (std.enums.values(Element)) |element| {
-        const entry = symbols.get(element);
-        if (!std.mem.eql(u8, entry[0], symbol)) continue;
-        const plain = std.mem.indexOfScalar(u8, @tagName(element), entry[0][0]) == 0;
-        if (mass_number) |number| {
-            if (entry[1] == number) return element;
-        } else if (plain) return element;
-    }
-    return null;
 }
 
 /// Parses an elemental formula with ProForma 2.1's rules (section 7.4): element symbols in
@@ -228,49 +127,8 @@ pub fn parseFormula(text: []const u8, buffer: []Atoms) CompositionError![]Atoms 
     return buffer[0..len];
 }
 
-fn fromComposition(composition: []const Atoms) Mass {
-    return @intCast(deltaOf(composition) catch unreachable);
-}
-
 /// H2O, added once to every peptide.
-pub const water: Mass = fromComposition(&.{ .{ .element = .H, .count = 2 }, .{ .element = .O, .count = 1 } });
-
-fn residueAtoms(comptime c: i32, comptime h: i32, comptime n: i32, comptime o: i32, comptime s: i32, comptime se: i32) []const Atoms {
-    comptime {
-        var atoms: []const Atoms = &.{};
-        for ([_]struct { Element, i32 }{ .{ .C, c }, .{ .H, h }, .{ .N, n }, .{ .O, o }, .{ .S, s }, .{ .Se, se } }) |pair| {
-            if (pair[1] != 0) atoms = atoms ++ [_]Atoms{.{ .element = pair[0], .count = pair[1] }};
-        }
-        return atoms;
-    }
-}
-
-/// Residue compositions (the amino acid minus H2O): C, H, N, O, S, Se. B, J, X, and Z are
-/// ambiguous and have none.
-const residue_compositions = [_]struct { u8, []const Atoms }{
-    .{ 'G', residueAtoms(2, 3, 1, 1, 0, 0) },
-    .{ 'A', residueAtoms(3, 5, 1, 1, 0, 0) },
-    .{ 'S', residueAtoms(3, 5, 1, 2, 0, 0) },
-    .{ 'P', residueAtoms(5, 7, 1, 1, 0, 0) },
-    .{ 'V', residueAtoms(5, 9, 1, 1, 0, 0) },
-    .{ 'T', residueAtoms(4, 7, 1, 2, 0, 0) },
-    .{ 'C', residueAtoms(3, 5, 1, 1, 1, 0) },
-    .{ 'L', residueAtoms(6, 11, 1, 1, 0, 0) },
-    .{ 'I', residueAtoms(6, 11, 1, 1, 0, 0) },
-    .{ 'N', residueAtoms(4, 6, 2, 2, 0, 0) },
-    .{ 'D', residueAtoms(4, 5, 1, 3, 0, 0) },
-    .{ 'Q', residueAtoms(5, 8, 2, 2, 0, 0) },
-    .{ 'K', residueAtoms(6, 12, 2, 1, 0, 0) },
-    .{ 'E', residueAtoms(5, 7, 1, 3, 0, 0) },
-    .{ 'M', residueAtoms(5, 9, 1, 1, 1, 0) },
-    .{ 'H', residueAtoms(6, 7, 3, 1, 0, 0) },
-    .{ 'F', residueAtoms(9, 9, 1, 1, 0, 0) },
-    .{ 'U', residueAtoms(3, 5, 1, 1, 0, 1) },
-    .{ 'R', residueAtoms(6, 12, 4, 1, 0, 0) },
-    .{ 'Y', residueAtoms(9, 9, 1, 2, 0, 0) },
-    .{ 'W', residueAtoms(11, 10, 2, 1, 0, 0) },
-    .{ 'O', residueAtoms(12, 19, 3, 2, 0, 0) },
-};
+pub const WATER: Mass = fromComposition(&.{ .{ .element = .H, .count = 2 }, .{ .element = .O, .count = 1 } });
 
 /// Neutral monoisotopic peptide masses, residues plus one water, inclusive.
 /// A peptide with a residue that has no mass (B, J, X, Z) is outside every window.
@@ -292,7 +150,7 @@ pub const Residues = struct {
     /// Summed once, at compile time.
     const standard_residues: Residues = blk: {
         var table = Residues{ .masses = @splat(0) };
-        for (residue_compositions) |entry| table.masses[entry[0] - 'A'] = fromComposition(entry[1]);
+        for (RESIDUE_COMPOSITIONS) |entry| table.masses[entry[0] - 'A'] = fromComposition(entry[1]);
         break :blk table;
     };
 
@@ -329,8 +187,8 @@ pub fn parseSignedDaltons(text: []const u8) ParseError!Delta {
         nanodaltons = std.math.mul(u64, nanodaltons, 10) catch return error.InvalidMass;
         nanodaltons = std.math.add(u64, nanodaltons, byte - '0') catch return error.InvalidMass;
     }
-    nanodaltons = std.math.mul(u64, nanodaltons, per_dalton) catch return error.InvalidMass;
-    var scale: u64 = per_dalton / 10;
+    nanodaltons = std.math.mul(u64, nanodaltons, PER_DALTON) catch return error.InvalidMass;
+    var scale: u64 = PER_DALTON / 10;
     for (fraction_text) |byte| {
         if (byte < '0' or byte > '9') return error.InvalidMass;
         nanodaltons = std.math.add(u64, nanodaltons, (byte - '0') * scale) catch return error.InvalidMass;
@@ -345,7 +203,7 @@ pub fn parseSignedDaltons(text: []const u8) ParseError!Delta {
 pub fn formatDaltons(value: Mass, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     // At most eleven whole digits (2^64 nDa is about 1.8e10 Da), a point, and nine decimals.
     var text: [21]u8 = undefined;
-    var fraction = value % per_dalton;
+    var fraction = value % PER_DALTON;
     var at: usize = text.len;
     for (0..4) |_| {
         at -= 2;
@@ -356,7 +214,7 @@ pub fn formatDaltons(value: Mass, writer: *std.Io.Writer) std.Io.Writer.Error!vo
     text[at] = '0' + @as(u8, @intCast(fraction));
     at -= 1;
     text[at] = '.';
-    var whole = value / per_dalton;
+    var whole = value / PER_DALTON;
     while (true) {
         at -= 1;
         text[at] = '0' + @as(u8, @intCast(whole % 10));
@@ -365,6 +223,149 @@ pub fn formatDaltons(value: Mass, writer: *std.Io.Writer) std.Io.Writer.Error!vo
     }
     try writer.writeAll(text[at..]);
 }
+
+/// Atomic masses in picodaltons (1e-12 Da), from the 2020 Atomic Mass Evaluation (AME2020: Wang et
+/// al., Chinese Physics C 45, 030003, 2021): 1H, 14N, and 16O from its table of the most precise
+/// masses, every other nuclide from its main table (`mass_1.mas20`) exactly as printed.
+const ELEMENT_PICODALTONS = std.enums.EnumArray(Element, u64).init(.{
+    .H = 1_007_825_031_898,
+    .@"2H" = 2_014_101_777_844,
+    .Li = 7_016_003_434_260,
+    .B = 11_009_305_166_000,
+    .C = 12_000_000_000_000,
+    .@"13C" = 13_003_354_835_340,
+    .N = 14_003_074_004_251,
+    .@"15N" = 15_000_108_898_270,
+    .O = 15_994_914_619_257,
+    .@"18O" = 17_999_159_612_140,
+    .F = 18_998_403_162_070,
+    .Na = 22_989_769_281_950,
+    .Mg = 23_985_041_689_000,
+    .Al = 26_981_538_408_000,
+    .Si = 27_976_926_534_420,
+    .P = 30_973_761_997_680,
+    .S = 31_972_071_173_540,
+    .Cl = 34_968_852_694_000,
+    .K = 38_963_706_484_820,
+    .Ca = 39_962_590_850_000,
+    .Cr = 51_940_504_714_000,
+    .Mn = 54_938_043_040_000,
+    .Fe = 55_934_935_537_000,
+    .Co = 58_933_193_524_000,
+    .Ni = 57_935_341_650_000,
+    .Cu = 62_929_597_119_000,
+    .Zn = 63_929_141_776_000,
+    .As = 74_921_594_562_000,
+    .Se = 79_916_521_761_000,
+    .Br = 78_918_337_574_000,
+    .Mo = 97_905_403_609_000,
+    .Ru = 101_904_340_312_000,
+    .Pd = 105_903_480_287_000,
+    .Ag = 106_905_091_509_000,
+    .Cd = 113_903_364_998_000,
+    .I = 126_904_472_592_000,
+    .Pt = 194_964_794_325_000,
+    .Au = 196_966_570_103_000,
+    .Hg = 201_970_643_604_000,
+});
+
+/// Each element's symbol and the mass number of the nuclide its plain symbol names.
+const SYMBOLS = std.enums.EnumArray(Element, struct { []const u8, u16 }).init(.{
+    .H = .{ "H", 1 },
+    .@"2H" = .{ "H", 2 },
+    .Li = .{ "Li", 7 },
+    .B = .{ "B", 11 },
+    .C = .{ "C", 12 },
+    .@"13C" = .{ "C", 13 },
+    .N = .{ "N", 14 },
+    .@"15N" = .{ "N", 15 },
+    .O = .{ "O", 16 },
+    .@"18O" = .{ "O", 18 },
+    .F = .{ "F", 19 },
+    .Na = .{ "Na", 23 },
+    .Mg = .{ "Mg", 24 },
+    .Al = .{ "Al", 27 },
+    .Si = .{ "Si", 28 },
+    .P = .{ "P", 31 },
+    .S = .{ "S", 32 },
+    .Cl = .{ "Cl", 35 },
+    .K = .{ "K", 39 },
+    .Ca = .{ "Ca", 40 },
+    .Cr = .{ "Cr", 52 },
+    .Mn = .{ "Mn", 55 },
+    .Fe = .{ "Fe", 56 },
+    .Co = .{ "Co", 59 },
+    .Ni = .{ "Ni", 58 },
+    .Cu = .{ "Cu", 63 },
+    .Zn = .{ "Zn", 64 },
+    .As = .{ "As", 75 },
+    .Se = .{ "Se", 80 },
+    .Br = .{ "Br", 79 },
+    .Mo = .{ "Mo", 98 },
+    .Ru = .{ "Ru", 102 },
+    .Pd = .{ "Pd", 106 },
+    .Ag = .{ "Ag", 107 },
+    .Cd = .{ "Cd", 114 },
+    .I = .{ "I", 127 },
+    .Pt = .{ "Pt", 195 },
+    .Au = .{ "Au", 197 },
+    .Hg = .{ "Hg", 202 },
+});
+
+/// The nuclide `symbol` names, with `mass_number` when given: the plain symbol's nuclide, or a
+/// named isotope.
+fn nuclide(symbol: []const u8, mass_number: ?u16) ?Element {
+    for (std.enums.values(Element)) |element| {
+        const entry = SYMBOLS.get(element);
+        if (!std.mem.eql(u8, entry[0], symbol)) continue;
+        const plain = std.mem.indexOfScalar(u8, @tagName(element), entry[0][0]) == 0;
+        if (mass_number) |number| {
+            if (entry[1] == number) return element;
+        } else if (plain) return element;
+    }
+    return null;
+}
+
+fn fromComposition(composition: []const Atoms) Mass {
+    return @intCast(deltaOf(composition) catch unreachable);
+}
+
+fn residueAtoms(comptime c: i32, comptime h: i32, comptime n: i32, comptime o: i32, comptime s: i32, comptime se: i32) []const Atoms {
+    comptime {
+        var atoms: []const Atoms = &.{};
+        for ([_]struct { Element, i32 }{ .{ .C, c }, .{ .H, h }, .{ .N, n }, .{ .O, o }, .{ .S, s }, .{ .Se, se } }) |pair| {
+            if (pair[1] != 0) atoms = atoms ++ [_]Atoms{.{ .element = pair[0], .count = pair[1] }};
+        }
+        return atoms;
+    }
+}
+
+/// Residue compositions (the amino acid minus H2O): C, H, N, O, S, Se. B, J, X, and Z are
+/// ambiguous and have none.
+const RESIDUE_COMPOSITIONS = [_]struct { u8, []const Atoms }{
+    .{ 'G', residueAtoms(2, 3, 1, 1, 0, 0) },
+    .{ 'A', residueAtoms(3, 5, 1, 1, 0, 0) },
+    .{ 'S', residueAtoms(3, 5, 1, 2, 0, 0) },
+    .{ 'P', residueAtoms(5, 7, 1, 1, 0, 0) },
+    .{ 'V', residueAtoms(5, 9, 1, 1, 0, 0) },
+    .{ 'T', residueAtoms(4, 7, 1, 2, 0, 0) },
+    .{ 'C', residueAtoms(3, 5, 1, 1, 1, 0) },
+    .{ 'L', residueAtoms(6, 11, 1, 1, 0, 0) },
+    .{ 'I', residueAtoms(6, 11, 1, 1, 0, 0) },
+    .{ 'N', residueAtoms(4, 6, 2, 2, 0, 0) },
+    .{ 'D', residueAtoms(4, 5, 1, 3, 0, 0) },
+    .{ 'Q', residueAtoms(5, 8, 2, 2, 0, 0) },
+    .{ 'K', residueAtoms(6, 12, 2, 1, 0, 0) },
+    .{ 'E', residueAtoms(5, 7, 1, 3, 0, 0) },
+    .{ 'M', residueAtoms(5, 9, 1, 1, 1, 0) },
+    .{ 'H', residueAtoms(6, 7, 3, 1, 0, 0) },
+    .{ 'F', residueAtoms(9, 9, 1, 1, 0, 0) },
+    .{ 'U', residueAtoms(3, 5, 1, 1, 0, 1) },
+    .{ 'R', residueAtoms(6, 12, 4, 1, 0, 0) },
+    .{ 'Y', residueAtoms(9, 9, 1, 2, 0, 0) },
+    .{ 'W', residueAtoms(11, 10, 2, 1, 0, 0) },
+    .{ 'O', residueAtoms(12, 19, 3, 2, 0, 0) },
+};
 
 // --- Tests ---
 
@@ -380,7 +381,7 @@ test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to na
     };
     const table = Residues.standard();
     for (expected) |entry| try std.testing.expectEqual(entry[1], table.of(entry[0]));
-    try std.testing.expectEqual(@as(Mass, 18_010_564_683), water);
+    try std.testing.expectEqual(@as(Mass, 18_010_564_683), WATER);
     // The ambiguity codes, and only they, have no mass.
     for ('A'..'Z' + 1) |letter| try std.testing.expectEqual(std.mem.indexOfScalar(u8, "BJXZ", @intCast(letter)) != null, table.of(@intCast(letter)) == 0);
 }
@@ -452,7 +453,7 @@ test "[unit] - [mass]: compositions sum exactly and round halves away from zero"
     try std.testing.expectError(error.InvalidComposition, deltaOf(&.{.{ .element = .C, .count = 0 }}));
     // Every nuclide's plain symbol or mass number finds it again.
     for (std.enums.values(Element)) |element| {
-        const entry = symbols.get(element);
+        const entry = SYMBOLS.get(element);
         try std.testing.expectEqual(element, nuclide(entry[0], entry[1]).?);
     }
 }

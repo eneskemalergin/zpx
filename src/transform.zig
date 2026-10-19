@@ -1,7 +1,7 @@
 //! Decoy transforms: pure functions from a target protein (with its cleavage sites, a cut table,
 //! or a generator) to a decoy of the same length and composition.
 //!
-//! Each writes `out[0..sequence.len]`, which must not overlap `sequence`. With `room` bytes or
+//! Each writes `out[0..sequence.len]`, which must not overlap `sequence`. With `ROOM` bytes or
 //! more past that in `out`, some transforms work 32 bytes at a time and leave those bytes unspecified.
 
 const std = @import("std");
@@ -50,16 +50,8 @@ pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
     };
 }
 
-/// How many letters the set next to the bond admits; more than any set when there is none.
-fn nearestWidth(sets: []const residue.Set) usize {
-    if (sets.len == 0) return residue.letters.len + 1;
-    var width: usize = 0;
-    for (residue.letters) |letter| width += @intFromBool(sets[0].contains(letter));
-    return width;
-}
-
 /// Bytes past `sequence.len` in `out` that let transforms write 32 bytes at a time.
-pub const room = 32;
+pub const ROOM = 32;
 
 /// Cleavage residues: a byte-indexed table, and the letters themselves when there are at most
 /// `max_letters`, which `reverseSwitch` compares 32 residues at a time.
@@ -180,7 +172,7 @@ pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: rul
 /// `boundaries` is 0, the sites in increasing order, then `sequence.len`.
 pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize, side: rules.Direction) void {
     std.debug.assert(boundaries.len >= 2 and boundaries[0] == 0 and boundaries[boundaries.len - 1] == sequence.len);
-    const has_room = out.len >= sequence.len + room;
+    const has_room = out.len >= sequence.len + ROOM;
     for (boundaries[0 .. boundaries.len - 1], boundaries[1..]) |start, end| {
         const first = if (side == .before and start > 0) start + 1 else start;
         const last = if (side == .after and end < sequence.len) end - 1 else end;
@@ -188,7 +180,7 @@ pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize,
             // One reversed 32-byte load ending at `last`; the bytes past the range are written
             // again by later segments or fall in the room.
             const chunk: Chunk = sequence[last - 32 ..][0..32].*;
-            out[first..][0..32].* = @shuffle(u8, chunk, undefined, reversed_lanes);
+            out[first..][0..32].* = @shuffle(u8, chunk, undefined, REVERSED_LANES);
         } else {
             reverseInto(out[first..last], sequence[first..last]);
         }
@@ -275,12 +267,20 @@ pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, generator: *ra
     }
 }
 
+/// How many letters the set next to the bond admits; more than any set when there is none.
+fn nearestWidth(sets: []const residue.Set) usize {
+    if (sets.len == 0) return residue.LETTERS.len + 1;
+    var width: usize = 0;
+    for (residue.LETTERS) |letter| width += @intFromBool(sets[0].contains(letter));
+    return width;
+}
+
 fn initiatorKept(sequence: []const u8, keep_initiator: bool) usize {
     return @intFromBool(keep_initiator and sequence.len > 0 and sequence[0] == 'M');
 }
 
 const Chunk = @Vector(32, u8);
-const reversed_lanes: @Vector(32, i32) = blk: {
+const REVERSED_LANES: @Vector(32, i32) = blk: {
     var lanes: [32]i32 = undefined;
     for (&lanes, 0..) |*lane, i| lane.* = 31 - i;
     break :blk lanes;
@@ -293,7 +293,7 @@ fn reverseInto(out: []u8, source: []const u8) void {
     var i: usize = 0;
     while (i + 32 <= n) : (i += 32) {
         const chunk: Chunk = source[n - i - 32 ..][0..32].*;
-        out[i..][0..32].* = @shuffle(u8, chunk, undefined, reversed_lanes);
+        out[i..][0..32].* = @shuffle(u8, chunk, undefined, REVERSED_LANES);
     }
     while (i < n) : (i += 1) out[i] = source[n - 1 - i];
 }

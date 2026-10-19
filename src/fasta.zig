@@ -6,9 +6,6 @@
 
 const std = @import("std");
 
-const SIMD_CHUNK: usize = 32;
-const SimdBytes = @Vector(SIMD_CHUNK, u8);
-
 /// A normalized protein record borrowed from a `Reader`.
 pub const ProteinRecord = struct {
     source_id: []const u8,
@@ -30,6 +27,7 @@ pub const IssueKind = enum {
     invalid_sequence_byte,
 };
 
+/// One fault lenient reading read past, and where.
 pub const Issue = struct {
     kind: IssueKind,
     /// The input, as the reader's `source_id`.
@@ -318,6 +316,25 @@ pub const Reader = struct {
     }
 };
 
+/// Writes one record as `>`, `tag`, the identifier, a space and the description when there is
+/// one, a newline, then `sequence` on one line. A record read back has the tagged identifier, the
+/// same description, and the same sequence.
+pub fn writeRecord(writer: *std.Io.Writer, tag: []const u8, record: ProteinRecord, sequence: []const u8) std.Io.Writer.Error!void {
+    try writer.writeByte('>');
+    try writer.writeAll(tag);
+    try writer.writeAll(record.identifier);
+    if (record.description.len > 0) {
+        try writer.writeByte(' ');
+        try writer.writeAll(record.description);
+    }
+    try writer.writeByte('\n');
+    try writer.writeAll(sequence);
+    try writer.writeByte('\n');
+}
+
+const SIMD_CHUNK: usize = 32;
+const SimdBytes = @Vector(SIMD_CHUNK, u8);
+
 /// `chunk` uppercased, or null when it holds a byte that is not an ASCII letter.
 inline fn normalizeChunk(chunk: SimdBytes) ?[SIMD_CHUNK]u8 {
     const upper = (chunk >= @as(SimdBytes, @splat('A'))) & (chunk <= @as(SimdBytes, @splat('Z')));
@@ -345,22 +362,6 @@ inline fn findNewline(bytes: []const u8) ?usize {
 fn stripTrailingCr(bytes: []const u8) []const u8 {
     if (bytes.len > 0 and bytes[bytes.len - 1] == '\r') return bytes[0 .. bytes.len - 1];
     return bytes;
-}
-
-/// Writes one record as `>`, `tag`, the identifier, a space and the description when there is
-/// one, a newline, then `sequence` on one line. A record read back has the tagged identifier, the
-/// same description, and the same sequence.
-pub fn writeRecord(writer: *std.Io.Writer, tag: []const u8, record: ProteinRecord, sequence: []const u8) std.Io.Writer.Error!void {
-    try writer.writeByte('>');
-    try writer.writeAll(tag);
-    try writer.writeAll(record.identifier);
-    if (record.description.len > 0) {
-        try writer.writeByte(' ');
-        try writer.writeAll(record.description);
-    }
-    try writer.writeByte('\n');
-    try writer.writeAll(sequence);
-    try writer.writeByte('\n');
 }
 
 /// A header's parts as offsets into its bytes.

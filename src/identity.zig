@@ -47,17 +47,6 @@ pub const Store = struct {
     }
 };
 
-/// A peptide's first 8 bytes, folded, as a big-endian integer padded with zero bytes: integer
-/// order is byte order, and a shorter peptide sorts before a longer one it begins.
-const Key = struct {
-    prefix: u64,
-    span: Span,
-
-    fn prefixOf(key: Key) u64 {
-        return key.prefix;
-    }
-};
-
 /// The distinct peptides among some spans of a store, in the policy's order.
 pub const PeptideSet = struct {
     allocator: std.mem.Allocator,
@@ -222,6 +211,133 @@ pub const PeptideSet = struct {
     }
 };
 
+/// Membership in three steps, built from a set and independent of it afterwards: a bitmap of the
+/// five-letter starts the set's peptides have (1.5 MiB, small enough to stay in cache), which
+/// settles about half the absent queries of a shuffled proteome at once; a table from the first three letters to the range of peptides
+/// that start with them; and a branch-free search of that range in dense prefixes, with
+/// peptides compared in full only where a prefix matches. It holds 16 bytes per peptide (prefix
+/// and span) and borrows the set's residues. Queries not starting with three letters are searched
+/// over the whole range.
+pub const Index = struct {
+    allocator: std.mem.Allocator,
+    residues: []const u8,
+    policy: Policy,
+    /// The set's peptides in order: prefixes for the search, spans for full comparisons.
+    prefixes: []u64,
+    spans: []Span,
+    /// `starts[c]` is the first peptide not below the three letters numbered `c` (base 26).
+    starts: []u32,
+    /// Bit `n` is set when some peptide of five or more bytes starts with the five letters
+    /// numbered `n` (base 26).
+    present: []u64,
+
+    const combinations = 26 * 26 * 26;
+    const fives = 26 * 26 * 26 * 26 * 26;
+
+    pub fn init(allocator: std.mem.Allocator, set: *const PeptideSet) error{ OutOfMemory, InputTooLarge }!Index {
+        if (set.keys.len > std.math.maxInt(u32)) return error.InputTooLarge;
+        const prefixes = try allocator.alloc(u64, set.keys.len);
+        errdefer allocator.free(prefixes);
+        const spans = try allocator.alloc(Span, set.keys.len);
+        errdefer allocator.free(spans);
+        for (prefixes, spans, set.keys) |*prefix, *span, key| {
+            prefix.* = key.prefix;
+            span.* = key.span;
+        }
+        const starts = try allocator.alloc(u32, combinations + 1);
+        errdefer allocator.free(starts);
+        // Peptides are in byte order, so each combination's follow the previous one's.
+        var index: usize = 0;
+        for (starts, 0..) |*start, combination| {
+            const bound: u64 = if (combination == combinations) std.math.maxInt(u64) else letterPrefix(combination);
+            while (index < prefixes.len and prefixes[index] < bound) index += 1;
+            start.* = @intCast(index);
+        }
+        const present = try allocator.alloc(u64, (fives + 63) / 64);
+        @memset(present, 0);
+        for (prefixes, spans) |prefix, span| {
+            if (span.len < 5) continue;
+            if (fiveOf(prefix)) |five| present[five / 64] |= @as(u64, 1) << @intCast(five % 64);
+        }
+        return .{ .allocator = allocator, .residues = set.residues, .policy = set.policy, .prefixes = prefixes, .spans = spans, .starts = starts, .present = present };
+    }
+
+    pub fn deinit(self: *Index) void {
+        self.allocator.free(self.prefixes);
+        self.allocator.free(self.spans);
+        self.allocator.free(self.starts);
+        self.allocator.free(self.present);
+    }
+
+    /// The prefix of the three letters numbered `combination`, followed by zero bytes.
+    fn letterPrefix(combination: usize) u64 {
+        const first: u64 = 'A' + combination / 676;
+        const second: u64 = 'A' + combination / 26 % 26;
+        const third: u64 = 'A' + combination % 26;
+        return (first << 56) | (second << 48) | (third << 40);
+    }
+
+    /// The number (base 26) of a prefix's first five bytes, when they are all letters.
+    fn fiveOf(prefix: u64) ?usize {
+        var number: usize = 0;
+        for (0..5) |index| {
+            const byte: usize = @intCast(prefix >> @intCast(56 - 8 * index) & 0xff);
+            if (byte -% 'A' >= 26) return null;
+            number = number * 26 + (byte - 'A');
+        }
+        return number;
+    }
+
+    /// Whether the indexed set holds `query` under its policy.
+    pub fn contains(self: *const Index, query: []const u8) bool {
+        const prefix = prefixOf(query);
+        if (query.len >= 5) {
+            if (fiveOf(prefix)) |five| {
+                if (self.present[five / 64] & (@as(u64, 1) << @intCast(five % 64)) == 0) return false;
+            }
+        }
+        const first = prefix >> 56;
+        const second = prefix >> 48 & 0xff;
+        const third = prefix >> 40 & 0xff;
+        var base: usize = 0;
+        var end: usize = self.prefixes.len;
+        if (query.len >= 3 and first -% 'A' < 26 and second -% 'A' < 26 and third -% 'A' < 26) {
+            const combination: usize = @intCast((first - 'A') * 676 + (second - 'A') * 26 + (third - 'A'));
+            base = self.starts[combination];
+            end = self.starts[combination + 1];
+        }
+        // Halving without a branch: every prefix before `base` is below the query's, so `base`
+        // ends at the first one that is not, or at the range's last.
+        var len = end - base;
+        while (len > 1) {
+            const half = len / 2;
+            base += half * @intFromBool(self.prefixes[base + half - 1] < prefix);
+            len -= half;
+        }
+        // Peptides sharing the prefix are ordered by their remaining bytes.
+        while (base < end and self.prefixes[base] == prefix) : (base += 1) {
+            const span = self.spans[base];
+            switch (compareBytes(prefix, self.residues[span.offset..][0..span.len], prefix, query, self.policy)) {
+                .lt => continue,
+                .eq => return true,
+                .gt => return false,
+            }
+        }
+        return false;
+    }
+};
+
+/// A peptide's first 8 bytes, folded, as a big-endian integer padded with zero bytes: integer
+/// order is byte order, and a shorter peptide sorts before a longer one it begins.
+const Key = struct {
+    prefix: u64,
+    span: Span,
+
+    fn prefixOf(key: Key) u64 {
+        return key.prefix;
+    }
+};
+
 /// Where `sortUnique` counts: `counts[i]` for the `i`th kept key, when `counts` is not empty.
 const Counting = struct {
     counts: []u32,
@@ -379,122 +495,6 @@ inline fn storedSuffix(residues: []const u8, span: Span) u64 {
     if (span.len <= 8) return 0;
     return storedPrefix(residues, .{ .offset = span.offset + 8, .len = span.len - 8 });
 }
-
-/// Membership in three steps, built from a set and independent of it afterwards: a bitmap of the
-/// five-letter starts the set's peptides have (1.5 MiB, small enough to stay in cache), which
-/// settles about half the absent queries of a shuffled proteome at once; a table from the first three letters to the range of peptides
-/// that start with them; and a branch-free search of that range in dense prefixes, with
-/// peptides compared in full only where a prefix matches. It holds 16 bytes per peptide (prefix
-/// and span) and borrows the set's residues. Queries not starting with three letters are searched
-/// over the whole range.
-pub const Index = struct {
-    allocator: std.mem.Allocator,
-    residues: []const u8,
-    policy: Policy,
-    /// The set's peptides in order: prefixes for the search, spans for full comparisons.
-    prefixes: []u64,
-    spans: []Span,
-    /// `starts[c]` is the first peptide not below the three letters numbered `c` (base 26).
-    starts: []u32,
-    /// Bit `n` is set when some peptide of five or more bytes starts with the five letters
-    /// numbered `n` (base 26).
-    present: []u64,
-
-    const combinations = 26 * 26 * 26;
-    const fives = 26 * 26 * 26 * 26 * 26;
-
-    pub fn init(allocator: std.mem.Allocator, set: *const PeptideSet) error{ OutOfMemory, InputTooLarge }!Index {
-        if (set.keys.len > std.math.maxInt(u32)) return error.InputTooLarge;
-        const prefixes = try allocator.alloc(u64, set.keys.len);
-        errdefer allocator.free(prefixes);
-        const spans = try allocator.alloc(Span, set.keys.len);
-        errdefer allocator.free(spans);
-        for (prefixes, spans, set.keys) |*prefix, *span, key| {
-            prefix.* = key.prefix;
-            span.* = key.span;
-        }
-        const starts = try allocator.alloc(u32, combinations + 1);
-        errdefer allocator.free(starts);
-        // Peptides are in byte order, so each combination's follow the previous one's.
-        var index: usize = 0;
-        for (starts, 0..) |*start, combination| {
-            const bound: u64 = if (combination == combinations) std.math.maxInt(u64) else letterPrefix(combination);
-            while (index < prefixes.len and prefixes[index] < bound) index += 1;
-            start.* = @intCast(index);
-        }
-        const present = try allocator.alloc(u64, (fives + 63) / 64);
-        @memset(present, 0);
-        for (prefixes, spans) |prefix, span| {
-            if (span.len < 5) continue;
-            if (fiveOf(prefix)) |five| present[five / 64] |= @as(u64, 1) << @intCast(five % 64);
-        }
-        return .{ .allocator = allocator, .residues = set.residues, .policy = set.policy, .prefixes = prefixes, .spans = spans, .starts = starts, .present = present };
-    }
-
-    pub fn deinit(self: *Index) void {
-        self.allocator.free(self.prefixes);
-        self.allocator.free(self.spans);
-        self.allocator.free(self.starts);
-        self.allocator.free(self.present);
-    }
-
-    /// The prefix of the three letters numbered `combination`, followed by zero bytes.
-    fn letterPrefix(combination: usize) u64 {
-        const first: u64 = 'A' + combination / 676;
-        const second: u64 = 'A' + combination / 26 % 26;
-        const third: u64 = 'A' + combination % 26;
-        return (first << 56) | (second << 48) | (third << 40);
-    }
-
-    /// The number (base 26) of a prefix's first five bytes, when they are all letters.
-    fn fiveOf(prefix: u64) ?usize {
-        var number: usize = 0;
-        for (0..5) |index| {
-            const byte: usize = @intCast(prefix >> @intCast(56 - 8 * index) & 0xff);
-            if (byte -% 'A' >= 26) return null;
-            number = number * 26 + (byte - 'A');
-        }
-        return number;
-    }
-
-    /// Whether the indexed set holds `query` under its policy.
-    pub fn contains(self: *const Index, query: []const u8) bool {
-        const prefix = prefixOf(query);
-        if (query.len >= 5) {
-            if (fiveOf(prefix)) |five| {
-                if (self.present[five / 64] & (@as(u64, 1) << @intCast(five % 64)) == 0) return false;
-            }
-        }
-        const first = prefix >> 56;
-        const second = prefix >> 48 & 0xff;
-        const third = prefix >> 40 & 0xff;
-        var base: usize = 0;
-        var end: usize = self.prefixes.len;
-        if (query.len >= 3 and first -% 'A' < 26 and second -% 'A' < 26 and third -% 'A' < 26) {
-            const combination: usize = @intCast((first - 'A') * 676 + (second - 'A') * 26 + (third - 'A'));
-            base = self.starts[combination];
-            end = self.starts[combination + 1];
-        }
-        // Halving without a branch: every prefix before `base` is below the query's, so `base`
-        // ends at the first one that is not, or at the range's last.
-        var len = end - base;
-        while (len > 1) {
-            const half = len / 2;
-            base += half * @intFromBool(self.prefixes[base + half - 1] < prefix);
-            len -= half;
-        }
-        // Peptides sharing the prefix are ordered by their remaining bytes.
-        while (base < end and self.prefixes[base] == prefix) : (base += 1) {
-            const span = self.spans[base];
-            switch (compareBytes(prefix, self.residues[span.offset..][0..span.len], prefix, query, self.policy)) {
-                .lt => continue,
-                .eq => return true,
-                .gt => return false,
-            }
-        }
-        return false;
-    }
-};
 
 /// `prefixOf` for a span of a store, with one 8-byte load where the store has 8 bytes left.
 inline fn storedPrefix(residues: []const u8, span: Span) u64 {

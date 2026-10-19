@@ -285,7 +285,7 @@ test "[failure] - [digest]: span output refuses modifications it cannot write, a
     const set = digest.SpanSet{ .profile = try rules.resolve("trypsin"), .max_len = 10 };
     // ACK weighs 320.15 Da, and 377.17 Da with carbamidomethyl on C.
     var heavy = set;
-    heavy.mass = .{ .min = 350 * mass.per_dalton };
+    heavy.mass = .{ .min = 350 * mass.PER_DALTON };
     const cases = [_]struct { plan: *const mods.Plan, set: digest.SpanSet, format: digest.Format, result: anyerror!usize }{
         .{ .plan = &variable, .set = heavy, .format = .tsv, .result = error.ModificationsNeedForms },
         .{ .plan = &variable, .set = heavy, .format = .fasta, .result = error.ModificationsNeedForms },
@@ -2361,7 +2361,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
                 bound.* = switch (random.uintLessThan(u8, 6)) {
                     0 => 0,
                     1 => std.math.maxInt(mass.Mass),
-                    2 => mass.water - 1,
+                    2 => mass.WATER - 1,
                     else => (summedMass(residues, sequence[start..end]) orelse 1_000_000_000_000) + nudge -| 1,
                 };
             }
@@ -2446,7 +2446,7 @@ fn residuesWith(declaration: []const u8) !mass.Residues {
 }
 
 fn summedMass(residues: mass.Residues, peptide: []const u8) ?mass.Mass {
-    var sum = mass.water;
+    var sum = mass.WATER;
     for (peptide) |residue| {
         const residue_mass = residues.of(residue);
         if (residue_mass == 0) return null;
@@ -2470,7 +2470,7 @@ test "[failure] - [mass window]: rejects inverted windows and proteins too heavy
     defer open.deinit();
     try open.prepare("PEPTIDEKXAK");
     try std.testing.expectEqual(@as(usize, 1), try open.count());
-    var empty = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .max = mass.water - 1 } }, .all);
+    var empty = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .max = mass.WATER - 1 } }, .all);
     defer empty.deinit();
     try empty.prepare("PEPTIDEK");
     try std.testing.expectEqual(@as(usize, 0), try empty.count());
@@ -2776,7 +2776,7 @@ test "[property] - [residue]: the FASTA reader accepts exactly the alphabet, in 
         var reader = fasta.Reader.init(std.testing.allocator, &input, "test");
         defer reader.deinit();
         const upper = std.ascii.toUpper(byte);
-        if (residue.all.contains(upper)) {
+        if (residue.ALL.contains(upper)) {
             const record = (try reader.next()) orelse return error.MissingRecord;
             try std.testing.expectEqualStrings(&.{ 'A', upper, 'A' }, record.sequence);
         } else {
@@ -2835,8 +2835,8 @@ test "[property] - [rule comparison]: rows are the bonds where exactly one rule'
                 if (in_first == in_second) continue;
                 if (in_first) first_only += 1 else second_only += 1;
                 if (first_only + second_only == 1) try expected.writeAll("record\tidentifier\tbond\tcut_by\tcontext\n");
-                const left = sequence[bond -| compare.context_width..bond];
-                const right = sequence[bond..@min(length, bond + compare.context_width)];
+                const left = sequence[bond -| compare.CONTEXT_WIDTH..bond];
+                const right = sequence[bond..@min(length, bond + compare.CONTEXT_WIDTH)];
                 try expected.print("{d}\tp{d}\t{d}\t{s}\t{s}|{s}\n", .{ record, record, bond, if (in_first) first.canonical_id else second.canonical_id, left, right });
             }
         }
@@ -3109,7 +3109,7 @@ test "[property] - [digest]: under reject, records holding ambiguity codes give 
         const emptied = try allocator.alloc([2][]const u8, proteins.len);
         var rejected: usize = 0;
         for (proteins, emptied) |protein, *copy| {
-            const holds = std.mem.indexOfAny(u8, protein[1], digest.ambiguity_codes) != null;
+            const holds = std.mem.indexOfAny(u8, protein[1], digest.AMBIGUITY_CODES) != null;
             rejected += @intFromBool(holds);
             copy.* = .{ protein[0], if (holds) "" else protein[1] };
         }

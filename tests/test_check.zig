@@ -111,7 +111,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
             reversed_tagged += @intFromBool(std.mem.endsWith(u8, record.identifier, "_REVERSED"));
         }
         try std.testing.expectEqualSlices(u64, &letters, &checker.residues);
-        try std.testing.expectEqual(with_x, checker.records_with[std.mem.indexOfScalar(u8, check.rare_letters, 'X').?]);
+        try std.testing.expectEqual(with_x, checker.records_with[std.mem.indexOfScalar(u8, check.RARE_LETTERS, 'X').?]);
         try std.testing.expectEqual(rev_tagged, checker.tag_records[0]);
         try std.testing.expectEqual(reversed_tagged, checker.tag_records[8]);
         try std.testing.expectEqual(naiveDuplicates(names.items), report.duplicates.identifiers);
@@ -168,8 +168,8 @@ test "[property] - [check]: every count equals a naive recount of the records" {
 /// Every count `check` reports for `records`, read role by role in the order given.
 const Summary = struct {
     residues: [26]u64,
-    records_with: [check.rare_letters.len]u64,
-    tag_records: [check.max_tags]usize,
+    records_with: [check.RARE_LETTERS.len]u64,
+    tag_records: [check.MAX_TAGS]usize,
     duplicate_identifiers: usize,
     duplicate_sequences: usize,
     identifier_examples: usize,

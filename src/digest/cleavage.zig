@@ -5,11 +5,9 @@ const std = @import("std");
 const residue = @import("residue");
 const rules = @import("rules");
 
-const SIMD_CHUNK: usize = 32;
-const SimdBytes = @Vector(SIMD_CHUNK, u8);
-const K_SET = residue.Set.init("K");
-const KR_SET = residue.Set.init("KR");
-
+/// Failures of the span cursors and counts: length bounds that admit no span (`checkLengths`),
+/// mass bounds given where none belong, missing, inverted, or not covering the protein, a protein
+/// too long to index, and a count past `usize`.
 pub const Error = error{
     InvalidLength,
     InvalidMass,
@@ -107,8 +105,15 @@ pub const SiteFinder = struct {
     }
 };
 
+const SIMD_CHUNK: usize = 32;
+const SimdBytes = @Vector(SIMD_CHUNK, u8);
+const K_SET = residue.Set.init("K");
+const KR_SET = residue.Set.init("KR");
+
 // --- Peptide windows ---
 
+/// One span of a protein: residues `start` to `end`, zero-based and half-open, and `missed`, the
+/// cleavage sites strictly inside it. Bond 1 after an initiator methionine is not a site.
 pub const Window = struct {
     start: usize,
     end: usize,
@@ -118,6 +123,30 @@ pub const Window = struct {
 /// Refuses length bounds that admit no span: a minimum of 0, or one above the maximum.
 pub fn checkLengths(min_len: usize, max_len: usize) error{InvalidLength}!void {
     if (min_len == 0 or min_len > max_len) return error.InvalidLength;
+}
+
+/// Iterates over accepted missed-cleavage windows without allocating.
+pub const WindowCursor = WindowCursorOf(false);
+
+/// `WindowCursor` with the initiator start: segment 0's windows are given again from bond 1,
+/// after those from 0, with the same ends and missed counts and one residue shorter. A separate
+/// type keeps that step out of the loops that run without it.
+pub const InitiatorWindowCursor = WindowCursorOf(true);
+
+/// Counts accepted windows from a protein's boundaries: 0, then its sites in increasing order,
+/// then its length. Gives the same count as `WindowCursor` over the sites alone.
+pub fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool) Error!usize {
+    try checkLengths(min_len, max_len);
+    std.debug.assert(boundaries.len >= 2);
+    const segments = boundaries.len - 1;
+    var count = countWindowsByWidth(boundaries, missed +| 1, min_len, max_len);
+    if (initiatorAdds(initiator_start, boundaries[segments], boundaries[1])) {
+        // From bond 1, the ends of segment 0's windows, each one residue shorter.
+        for (boundaries[1 .. 1 + @min(missed +| 1, segments)]) |end| {
+            count += @intFromBool(end - 1 -% min_len <= max_len - min_len);
+        }
+    }
+    return count;
 }
 
 /// The widest window, in segments: `missed + 1`, at most `segment_count`; `maxInt` takes them all.
@@ -131,14 +160,6 @@ fn maxWidth(missed: usize, segment_count: usize) usize {
 fn initiatorAdds(initiator_start: bool, sequence_len: usize, first_site: ?usize) bool {
     return initiator_start and sequence_len >= 2 and first_site != 1;
 }
-
-/// Iterates over accepted missed-cleavage windows without allocating.
-pub const WindowCursor = WindowCursorOf(false);
-
-/// `WindowCursor` with the initiator start: segment 0's windows are given again from bond 1,
-/// after those from 0, with the same ends and missed counts and one residue shorter. A separate
-/// type keeps that step out of the loops that run without it.
-pub const InitiatorWindowCursor = WindowCursorOf(true);
 
 fn WindowCursorOf(comptime with_initiator: bool) type {
     return struct {
@@ -236,22 +257,6 @@ fn WindowCursorOf(comptime with_initiator: bool) type {
             self.width = 1;
         }
     };
-}
-
-/// Counts accepted windows from a protein's boundaries: 0, then its sites in increasing order,
-/// then its length. Gives the same count as `WindowCursor` over the sites alone.
-pub fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool) Error!usize {
-    try checkLengths(min_len, max_len);
-    std.debug.assert(boundaries.len >= 2);
-    const segments = boundaries.len - 1;
-    var count = countWindowsByWidth(boundaries, missed +| 1, min_len, max_len);
-    if (initiatorAdds(initiator_start, boundaries[segments], boundaries[1])) {
-        // From bond 1, the ends of segment 0's windows, each one residue shorter.
-        for (boundaries[1 .. 1 + @min(missed +| 1, segments)]) |end| {
-            count += @intFromBool(end - 1 -% min_len <= max_len - min_len);
-        }
-    }
-    return count;
 }
 
 /// One pass per window width: a window of `width` segments starting at boundary `s`
@@ -492,6 +497,332 @@ pub const MassBounds = struct {
     min: u64,
     max: u64,
 };
+
+/// Iterates the spans within mass bounds of one protein, for every specificity, by increasing
+/// start, then increasing end, without allocating. For full spans `MassWindowCursor` gives the
+/// same spans with less work per start.
+pub const MassSpanCursor = struct {
+    scan: MassScan,
+    range: MassScan.Range = undefined,
+    end: usize = 1,
+    // Position ends: the first boundary index at or after the end, which counts the sites before it.
+    next_boundary: usize = 0,
+    active: bool = false,
+
+    /// Borrows `boundaries` (0, the sites in increasing order, then the length) and the mass
+    /// bounds for the cursor's lifetime.
+    pub fn init(boundaries: []const usize, options: SpanOptions) Error!MassSpanCursor {
+        const bounds = try checkMassOptions(boundaries, options);
+        return .{ .scan = MassScan.init(boundaries, options, bounds) };
+    }
+
+    /// Returns the next span, or `null` when the protein has no more.
+    pub fn next(self: *MassSpanCursor) ?Window {
+        if (!self.active or self.end > self.range.last) {
+            if (self.active) self.scan.start += 1;
+            self.range = switch (self.scan.specificity) {
+                inline else => |specificity| self.scan.nextFor(specificity, true),
+            } orelse {
+                self.active = false;
+                return null;
+            };
+            self.active = true;
+            self.end = self.range.first;
+            self.next_boundary = self.range.segment + 1;
+        }
+        const index = self.end;
+        self.end += 1;
+        const start = self.scan.start;
+        if (self.range.at_boundaries) {
+            return .{ .start = start, .end = self.scan.boundaries[index], .missed = index - self.range.segment - 1 };
+        }
+        while (self.scan.boundaries[self.next_boundary] < index) self.next_boundary += 1;
+        return .{ .start = start, .end = index, .missed = self.next_boundary - self.range.segment - 1 };
+    }
+};
+
+/// One end's starts within mass bounds: positions `first` to `last`.
+pub const MassStarts = struct {
+    end: usize,
+    first: usize,
+    last: usize,
+};
+
+/// The non-specific spans of `MassSpanCursor`, end by end instead of start by start: for each
+/// end, the starts whose span has a length within the limits, no residue without a mass, and a
+/// mass within the bounds. Masses only grow with the end, so the two edges of each end's starts
+/// only move forward: no search, and constant work per end.
+pub const MassEndCursor = struct {
+    running: []const u64,
+    unknown: []const usize,
+    min_len: usize,
+    max_len: usize,
+    min: u64,
+    max: u64,
+    sequence_len: usize,
+    end: usize,
+    /// The first start whose span to `end` is at most `max`, and the first whose span is below
+    /// `min`.
+    light: usize = 0,
+    short: usize = 0,
+    /// The first unknown residue not yet passed, and the first start after the last passed.
+    unknown_index: usize = 0,
+    after_unknown: usize = 0,
+
+    /// Borrows `boundaries` (0, the sites, then the length) and the mass bounds for the cursor's
+    /// lifetime. Only the length and the masses matter: non-specific spans have no cleavage
+    /// condition.
+    pub fn init(boundaries: []const usize, options: SpanOptions) Error!MassEndCursor {
+        const bounds = try checkMassOptions(boundaries, options);
+        return .{
+            .running = bounds.running,
+            .unknown = bounds.unknown,
+            .min_len = options.min_len,
+            .max_len = options.max_len,
+            .min = bounds.min,
+            .max = bounds.max,
+            .sequence_len = boundaries[boundaries.len - 1],
+            .end = options.min_len,
+        };
+    }
+
+    pub fn next(self: *MassEndCursor) ?MassStarts {
+        const running = self.running;
+        while (self.end <= self.sequence_len) {
+            const end = self.end;
+            self.end += 1;
+            // A span ending here holds residue `end - 1`; one without a mass blocks every start
+            // at or before it.
+            while (self.unknown_index < self.unknown.len and self.unknown[self.unknown_index] < end) : (self.unknown_index += 1) {
+                self.after_unknown = self.unknown[self.unknown_index] + 1;
+            }
+            const top = running[end];
+            while (self.light < end and running[self.light] < top -| self.max) self.light += 1;
+            if (top < self.min) continue;
+            while (self.short < end and running[self.short] <= top - self.min) self.short += 1;
+            const first = @max(self.light, end -| self.max_len, self.after_unknown);
+            if (self.short == 0) continue;
+            const last = @min(self.short - 1, end - self.min_len);
+            if (first > last) continue;
+            return .{ .end = end, .first = first, .last = last };
+        }
+        return null;
+    }
+};
+
+/// Semi-specific spans that share one end at a site or protein end: the spans from `anchor` to
+/// ends `first` to `last` when `by_start`, else those from starts `first` to `last` to `anchor`.
+pub const MassSpanRun = struct {
+    anchor: usize,
+    by_start: bool,
+    first: usize,
+    last: usize,
+};
+
+/// The semi-specific spans of `MassSpanCursor`, from the sites instead of from every start: the
+/// spans starting at a protein start or site, each start's ends as one range, then the spans
+/// ending at a site or protein end from a start between sites, each end's starts in ranges
+/// between sites. Work follows the sites and the spans, not the residues.
+pub const MassSiteCursor = struct {
+    boundaries: []const usize,
+    running: []const u64,
+    unknown: []const usize,
+    min_len: usize,
+    max_len: usize,
+    missed: usize,
+    min: u64,
+    max: u64,
+    initiator: bool,
+    /// Starts phase: the next start boundary, and whether bond 1 comes before it.
+    start_index: usize = 0,
+    initiator_next: bool = false,
+    /// The first unknown residue at or after the current start.
+    start_unknown: usize = 0,
+    /// Ends phase: the next end boundary; the current end, its starts, and the segment the next
+    /// range of them lies in.
+    end_index: usize = 1,
+    end: usize = 0,
+    starts_low: usize = 0,
+    starts_high: usize = 0,
+    segment: usize = 0,
+    in_end: bool = false,
+    /// The first unknown residue at or after the current end.
+    end_unknown: usize = 0,
+
+    /// Borrows `boundaries` (0, the sites in increasing order, then the length) and the mass
+    /// bounds for the cursor's lifetime.
+    pub fn init(boundaries: []const usize, options: SpanOptions) Error!MassSiteCursor {
+        const bounds = try checkMassOptions(boundaries, options);
+        const segments = boundaries.len - 1;
+        return .{
+            .boundaries = boundaries,
+            .running = bounds.running,
+            .unknown = bounds.unknown,
+            .min_len = options.min_len,
+            .max_len = options.max_len,
+            .missed = options.missed,
+            .min = bounds.min,
+            .max = bounds.max,
+            .initiator = initiatorAdds(options.initiator_start, boundaries[segments], boundaries[1]),
+        };
+    }
+
+    pub fn next(self: *MassSiteCursor) ?MassSpanRun {
+        const boundaries = self.boundaries;
+        const segments = boundaries.len - 1;
+        const running = self.running;
+        // Spans from a protein start or site (bond 1 too with the initiator): ends anywhere.
+        while (self.start_index < segments) {
+            const segment = self.start_index;
+            const start = if (self.initiator_next) 1 else boundaries[segment];
+            if (segment == 0 and self.initiator and !self.initiator_next) {
+                self.initiator_next = true;
+            } else {
+                self.initiator_next = false;
+                self.start_index += 1;
+            }
+            while (self.start_unknown < self.unknown.len and self.unknown[self.start_unknown] < start) self.start_unknown += 1;
+            const known_end = if (self.start_unknown < self.unknown.len) self.unknown[self.start_unknown] else boundaries[segments];
+            const low = start + self.min_len;
+            // Ends past the (missed + 1)-th site after the start would hold too many.
+            const high = @min(start +| self.max_len, known_end, boundaries[@min(segment +| self.missed +| 1, segments)]);
+            if (low > high) continue;
+            const base = running[start];
+            // The longest span too light, or the shortest too heavy: none in the bounds.
+            if (running[high] < base +| self.min or running[low] > base +| self.max) continue;
+            const first = lowerBound(running, low, high + 1, base +| self.min);
+            const last = upperBound(running, first, high + 1, base +| self.max);
+            if (first == last) continue;
+            return .{ .anchor = start, .by_start = true, .first = first, .last = last - 1 };
+        }
+        // Spans to a site or protein end from a start between sites: ranges between the sites,
+        // whose own spans came above.
+        while (true) {
+            if (!self.in_end) {
+                if (self.end_index > segments) return null;
+                const index = self.end_index;
+                self.end_index += 1;
+                const end = boundaries[index];
+                if (end < self.min_len) continue;
+                while (self.end_unknown < self.unknown.len and self.unknown[self.end_unknown] < end) self.end_unknown += 1;
+                // Starts after the last residue without a mass before the end.
+                const after_unknown = if (self.end_unknown > 0) self.unknown[self.end_unknown - 1] + 1 else 0;
+                // Starts before the site `missed + 1` sites back would hold too many.
+                const reach_segment = index -| (self.missed +| 1);
+                const low = @max(end -| self.max_len, after_unknown, boundaries[reach_segment]);
+                const high = end - self.min_len;
+                const top = running[end];
+                if (low > high or top < self.min) continue;
+                // The shortest span too heavy, or the longest too light: none in the bounds.
+                if (running[high] < top -| self.max or running[low] > top - self.min) continue;
+                const first = lowerBound(running, low, high + 1, top -| self.max);
+                const last = upperBound(running, first, high + 1, top - self.min);
+                if (first == last) continue;
+                self.end = end;
+                self.starts_low = first;
+                self.starts_high = last - 1;
+                self.segment = reach_segment;
+                while (boundaries[self.segment + 1] <= first) self.segment += 1;
+                self.in_end = true;
+            }
+            // The next range of starts strictly between sites, bond 1 left out with the initiator.
+            while (self.segment < segments and boundaries[self.segment] <= self.starts_high) {
+                const segment = self.segment;
+                self.segment += 1;
+                const between = if (segment == 0 and self.initiator) 2 else boundaries[segment] + 1;
+                const first = @max(self.starts_low, between);
+                const last = @min(self.starts_high, boundaries[segment + 1] - 1);
+                if (first > last) continue;
+                return .{ .anchor = self.end, .by_start = false, .first = first, .last = last };
+            }
+            self.in_end = false;
+        }
+    }
+};
+
+/// Counts the spans `MassSpanCursor` would return, without building them.
+pub fn countMassSpans(boundaries: []const usize, options: SpanOptions) Error!usize {
+    const bounds = try checkMassOptions(boundaries, options);
+    return switch (options.specificity) {
+        inline else => |specificity| countMassScan(specificity, MassScan.init(boundaries, options, bounds)),
+    };
+}
+
+/// Full spans within mass bounds, from a protein's boundaries: 0, its sites in increasing order,
+/// then its length. Gives the windows of `WindowCursor` whose mass is in bounds and whose residues
+/// all have masses, in the same order, the initiator start included.
+pub const MassWindowCursor = struct {
+    boundaries: []const usize,
+    widths: usize,
+    min_len: usize,
+    max_len: usize,
+    bounds: MassBounds,
+    initiator: bool,
+    ends: MassWindowEnds = .{},
+    // The segment whose start comes next, and that start: its boundary, or bond 1 for segment 0's second pass.
+    segment: usize = 0,
+    start: usize = 0,
+    // The current start and its end boundaries.
+    current_segment: usize = 0,
+    current_start: usize = 0,
+    end: usize = 1,
+    last: usize = 0,
+
+    /// Borrows `boundaries` for the cursor's lifetime. It holds at least the two ends.
+    pub fn init(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool, bounds: MassBounds) Error!MassWindowCursor {
+        _ = try checkMassOptions(boundaries, .{ .specificity = .full, .missed = missed, .min_len = min_len, .max_len = max_len, .mass = bounds });
+        const segments = boundaries.len - 1;
+        return .{
+            .boundaries = boundaries,
+            .widths = @min(missed +| 1, segments),
+            .min_len = min_len,
+            .max_len = max_len,
+            .bounds = bounds,
+            .initiator = initiatorAdds(initiator_start, boundaries[segments], boundaries[1]),
+        };
+    }
+
+    pub fn next(self: *MassWindowCursor) ?Window {
+        while (self.end > self.last) {
+            if (self.segment + 1 >= self.boundaries.len) return null;
+            const segment = self.segment;
+            const start = self.start;
+            if (self.initiator and segment == 0 and start == 0) {
+                self.start = 1;
+            } else {
+                self.segment += 1;
+                self.start = self.boundaries[self.segment];
+            }
+            const range = self.ends.ends(self.boundaries, self.widths, self.min_len, self.max_len, self.bounds, segment, start) orelse continue;
+            self.current_segment = segment;
+            self.current_start = start;
+            self.end = range[0];
+            self.last = range[1];
+        }
+        const end = self.end;
+        self.end += 1;
+        return .{ .start = self.current_start, .end = self.boundaries[end], .missed = end - self.current_segment - 1 };
+    }
+};
+
+/// Counts the spans `MassWindowCursor` would return.
+pub noinline fn countMassWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool, bounds: MassBounds) Error!usize {
+    _ = try checkMassOptions(boundaries, .{ .specificity = .full, .missed = missed, .min_len = min_len, .max_len = max_len, .mass = bounds });
+    const segments = boundaries.len - 1;
+    const widths = @min(missed +| 1, segments);
+    var ends: MassWindowEnds = .{};
+    var count: usize = 0;
+    for (0..segments) |segment| {
+        if (ends.ends(boundaries, widths, min_len, max_len, bounds, segment, boundaries[segment])) |range| {
+            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CounterOverflow;
+        }
+        if (segment == 0 and initiatorAdds(initiator_start, boundaries[segments], boundaries[1])) {
+            const range = ends.ends(boundaries, widths, min_len, max_len, bounds, 0, 1) orelse continue;
+            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CounterOverflow;
+        }
+    }
+    return count;
+}
 
 fn checkMassOptions(boundaries: []const usize, options: SpanOptions) Error!MassBounds {
     try checkLengths(options.min_len, options.max_len);
@@ -739,248 +1070,6 @@ const MassScan = struct {
     }
 };
 
-/// Iterates the spans within mass bounds of one protein, for every specificity, by increasing
-/// start, then increasing end, without allocating. For full spans `MassWindowCursor` gives the
-/// same spans with less work per start.
-pub const MassSpanCursor = struct {
-    scan: MassScan,
-    range: MassScan.Range = undefined,
-    end: usize = 1,
-    // Position ends: the first boundary index at or after the end, which counts the sites before it.
-    next_boundary: usize = 0,
-    active: bool = false,
-
-    /// Borrows `boundaries` (0, the sites in increasing order, then the length) and the mass
-    /// bounds for the cursor's lifetime.
-    pub fn init(boundaries: []const usize, options: SpanOptions) Error!MassSpanCursor {
-        const bounds = try checkMassOptions(boundaries, options);
-        return .{ .scan = MassScan.init(boundaries, options, bounds) };
-    }
-
-    /// Returns the next span, or `null` when the protein has no more.
-    pub fn next(self: *MassSpanCursor) ?Window {
-        if (!self.active or self.end > self.range.last) {
-            if (self.active) self.scan.start += 1;
-            self.range = switch (self.scan.specificity) {
-                inline else => |specificity| self.scan.nextFor(specificity, true),
-            } orelse {
-                self.active = false;
-                return null;
-            };
-            self.active = true;
-            self.end = self.range.first;
-            self.next_boundary = self.range.segment + 1;
-        }
-        const index = self.end;
-        self.end += 1;
-        const start = self.scan.start;
-        if (self.range.at_boundaries) {
-            return .{ .start = start, .end = self.scan.boundaries[index], .missed = index - self.range.segment - 1 };
-        }
-        while (self.scan.boundaries[self.next_boundary] < index) self.next_boundary += 1;
-        return .{ .start = start, .end = index, .missed = self.next_boundary - self.range.segment - 1 };
-    }
-};
-
-/// One end's starts within mass bounds: positions `first` to `last`.
-pub const MassStarts = struct {
-    end: usize,
-    first: usize,
-    last: usize,
-};
-
-/// The non-specific spans of `MassSpanCursor`, end by end instead of start by start: for each
-/// end, the starts whose span has a length within the limits, no residue without a mass, and a
-/// mass within the bounds. Masses only grow with the end, so the two edges of each end's starts
-/// only move forward: no search, and constant work per end.
-pub const MassEndCursor = struct {
-    running: []const u64,
-    unknown: []const usize,
-    min_len: usize,
-    max_len: usize,
-    min: u64,
-    max: u64,
-    sequence_len: usize,
-    end: usize,
-    /// The first start whose span to `end` is at most `max`, and the first whose span is below
-    /// `min`.
-    light: usize = 0,
-    short: usize = 0,
-    /// The first unknown residue not yet passed, and the first start after the last passed.
-    unknown_index: usize = 0,
-    after_unknown: usize = 0,
-
-    /// Borrows `boundaries` (0, the sites, then the length) and the mass bounds for the cursor's
-    /// lifetime. Only the length and the masses matter: non-specific spans have no cleavage
-    /// condition.
-    pub fn init(boundaries: []const usize, options: SpanOptions) Error!MassEndCursor {
-        const bounds = try checkMassOptions(boundaries, options);
-        return .{
-            .running = bounds.running,
-            .unknown = bounds.unknown,
-            .min_len = options.min_len,
-            .max_len = options.max_len,
-            .min = bounds.min,
-            .max = bounds.max,
-            .sequence_len = boundaries[boundaries.len - 1],
-            .end = options.min_len,
-        };
-    }
-
-    pub fn next(self: *MassEndCursor) ?MassStarts {
-        const running = self.running;
-        while (self.end <= self.sequence_len) {
-            const end = self.end;
-            self.end += 1;
-            // A span ending here holds residue `end - 1`; one without a mass blocks every start
-            // at or before it.
-            while (self.unknown_index < self.unknown.len and self.unknown[self.unknown_index] < end) : (self.unknown_index += 1) {
-                self.after_unknown = self.unknown[self.unknown_index] + 1;
-            }
-            const top = running[end];
-            while (self.light < end and running[self.light] < top -| self.max) self.light += 1;
-            if (top < self.min) continue;
-            while (self.short < end and running[self.short] <= top - self.min) self.short += 1;
-            const first = @max(self.light, end -| self.max_len, self.after_unknown);
-            if (self.short == 0) continue;
-            const last = @min(self.short - 1, end - self.min_len);
-            if (first > last) continue;
-            return .{ .end = end, .first = first, .last = last };
-        }
-        return null;
-    }
-};
-
-/// Semi-specific spans that share one end at a site or protein end: the spans from `anchor` to
-/// ends `first` to `last` when `by_start`, else those from starts `first` to `last` to `anchor`.
-pub const MassSpanRun = struct {
-    anchor: usize,
-    by_start: bool,
-    first: usize,
-    last: usize,
-};
-
-/// The semi-specific spans of `MassSpanCursor`, from the sites instead of from every start: the
-/// spans starting at a protein start or site, each start's ends as one range, then the spans
-/// ending at a site or protein end from a start between sites, each end's starts in ranges
-/// between sites. Work follows the sites and the spans, not the residues.
-pub const MassSiteCursor = struct {
-    boundaries: []const usize,
-    running: []const u64,
-    unknown: []const usize,
-    min_len: usize,
-    max_len: usize,
-    missed: usize,
-    min: u64,
-    max: u64,
-    initiator: bool,
-    /// Starts phase: the next start boundary, and whether bond 1 comes before it.
-    start_index: usize = 0,
-    initiator_next: bool = false,
-    /// The first unknown residue at or after the current start.
-    start_unknown: usize = 0,
-    /// Ends phase: the next end boundary; the current end, its starts, and the segment the next
-    /// range of them lies in.
-    end_index: usize = 1,
-    end: usize = 0,
-    starts_low: usize = 0,
-    starts_high: usize = 0,
-    segment: usize = 0,
-    in_end: bool = false,
-    /// The first unknown residue at or after the current end.
-    end_unknown: usize = 0,
-
-    /// Borrows `boundaries` (0, the sites in increasing order, then the length) and the mass
-    /// bounds for the cursor's lifetime.
-    pub fn init(boundaries: []const usize, options: SpanOptions) Error!MassSiteCursor {
-        const bounds = try checkMassOptions(boundaries, options);
-        const segments = boundaries.len - 1;
-        return .{
-            .boundaries = boundaries,
-            .running = bounds.running,
-            .unknown = bounds.unknown,
-            .min_len = options.min_len,
-            .max_len = options.max_len,
-            .missed = options.missed,
-            .min = bounds.min,
-            .max = bounds.max,
-            .initiator = initiatorAdds(options.initiator_start, boundaries[segments], boundaries[1]),
-        };
-    }
-
-    pub fn next(self: *MassSiteCursor) ?MassSpanRun {
-        const boundaries = self.boundaries;
-        const segments = boundaries.len - 1;
-        const running = self.running;
-        // Spans from a protein start or site (bond 1 too with the initiator): ends anywhere.
-        while (self.start_index < segments) {
-            const segment = self.start_index;
-            const start = if (self.initiator_next) 1 else boundaries[segment];
-            if (segment == 0 and self.initiator and !self.initiator_next) {
-                self.initiator_next = true;
-            } else {
-                self.initiator_next = false;
-                self.start_index += 1;
-            }
-            while (self.start_unknown < self.unknown.len and self.unknown[self.start_unknown] < start) self.start_unknown += 1;
-            const known_end = if (self.start_unknown < self.unknown.len) self.unknown[self.start_unknown] else boundaries[segments];
-            const low = start + self.min_len;
-            // Ends past the (missed + 1)-th site after the start would hold too many.
-            const high = @min(start +| self.max_len, known_end, boundaries[@min(segment +| self.missed +| 1, segments)]);
-            if (low > high) continue;
-            const base = running[start];
-            // The longest span too light, or the shortest too heavy: none in the bounds.
-            if (running[high] < base +| self.min or running[low] > base +| self.max) continue;
-            const first = lowerBound(running, low, high + 1, base +| self.min);
-            const last = upperBound(running, first, high + 1, base +| self.max);
-            if (first == last) continue;
-            return .{ .anchor = start, .by_start = true, .first = first, .last = last - 1 };
-        }
-        // Spans to a site or protein end from a start between sites: ranges between the sites,
-        // whose own spans came above.
-        while (true) {
-            if (!self.in_end) {
-                if (self.end_index > segments) return null;
-                const index = self.end_index;
-                self.end_index += 1;
-                const end = boundaries[index];
-                if (end < self.min_len) continue;
-                while (self.end_unknown < self.unknown.len and self.unknown[self.end_unknown] < end) self.end_unknown += 1;
-                // Starts after the last residue without a mass before the end.
-                const after_unknown = if (self.end_unknown > 0) self.unknown[self.end_unknown - 1] + 1 else 0;
-                // Starts before the site `missed + 1` sites back would hold too many.
-                const reach_segment = index -| (self.missed +| 1);
-                const low = @max(end -| self.max_len, after_unknown, boundaries[reach_segment]);
-                const high = end - self.min_len;
-                const top = running[end];
-                if (low > high or top < self.min) continue;
-                // The shortest span too heavy, or the longest too light: none in the bounds.
-                if (running[high] < top -| self.max or running[low] > top - self.min) continue;
-                const first = lowerBound(running, low, high + 1, top -| self.max);
-                const last = upperBound(running, first, high + 1, top - self.min);
-                if (first == last) continue;
-                self.end = end;
-                self.starts_low = first;
-                self.starts_high = last - 1;
-                self.segment = reach_segment;
-                while (boundaries[self.segment + 1] <= first) self.segment += 1;
-                self.in_end = true;
-            }
-            // The next range of starts strictly between sites, bond 1 left out with the initiator.
-            while (self.segment < segments and boundaries[self.segment] <= self.starts_high) {
-                const segment = self.segment;
-                self.segment += 1;
-                const between = if (segment == 0 and self.initiator) 2 else boundaries[segment] + 1;
-                const first = @max(self.starts_low, between);
-                const last = @min(self.starts_high, boundaries[segment + 1] - 1);
-                if (first > last) continue;
-                return .{ .anchor = self.end, .by_start = false, .first = first, .last = last };
-            }
-            self.in_end = false;
-        }
-    }
-};
-
 // The first index in `[from, end)` whose prefix sum is at least `value`, or `end`.
 fn lowerBound(running: []const u64, from: usize, end: usize, value: u64) usize {
     var low = from;
@@ -1001,14 +1090,6 @@ fn upperBound(running: []const u64, from: usize, end: usize, value: u64) usize {
         if (running[middle] <= value) low = middle + 1 else high = middle;
     }
     return low;
-}
-
-/// Counts the spans `MassSpanCursor` would return, without building them.
-pub fn countMassSpans(boundaries: []const usize, options: SpanOptions) Error!usize {
-    const bounds = try checkMassOptions(boundaries, options);
-    return switch (options.specificity) {
-        inline else => |specificity| countMassScan(specificity, MassScan.init(boundaries, options, bounds)),
-    };
 }
 
 // The scan is a local, so its state stays in registers.
@@ -1051,82 +1132,6 @@ const MassWindowEnds = struct {
         return .{ self.first, self.last };
     }
 };
-
-/// Full spans within mass bounds, from a protein's boundaries: 0, its sites in increasing order,
-/// then its length. Gives the windows of `WindowCursor` whose mass is in bounds and whose residues
-/// all have masses, in the same order, the initiator start included.
-pub const MassWindowCursor = struct {
-    boundaries: []const usize,
-    widths: usize,
-    min_len: usize,
-    max_len: usize,
-    bounds: MassBounds,
-    initiator: bool,
-    ends: MassWindowEnds = .{},
-    // The segment whose start comes next, and that start: its boundary, or bond 1 for segment 0's second pass.
-    segment: usize = 0,
-    start: usize = 0,
-    // The current start and its end boundaries.
-    current_segment: usize = 0,
-    current_start: usize = 0,
-    end: usize = 1,
-    last: usize = 0,
-
-    /// Borrows `boundaries` for the cursor's lifetime. It holds at least the two ends.
-    pub fn init(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool, bounds: MassBounds) Error!MassWindowCursor {
-        _ = try checkMassOptions(boundaries, .{ .specificity = .full, .missed = missed, .min_len = min_len, .max_len = max_len, .mass = bounds });
-        const segments = boundaries.len - 1;
-        return .{
-            .boundaries = boundaries,
-            .widths = @min(missed +| 1, segments),
-            .min_len = min_len,
-            .max_len = max_len,
-            .bounds = bounds,
-            .initiator = initiatorAdds(initiator_start, boundaries[segments], boundaries[1]),
-        };
-    }
-
-    pub fn next(self: *MassWindowCursor) ?Window {
-        while (self.end > self.last) {
-            if (self.segment + 1 >= self.boundaries.len) return null;
-            const segment = self.segment;
-            const start = self.start;
-            if (self.initiator and segment == 0 and start == 0) {
-                self.start = 1;
-            } else {
-                self.segment += 1;
-                self.start = self.boundaries[self.segment];
-            }
-            const range = self.ends.ends(self.boundaries, self.widths, self.min_len, self.max_len, self.bounds, segment, start) orelse continue;
-            self.current_segment = segment;
-            self.current_start = start;
-            self.end = range[0];
-            self.last = range[1];
-        }
-        const end = self.end;
-        self.end += 1;
-        return .{ .start = self.current_start, .end = self.boundaries[end], .missed = end - self.current_segment - 1 };
-    }
-};
-
-/// Counts the spans `MassWindowCursor` would return.
-pub noinline fn countMassWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool, bounds: MassBounds) Error!usize {
-    _ = try checkMassOptions(boundaries, .{ .specificity = .full, .missed = missed, .min_len = min_len, .max_len = max_len, .mass = bounds });
-    const segments = boundaries.len - 1;
-    const widths = @min(missed +| 1, segments);
-    var ends: MassWindowEnds = .{};
-    var count: usize = 0;
-    for (0..segments) |segment| {
-        if (ends.ends(boundaries, widths, min_len, max_len, bounds, segment, boundaries[segment])) |range| {
-            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CounterOverflow;
-        }
-        if (segment == 0 and initiatorAdds(initiator_start, boundaries[segments], boundaries[1])) {
-            const range = ends.ends(boundaries, widths, min_len, max_len, bounds, 0, 1) orelse continue;
-            count = std.math.add(usize, count, range[1] - range[0] + 1) catch return error.CounterOverflow;
-        }
-    }
-    return count;
-}
 
 // --- Site scans ---
 
@@ -1237,9 +1242,9 @@ const VectorContext = struct {
         var negate = false;
         const list = ResidueList.of(set) orelse blk: {
             // Only sets within the letters can be decided by their complement among them.
-            if (!set.without(residue.all).isEmpty()) return null;
+            if (!set.without(residue.ALL).isEmpty()) return null;
             negate = true;
-            break :blk ResidueList.of(residue.all.without(set)) orelse return null;
+            break :blk ResidueList.of(residue.ALL.without(set)) orelse return null;
         };
         var compares: u32 = 0;
         for (list.bytes[0..list.len]) |letter| compares |= @as(u32, 1) << (self.addCompare(shift, letter) orelse return null);
@@ -1338,7 +1343,7 @@ fn findSitesVectorContext(rule: rules.ContextRule, vector: *const VectorContext,
 /// Residue frequencies by letter, A to Z, in UniProtKB/Swiss-Prot proteins: the expected share of
 /// positions holding each residue, for estimating how many bonds an anchor residue selects.
 /// Ambiguity codes and the rare U and O count as absent.
-const residue_frequency = blk: {
+const RESIDUE_FREQUENCY = blk: {
     var table: [26]f64 = @splat(0);
     for ([_]struct { u8, f64 }{
         .{ 'A', 0.0825 }, .{ 'R', 0.0553 }, .{ 'N', 0.0406 }, .{ 'D', 0.0546 }, .{ 'C', 0.0138 },
@@ -1401,7 +1406,7 @@ const ContextAnchor = struct {
     fn frequencyOf(list: *const ResidueList) f64 {
         var total: f64 = 0;
         for (list.bytes[0..list.len]) |byte| {
-            if (byte >= 'A' and byte <= 'Z') total += residue_frequency[byte - 'A'];
+            if (byte >= 'A' and byte <= 'Z') total += RESIDUE_FREQUENCY[byte - 'A'];
         }
         return total;
     }
@@ -1738,7 +1743,7 @@ test "[property] - [context sites]: the chunked, anchored, and per-bond paths ag
 
     // Rules naming a set and its complement at one offset, which the chunked path must keep apart.
     const p_set = [_]residue.Set{residue.Set.init("P")};
-    const not_p = [_]residue.Set{residue.all.without(residue.Set.init("P"))};
+    const not_p = [_]residue.Set{residue.ALL.without(residue.Set.init("P"))};
     const k_set = [_]residue.Set{residue.Set.init("K")};
     const r_set = [_]residue.Set{residue.Set.init("R")};
     const complements = [_]rules.ContextRule{
@@ -1758,7 +1763,7 @@ fn expectContextPathsAgree(rule: rules.ContextRule, random: std.Random) !bool {
     var expected: [300]usize = undefined;
     var actual: [300]usize = undefined;
     // Few letters make every context, exception, and run of residues common.
-    const alphabets = [_][]const u8{ residue.letters, "DEKPRGW", "KRPWM", "DEVHQIL", "AFILMVYW" };
+    const alphabets = [_][]const u8{ residue.LETTERS, "DEKPRGW", "KRPWM", "DEVHQIL", "AFILMVYW" };
     const vector = VectorContext.of(rule);
     const anchor = ContextAnchor.of(rule);
     for (0..300) |_| {

@@ -3,9 +3,6 @@
 
 const std = @import("std");
 
-/// The most decimal digits a `usize` can need.
-const max_decimal_digits = std.fmt.count("{d}", .{std.math.maxInt(usize)});
-
 /// Rejects bytes that would change row structure: control bytes and DEL.
 pub fn checkField(bytes: []const u8) error{InvalidField}!void {
     for (bytes) |byte| {
@@ -46,7 +43,7 @@ pub inline fn writeDecimal(destination: []u8, value: usize) void {
 
 /// A decimal number and a tab, formatted once for every row that starts with it.
 pub const NumberField = struct {
-    bytes: [max_decimal_digits + 1]u8 = undefined,
+    bytes: [MAX_DECIMAL_DIGITS + 1]u8 = undefined,
     len: usize = 0,
 
     pub fn set(self: *NumberField, value: usize) void {
@@ -60,6 +57,59 @@ pub const NumberField = struct {
         return self.bytes[0..self.len];
     }
 };
+
+/// Writes one row: each of `head`, then each of `numbers` in decimal followed by a tab,
+/// then `text` and a newline. The caller checks `head` and `text`.
+/// A row that fits the writer's buffer is built in place with one reservation;
+/// a longer row is written piece by piece. Either way the bytes are the same.
+pub inline fn writeRow(
+    writer: *std.Io.Writer,
+    comptime head_count: usize,
+    head: [head_count][]const u8,
+    comptime number_count: usize,
+    numbers: [number_count]usize,
+    text: []const u8,
+) std.Io.Writer.Error!void {
+    var lengths: [number_count]usize = undefined;
+    var row_len = text.len + 1;
+    inline for (head) |part| row_len += part.len;
+    inline for (numbers, 0..) |value, index| {
+        lengths[index] = decimalLength(value);
+        row_len += lengths[index] + 1;
+    }
+
+    if (row_len > writer.buffer.len) {
+        @branchHint(.unlikely);
+        inline for (head) |part| try writer.writeAll(part);
+        var digits: [MAX_DECIMAL_DIGITS]u8 = undefined;
+        inline for (numbers, 0..) |value, index| {
+            writeDecimal(digits[0..lengths[index]], value);
+            try writer.writeAll(digits[0..lengths[index]]);
+            try writer.writeByte('\t');
+        }
+        try writer.writeAll(text);
+        try writer.writeByte('\n');
+        return;
+    }
+
+    const row = try writer.writableSlice(row_len);
+    var at: usize = 0;
+    inline for (head) |part| {
+        copyShort(row[at..][0..part.len], part);
+        at += part.len;
+    }
+    inline for (numbers, 0..) |value, index| {
+        writeDecimal(row[at..][0..lengths[index]], value);
+        at += lengths[index];
+        row[at] = '\t';
+        at += 1;
+    }
+    copyShort(row[at..][0..text.len], text);
+    row[at + text.len] = '\n';
+}
+
+/// The most decimal digits a `usize` can need.
+const MAX_DECIMAL_DIGITS = std.fmt.count("{d}", .{std.math.maxInt(usize)});
 
 /// Copies `source` into `destination`, which has the same length and does not overlap it.
 /// Uses fixed-width moves that stay inside both slices, the last one overlapping the one before,
@@ -94,56 +144,6 @@ inline fn copyShort(destination: []u8, source: []const u8) void {
     }
 }
 
-/// Writes one row: each of `head`, then each of `numbers` in decimal followed by a tab,
-/// then `text` and a newline. The caller checks `head` and `text`.
-/// A row that fits the writer's buffer is built in place with one reservation;
-/// a longer row is written piece by piece. Either way the bytes are the same.
-pub inline fn writeRow(
-    writer: *std.Io.Writer,
-    comptime head_count: usize,
-    head: [head_count][]const u8,
-    comptime number_count: usize,
-    numbers: [number_count]usize,
-    text: []const u8,
-) std.Io.Writer.Error!void {
-    var lengths: [number_count]usize = undefined;
-    var row_len = text.len + 1;
-    inline for (head) |part| row_len += part.len;
-    inline for (numbers, 0..) |value, index| {
-        lengths[index] = decimalLength(value);
-        row_len += lengths[index] + 1;
-    }
-
-    if (row_len > writer.buffer.len) {
-        @branchHint(.unlikely);
-        inline for (head) |part| try writer.writeAll(part);
-        var digits: [max_decimal_digits]u8 = undefined;
-        inline for (numbers, 0..) |value, index| {
-            writeDecimal(digits[0..lengths[index]], value);
-            try writer.writeAll(digits[0..lengths[index]]);
-            try writer.writeByte('\t');
-        }
-        try writer.writeAll(text);
-        try writer.writeByte('\n');
-        return;
-    }
-
-    const row = try writer.writableSlice(row_len);
-    var at: usize = 0;
-    inline for (head) |part| {
-        copyShort(row[at..][0..part.len], part);
-        at += part.len;
-    }
-    inline for (numbers, 0..) |value, index| {
-        writeDecimal(row[at..][0..lengths[index]], value);
-        at += lengths[index];
-        row[at] = '\t';
-        at += 1;
-    }
-    copyShort(row[at..][0..text.len], text);
-    row[at + text.len] = '\n';
-}
-
 // --- Tests ---
 
 test "[failure] - [tsv]: rejects control bytes and DEL in fields" {
@@ -168,9 +168,9 @@ test "[property] - [decimal]: matches std formatting at every digit boundary" {
     for (0..10_000) |_| try values.append(std.testing.allocator, prng.random().int(usize) >> prng.random().int(u6));
 
     for (values.items) |value| {
-        var expected: [max_decimal_digits]u8 = undefined;
+        var expected: [MAX_DECIMAL_DIGITS]u8 = undefined;
         const want = try std.fmt.bufPrint(&expected, "{d}", .{value});
-        var actual: [max_decimal_digits]u8 = undefined;
+        var actual: [MAX_DECIMAL_DIGITS]u8 = undefined;
         const len = decimalLength(value);
         writeDecimal(actual[0..len], value);
         try std.testing.expectEqualStrings(want, actual[0..len]);

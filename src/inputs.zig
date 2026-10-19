@@ -23,12 +23,12 @@ pub const Input = struct {
 };
 
 /// The most inputs one job takes.
-pub const max_inputs = 64;
+pub const MAX_INPUTS = 64;
 
 /// A job's inputs in reading order: by role (target, contaminant, entrapment, decoy), each role's
 /// in the order added. An input's index in `items` names it in reports and failures.
 pub const Inputs = struct {
-    list: [max_inputs]Input = undefined,
+    list: [MAX_INPUTS]Input = undefined,
     len: usize = 0,
 
     /// The inputs of `list`, put in reading order.
@@ -40,7 +40,7 @@ pub const Inputs = struct {
 
     /// Adds `input` after every input of its role and of the roles before it.
     pub fn add(self: *Inputs, input: Input) error{TooManyInputs}!void {
-        if (self.len == max_inputs) return error.TooManyInputs;
+        if (self.len == MAX_INPUTS) return error.TooManyInputs;
         var at = self.len;
         while (at > 0 and @intFromEnum(self.list[at - 1].role) > @intFromEnum(input.role)) : (at -= 1) {
             self.list[at] = self.list[at - 1];
@@ -74,9 +74,6 @@ pub const Failure = struct {
     /// The zero-based record the job refused, when it refused one.
     record: ?usize = null,
 };
-
-/// The read buffer of an opened input.
-const read_bytes = 64 << 10;
 
 /// An opened input: the file, or standard input, its read buffer, and a FASTA reader over them.
 pub const Opened = struct {
@@ -116,7 +113,7 @@ pub fn openPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) (std
     const is_stdin = std.mem.eql(u8, path, "-");
     const file = if (is_stdin) std.Io.File.stdin() else try std.Io.Dir.cwd().openFile(io, path, .{});
     errdefer if (!is_stdin) file.close(io);
-    const buffer = try allocator.alloc(u8, read_bytes);
+    const buffer = try allocator.alloc(u8, READ_BYTES);
     errdefer allocator.free(buffer);
     const file_reader = try allocator.create(std.Io.File.Reader);
     file_reader.* = std.Io.File.readerStreaming(file, io, buffer);
@@ -139,6 +136,9 @@ pub fn open(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index
     };
 }
 
+/// The read buffer of an opened input.
+const READ_BYTES = 64 << 10;
+
 test "[unit] - [inputs]: inputs keep reading order by role, each role in the order added" {
     var list: Inputs = .{};
     try list.add(.{ .path = "decoys.fa", .role = .decoy });
@@ -149,8 +149,8 @@ test "[unit] - [inputs]: inputs keep reading order by role, each role in the ord
     const expected = [_][]const u8{ "human.fa", "crap.fa", "more.fa", "-", "decoys.fa" };
     for (expected, list.items()) |path, input| try std.testing.expectEqualStrings(path, input.path);
     try std.testing.expectEqual(@as(usize, 1), list.standardInputs());
-    for (list.len..max_inputs) |_| try list.add(.{ .path = "x.fa", .role = .target });
+    for (list.len..MAX_INPUTS) |_| try list.add(.{ .path = "x.fa", .role = .target });
     try std.testing.expectError(error.TooManyInputs, list.add(.{ .path = "x.fa", .role = .target }));
-    const many = [_]Input{.{ .path = "x.fa", .role = .target }} ** (max_inputs + 1);
+    const many = [_]Input{.{ .path = "x.fa", .role = .target }} ** (MAX_INPUTS + 1);
     try std.testing.expectError(error.TooManyInputs, Inputs.init(&many));
 }

@@ -11,59 +11,6 @@ const mass = @import("mass");
 const sort = @import("sort");
 const spill = @import("spill");
 
-/// Peptides are kept per group and per bucket, the bucket being the first letter with I read as
-/// L: equal peptides, exact or under I = L, always share a bucket, so each bucket is compared on
-/// its own and freed, and only one bucket's sets exist at a time.
-const buckets = 26;
-
-/// Spans in fixed chunks of eight pages, so collecting never copies, and the chunks come from
-/// the page allocator, so a finished bucket's memory goes back to the system at once instead of
-/// into a general allocator's free lists.
-const SpanChunks = struct {
-    chunks: std.ArrayList(*[chunk_len]identity.Span) = .empty,
-    /// Spans in the last chunk.
-    fill: usize = chunk_len,
-
-    const chunk_len = 4096;
-
-    const chunk_allocator = std.heap.page_allocator;
-
-    fn append(self: *SpanChunks, allocator: std.mem.Allocator, span: identity.Span) !void {
-        if (self.fill == chunk_len) {
-            const chunk = try chunk_allocator.create([chunk_len]identity.Span);
-            errdefer chunk_allocator.destroy(chunk);
-            try self.chunks.append(allocator, chunk);
-            self.fill = 0;
-        }
-        self.chunks.items[self.chunks.items.len - 1][self.fill] = span;
-        self.fill += 1;
-    }
-
-    fn count(self: *const SpanChunks) usize {
-        if (self.chunks.items.len == 0) return 0;
-        return (self.chunks.items.len - 1) * chunk_len + self.fill;
-    }
-
-    /// Moves every span into one array, freeing the chunks.
-    fn take(self: *SpanChunks, allocator: std.mem.Allocator) ![]identity.Span {
-        const spans = try allocator.alloc(identity.Span, self.count());
-        var at: usize = 0;
-        for (self.chunks.items, 0..) |chunk, index| {
-            const used = if (index + 1 == self.chunks.items.len) self.fill else chunk_len;
-            @memcpy(spans[at..][0..used], chunk[0..used]);
-            at += used;
-        }
-        self.deinit(allocator);
-        return spans;
-    }
-
-    fn deinit(self: *SpanChunks, allocator: std.mem.Allocator) void {
-        for (self.chunks.items) |chunk| chunk_allocator.destroy(chunk);
-        self.chunks.deinit(allocator);
-        self.* = .{};
-    }
-};
-
 /// Per-group counts kept besides the overlap with the `records` section.
 pub const RecordCounts = struct {
     /// Spans before deduplication.
@@ -73,6 +20,9 @@ pub const RecordCounts = struct {
     shared: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
 };
 
+/// Takes every record a job reads or writes and compares their peptides under one set definition:
+/// `add` each record, then `finish` once. It holds every added residue and 8 bytes per peptide
+/// occurrence; duplicates spill to the scratch place.
 pub const Analysis = struct {
     allocator: std.mem.Allocator,
     spans: digest.Spans,
@@ -82,7 +32,7 @@ pub const Analysis = struct {
     /// group.
     records: ?RecordCounts = null,
     residues: identity.Store,
-    peptides: std.enums.EnumArray(inputs.Role, [buckets]SpanChunks) = .initFill(@splat(.{})),
+    peptides: std.enums.EnumArray(inputs.Role, [BUCKETS]SpanChunks) = .initFill(@splat(.{})),
     /// Each record's first residue in the store, ascending, with the `records` section: the
     /// owners of shared peptides.
     record_starts: std.ArrayList(u32) = .empty,
@@ -158,7 +108,7 @@ pub const Analysis = struct {
         var any_entrapment = false;
         for (self.peptides.get(.entrapment)) |chunks| any_entrapment = any_entrapment or chunks.count() > 0;
 
-        for (0..buckets) |bucket| {
+        for (0..BUCKETS) |bucket| {
             var sets: std.enums.EnumArray(inputs.Role, identity.PeptideSet) = undefined;
             var made: usize = 0;
             defer for (sets.values[0..made]) |*set| set.deinit();
@@ -328,6 +278,99 @@ pub const Duplicates = struct {
     }
 };
 
+/// A ratio or distance written with six decimals.
+pub const Fixed = struct {
+    value: f64,
+
+    pub fn of(value: f64) Fixed {
+        return .{ .value = value };
+    }
+
+    pub fn jsonStringify(self: Fixed, writer: anytype) !void {
+        try writer.print("{d:.6}", .{self.value});
+    }
+};
+
+/// The overlap section. The target side is the targets, contaminants, and entrapment; the decoys
+/// are every decoy, generated or read. `shared_exact` and `shared_il` count target-side peptides
+/// also among the decoys, exactly and under I = L; `unique_ratio` is distinct decoy peptides over
+/// distinct target-side ones; `length_distance` is the total variation distance between their
+/// length distributions, and `mass_distance` the Kolmogorov-Smirnov statistic between their
+/// masses. With entrapment, `entrapment_shared_il` counts entrapment peptides also among the
+/// targets and contaminants under I = L, and `entrapment_ratio` is the other entrapment peptides
+/// over those known ones.
+pub const Overlap = struct {
+    /// Distinct peptides per group, exact.
+    peptides: struct { targets: usize = 0, contaminants: usize = 0, entrapment: usize = 0, decoys: usize = 0 } = .{},
+    target_side: usize = 0,
+    decoys: usize = 0,
+    shared_exact: usize = 0,
+    shared_il: usize = 0,
+    unique_ratio: Fixed = .of(0),
+    length_distance: Fixed = .of(0),
+    mass_distance: Fixed = .of(0),
+    entrapment_shared_il: ?usize = null,
+    entrapment_ratio: ?Fixed = null,
+    /// Filled by `Analysis.duplicateCounts`, which `finish` leaves to the caller that reports it.
+    duplicates: DuplicateCounts = .{},
+};
+
+/// How many records repeat an earlier record's identifier, and its sequence.
+pub const DuplicateCounts = struct { identifiers: usize = 0, sequences: usize = 0 };
+
+/// Peptides are kept per group and per bucket, the bucket being the first letter with I read as
+/// L: equal peptides, exact or under I = L, always share a bucket, so each bucket is compared on
+/// its own and freed, and only one bucket's sets exist at a time.
+const BUCKETS = 26;
+
+/// Spans in fixed chunks of eight pages, so collecting never copies, and the chunks come from
+/// the page allocator, so a finished bucket's memory goes back to the system at once instead of
+/// into a general allocator's free lists.
+const SpanChunks = struct {
+    chunks: std.ArrayList(*[chunk_len]identity.Span) = .empty,
+    /// Spans in the last chunk.
+    fill: usize = chunk_len,
+
+    const chunk_len = 4096;
+
+    const chunk_allocator = std.heap.page_allocator;
+
+    fn append(self: *SpanChunks, allocator: std.mem.Allocator, span: identity.Span) !void {
+        if (self.fill == chunk_len) {
+            const chunk = try chunk_allocator.create([chunk_len]identity.Span);
+            errdefer chunk_allocator.destroy(chunk);
+            try self.chunks.append(allocator, chunk);
+            self.fill = 0;
+        }
+        self.chunks.items[self.chunks.items.len - 1][self.fill] = span;
+        self.fill += 1;
+    }
+
+    fn count(self: *const SpanChunks) usize {
+        if (self.chunks.items.len == 0) return 0;
+        return (self.chunks.items.len - 1) * chunk_len + self.fill;
+    }
+
+    /// Moves every span into one array, freeing the chunks.
+    fn take(self: *SpanChunks, allocator: std.mem.Allocator) ![]identity.Span {
+        const spans = try allocator.alloc(identity.Span, self.count());
+        var at: usize = 0;
+        for (self.chunks.items, 0..) |chunk, index| {
+            const used = if (index + 1 == self.chunks.items.len) self.fill else chunk_len;
+            @memcpy(spans[at..][0..used], chunk[0..used]);
+            at += used;
+        }
+        self.deinit(allocator);
+        return spans;
+    }
+
+    fn deinit(self: *SpanChunks, allocator: std.mem.Allocator) void {
+        for (self.chunks.items) |chunk| chunk_allocator.destroy(chunk);
+        self.chunks.deinit(allocator);
+        self.* = .{};
+    }
+};
+
 /// A merge of the sets that have peptides, borrowing the set when only one has.
 const Merged = struct {
     owned: ?identity.PeptideSet,
@@ -361,38 +404,6 @@ fn addLengths(allocator: std.mem.Allocator, counts: *std.ArrayList(usize), set: 
         counts.items[len] += 1;
     }
 }
-
-/// A ratio or distance written with six decimals.
-pub const Fixed = struct {
-    value: f64,
-
-    pub fn of(value: f64) Fixed {
-        return .{ .value = value };
-    }
-
-    pub fn jsonStringify(self: Fixed, writer: anytype) !void {
-        try writer.print("{d:.6}", .{self.value});
-    }
-};
-
-pub const Overlap = struct {
-    /// Distinct peptides per group, exact.
-    peptides: struct { targets: usize = 0, contaminants: usize = 0, entrapment: usize = 0, decoys: usize = 0 } = .{},
-    target_side: usize = 0,
-    decoys: usize = 0,
-    shared_exact: usize = 0,
-    shared_il: usize = 0,
-    unique_ratio: Fixed = .of(0),
-    length_distance: Fixed = .of(0),
-    mass_distance: Fixed = .of(0),
-    entrapment_shared_il: ?usize = null,
-    entrapment_ratio: ?Fixed = null,
-    /// Filled by `Analysis.duplicateCounts`, which `finish` leaves to the caller that reports it.
-    duplicates: DuplicateCounts = .{},
-};
-
-/// How many records repeat an earlier record's identifier, and its sequence.
-pub const DuplicateCounts = struct { identifiers: usize = 0, sequences: usize = 0 };
 
 fn ratio(numerator: usize, denominator: usize) f64 {
     if (denominator == 0) return 0;
@@ -437,7 +448,7 @@ fn addMasses(allocator: std.mem.Allocator, masses: *std.ArrayList(mass.Mass), se
     try sortByOffset(allocator, spans);
     try masses.ensureUnusedCapacity(allocator, spans.len);
     peptides: for (spans) |span| {
-        var total = mass.water;
+        var total = mass.WATER;
         for (set.residues[span.offset..][0..span.len]) |byte| {
             const residue_mass = table.masses[byte - 'A'];
             if (residue_mass == 0) continue :peptides;

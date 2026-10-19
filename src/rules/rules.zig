@@ -6,7 +6,6 @@ const std = @import("std");
 
 const document = @import("document");
 const residue = @import("residue");
-
 /// The `zpx.rule.v1` rule file.
 pub const file = @import("file.zig");
 const catalog = @import("catalog.zig");
@@ -139,7 +138,7 @@ pub const OwnedRule = struct {
     pub fn profile(self: *const OwnedRule) Profile {
         return .{
             .canonical_id = self.label,
-            .definition = &catalog.custom,
+            .definition = &catalog.CUSTOM,
             .rule = self.rule,
         };
     }
@@ -151,6 +150,9 @@ pub const OwnedRule = struct {
     }
 };
 
+/// Why a rule could not be resolved or compiled: a name no profile has, flag rules that give no
+/// residues or both directions, residues outside A to Z or more than 26 of them, or a rule file
+/// that `rules.file` refuses (its diagnostic says where).
 pub const ResolveError = error{
     UnknownProfile,
     EmptyCustomRule,
@@ -160,27 +162,21 @@ pub const ResolveError = error{
     InvalidRuleFile,
 };
 
-const catalog_ids = ids: {
-    var ids: [catalog.definitions.len][]const u8 = undefined;
-    for (catalog.definitions, 0..) |definition, index| ids[index] = definition.canonical_id;
-    break :ids ids;
-};
-
 /// Every built-in profile's canonical name, in catalog order.
 pub fn catalogIds() []const []const u8 {
-    return &catalog_ids;
+    return &CATALOG_IDS;
 }
 
 /// Whether `name` is taken: a catalog profile's canonical name, or `custom`, the name of flag rules.
 pub fn reservedName(name: []const u8) bool {
-    if (std.mem.eql(u8, name, catalog.custom.canonical_id)) return true;
+    if (std.mem.eql(u8, name, catalog.CUSTOM.canonical_id)) return true;
     _ = resolve(name) catch return false;
     return true;
 }
 
 /// Resolves one canonical rule name exactly as listed by the catalog.
 pub fn resolve(name: []const u8) ResolveError!Profile {
-    for (catalog.definitions[0..]) |*definition| {
+    for (catalog.DEFINITIONS[0..]) |*definition| {
         if (!std.mem.eql(u8, name, definition.canonical_id)) continue;
         return .{
             .canonical_id = definition.canonical_id,
@@ -205,18 +201,24 @@ pub fn compileCustom(
     const direction: Direction = if (cut_after.len > 0) .after else .before;
     const cut = if (cut_after.len > 0) cut_after else cut_before;
     return .{
-        .canonical_id = catalog.custom.canonical_id,
-        .definition = &catalog.custom,
+        .canonical_id = catalog.CUSTOM.canonical_id,
+        .definition = &catalog.CUSTOM,
         .rule = catalog.residueSemantic(direction, cut, restrict),
     };
 }
+
+const CATALOG_IDS = ids: {
+    var ids: [catalog.DEFINITIONS.len][]const u8 = undefined;
+    for (catalog.DEFINITIONS, 0..) |definition, index| ids[index] = definition.canonical_id;
+    break :ids ids;
+};
 
 // --- Catalog output ---
 
 /// Writes the canonical rule catalog and its source or peer evidence.
 pub fn writeCatalog(writer: *std.Io.Writer) !void {
     try writer.writeAll("name\tkind\tsummary\tevidence\n");
-    for (catalog.definitions) |definition| {
+    for (catalog.DEFINITIONS) |definition| {
         try writeDefinition(writer, definition);
     }
 }
@@ -241,6 +243,14 @@ pub fn writeEvidence(writer: *std.Io.Writer, profile: Profile) !void {
         try writer.print("    revision: {s}\n", .{evidence.revision});
         try writer.print("    expression: {s}\n", .{evidence.expression});
         try writer.print("    note: {s}\n", .{evidence.note});
+    }
+}
+
+/// Refuses residue text that is longer than 26 bytes or holds a byte outside A to Z.
+pub fn validateResidues(bytes: []const u8) ResolveError!void {
+    if (bytes.len > 26) return error.RuleTooLong;
+    for (bytes) |byte| {
+        if (byte < 'A' or byte > 'Z') return error.InvalidRuleResidue;
     }
 }
 
@@ -332,14 +342,6 @@ fn writeByteSet(writer: *std.Io.Writer, set: residue.Set) !void {
     try writer.writeByte(']');
 }
 
-/// Refuses residue text that is longer than 26 bytes or holds a byte outside A to Z.
-pub fn validateResidues(bytes: []const u8) ResolveError!void {
-    if (bytes.len > 26) return error.RuleTooLong;
-    for (bytes) |byte| {
-        if (byte < 'A' or byte > 'Z') return error.InvalidRuleResidue;
-    }
-}
-
 // --- Tests ---
 
 test {
@@ -404,7 +406,7 @@ fn patternsEqlSlices(left: []const Pattern, right: []const Pattern) bool {
 }
 
 fn findDefinition(canonical_id: []const u8) usize {
-    for (catalog.definitions, 0..) |definition, index| {
+    for (catalog.DEFINITIONS, 0..) |definition, index| {
         if (std.mem.eql(u8, definition.canonical_id, canonical_id)) return index;
     }
     unreachable;
@@ -446,9 +448,9 @@ test "[unit] - [profile resolver]: each profile has its rule's kind" {
 }
 
 test "[property] - [rule catalog]: canonical definitions do not duplicate rule representations" {
-    for (catalog.definitions, 0..) |left, left_index| {
+    for (catalog.DEFINITIONS, 0..) |left, left_index| {
         const left_semantic = left.rule orelse unreachable;
-        for (catalog.definitions[left_index + 1 ..]) |right| {
+        for (catalog.DEFINITIONS[left_index + 1 ..]) |right| {
             const right_semantic = right.rule orelse unreachable;
             try std.testing.expect(!representationEql(left_semantic, right_semantic));
         }
@@ -477,15 +479,15 @@ test "[unit] - [profile catalog]: writes canonical metadata and source evidence"
         while (fields.next() != null) field_count += 1;
         try std.testing.expectEqual(@as(usize, 4), field_count);
     }
-    try std.testing.expectEqual(@as(usize, 73), catalog.definitions.len);
+    try std.testing.expectEqual(@as(usize, 73), catalog.DEFINITIONS.len);
 }
 
 test "[property] - [profile catalog]: every source mapping identifies its rule" {
-    for (catalog.definitions, 0..) |definition, index| {
+    for (catalog.DEFINITIONS, 0..) |definition, index| {
         try std.testing.expect(std.mem.indexOfScalar(u8, definition.canonical_id, ':') == null);
         try std.testing.expect(definition.rule != null);
         try std.testing.expect(definition.evidence.len > 0);
-        for (catalog.definitions[index + 1 ..]) |other| {
+        for (catalog.DEFINITIONS[index + 1 ..]) |other| {
             try std.testing.expect(!eqlCanonical(definition.canonical_id, other.canonical_id));
         }
         for (definition.evidence) |evidence| {
@@ -498,41 +500,41 @@ test "[property] - [profile catalog]: every source mapping identifies its rule" 
 }
 
 test "[unit] - [profile catalog]: records equivalences and intentional differences" {
-    const cnbr = catalog.definitions[findDefinition("cnbr-with-x")];
+    const cnbr = catalog.DEFINITIONS[findDefinition("cnbr-with-x")];
     try std.testing.expectEqual(@as(usize, 2), cnbr.evidence.len);
     try std.testing.expectEqual(EvidenceRelation.equivalent, cnbr.evidence[1].relation);
 
-    const arg_c = catalog.definitions[findDefinition("arg-c-with-x-no-proline")];
+    const arg_c = catalog.DEFINITIONS[findDefinition("arg-c-with-x-no-proline")];
     try std.testing.expectEqual(@as(usize, 2), arg_c.evidence.len);
     try std.testing.expectEqual(EvidenceRelation.equivalent, arg_c.evidence[1].relation);
 
-    const trypsin = catalog.definitions[findDefinition("trypsin")].rule orelse unreachable;
+    const trypsin = catalog.DEFINITIONS[findDefinition("trypsin")].rule orelse unreachable;
     const trypsin_exceptions =
-        catalog.definitions[findDefinition("trypsin-with-exceptions")].rule orelse unreachable;
-    const trypsin_x = catalog.definitions[findDefinition("trypsin-with-x")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("trypsin-with-exceptions")].rule orelse unreachable;
+    const trypsin_x = catalog.DEFINITIONS[findDefinition("trypsin-with-x")].rule orelse unreachable;
     const trypsin_x_permissive =
-        catalog.definitions[findDefinition("trypsin-with-x-no-proline")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("trypsin-with-x-no-proline")].rule orelse unreachable;
     try std.testing.expect(!representationEql(trypsin, trypsin_exceptions));
     try std.testing.expect(!representationEql(trypsin_x, trypsin_x_permissive));
 }
 
 test "[unit] - [profile catalog]: keeps source rule representations separate" {
-    const pyteomics_lysc = catalog.definitions[findDefinition("lys-c")].rule orelse unreachable;
+    const pyteomics_lysc = catalog.DEFINITIONS[findDefinition("lys-c")].rule orelse unreachable;
     const cleaver_lysc =
-        catalog.definitions[findDefinition("lys-c-followed-by-residue")].rule orelse unreachable;
-    const openms_iodo = catalog.definitions[findDefinition("iodosobenzoate")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("lys-c-followed-by-residue")].rule orelse unreachable;
+    const openms_iodo = catalog.DEFINITIONS[findDefinition("iodosobenzoate")].rule orelse unreachable;
     const cleaver_iodo =
-        catalog.definitions[findDefinition("iodosobenzoate-followed-by-residue")].rule orelse unreachable;
-    const pyteomics_pepsin = catalog.definitions[findDefinition("pepsin-ph2")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("iodosobenzoate-followed-by-residue")].rule orelse unreachable;
+    const pyteomics_pepsin = catalog.DEFINITIONS[findDefinition("pepsin-ph2")].rule orelse unreachable;
     const cleaver_pepsin =
-        catalog.definitions[findDefinition("pepsin-ph2-start-anchored")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("pepsin-ph2-start-anchored")].rule orelse unreachable;
 
     try std.testing.expect(!representationEql(pyteomics_lysc, cleaver_lysc));
     try std.testing.expect(!representationEql(openms_iodo, cleaver_iodo));
     try std.testing.expect(!representationEql(pyteomics_pepsin, cleaver_pepsin));
-    try std.testing.expectEqual(@as(usize, 2), catalog.definitions[findDefinition("lys-c")].evidence.len);
+    try std.testing.expectEqual(@as(usize, 2), catalog.DEFINITIONS[findDefinition("lys-c")].evidence.len);
     try std.testing.expectEqual(
         @as(usize, 1),
-        catalog.definitions[findDefinition("lys-c-followed-by-residue")].evidence.len,
+        catalog.DEFINITIONS[findDefinition("lys-c-followed-by-residue")].evidence.len,
     );
 }

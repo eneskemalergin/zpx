@@ -7,47 +7,6 @@ const document = @import("document");
 const residue = @import("residue");
 const rules = @import("rules.zig");
 
-const ContextAlternative = rules.ContextAlternative;
-const Direction = rules.Direction;
-const OwnedRule = rules.OwnedRule;
-const Pattern = rules.Pattern;
-const PatternAnchor = rules.PatternAnchor;
-const ResolveError = rules.ResolveError;
-const Rule = rules.Rule;
-
-const RULE_FILE_SCHEMA = "zpx.rule.v1";
-const RULE_FILE_ALPHABET = residue.letters;
-const MAX_RULE_FILE_ALTERNATIVES: usize = 64;
-const MAX_RULE_FILE_PATTERNS: usize = 128;
-const MAX_RULE_FILE_WIDTH: usize = 8;
-
-const RULE_FILE_POCKET_KEYS = [_][]const u8{
-    "schema",
-    "name",
-    "kind",
-    "alphabet",
-    "boundary",
-    "direction",
-    "cut",
-    "restrict",
-};
-const RULE_FILE_CONTEXT_KEYS = [_][]const u8{
-    "schema",
-    "name",
-    "kind",
-    "alphabet",
-    "boundary",
-    "accept",
-    "reject",
-};
-const RULE_FILE_NO_CLEAVAGE_KEYS = [_][]const u8{
-    "schema",
-    "name",
-    "kind",
-    "alphabet",
-    "boundary",
-};
-
 /// Parses and compiles one bounded `zpx.rule.v1` JSON rule.
 /// Resets `diagnostic` and fills it on invalid input when supplied.
 pub fn compile(
@@ -108,6 +67,47 @@ pub fn compileValue(
         .rule = compiled.rule,
     };
 }
+
+const ContextAlternative = rules.ContextAlternative;
+const Direction = rules.Direction;
+const OwnedRule = rules.OwnedRule;
+const Pattern = rules.Pattern;
+const PatternAnchor = rules.PatternAnchor;
+const ResolveError = rules.ResolveError;
+const Rule = rules.Rule;
+
+const RULE_FILE_SCHEMA = "zpx.rule.v1";
+const RULE_FILE_ALPHABET = residue.LETTERS;
+const MAX_RULE_FILE_ALTERNATIVES: usize = 64;
+const MAX_RULE_FILE_PATTERNS: usize = 128;
+const MAX_RULE_FILE_WIDTH: usize = 8;
+
+const RULE_FILE_POCKET_KEYS = [_][]const u8{
+    "schema",
+    "name",
+    "kind",
+    "alphabet",
+    "boundary",
+    "direction",
+    "cut",
+    "restrict",
+};
+const RULE_FILE_CONTEXT_KEYS = [_][]const u8{
+    "schema",
+    "name",
+    "kind",
+    "alphabet",
+    "boundary",
+    "accept",
+    "reject",
+};
+const RULE_FILE_NO_CLEAVAGE_KEYS = [_][]const u8{
+    "schema",
+    "name",
+    "kind",
+    "alphabet",
+    "boundary",
+};
 
 const RuleDocument = struct {
     label: []const u8,
@@ -424,7 +424,7 @@ test "[unit] - [custom rule file]: compiles fixed-width alternatives and exclusi
             try std.testing.expectEqual(@as(usize, 1), context.alternatives[0].match.after.len);
             try std.testing.expect(
                 context.alternatives[0].match.after[0].eql(
-                    residue.all.without(residue.Set.init("PEDQKR")),
+                    residue.ALL.without(residue.Set.init("PEDQKR")),
                 ),
             );
         },

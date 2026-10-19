@@ -41,7 +41,7 @@ const Built = struct {
 };
 
 fn build(allocator: std.mem.Allocator, settings: space.Settings, inputs: []const Input) !Built {
-    return buildSliced(allocator, settings, inputs, space.slice_capacity);
+    return buildSliced(allocator, settings, inputs, space.SLICE_CAPACITY);
 }
 
 /// Builds with slices of at most `capacity` span occurrences.
@@ -140,7 +140,7 @@ fn oracle(allocator: std.mem.Allocator, settings: space.Settings, proteins: []co
                     .none => true,
                 };
                 if (!admitted) continue;
-                var base: i128 = mass.water;
+                var base: i128 = mass.WATER;
                 var known = true;
                 for (sequence[start..end]) |letter| {
                     if (table.of(letter) == 0) known = false;
@@ -303,7 +303,7 @@ fn expectMatchesOracle(allocator: std.mem.Allocator, settings: space.Settings, i
         try std.testing.expectEqual(want.mass, row.mass);
         try std.testing.expectEqualSlices([3]usize, want.occurrences.items, row.occurrences);
         // Order: peptide mass, then targets before decoys, then residues (I read as L, then bytes).
-        var base: u64 = mass.water;
+        var base: u64 = mass.WATER;
         for (row.residues) |letter| base += table.of(letter);
         if (previous) |before| {
             try std.testing.expect(before.base <= base);
@@ -422,11 +422,11 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
             .identity = if (random.boolean()) .il else .exact,
         };
         if (random.uintLessThan(u8, 3) == 0) {
-            const low = (300 + random.uintLessThan(u64, 900)) * mass.per_dalton;
-            settings.set.mass = .{ .min = low, .max = low + random.uintLessThan(u64, 1500) * mass.per_dalton };
+            const low = (300 + random.uintLessThan(u64, 900)) * mass.PER_DALTON;
+            settings.set.mass = .{ .min = low, .max = low + random.uintLessThan(u64, 1500) * mass.PER_DALTON };
         }
         // Now and then in slices of a few spans, which divides crowded bins.
-        const capacity = if (random.boolean()) space.slice_capacity else 2 + random.uintLessThan(usize, 6);
+        const capacity = if (random.boolean()) space.SLICE_CAPACITY else 2 + random.uintLessThan(usize, 6);
         const built = buildSliced(allocator, settings, inputs.items, capacity) catch |err| switch (err) {
             error.PeptideMassTooCrowded => try build(allocator, settings, inputs.items),
             else => return err,
