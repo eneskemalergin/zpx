@@ -28,7 +28,7 @@ pub fn run(
     var set = command.SetOptions{ .plan = &plan };
     while (args.next()) |arg| try set.take(arg, args, diagnostic);
     const request = try set.finish(allocator, io, &owned_rule, &owned_definition, .digest, diagnostic);
-    var opened = try command.openInput(allocator, io, request.input, diagnostic);
+    var opened = try command.openInput(allocator, io, request.input, 0, diagnostic);
     defer opened.deinit();
     return digest.runReader(allocator, &opened.reader, request.options, writer) catch |err| {
         command.recordInputFailure(&opened, request.input, err, diagnostic);

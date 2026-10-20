@@ -146,7 +146,7 @@ fn compareRules(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, write
         }
     }
     const path = input orelse return error.MissingInput;
-    var opened = try command.openInput(allocator, io, path, diagnostic);
+    var opened = try command.openInput(allocator, io, path, 0, diagnostic);
     defer opened.deinit();
     _ = compare.compareReader(allocator, &opened.reader, profiles[0], profiles[1], format orelse .tsv, writer) catch |err| {
         command.recordInputFailure(&opened, path, err, diagnostic);

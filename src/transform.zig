@@ -43,7 +43,7 @@ pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
             for (context.alternatives) |alternative| {
                 const sets = if (chosen == .after) alternative.match.before else alternative.match.after;
                 if (sets.len == 0) return null;
-                for (&residues.words, sets[0].words) |*word, add| word.* |= add;
+                residues = residues.with(sets[0]);
             }
             return .{ .side = chosen, .residues = residues };
         },

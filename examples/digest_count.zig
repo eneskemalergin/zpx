@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
 
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);
-    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1]);
+    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
 
     _ = try zpx.digest.runReader(init.gpa, &input.reader, .{

@@ -8,10 +8,11 @@ const cli = @import("cli");
 const command = @import("command");
 const fasta = @import("fasta");
 const identity = @import("identity");
+const InputRole = @import("inputs").Role;
+const Side = @import("inputs").Side;
 const mass = @import("mass");
 const mods = @import("mods");
 const rules = @import("rules");
-const InputRole = @import("inputs").Role;
 const space = @import("space");
 const space_command = @import("space_command");
 const transform = @import("transform");
@@ -19,7 +20,7 @@ const transform = @import("transform");
 /// One entry as text, so the oracle and the space compare without sharing code.
 const Row = struct {
     id: u64,
-    role: space.Role,
+    role: Side,
     text: []const u8,
     residues: []const u8,
     mass: u64,
@@ -53,7 +54,7 @@ fn buildSliced(allocator: std.mem.Allocator, settings: space.Settings, inputs: [
     built.capacity = capacity;
     for (inputs) |input| {
         var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+        var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
         defer reader.deinit();
         try built.add(&reader, input.role);
     }
@@ -96,7 +97,7 @@ fn buildSliced(allocator: std.mem.Allocator, settings: space.Settings, inputs: [
 const Protein = struct { role: InputRole, sequence: []const u8 };
 
 const Expected = struct {
-    role: space.Role,
+    role: Side,
     text: []const u8,
     residues: []const u8,
     mass: u64,
@@ -157,7 +158,7 @@ fn oracle(allocator: std.mem.Allocator, settings: space.Settings, proteins: []co
                 try placer.forEach(&visitor);
                 for (visitor.forms.items) |found| {
                     forms += 1;
-                    const role: space.Role = if (protein.role == .decoy) .decoy else .target;
+                    const role: Side = if (protein.role == .decoy) .decoy else .target;
                     const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(role), found.text });
                     const slot = try entries.getOrPut(allocator, key);
                     if (!slot.found_existing) slot.value_ptr.* = .{ .role = role, .text = found.text, .residues = sequence[start..end], .mass = found.mass };
@@ -277,7 +278,7 @@ fn proteinsOf(allocator: std.mem.Allocator, inputs: []const Input) ![]Protein {
     var proteins: std.ArrayList(Protein) = .empty;
     for (inputs) |input| {
         var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(allocator, &source, "test");
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
         while (try reader.next()) |record| try proteins.append(allocator, .{ .role = input.role, .sequence = try allocator.dupe(u8, record.sequence) });
     }
     return proteins.items;
@@ -291,7 +292,7 @@ fn expectMatchesOracle(allocator: std.mem.Allocator, settings: space.Settings, i
     try std.testing.expectEqual(expected.forms, built.counts.peptidoforms);
     try std.testing.expectEqual(expected.collisions, built.counts.collisions);
     const table = settings.modifications.?.residues();
-    var previous: ?struct { base: u64, role: space.Role, residues: []const u8, placement: space.Placement } = null;
+    var previous: ?struct { base: u64, role: Side, residues: []const u8, placement: space.Placement } = null;
     for (rows, 0..) |row, index| {
         try std.testing.expectEqual(@as(u64, index), row.id);
         const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(row.role), row.text });
@@ -630,7 +631,7 @@ test "[integration] - [search space]: a second iteration gives the same entries 
     var built = try space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("trypsin") }, .modifications = &plan });
     defer built.deinit();
     var source = std.Io.Reader.fixed(@embedFile("data/space.fa"));
-    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
     defer reader.deinit();
     try built.add(&reader, .target);
     var totals: [2]space.Counts = undefined;
@@ -661,13 +662,13 @@ test "[failure] - [search space]: refuses definitions it cannot build, inputs af
     var built = try space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("trypsin") }, .modifications = &plan });
     defer built.deinit();
     var source = std.Io.Reader.fixed(">d\nAK\n");
-    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
     defer reader.deinit();
     try std.testing.expectError(error.DecoyInputWithDecoys, built.add(&reader, .decoy));
     // Inputs come before the plan.
     _ = try built.plan();
     var late = std.Io.Reader.fixed(">t\nAK\n");
-    var late_reader = fasta.Reader.init(std.testing.allocator, &late, "test");
+    var late_reader = fasta.Reader.init(std.testing.allocator, &late, 0, .strict);
     defer late_reader.deinit();
     try std.testing.expectError(error.AlreadyPlanned, built.add(&late_reader, .target));
 
@@ -676,7 +677,7 @@ test "[failure] - [search space]: refuses definitions it cannot build, inputs af
     defer tight.deinit();
     tight.capacity = 10;
     var many = std.Io.Reader.fixed(">r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
-    var many_reader = fasta.Reader.init(std.testing.allocator, &many, "test");
+    var many_reader = fasta.Reader.init(std.testing.allocator, &many, 0, .strict);
     defer many_reader.deinit();
     try tight.add(&many_reader, .target);
     try std.testing.expectError(error.PeptideMassTooCrowded, tight.plan());
@@ -809,4 +810,67 @@ test "[property] - [search space]: under reject, records holding ambiguity codes
         settings.set.ambiguity = .skip;
         try expectSameRows((try build(allocator, settings, &.{.{ .role = .target, .text = emptied.items }})).rows, built.rows, kept.items, allocator);
     }
+}
+
+/// Writes two target files and their concatenation to `directory`; returns their paths, owned by
+/// `allocator`: the first, the second, and the concatenation.
+fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
+    const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
+    const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
+    try directory.writeFile(std.testing.io, .{ .sub_path = "first.fa", .data = first });
+    try directory.writeFile(std.testing.io, .{ .sub_path = "second.fa", .data = second });
+    try directory.writeFile(std.testing.io, .{ .sub_path = "both.fa", .data = first ++ second });
+    var paths: [3][:0]u8 = undefined;
+    for (&paths, [_][]const u8{ "first.fa", "second.fa", "both.fa" }) |*path, name| path.* = try directory.realPathFileAlloc(std.testing.io, name, allocator);
+    return paths;
+}
+
+test "[integration] - [space command]: two target inputs give the entries of their concatenation, each occurrence naming its input" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const paths = try writeSplitTargets(allocator, directory.dir);
+    defer for (paths) |path| allocator.free(path);
+    const split = try runCommand(allocator, &.{ paths[0], paths[1], "--digest", "trypsin", "--missed", "1" });
+    defer allocator.free(split);
+    const whole = try runCommand(allocator, &.{ paths[2], "--digest", "trypsin", "--missed", "1" });
+    defer allocator.free(whole);
+
+    // Columns: entry, role, peptidoform, mass, pair, collision, records, occurrences, sources,
+    // then the first occurrence's input, record, identifier, start, end. The first file holds two
+    // records, so input 1's record r is the concatenation's record r + 2.
+    var split_lines = std.mem.splitScalar(u8, split, '\n');
+    var whole_lines = std.mem.splitScalar(u8, whole, '\n');
+    var rows: usize = 0;
+    var second_input: usize = 0;
+    while (whole_lines.next()) |whole_line| {
+        const split_line = split_lines.next().?;
+        var whole_fields: [14][]const u8 = undefined;
+        var split_fields: [14][]const u8 = undefined;
+        var whole_parts = std.mem.splitScalar(u8, whole_line, '\t');
+        var split_parts = std.mem.splitScalar(u8, split_line, '\t');
+        var count: usize = 0;
+        while (whole_parts.next()) |field| : (count += 1) {
+            whole_fields[count] = field;
+            split_fields[count] = split_parts.next().?;
+        }
+        try std.testing.expect(split_parts.next() == null);
+        if (count < 14 or rows == 0) {
+            try std.testing.expectEqualStrings(whole_line, split_line);
+            rows += 1;
+            continue;
+        }
+        for (whole_fields[0..count], split_fields[0..count], 0..) |want, got, column| {
+            if (column == 9 or column == 10) continue;
+            try std.testing.expectEqualStrings(want, got);
+        }
+        try std.testing.expectEqualStrings("0", whole_fields[9]);
+        const input = try std.fmt.parseInt(usize, split_fields[9], 10);
+        const record = try std.fmt.parseInt(usize, split_fields[10], 10);
+        try std.testing.expectEqual(try std.fmt.parseInt(usize, whole_fields[10], 10), record + 2 * input);
+        second_input += input;
+        rows += 1;
+    }
+    try std.testing.expect(split_lines.next() == null);
+    try std.testing.expect(rows > 2 and second_input > 0);
 }

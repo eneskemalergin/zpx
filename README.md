@@ -48,7 +48,7 @@ zpx digest human.fasta --digest trypsin --missed 2 --length 7:50 \
     --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M' --variable '[Acetyl]@Protein-N-term' \
     --max-variable 2 --format forms
 zpx decoy human.fasta --method reverse-switch --digest trypsin > target-decoy.fasta
-zpx check target-decoy.fasta --definition peptides.json
+zpx check target-decoy.fasta --definition peptides.json --decoy-tag rev_
 zpx space human.fasta --definition peptides.json --format count
 ```
 

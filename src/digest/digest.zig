@@ -435,7 +435,7 @@ fn countForms(
 
 /// Counts `record` and its residues, then prepares its spans and counts its sites; false when it
 /// gives no spans: empty, or left out whole by the ambiguity policy (counted as rejected).
-fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.ProteinRecord) !bool {
+fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.Record) !bool {
     try addCounter(&counts.records, 1);
     try addCounter(&counts.residues, record.sequence.len);
     if (record.sequence.len == 0) return false;
@@ -490,9 +490,9 @@ const FormWriter = struct {
 
     const header = "record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n";
 
-    fn beginRecord(self: *FormWriter, record: fasta.ProteinRecord) !void {
+    fn beginRecord(self: *FormWriter, record: fasta.Record) !void {
         try output.checkField(record.identifier);
-        self.ordinal.set(record.ordinal);
+        self.ordinal.set(record.number);
         self.identifier = record.identifier;
     }
 
@@ -570,15 +570,15 @@ const Emitter = struct {
     wrote_header: bool = false,
 
     /// Checks and formats what every row of `record` shares, once per record.
-    fn beginRecord(self: *Emitter, record: fasta.ProteinRecord) !void {
+    fn beginRecord(self: *Emitter, record: fasta.Record) !void {
         if (self.format != .tsv) return;
         try output.checkField(record.identifier);
-        self.ordinal.set(record.ordinal);
+        self.ordinal.set(record.number);
     }
 
     /// Writes every span `cursor` yields for the record passed to the last `beginRecord`.
     /// Compiled out of line, so the row loop keeps its own registers whatever the record loop holds.
-    noinline fn writeRecord(self: *Emitter, record: fasta.ProteinRecord, cursor: anytype) !void {
+    noinline fn writeRecord(self: *Emitter, record: fasta.Record, cursor: anytype) !void {
         switch (self.format) {
             inline .tsv, .fasta => |format| try self.writeRows(format, record, cursor),
             .count, .forms => unreachable,
@@ -587,7 +587,7 @@ const Emitter = struct {
 
     /// One loop per format, with the row writer inlined: the format is decided once per record.
     /// Sequences hold only letters (the reader guarantees it), so peptides need no field check.
-    fn writeRows(self: *Emitter, comptime format: Format, record: fasta.ProteinRecord, cursor: anytype) !void {
+    fn writeRows(self: *Emitter, comptime format: Format, record: fasta.Record, cursor: anytype) !void {
         var rows: usize = 0;
         // The cursor's step is inlined into each row loop: a call per row costs more than the step.
         const Step = @TypeOf(cursor.*);

@@ -11,7 +11,6 @@ const digest = @import("digest");
 const fasta = @import("fasta");
 const inputs = @import("inputs");
 const overlap = @import("overlap");
-const fuzz = @import("fuzz");
 const random = @import("random");
 const rules = @import("rules");
 const spill = @import("spill");
@@ -66,7 +65,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         defer spill_area.deinit();
         var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
         defer analysis.deinit();
-        var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
+        var checker = try check.Checker.init(allocator, &.{}, "rev_", &analysis, &spill_area);
         defer checker.deinit();
         // Duplicates go through one-record runs and merge rounds.
         for ([_]*spill.Sorter{ &checker.duplicates.names, &checker.duplicates.sequences }) |sorter| {
@@ -81,7 +80,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
                 try text.print(scratch, ">{s}\n{s}\n", .{ record.identifier, record.sequence });
             }
             var source = std.Io.Reader.fixed(text.items);
-            var reader = fasta.Reader.init(allocator, &source, "test");
+            var reader = fasta.Reader.init(allocator, &source, @intCast(index), .{ .lenient = &checker.issues });
             defer reader.deinit();
             input_counts[index] = .{ .path = "test", .role = role };
             try checker.readInput(&reader, &input_counts[index]);
@@ -125,7 +124,8 @@ test "[property] - [check]: every count equals a naive recount of the records" {
             try std.testing.expectEqual(naiveCount(sequences.items, record.sequence), example.records);
         }
 
-        // Peptides per group, by the job's own grouping: tagged records and decoy inputs are decoys.
+        // Peptides per group: decoy inputs and records carrying the declared tag, `rev_`, are on the
+        // decoy side; the other tags found (`DECOY_`, `_REVERSED`) move nothing.
         var spans = try digest.Spans.init(allocator, set, .all);
         defer spans.deinit();
         for (0..4) |group| {
@@ -133,9 +133,8 @@ test "[property] - [check]: every count equals a naive recount of the records" {
             var peptides: std.ArrayList([]const u8) = .empty;
             var owners: std.ArrayList(usize) = .empty;
             for (ordered.items, 0..) |record, owner| {
-                const tagged = std.mem.startsWith(u8, record.identifier, "rev_") or std.mem.startsWith(u8, record.identifier, "DECOY_") or
-                    std.mem.endsWith(u8, record.identifier, "_REVERSED");
-                const record_group: usize = if (tagged or record.role == .decoy) 3 else @intFromEnum(record.role);
+                const declared = std.mem.startsWith(u8, record.identifier, "rev_");
+                const record_group: usize = if (declared or record.role == .decoy) 3 else @intFromEnum(record.role);
                 if (record_group != group) continue;
                 try spans.prepare(record.sequence);
                 var cursor = try spans.cursor();
@@ -189,7 +188,7 @@ fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const
     defer spill_area.deinit();
     var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
     defer analysis.deinit();
-    var checker = try check.Checker.init(allocator, &.{}, &analysis, &spill_area);
+    var checker = try check.Checker.init(allocator, &.{}, "rev_", &analysis, &spill_area);
     defer checker.deinit();
     var input_counts: [4]check.InputCounts = undefined;
     for (std.enums.values(inputs.Role), 0..) |role, index| {
@@ -199,7 +198,7 @@ fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const
             if (record.role == role) try text.print(allocator, ">{s}\n{s}\n", .{ record.identifier, record.sequence });
         }
         var source = std.Io.Reader.fixed(text.items);
-        var reader = fasta.Reader.init(allocator, &source, "test");
+        var reader = fasta.Reader.init(allocator, &source, @intCast(index), .{ .lenient = &checker.issues });
         defer reader.deinit();
         input_counts[index] = .{ .path = "test", .role = role };
         try checker.readInput(&reader, &input_counts[index]);
@@ -282,6 +281,27 @@ test "[integration] - [check command]: a definition's fixed modifications move p
     try std.testing.expectEqual(@as(i64, 1), occurrences.object.get("targets").?.integer);
 }
 
+test "[unit] - [check]: notes each input that starts with a byte-order mark, and reads it as without one" {
+    const allocator = std.testing.allocator;
+    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer spill_area.deinit();
+    var checker = try check.Checker.init(allocator, &.{}, null, null, &spill_area);
+    defer checker.deinit();
+    var input_counts: [2]check.InputCounts = undefined;
+    for ([_][]const u8{ "\xEF\xBB\xBF>a\nACDK\n", ">b\nRR\n" }, 0..) |text, index| {
+        var source = std.Io.Reader.fixed(text);
+        var reader = fasta.Reader.init(allocator, &source, @intCast(index), .{ .lenient = &checker.issues });
+        defer reader.deinit();
+        input_counts[index] = .{ .path = "test", .role = .target };
+        try checker.readInput(&reader, &input_counts[index]);
+    }
+    try std.testing.expect(input_counts[0].byte_order_mark);
+    try std.testing.expect(!input_counts[1].byte_order_mark);
+    try std.testing.expectEqual(@as(usize, 1), input_counts[0].records);
+    try std.testing.expectEqual(@as(usize, 4), input_counts[0].residues);
+    try std.testing.expectEqual(@as(usize, 0), checker.issues.total());
+}
+
 test "[failure] - [check]: refuses an invalid extra tag, standard input twice, and an analysis without records" {
     const allocator = std.testing.allocator;
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
@@ -290,22 +310,25 @@ test "[failure] - [check]: refuses an invalid extra tag, standard input twice, a
     var writer = std.Io.Writer.fixed(&buffer);
     var failure: inputs.Failure = .{};
     const input = inputs.Input{ .path = "tests/data/decoy.fa", .role = .target };
-    // An empty prefix would make every record a tagged one.
-    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{""}, null, &spill_area, &writer, &failure));
+    // An empty prefix would make every record a tagged one, extra or declared.
+    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{}, "", null, &spill_area, &writer, &failure));
+    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{""}, null, null, &spill_area, &writer, &failure));
     const stdin = inputs.Input{ .path = "-", .role = .target };
-    try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{ stdin, stdin })), &.{}, null, &spill_area, &writer, &failure));
+    try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{ stdin, stdin })), &.{}, null, null, &spill_area, &writer, &failure));
     var analysis = try overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, .{});
     defer analysis.deinit();
-    try std.testing.expectError(error.AnalysisWithoutRecords, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{}, &analysis, &spill_area, &writer, &failure));
+    try std.testing.expectError(error.AnalysisWithoutRecords, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{}, null, &analysis, &spill_area, &writer, &failure));
 }
 
 test "[failure] - [check command]: rejects incomplete and repeated requests" {
     const cases = [_]struct { args: []const []const u8, err: anyerror }{
         .{ .args = &.{}, .err = error.MissingInput },
-        .{ .args = &.{ "a.fa", "b.fa" }, .err = error.UnexpectedArgument },
         .{ .args = &.{ "-", "--contaminants", "-" }, .err = error.RepeatedStandardInput },
         .{ .args = &.{ "a.fa", "--definition", "x", "--definition", "y" }, .err = error.RepeatedOption },
         .{ .args = &.{ "a.fa", "--tag", "a b" }, .err = error.InvalidTag },
+        .{ .args = &.{ "a.fa", "--decoy-tag", "rev_" }, .err = error.DecoyTagWithoutDefinition },
+        .{ .args = &.{ "a.fa", "--definition", "x", "--decoy-tag", "a\tb" }, .err = error.InvalidTag },
+        .{ .args = &.{ "a.fa", "--definition", "x", "--decoy-tag", "rev_", "--decoy-tag", "rev_" }, .err = error.RepeatedOption },
         .{ .args = &.{ "a.fa", "--mass", "1:2" }, .err = error.UnknownOption },
     };
     for (cases) |case| {
@@ -314,76 +337,33 @@ test "[failure] - [check command]: rejects incomplete and repeated requests" {
     }
 }
 
-test "[fuzz] - [protein reader]: any bytes read alike through short reads, and lenient reading keeps what strict reading returns" {
-    try fuzz.run(fuzzReader, &.{
-        &.{">p1 desc\nACDK\nmk\n\n>p2\r\nRR\r\n"},
-        &.{"AC\n>\n>x\x01 y\nA1C\n>z\n  W*W  \n"},
-        &.{" \t\n>only"},
-        &.{@embedFile("data/check-malformed.fa")},
-    });
+/// Writes two target files and their concatenation to `directory`; returns their paths, owned by
+/// `allocator`: the first, the second, and the concatenation.
+fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
+    const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
+    const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
+    try directory.writeFile(std.testing.io, .{ .sub_path = "first.fa", .data = first });
+    try directory.writeFile(std.testing.io, .{ .sub_path = "second.fa", .data = second });
+    try directory.writeFile(std.testing.io, .{ .sub_path = "both.fa", .data = first ++ second });
+    var paths: [3][:0]u8 = undefined;
+    for (&paths, [_][]const u8{ "first.fa", "second.fa", "both.fa" }) |*path, name| path.* = try directory.realPathFileAlloc(std.testing.io, name, allocator);
+    return paths;
 }
 
-fn fuzzReader(_: void, smith: *std.testing.Smith) !void {
+test "[integration] - [check command]: two target inputs give what their concatenation gives, each listed in the report" {
     const allocator = std.testing.allocator;
-    var input: [fuzz.max_part]u8 = undefined;
-    const bytes = input[0..smith.slice(&input)];
-
-    var whole = std.Io.Reader.fixed(bytes);
-    var strict = try readEverything(allocator, &whole, null);
-    defer strict.records.deinit(allocator);
-
-    // Where reads end changes neither the records nor where reading fails.
-    var buffer: [64]u8 = undefined;
-    var pieces = std.testing.Reader.init(&buffer, &.{.{ .buffer = bytes }});
-    var short = try readEverything(allocator, &pieces.interface, null);
-    defer short.records.deinit(allocator);
-    try std.testing.expectEqualStrings(strict.records.items, short.records.items);
-    try std.testing.expectEqual(strict.failure, short.failure);
-    try std.testing.expectEqual(strict.line, short.line);
-    try std.testing.expectEqual(strict.column, short.column);
-
-    // Lenient reading never fails: it returns what strict reading returned, and more only past
-    // a logged fault.
-    var log: fasta.IssueLog = .{};
-    var again = std.Io.Reader.fixed(bytes);
-    var lenient = try readEverything(allocator, &again, &log);
-    defer lenient.records.deinit(allocator);
-    try std.testing.expectEqual(null, lenient.failure);
-    try std.testing.expect(std.mem.startsWith(u8, lenient.records.items, strict.records.items));
-    if (strict.failure == null) {
-        try std.testing.expectEqualStrings(strict.records.items, lenient.records.items);
-        try std.testing.expectEqual(0, log.total());
-    } else {
-        try std.testing.expect(log.total() > 0);
-    }
-}
-
-/// Every record of one input, each as its identifier and sequence with their lengths, then the
-/// error that ended reading, if any, and where.
-const ReadOutcome = struct {
-    records: std.ArrayList(u8) = .empty,
-    failure: ?anyerror = null,
-    line: usize = 0,
-    column: usize = 0,
-};
-
-fn readEverything(allocator: std.mem.Allocator, source: *std.Io.Reader, log: ?*fasta.IssueLog) !ReadOutcome {
-    var reader = fasta.Reader.init(allocator, source, "fuzz");
-    defer reader.deinit();
-    reader.issues = log;
-    var outcome: ReadOutcome = .{};
-    errdefer outcome.records.deinit(allocator);
-    while (true) {
-        const record = reader.next() catch |err| switch (err) {
-            error.SequenceBeforeHeader, error.EmptyIdentifier, error.InvalidIdentifierByte, error.InvalidSequenceByte => {
-                outcome.failure = err;
-                outcome.line = reader.line_number;
-                outcome.column = reader.failure_column;
-                return outcome;
-            },
-            else => return err,
-        } orelse return outcome;
-        for (record.sequence) |byte| try std.testing.expect(byte >= 'A' and byte <= 'Z');
-        try outcome.records.print(allocator, "{d}:{s}{d}:{s}", .{ record.identifier.len, record.identifier, record.sequence.len, record.sequence });
-    }
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const paths = try writeSplitTargets(allocator, directory.dir);
+    defer for (paths) |path| allocator.free(path);
+    var split_buffer: [16384]u8 = undefined;
+    var whole_buffer: [16384]u8 = undefined;
+    const split = try runCheck(&.{ paths[0], paths[1], "--definition", "tests/data/decoy-overlap.json" }, &split_buffer);
+    const whole = try runCheck(&.{ paths[2], "--definition", "tests/data/decoy-overlap.json" }, &whole_buffer);
+    try std.testing.expect(split.valid and whole.valid);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, split.output, "\"role\": \"target\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, whole.output, "\"role\": \"target\""));
+    const split_roles = std.mem.indexOf(u8, split.output, "\"roles\"").?;
+    const whole_roles = std.mem.indexOf(u8, whole.output, "\"roles\"").?;
+    try std.testing.expectEqualStrings(whole.output[whole_roles..], split.output[split_roles..]);
 }

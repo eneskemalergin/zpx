@@ -65,7 +65,7 @@ pub fn run(
 }
 
 const HELP_TEXT =
-    "Usage: zpx decoy INPUT [--method reverse|reverse-switch|pseudo-reverse|shuffle] [RULE] [--keep-initiator] [--seed N] [--tag TEXT] [--tagged fail|pass] [--order interleaved|targets-first|decoys-only] [--report PATH]\n" ++
+    "Usage: zpx decoy INPUT... [--method reverse|reverse-switch|pseudo-reverse|shuffle] [RULE] [--keep-initiator] [--seed N] [--tag TEXT] [--tagged fail|pass] [--order interleaved|targets-first|decoys-only] [--report PATH]\n" ++
     "                 [--contaminants PATH]... [--contaminant-decoys yes|no] [--entrapment PATH]... [--decoy-input PATH]...\n" ++
     "                 [--entrapment-copies N [--entrapment-tag TEXT]] [--overlap DEFINITION] [--in-memory]\n" ++
     "\n" ++
@@ -81,7 +81,7 @@ const HELP_TEXT =
     "reverse-switch and pseudo-reverse need a RULE whose cleavage residues sit on one side of the bond; restrictions do not change which residues move. The other methods take a RULE only with --entrapment-copies, which uses the same RULE.\n" ++
     "--keep-initiator keeps a leading M first; it applies to reverse and shuffle. --seed applies to shuffle and entrapment generation.\n" ++
     "\n" ++
-    "INPUT holds the targets. --contaminants and --entrapment add target-side inputs (an entrapment input is a proteome absent from the sample); --decoy-input adds a database of decoys. Each may repeat.\n" ++
+    "Each INPUT is a target input, read in the order given. --contaminants and --entrapment add target-side inputs (an entrapment input is a proteome absent from the sample); --decoy-input adds a database of decoys. Each may repeat.\n" ++
     "Contaminants get decoys unless --contaminant-decoys no. Decoy-input records are written as decoys, with the tag in front when they lack it, and never transformed.\n" ++
     "--tagged fail stops at a target-side record whose identifier already starts with the tag; pass writes such a record where the target-side records go, never decoys it again, and counts it as a decoy in the report.\n" ++
     "--order interleaved writes each target-side record, then its decoy; targets-first writes every target-side record, then every decoy; decoys-only writes the decoys alone. Decoy-input records come last in every order.\n" ++
@@ -136,7 +136,7 @@ fn parse(
     owned_rule: *?rules.OwnedRule,
     diagnostic: ?*command.Diagnostic,
 ) !Request {
-    var input: ?[]const u8 = null;
+    var targets: usize = 0;
     var method: ?decoy.Method = null;
     var order: ?decoy.Order = null;
     var tagged: ?decoy.Tagged = null;
@@ -207,8 +207,8 @@ fn parse(
         } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
             return error.UnknownOption;
         } else {
-            if (input != null) return error.UnexpectedArgument;
-            input = arg;
+            try job_inputs.add(.{ .path = arg, .role = .target });
+            targets += 1;
         }
     }
 
@@ -220,11 +220,10 @@ fn parse(
     if (!has_rule and (chosen.usesRule() or generates_entrapment)) return error.MissingDecoyRule;
     if (seed != null and !chosen.usesSeed() and !generates_entrapment) return error.SeedWithoutShuffle;
     if (keep_initiator and !chosen.usesInitiator()) return error.InitiatorNotKept;
-    const input_value = input orelse return error.MissingInput;
+    if (targets == 0) return error.MissingInput;
     const chosen_order = order orelse .interleaved;
 
     if (overlap_path != null and report == null) return error.OverlapWithoutReport;
-    try job_inputs.add(.{ .path = input_value, .role = .target });
     var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = job_inputs, .in_memory = in_memory };
     // Standard input can be read once, and only by a single pass.
     const stdin_inputs = job_inputs.standardInputs();

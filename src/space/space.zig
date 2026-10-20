@@ -31,9 +31,6 @@ const rules = @import("rules");
 const sort = @import("sort");
 const transform = @import("transform");
 
-/// Whether an entry is a target or a decoy.
-pub const Role = enum(u8) { target, decoy };
-
 /// How decoys are made. `enzyme-reverse` reverses each distinct target peptidoform and keeps its
 /// cleavage-side residue in place (the C-terminal one for rules that cut after a residue, the
 /// N-terminal one for rules that cut before), moving modifications with their residues; terminal
@@ -211,7 +208,7 @@ pub const Spread = struct {
 pub const Entry = struct {
     /// Zero-based position in the space's order.
     id: u64,
-    role: Role,
+    role: inputs.Side,
     residues: []const u8,
     placement: Placement,
     mass: u64,
@@ -252,7 +249,7 @@ const Item = struct {
         return @intCast(self.key >> 32);
     }
 
-    fn role(self: Item) Role {
+    fn role(self: Item) inputs.Side {
         return @enumFromInt((self.key >> 31) & 1);
     }
 
@@ -262,7 +259,7 @@ const Item = struct {
     }
 };
 
-fn itemKey(mass_low: u32, role: Role, residues: []const u8) u64 {
+fn itemKey(mass_low: u32, role: inputs.Side, residues: []const u8) u64 {
     const prefix = prefixOf(residues);
     const packed_prefix = (prefix >> 24 & 0x7f) << 21 | (prefix >> 16 & 0x7f) << 14 | (prefix >> 8 & 0x7f) << 7 | (prefix & 0x7f);
     return @as(u64, mass_low) << 32 | @as(u64, @intFromEnum(role)) << 31 | @as(u64, packed_prefix) << 3;
@@ -465,14 +462,14 @@ pub const Space = struct {
             const offset = self.residues.items.len;
             if (protein.sequence.len > std.math.maxInt(u32) - offset) return error.InputTooLarge;
             if (protein.identifier.len > std.math.maxInt(u32) - self.names.items.len) return error.InputTooLarge;
-            if (self.records.items.len == std.math.maxInt(u32) or protein.ordinal > std.math.maxInt(u32)) return error.InputTooLarge;
+            if (self.records.items.len == std.math.maxInt(u32)) return error.InputTooLarge;
             const name_offset = self.names.items.len;
             try self.residues.appendSlice(self.allocator, protein.sequence);
             try self.names.appendSlice(self.allocator, protein.identifier);
             try self.records.append(self.allocator, .{
                 .offset = @intCast(offset),
                 .name_offset = @intCast(name_offset),
-                .ordinal = @intCast(protein.ordinal),
+                .ordinal = protein.number,
                 .input = input,
                 .role = role,
             });
@@ -961,7 +958,7 @@ pub const Iterator = struct {
                 .buckets = buckets,
                 .offset = stored.offset,
                 .protein = protein,
-                .role = if (stored.role == .decoy) .decoy else .target,
+                .role = inputs.sideOf(stored.role),
                 .initiator = spans.options.initiator_start,
             };
             try eachSpan(spans, space.settings.set.specificity, &collector);
@@ -1246,7 +1243,7 @@ pub const Iterator = struct {
     /// The order of two runs' residues, I read as L: by prefix, then by residues.
     fn foldedOrder(self: *const Iterator, a: *const Run, b: *const Run) std.math.Order {
         if (a.prefix != b.prefix) return std.math.order(a.prefix, b.prefix);
-        return residue.orderFolded(self.residuesOf(a), self.residuesOf(b));
+        return identity.orderFolded(self.residuesOf(a), self.residuesOf(b));
     }
 
     /// Advances `collision_target` to the first target not below the decoy run, I read as L, and
@@ -1349,7 +1346,7 @@ const Collector = struct {
     buckets: usize,
     offset: u32,
     protein: []const u8,
-    role: Role,
+    role: inputs.Side,
     initiator: bool,
 
     inline fn span(self: *Collector, start: usize, end: usize, base: u64) !void {
@@ -1372,7 +1369,7 @@ const Collector = struct {
 
 /// The occurrences of one distinct peptide in the current group, or a generated decoy's.
 const Run = struct {
-    role: Role,
+    role: inputs.Side,
     /// The run's items in the slice; a generated decoy's are its target's.
     start: u32,
     len: u32,
@@ -1645,9 +1642,9 @@ fn samePeptide(store: []const u8, a: *const Item, b: *const Item) bool {
 
 /// Residues with I read as L, then residue bytes: equal peptides, and I/L variants, side by side.
 fn orderPeptides(a: []const u8, b: []const u8) std.math.Order {
-    const folded = residue.orderFolded(a, b);
+    const folded = identity.orderFolded(a, b);
     if (folded != .eq) return folded;
-    return residue.orderBytes(a, b);
+    return identity.orderBytes(a, b);
 }
 
 /// Peptide mass, then role, then residues (I read as L, then bytes), then the occurrence.

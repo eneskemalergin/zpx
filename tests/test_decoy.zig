@@ -340,7 +340,7 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !v
         const len: usize = @intCast(generator.below(sequence.len + 1));
         const alphabet = alphabets[@intCast(generator.below(alphabets.len))];
         for (sequence[0..len]) |*byte| byte.* = alphabet[@intCast(generator.below(alphabet.len))];
-        const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = sequence[0..len] };
+        const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = sequence[0..len] };
         var counts: decoy.EntrapmentCounts = .{};
         const made = try entrapper.make(record, 1, &counts);
         try std.testing.expectEqual(len, made.len);
@@ -393,7 +393,7 @@ test "[unit] - [entrapment]: a piece whose every arrangement is a target piece s
     for ([_][]const u8{ "AAGGGK", "AGAGGK", "AGGAGK", "AGGGAK", "GAAGGK", "GAGAGK", "GAGGAK", "GGAAGK", "GGAGAK", "GGGAAK" }) |piece| {
         try entrapper.addTargetSide(piece);
     }
-    const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = "GAGGAK" };
+    const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = "GAGGAK" };
     var counts: decoy.EntrapmentCounts = .{};
     try std.testing.expectEqualStrings("GAGGAK", try entrapper.make(record, 1, &counts));
     try std.testing.expectEqual(decoy.EntrapmentCounts{ .pieces = 1, .pieces_reshuffled = 1, .pieces_kept = 1 }, counts);
@@ -404,7 +404,7 @@ test "[failure] - [entrapment]: refuses a target-side protein after the first en
     var entrapper = decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4);
     defer entrapper.deinit();
     try entrapper.addTargetSide("PEPTIDEKAAAAAK");
-    const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEK" };
+    const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEK" };
     var counts: decoy.EntrapmentCounts = .{};
     _ = try entrapper.make(record, 1, &counts);
     // The index borrows the store, so a later protein would move the residues it reads.
@@ -420,7 +420,7 @@ test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies 
     // AAAAAK cannot change and stays the target's piece.
     try entrapper.addTargetSide("PEPTIDEKAAAAAKGLLR");
     try entrapper.addTargetSide("PEPTLDEK");
-    const record = fasta.ProteinRecord{ .source_id = "t", .ordinal = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEKAAAAAKGLLR" };
+    const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEKAAAAAKGLLR" };
     var counts: decoy.EntrapmentCounts = .{};
     var first: [18]u8 = undefined;
     @memcpy(&first, try entrapper.make(record, 1, &counts));
@@ -639,7 +639,7 @@ fn runJob(input: []const u8, options: decoy.Options, pass: decoy.Pass, buffer: [
 
 fn runRole(input: []const u8, role: inputs.Role, options: decoy.Options, pass: decoy.Pass, buffer: []u8) !JobRun {
     var source = std.Io.Reader.fixed(input);
-    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
     defer reader.deinit();
     var decoyer = try decoy.Decoyer.init(std.testing.allocator, options);
     defer decoyer.deinit();
@@ -660,12 +660,12 @@ test "[integration] - [decoy job]: writes each pass in record order with normali
 
     const both = try runJob(input, .{}, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">P1 first\nMKRAA\n>rev_P1 first\nAARKM\n>P2\n\n>rev_P2\n\n>P3 third  one\nDAK\n>rev_P3 third  one\nKAD\n", both.output);
-    try std.testing.expectEqual(decoy.RoleCounts{ .records = 3, .residues = 8, .decoys = 3 }, both.counts.roles.get(.targets));
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 3, .residues = 8, .decoys = 3 }, both.counts.read.get(.target));
     try std.testing.expectEqual(@as(usize, 0), both.counts.tagged);
 
     const targets = try runJob(input, .{}, .targets, &buffer);
     try std.testing.expectEqualStrings(">P1 first\nMKRAA\n>P2\n\n>P3 third  one\nDAK\n", targets.output);
-    try std.testing.expectEqual(decoy.RoleCounts{}, targets.counts.roles.get(.targets));
+    try std.testing.expectEqual(decoy.RoleCounts{}, targets.counts.read.get(.target));
 
     const decoys = try runJob(input, .{ .tag = "DECOY_", .keep_initiator = true }, .decoys, &buffer);
     try std.testing.expectEqualStrings(">DECOY_P1 first\nMAARK\n>DECOY_P2\n\n>DECOY_P3 third  one\nKAD\n", decoys.output);
@@ -675,19 +675,19 @@ test "[integration] - [decoy job]: stops at tagged records unless told to pass t
     const input = ">P1\nAK\n>rev_P0 kept\nKA\n>P2\nCD\n";
     var buffer: [512]u8 = undefined;
     var source = std.Io.Reader.fixed(input);
-    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
     defer reader.deinit();
     var decoyer = try decoy.Decoyer.init(std.testing.allocator, .{});
     defer decoyer.deinit();
     var writer = std.Io.Writer.fixed(&buffer);
-    var failed: usize = 99;
+    var failed: u32 = 99;
     var counts: decoy.Counts = .{};
     try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, null, &reader, .target, .interleaved, .{ .writer = &writer, .counts = &counts }, &failed));
-    try std.testing.expectEqual(@as(usize, 1), failed);
+    try std.testing.expectEqual(@as(u32, 1), failed);
 
     const passed = try runJob(input, .{ .tagged = .pass }, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">P1\nAK\n>rev_P1\nKA\n>rev_P0 kept\nKA\n>P2\nCD\n>rev_P2\nDC\n", passed.output);
-    try std.testing.expectEqual(decoy.RoleCounts{ .records = 3, .residues = 6, .decoys = 2 }, passed.counts.roles.get(.targets));
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 3, .residues = 6, .decoys = 2 }, passed.counts.read.get(.target));
     try std.testing.expectEqual(@as(usize, 1), passed.counts.tagged);
 
     const only = try runJob(input, .{ .tagged = .pass }, .decoys, &buffer);
@@ -717,20 +717,20 @@ test "[integration] - [decoy job]: roles decide decoys and where records are cou
 
     const contaminants = try runRole(input, .contaminant, .{ .tagged = .pass }, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">C1 keratin\nAKR\n>rev_C1 keratin\nRKA\n>rev_D0\nKA\n", contaminants.output);
-    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 1 }, contaminants.counts.roles.get(.contaminants));
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 1 }, contaminants.counts.read.get(.contaminant));
 
     const bare = try runRole(input, .contaminant, .{ .tagged = .pass, .contaminant_decoys = false }, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">C1 keratin\nAKR\n>rev_D0\nKA\n", bare.output);
-    try std.testing.expectEqual(@as(usize, 0), bare.counts.roles.get(.contaminants).decoys);
+    try std.testing.expectEqual(@as(usize, 0), bare.counts.read.get(.contaminant).decoys);
 
     const entrapment = try runRole(input, .entrapment, .{ .tagged = .pass }, .decoys, &buffer);
     try std.testing.expectEqualStrings(">rev_C1 keratin\nRKA\n", entrapment.output);
-    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 1 }, entrapment.counts.roles.get(.entrapment));
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 1 }, entrapment.counts.read.get(.entrapment));
 
     // Decoy inputs are written as decoys: tagged when they lack the tag, never transformed.
     const decoys = try runRole(input, .decoy, .{}, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">rev_C1 keratin\nAKR\n>rev_D0\nKA\n", decoys.output);
-    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5 }, decoys.counts.roles.get(.decoy_inputs));
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5 }, decoys.counts.read.get(.decoy));
 }
 
 test "[failure] - [decoy job]: refuses more inputs or copies than the report holds, and an analysis without duplicates" {
@@ -814,8 +814,8 @@ test "[unit] - [decoy job]: the report names every setting and count" {
     var writer = std.Io.Writer.fixed(&buffer);
     const options: decoy.Options = .{ .method = .@"reverse-switch", .profile = try rules.resolve("trypsin"), .seed = 3, .keep_initiator = true, .contaminant_decoys = false };
     var counts: decoy.Counts = .{ .tagged = 1 };
-    counts.roles.set(.targets, .{ .records = 4, .residues = 9, .decoys = 3 });
-    counts.roles.set(.contaminants, .{ .records = 1, .residues = 2 });
+    counts.read.set(.target, .{ .records = 4, .residues = 9, .decoys = 3 });
+    counts.read.set(.contaminant, .{ .records = 1, .residues = 2 });
     const listed = [_]inputs.Input{ .{ .path = "in\"put.fa", .role = .target }, .{ .path = "crap.fa", .role = .contaminant } };
     try decoy.writeReport(&writer, &listed, options, .@"targets-first", counts, null, null);
     try std.testing.expectEqualStrings(
@@ -925,7 +925,6 @@ test "[failure] - [decoy command]: rejects requests that do not fit the method" 
         .{ .args = &.{ FIXTURE_PATH, "--tag", "" }, .err = error.InvalidTag },
         .{ .args = &.{ FIXTURE_PATH, "--tag", "a", "--tag", "b" }, .err = error.RepeatedOption },
         .{ .args = &.{ FIXTURE_PATH, "--method", "reverse-switch", "--digest", "trypsin", "--cut-after", "K" }, .err = error.ConflictingProfileRule },
-        .{ .args = &.{ FIXTURE_PATH, FIXTURE_PATH }, .err = error.UnexpectedArgument },
         .{ .args = &.{ FIXTURE_PATH, "--mass", "1:2" }, .err = error.UnknownOption },
         .{ .args = &.{ FIXTURE_PATH, "--contaminants", "-", "--decoy-input", "-" }, .err = error.RepeatedStandardInput },
         .{ .args = &.{ FIXTURE_PATH, "--contaminants", "-", "--order", "targets-first" }, .err = error.TargetsFirstFromStdin },
@@ -1002,4 +1001,49 @@ test "[integration] - [decoy command]: writes the report next to the records" {
     const report = try directory.dir.readFile(std.testing.io, "report.json", &report_buffer);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"method\": \"shuffle\",\n    \"rule\": null,\n    \"seed\": 0,") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"targets\": {\n      \"records\": 5,\n      \"residues\": 115,\n      \"decoys\": 5\n    },") != null);
+}
+
+/// Writes two target files and their concatenation to `directory`; returns their paths, owned by
+/// `allocator`: the first, the second, and the concatenation.
+fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
+    const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
+    const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
+    try directory.writeFile(std.testing.io, .{ .sub_path = "first.fa", .data = first });
+    try directory.writeFile(std.testing.io, .{ .sub_path = "second.fa", .data = second });
+    try directory.writeFile(std.testing.io, .{ .sub_path = "both.fa", .data = first ++ second });
+    var paths: [3][:0]u8 = undefined;
+    for (&paths, [_][]const u8{ "first.fa", "second.fa", "both.fa" }) |*path, name| path.* = try directory.realPathFileAlloc(std.testing.io, name, allocator);
+    return paths;
+}
+
+test "[integration] - [decoy command]: two target inputs give what their concatenation gives, each listed in the report" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const paths = try writeSplitTargets(allocator, directory.dir);
+    defer for (paths) |path| allocator.free(path);
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "split.json", .data = "" });
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "whole.json", .data = "" });
+    const split_report = try directory.dir.realPathFileAlloc(std.testing.io, "split.json", allocator);
+    defer allocator.free(split_report);
+    const whole_report = try directory.dir.realPathFileAlloc(std.testing.io, "whole.json", allocator);
+    defer allocator.free(whole_report);
+
+    var split_buffer: [4096]u8 = undefined;
+    var whole_buffer: [4096]u8 = undefined;
+    var diagnostic: command.Diagnostic = .{};
+    const split = try runCommand(&.{ paths[0], paths[1], "--overlap", "tests/data/decoy-overlap.json", "--report", split_report }, &split_buffer, &diagnostic);
+    const whole = try runCommand(&.{ paths[2], "--overlap", "tests/data/decoy-overlap.json", "--report", whole_report }, &whole_buffer, &diagnostic);
+    try std.testing.expectEqualStrings(whole, split);
+
+    var split_text: [8192]u8 = undefined;
+    var whole_text: [8192]u8 = undefined;
+    const split_json = try directory.dir.readFile(std.testing.io, "split.json", &split_text);
+    const whole_json = try directory.dir.readFile(std.testing.io, "whole.json", &whole_text);
+    // Each input is listed with its own records; every count after the list is the same.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, split_json, "\"role\": \"target\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, whole_json, "\"role\": \"target\""));
+    const split_roles = std.mem.indexOf(u8, split_json, "\"roles\"").?;
+    const whole_roles = std.mem.indexOf(u8, whole_json, "\"roles\"").?;
+    try std.testing.expectEqualStrings(whole_json[whole_roles..], split_json[split_roles..]);
 }

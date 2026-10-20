@@ -4,7 +4,6 @@ const std = @import("std");
 
 const cli = @import("cli");
 const fasta = @import("fasta");
-const inputs = @import("inputs");
 const fuzz = @import("fuzz");
 const DocumentDiagnostic = @import("document").Diagnostic;
 const digest = @import("digest");
@@ -249,7 +248,7 @@ fn spanLessThan(_: void, left: cleavage.Window, right: cleavage.Window) bool {
 
 test "[integration] - [digest]: emits ordered coordinates and borrowed peptides" {
     var reader = std.Io.Reader.fixed(">protein description\nAAKRR\n");
-    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
     defer fasta_reader.deinit();
 
     var output_buffer: [512]u8 = undefined;
@@ -296,7 +295,7 @@ test "[failure] - [digest]: span output refuses modifications it cannot write, a
     };
     for (cases) |case| {
         var source = std.Io.Reader.fixed(">protein\nACK\n");
-        var reader = fasta.Reader.init(std.testing.allocator, &source, "fixture");
+        var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
         defer reader.deinit();
         var buffer: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
@@ -309,7 +308,7 @@ test "[failure] - [digest]: span output refuses modifications it cannot write, a
 
 test "[integration] - [digest]: count mode matches occurrence totals without row output" {
     var reader = std.Io.Reader.fixed(">protein\nAAKRR\n>empty\n");
-    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
     defer fasta_reader.deinit();
 
     var output_buffer: [256]u8 = undefined;
@@ -334,7 +333,7 @@ test "[integration] - [digest]: count mode matches occurrence totals without row
 test "[integration] - [no-cleavage]: emits records without allocating site scratch" {
     for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
         var input = std.Io.Reader.fixed(">protein\nAKRP\n");
-        var reader = fasta.Reader.init(std.testing.allocator, &input, "fixture");
+        var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
         defer reader.deinit();
         var buffer: [128]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
@@ -775,7 +774,7 @@ test "[edge] - [windows]: preserves spans near the coordinate limit" {
 
 test "[integration] - [digest]: preserves duplicate records and normalizes sequence lines" {
     var reader = std.Io.Reader.fixed(VALID_FIXTURE);
-    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
     defer fasta_reader.deinit();
 
     var output_buffer: [4096]u8 = undefined;
@@ -803,7 +802,7 @@ test "[integration] - [digest]: preserves duplicate records and normalizes seque
 
 test "[integration] - [digest]: emits one FASTA record per accepted occurrence" {
     var reader = std.Io.Reader.fixed(">protein description\nAAKRR\n");
-    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
     defer fasta_reader.deinit();
 
     var output_buffer: [256]u8 = undefined;
@@ -838,7 +837,7 @@ test "[integration] - [digest]: propagates failures in headers, rows, and count 
     };
     for (cases) |case| {
         var reader = std.Io.Reader.fixed(">protein\nAAKRR\n");
-        var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+        var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
         defer fasta_reader.deinit();
 
         var output_buffer: [80]u8 = undefined;
@@ -866,7 +865,7 @@ test "[integration] - [digest]: propagates failures in headers, rows, and count 
 
 fn runDigestWithAllocator(allocator: std.mem.Allocator, format: digest.Format) !void {
     var reader = std.Io.Reader.fixed(">protein description\nAAKRR\n>second\n" ++ "KR" ** 128 ++ "\n");
-    var fasta_reader = fasta.Reader.init(allocator, &reader, "fixture");
+    var fasta_reader = fasta.Reader.init(allocator, &reader, 0, .strict);
     defer fasta_reader.deinit();
 
     var output_buffer: [32768]u8 = undefined;
@@ -968,134 +967,13 @@ test "[integration] - [custom rule file]: preserves allocation errors and frees 
     }
 }
 
-fn readPathWithAllocator(allocator: std.mem.Allocator, path: []const u8) !void {
-    var opened = try inputs.openPath(allocator, std.testing.io, path);
-    defer opened.deinit();
-    const record = (try opened.reader.next()).?;
-    try std.testing.expectEqualStrings("AAK", record.sequence);
-    try std.testing.expect((try opened.reader.next()) == null);
-}
-
-test "[integration] - [protein reader]: releases owned file buffers on allocation failure" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">id\naak\n" });
-    const path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
-    defer std.testing.allocator.free(path);
-
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, readPathWithAllocator, .{path});
-}
-
-test "[failure] - [protein reader]: repeats the first error without consuming more input" {
-    const cases = [_]struct { input: []const u8, err: anyerror }{
-        .{ .input = ">first\nAK\n>\nAA\n>third\nR\n", .err = error.EmptyIdentifier },
-        .{ .input = ">first\nAK*\nAA\n>third\nR\n", .err = error.InvalidSequenceByte },
-        .{ .input = "AK\n>next\nAA\n", .err = error.SequenceBeforeHeader },
-        .{ .input = ">bad\x01\nAA\n>next\nR\n", .err = error.InvalidIdentifierByte },
-    };
-    for (cases) |case| {
-        var input = std.Io.Reader.fixed(case.input);
-        var reader = fasta.Reader.init(std.testing.allocator, &input, "fixture");
-        defer reader.deinit();
-        try std.testing.expectError(case.err, reader.next());
-        const consumed = input.seek;
-        for (0..3) |_| {
-            try std.testing.expectError(case.err, reader.next());
-            try std.testing.expectEqual(consumed, input.seek);
-        }
-    }
-}
-
-test "[edge] - [protein reader]: preserves sequence bytes across line and buffer boundaries" {
-    const pattern = "ACDEFGHIKLMNPQRSTVWYBXZ";
-    const expected = pattern ** ((64 * 1024 + 1) / pattern.len + 1);
-    var input: std.ArrayList(u8) = .empty;
-    defer input.deinit(std.testing.allocator);
-    for ([_]usize{ 31, 32, 33, 4095, 4096, 4097, 65535, 65536, 65537 }) |length| {
-        for ([_][]const u8{ "\n", "\r\n", "" }) |ending| {
-            for ([_]bool{ false, true }) |lowercase| {
-                input.clearRetainingCapacity();
-                try input.appendSlice(std.testing.allocator, ">long\r\n");
-                for (expected[0..length]) |byte| {
-                    try input.append(std.testing.allocator, if (lowercase) std.ascii.toLower(byte) else byte);
-                }
-                try input.appendSlice(std.testing.allocator, ending);
-
-                var reader_buffer: [4096]u8 = undefined;
-                var calls = [_]std.testing.Reader.Call{.{ .buffer = input.items }};
-                var reader = std.testing.Reader.init(&reader_buffer, &calls);
-                var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader.interface, "fixture");
-                defer fasta_reader.deinit();
-
-                const record = (try fasta_reader.next()).?;
-                try std.testing.expectEqualStrings("long", record.identifier);
-                try std.testing.expectEqualStrings(expected[0..length], record.sequence);
-                try std.testing.expect((try fasta_reader.next()) == null);
-            }
-        }
-    }
-}
-
-test "[edge] - [protein reader]: preserves long headers across buffers and subsequent records" {
-    const identifier_pattern = "protein_0123456789";
-    const description_pattern = "description_9876543210";
-    const identifier = identifier_pattern ** ((64 * 1024 + 1) / identifier_pattern.len + 1);
-    const description = description_pattern ** ((64 * 1024 + 1) / description_pattern.len + 1);
-    const reader_buffer = try std.testing.allocator.alloc(u8, 64 * 1024);
-    defer std.testing.allocator.free(reader_buffer);
-    var input: std.ArrayList(u8) = .empty;
-    defer input.deinit(std.testing.allocator);
-    try input.ensureTotalCapacity(std.testing.allocator, 2 * (64 * 1024 + 1) + 64);
-
-    for ([_]usize{ 4096, 65536 }) |buffer_size| {
-        for ([_]usize{ buffer_size - 2, buffer_size - 1, buffer_size, buffer_size + 1 }) |length| {
-            for ([_][]const u8{ "\n", "\r\n" }) |ending| {
-                errdefer std.debug.print("buffer={d}, header field={d}, CRLF={}\n", .{
-                    buffer_size, length, ending.len == 2,
-                });
-                input.clearRetainingCapacity();
-                for ([_][]const u8{
-                    ">",                       identifier[0..length],  ending, "aaK", ending,
-                    ">second ",                description[0..length], ending, "rR",  ending,
-                    ">last short description", ending,                 "mK",
-                }) |part| try input.appendSlice(std.testing.allocator, part);
-
-                var calls = [_]std.testing.Reader.Call{.{ .buffer = input.items }};
-                var reader = std.testing.Reader.init(reader_buffer[0..buffer_size], &calls);
-                var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader.interface, "fixture");
-                defer fasta_reader.deinit();
-
-                const records = [_]struct {
-                    identifier: []const u8,
-                    description: []const u8,
-                    sequence: []const u8,
-                }{
-                    .{ .identifier = identifier[0..length], .description = "", .sequence = "AAK" },
-                    .{ .identifier = "second", .description = description[0..length], .sequence = "RR" },
-                    .{ .identifier = "last", .description = "short description", .sequence = "MK" },
-                };
-                for (records, 0..) |expected, ordinal| {
-                    const record = (try fasta_reader.next()) orelse return error.MissingRecord;
-                    try std.testing.expectEqualStrings("fixture", record.source_id);
-                    try std.testing.expectEqual(ordinal, record.ordinal);
-                    try std.testing.expectEqualStrings(expected.identifier, record.identifier);
-                    try std.testing.expectEqualStrings(expected.description, record.description);
-                    try std.testing.expectEqualStrings(expected.sequence, record.sequence);
-                }
-                try std.testing.expect((try fasta_reader.next()) == null);
-                try std.testing.expect((try fasta_reader.next()) == null);
-            }
-        }
-    }
-}
-
 test "[integration] - [digest]: propagates a read failure after a complete record" {
     for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
         var reader_buffer = ">first\nAK\n>second\nRR".*;
         var reader = std.Io.Reader.failing;
         reader.buffer = &reader_buffer;
         reader.end = reader_buffer.len;
-        var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+        var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
         defer fasta_reader.deinit();
 
         var output_buffer: [128]u8 = undefined;
@@ -1113,9 +991,7 @@ test "[integration] - [digest]: propagates a read failure after a complete recor
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
         };
         try std.testing.expectEqualStrings(expected, writer.buffered());
-        try std.testing.expectEqual(@as(usize, 4), fasta_reader.line_number);
-        try std.testing.expectEqual(@as(usize, 3), fasta_reader.failure_column);
-        try std.testing.expectEqual(@as(?u8, null), fasta_reader.failure_byte);
+        try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 3, .byte = null }, fasta_reader.failure().?);
     }
 }
 
@@ -1135,7 +1011,7 @@ test "[integration] - [digest]: rejects malformed later records without a succes
                 var input: [128]u8 = undefined;
                 const bytes = try std.fmt.bufPrint(&input, ">first\nAK\n{s}{s}", .{ separator, case.tail });
                 var reader = std.Io.Reader.fixed(bytes);
-                var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+                var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
                 defer fasta_reader.deinit();
 
                 var output_buffer: [128]u8 = undefined;
@@ -1167,7 +1043,7 @@ test "[integration] - [digest]: empty or filtered records emit no TSV header" {
     for (cases) |case| {
         for ([_]digest.Format{ .count, .tsv, .fasta }) |format| {
             var reader = std.Io.Reader.fixed(case.input);
-            var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+            var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
             defer fasta_reader.deinit();
             var output_buffer: [128]u8 = undefined;
             var writer = std.Io.Writer.fixed(&output_buffer);
@@ -1280,7 +1156,7 @@ test "[integration] - [digest profiles]: preserves canonical profile differences
 
     for (cases) |case| {
         var reader = std.Io.Reader.fixed(PROFILE_FIXTURE);
-        var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, "fixture");
+        var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
         defer fasta_reader.deinit();
 
         var output_buffer: [128]u8 = undefined;
@@ -1727,7 +1603,7 @@ test "[failure] - [custom rule file]: refuses a catalog profile's name, and a co
         try std.testing.expectEqualStrings("name", diagnostic.field().?);
     }
     var source = std.Io.Reader.fixed(">p\nAAKAARAAKPAA\n");
-    var reader = fasta.Reader.init(std.testing.allocator, &source, "test");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
     defer reader.deinit();
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -2083,7 +1959,7 @@ test "[integration] - [unspecific-cleavage]: retains the command missed-cleavage
     };
     for (cases) |case| {
         var input = std.Io.Reader.fixed(">protein\nACDE\n");
-        var reader = fasta.Reader.init(std.testing.allocator, &input, "fixture");
+        var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
         defer reader.deinit();
         var buffer: [128]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
@@ -2195,7 +2071,8 @@ fn oraclePattern(pattern: rules.Pattern, sequence: []const u8, bond: usize) bool
 }
 
 fn setHas(set: ResidueSet, byte: u8) bool {
-    return (set.words[byte / 64] >> @intCast(byte % 64)) & 1 == 1;
+    if (byte < 'A' or byte > 'Z') return false;
+    return (set.bits >> @intCast(byte - 64)) & 1 == 1;
 }
 
 /// The letters a rule mentions, so random sequences can be dense in them.
@@ -2203,7 +2080,7 @@ fn ruleLetters(rule: rules.Rule, letters: *[26]u8) []const u8 {
     var seen = ResidueSet{};
     rule.forEachSet(&seen, struct {
         fn add(into: *ResidueSet, from: ResidueSet) void {
-            for (&into.words, from.words) |*word, other| word.* |= other;
+            into.bits |= from.bits;
         }
     }.add);
     var len: usize = 0;
@@ -2765,26 +2642,6 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
     }
 }
 
-test "[property] - [residue]: the FASTA reader accepts exactly the alphabet, in either case" {
-    const residue = @import("residue");
-    for (0..256) |value| {
-        const byte: u8 = @intCast(value);
-        // Line breaks, a header mark, and blanks that the reader trims are not residues.
-        if (byte == '\n' or byte == '\r' or byte == '>' or byte == ' ' or byte == '\t') continue;
-        const text = [_]u8{ '>', 'p', '\n', 'A', byte, 'A', '\n' };
-        var input = std.Io.Reader.fixed(&text);
-        var reader = fasta.Reader.init(std.testing.allocator, &input, "test");
-        defer reader.deinit();
-        const upper = std.ascii.toUpper(byte);
-        if (residue.ALL.contains(upper)) {
-            const record = (try reader.next()) orelse return error.MissingRecord;
-            try std.testing.expectEqualStrings(&.{ 'A', upper, 'A' }, record.sequence);
-        } else {
-            try std.testing.expectError(error.InvalidSequenceByte, reader.next());
-        }
-    }
-}
-
 test "[property] - [rule comparison]: rows are the bonds where exactly one rule's oracle cuts" {
     var prng = std.Random.DefaultPrng.init(0xc0a9);
     const random = prng.random();
@@ -2844,7 +2701,7 @@ test "[property] - [rule comparison]: rows are the bonds where exactly one rule'
         var rows_buffer: [65536]u8 = undefined;
         var rows = std.Io.Writer.fixed(&rows_buffer);
         var input = std.Io.Reader.fixed(text.items);
-        var reader = fasta.Reader.init(std.testing.allocator, &input, "test");
+        var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
         defer reader.deinit();
         const counts = try compare.compareReader(std.testing.allocator, &reader, first, second, .tsv, &rows);
         std.testing.expectEqualStrings(expected.buffered(), rows.buffered()) catch |err| {

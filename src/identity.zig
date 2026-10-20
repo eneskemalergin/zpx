@@ -518,13 +518,13 @@ inline fn prefixOf(bytes: []const u8) u64 {
 fn compareBytes(a_prefix: u64, a: []const u8, b_prefix: u64, b: []const u8, policy: Policy) std.math.Order {
     const folded = compareFolded(a_prefix, a, b_prefix, b);
     if (folded != .eq or policy != .exact) return folded;
-    return residue.orderBytes(a, b);
+    return orderBytes(a, b);
 }
 
 fn compareFolded(a_prefix: u64, a: []const u8, b_prefix: u64, b: []const u8) std.math.Order {
     if (a_prefix != b_prefix) return std.math.order(a_prefix, b_prefix);
     if (a.len <= 8 or b.len <= 8) return std.math.order(a.len, b.len);
-    return residue.orderFolded(a[8..], b[8..]);
+    return orderFolded(a[8..], b[8..]);
 }
 
 fn compareKeys(residues: []const u8, policy: Policy, a: Key, b: Key) std.math.Order {
@@ -533,6 +533,38 @@ fn compareKeys(residues: []const u8, policy: Policy, a: Key, b: Key) std.math.Or
 
 fn compareAcross(a: *const PeptideSet, i: usize, b: *const PeptideSet, j: usize) std.math.Order {
     return compareBytes(a.keys[i].prefix, a.peptide(i), b.keys[j].prefix, b.peptide(j), a.policy);
+}
+
+/// Byte order of two residue strings, I read as L; eight residues at a time.
+pub fn orderFolded(a: []const u8, b: []const u8) std.math.Order {
+    const n = @min(a.len, b.len);
+    var at: usize = 0;
+    while (at + 8 <= n) : (at += 8) {
+        const x = residue.foldWord(std.mem.readInt(u64, a[at..][0..8], .big));
+        const y = residue.foldWord(std.mem.readInt(u64, b[at..][0..8], .big));
+        if (x != y) return std.math.order(x, y);
+    }
+    while (at < n) : (at += 1) {
+        const x = residue.foldLetter(a[at]);
+        const y = residue.foldLetter(b[at]);
+        if (x != y) return std.math.order(x, y);
+    }
+    return std.math.order(a.len, b.len);
+}
+
+/// Byte order of two strings, eight bytes at a time.
+pub fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
+    const n = @min(a.len, b.len);
+    var at: usize = 0;
+    while (at + 8 <= n) : (at += 8) {
+        const x = std.mem.readInt(u64, a[at..][0..8], .big);
+        const y = std.mem.readInt(u64, b[at..][0..8], .big);
+        if (x != y) return std.math.order(x, y);
+    }
+    while (at < n) : (at += 1) {
+        if (a[at] != b[at]) return std.math.order(a[at], b[at]);
+    }
+    return std.math.order(a.len, b.len);
 }
 
 // --- Tests ---
@@ -810,5 +842,34 @@ test "[failure] - [identity]: a set frees what it holds after any shrink or allo
         try std.testing.expectEqual(@as(usize, 3), set.count());
         try std.testing.expectEqual(@as(usize, 3), merged.count());
         if (!failing.has_induced_failure) break;
+    }
+}
+
+test "[unit] - [identity]: byte order compares by words and by bytes alike" {
+    const cases = [_][2][]const u8{
+        .{ "", "" },                 .{ "A", "" },                 .{ "PEPTIDEK", "PEPTIDEK" },
+        .{ "PEPTIDEK", "PEPTIDER" }, .{ "PEPTIDEKA", "PEPTIDEK" }, .{ "AAAAAAAAAAAB", "AAAAAAAAAAAA" },
+        .{ "Z", "AAAAAAAAA" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(std.mem.order(u8, case[0], case[1]), orderBytes(case[0], case[1]));
+        try std.testing.expectEqual(std.mem.order(u8, case[1], case[0]), orderBytes(case[1], case[0]));
+    }
+}
+
+test "[unit] - [identity]: folded order reads I as L, by words and by bytes alike" {
+    const cases = [_][2][]const u8{
+        .{ "PEPTIDEK", "PEPTLDEK" }, .{ "IIIIIIIIIK", "LLLLLLLLLK" }, .{ "IIIIIIIIIA", "LLLLLLLLLK" },
+        .{ "AIK", "ALK" },           .{ "MIKE", "MLKF" },             .{ "ILILILILILIL", "LLLLLLLLLLLM" },
+        .{ "", "I" },                .{ "HIJKLMNOP", "HJJKLMNOP" },
+    };
+    for (cases) |case| {
+        var fa: [16]u8 = undefined;
+        var fb: [16]u8 = undefined;
+        for (case[0], 0..) |letter, at| fa[at] = residue.foldLetter(letter);
+        for (case[1], 0..) |letter, at| fb[at] = residue.foldLetter(letter);
+        const want = std.mem.order(u8, fa[0..case[0].len], fb[0..case[1].len]);
+        try std.testing.expectEqual(want, orderFolded(case[0], case[1]));
+        try std.testing.expectEqual(want.invert(), orderFolded(case[1], case[0]));
     }
 }

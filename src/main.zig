@@ -222,6 +222,8 @@ const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.SequenceBeforeHeader, .failure, "sequence before FASTA header" },
     .{ error.EmptyIdentifier, .failure, "empty FASTA identifier" },
     .{ error.InvalidIdentifierByte, .failure, "invalid FASTA identifier byte" },
+    .{ error.InvalidDescriptionByte, .failure, "invalid FASTA description byte" },
+    .{ error.DecoyTagWithoutDefinition, .usage, "--decoy-tag needs --definition" },
     .{ error.InvalidSequenceByte, .failure, "invalid FASTA sequence byte" },
     .{ error.InputTooLarge, .failure, "input too large" },
     .{ error.CounterOverflow, .failure, "a count passed 2^64 - 1" },

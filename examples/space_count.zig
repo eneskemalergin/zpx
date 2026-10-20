@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !void {
 
     var space = try zpx.space.Space.init(init.gpa, .{ .set = .{ .profile = try zpx.rules.resolve(args[2]) } });
     defer space.deinit();
-    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1]);
+    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
     try space.add(&input.reader, .target);
 

@@ -53,9 +53,10 @@ const command_imports = [_][]const u8{ "check_command", "cli", "command", "decoy
 
 /// The cross-module contracts under `tests/`.
 const test_files = [_]Module{
-    .{ .name = "test_digest", .path = "tests/test_digest.zig", .imports = &.{ "cleavage", "cli", "command", "compare", "definition", "digest", "digest_command", "document", "fasta", "fuzz", "inputs", "mass", "mods", "residue", "rules", "rules_command" } },
+    .{ .name = "test_fasta", .path = "tests/test_fasta.zig", .imports = &.{ "fasta", "fuzz", "inputs", "residue" } },
+    .{ .name = "test_digest", .path = "tests/test_digest.zig", .imports = &.{ "cleavage", "cli", "command", "compare", "definition", "digest", "digest_command", "document", "fasta", "fuzz", "mass", "mods", "residue", "rules", "rules_command" } },
     .{ .name = "test_decoy", .path = "tests/test_decoy.zig", .imports = &.{ "cleavage", "cli", "command", "decoy", "decoy_command", "digest", "fasta", "inputs", "mass", "overlap", "random", "residue", "rules", "spill", "transform" } },
-    .{ .name = "test_check", .path = "tests/test_check.zig", .imports = &.{ "check", "check_command", "cli", "command", "decoy", "digest", "fasta", "fuzz", "inputs", "overlap", "random", "rules", "spill" } },
+    .{ .name = "test_check", .path = "tests/test_check.zig", .imports = &.{ "check", "check_command", "cli", "command", "decoy", "digest", "fasta", "inputs", "overlap", "random", "rules", "spill" } },
     .{ .name = "test_mods", .path = "tests/test_mods.zig", .imports = &.{ "cli", "command", "definition", "digest", "digest_command", "document", "fasta", "fuzz", "mass", "mods", "mods_command", "rules" } },
     .{ .name = "test_space", .path = "tests/test_space.zig", .imports = &.{ "cleavage", "cli", "command", "fasta", "identity", "inputs", "mass", "mods", "rules", "space", "space_command", "transform" } },
 };

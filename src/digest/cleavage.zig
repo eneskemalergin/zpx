@@ -1241,8 +1241,6 @@ const VectorContext = struct {
     fn addSet(self: *VectorContext, set: residue.Set, shift: isize) ?u4 {
         var negate = false;
         const list = ResidueList.of(set) orelse blk: {
-            // Only sets within the letters can be decided by their complement among them.
-            if (!set.without(residue.ALL).isEmpty()) return null;
             negate = true;
             break :blk ResidueList.of(residue.ALL.without(set)) orelse return null;
         };
@@ -1412,13 +1410,11 @@ const ContextAnchor = struct {
     }
 
     fn members(set: *const residue.Set) u32 {
-        var total: u32 = 0;
-        for (set.words) |word| total += @popCount(word);
-        return total;
+        return set.count();
     }
 
     fn addSet(into: *residue.Set, from: *const residue.Set) void {
-        for (&into.words, from.words) |*word, other| word.* |= other;
+        into.* = into.with(from.*);
     }
 };
 
@@ -1485,21 +1481,16 @@ fn patternMatches(pattern: rules.Pattern, sequence: []const u8, bond: usize) boo
     if (bond < pattern.before.len or sequence.len - bond < pattern.after.len) return false;
     if (pattern.anchor == .start and bond != pattern.before.len) return false;
     for (pattern.before, 0..) |*set, offset| {
-        if (!set.contains(sequence[bond - 1 - offset])) return false;
+        if (!set.containsLetter(sequence[bond - 1 - offset])) return false;
     }
     for (pattern.after, 0..) |*set, offset| {
-        if (!set.contains(sequence[bond + offset])) return false;
+        if (!set.containsLetter(sequence[bond + offset])) return false;
     }
     return true;
 }
 
 /// Scans from `from`, with `count` sites already in `out`.
 fn findSitesResidueGeneric(rule: rules.PocketRule, sequence: []const u8, out: []usize, from: usize, count: usize) usize {
-    if (LetterMask.of(rule.cut)) |cut| {
-        if (LetterMask.of(rule.restrict)) |restrict| {
-            return scanResidueSets(rule.direction, cut, restrict, sequence, out, from, count);
-        }
-    }
     return scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence, out, from, count);
 }
 
@@ -1511,14 +1502,12 @@ const ResidueList = struct {
     len: usize = 0,
 
     fn of(set: residue.Set) ?ResidueList {
+        if (set.count() > capacity) return null;
         var list: ResidueList = .{};
-        for (set.words, 0..) |word, index| {
-            var rest = word;
-            while (rest != 0) : (rest &= rest - 1) {
-                if (list.len == capacity) return null;
-                list.bytes[list.len] = @intCast(index * 64 + @ctz(rest));
-                list.len += 1;
-            }
+        var letters: [26]u8 = undefined;
+        for (set.members(&letters)) |letter| {
+            list.bytes[list.len] = letter;
+            list.len += 1;
         }
         return list;
     }
@@ -1575,22 +1564,7 @@ fn findSitesSimdSets(rule: rules.PocketRule, cut: ResidueList, restrict: Residue
     return findSitesResidueGeneric(rule, sequence, out, pos, count);
 }
 
-/// Set membership for a set whose members all lie in bytes 64 to 127, which hold 'A' to 'Z'.
-/// The set is one register-held word, so a scan never reloads it; `contains` is exact for every byte.
-const LetterMask = struct {
-    bits: u64,
-
-    fn of(set: residue.Set) ?LetterMask {
-        if (set.words[0] | set.words[2] | set.words[3] != 0) return null;
-        return .{ .bits = set.words[1] };
-    }
-
-    inline fn contains(self: LetterMask, byte: u8) bool {
-        return byte >> 6 == 1 and (self.bits >> @intCast(byte & 63)) & 1 != 0;
-    }
-};
-
-fn scanResidueSets(direction: rules.Direction, cut: anytype, restrict: @TypeOf(cut), sequence: []const u8, out: []usize, from: usize, already: usize) usize {
+fn scanResidueSets(direction: rules.Direction, cut: residue.Set, restrict: residue.Set, sequence: []const u8, out: []usize, from: usize, already: usize) usize {
     var count = already;
     switch (direction) {
         .after => {

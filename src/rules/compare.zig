@@ -109,7 +109,7 @@ pub fn compareReader(
             const left = sequence[bond -| CONTEXT_WIDTH..bond];
             const right = sequence[bond..@min(sequence.len, bond + CONTEXT_WIDTH)];
             const rule = if (difference.first) first.canonical_id else second.canonical_id;
-            try writer.print("{d}\t{s}\t{d}\t{s}\t{s}|{s}\n", .{ record.ordinal, record.identifier, bond, rule, left, right });
+            try writer.print("{d}\t{s}\t{d}\t{s}\t{s}|{s}\n", .{ record.number, record.identifier, bond, rule, left, right });
         }
     }
     if (format == .count) {

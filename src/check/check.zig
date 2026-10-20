@@ -36,6 +36,8 @@ pub const InputCounts = struct {
     empty_records: usize = 0,
     shortest: ?usize = null,
     longest: usize = 0,
+    /// Whether the input started with a UTF-8 byte-order mark, which reading skipped.
+    byte_order_mark: bool = false,
 };
 
 /// One check in progress: what the records read so far add to the report. `readInput` each input in
@@ -48,19 +50,24 @@ pub const Checker = struct {
     tag_records: [MAX_TAGS]usize = @splat(0),
     residues: [26]u64 = @splat(0),
     records_with: [RARE_LETTERS.len]u64 = @splat(0),
-    role_records: std.enums.EnumArray(decoy.Role, usize) = .initFill(0),
-    role_residues: std.enums.EnumArray(decoy.Role, usize) = .initFill(0),
+    role_records: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
+    role_residues: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
     /// Duplicate identifiers and sequences, spilled to the job's scratch.
     duplicates: overlap.Duplicates,
     analysis: ?*overlap.Analysis,
+    /// The declared decoy tag: records whose identifier starts with it are on the decoy side.
+    decoy_tag: ?[]const u8,
 
-    /// `extra_tags` are prefixes, each a valid decoy tag (`decoy.checkTag`). `analysis` needs the
-    /// `records` section. Duplicates spill to `scratch`.
-    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag, AnalysisWithoutRecords }!Checker {
+    /// `extra_tags` are prefixes to look for besides the common tags, and `decoy_tag` the declared
+    /// one (`inputs.movedByTag`), each a valid decoy tag (`decoy.checkTag`); tags found are reported
+    /// and move no record unless declared. `analysis` needs the `records` section. Duplicates spill
+    /// to `scratch`.
+    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag, AnalysisWithoutRecords }!Checker {
         if (analysis) |found| {
             if (found.records == null) return error.AnalysisWithoutRecords;
         }
-        var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis };
+        if (decoy_tag) |tag| try decoy.checkTag(tag);
+        var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis, .decoy_tag = decoy_tag };
         for (COMMON_TAGS) |tag| checker.addTag(tag);
         for (extra_tags) |tag| {
             try decoy.checkTag(tag);
@@ -82,10 +89,10 @@ pub const Checker = struct {
         self.duplicates.deinit();
     }
 
-    /// Reads one input to the end, logging malformed records instead of stopping.
+    /// Reads one input to the end. `reader` reads leniently into `issues`, so malformed records
+    /// are logged instead of stopping it.
     pub fn readInput(self: *Checker, reader: *fasta.Reader, counts: *InputCounts) !void {
-        reader.issues = &self.issues;
-        const counted = decoy.countedAs(counts.role);
+        const counted = counts.role;
         while (try reader.next()) |record| {
             const sequence = record.sequence;
             counts.records += 1;
@@ -101,19 +108,17 @@ pub const Checker = struct {
             for (&self.residues, letters) |*total, count| total.* += count;
             for (RARE_LETTERS, &self.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
 
-            var tagged = false;
             for (self.tags[0..self.tag_count], self.tag_records[0..self.tag_count]) |tag, *records| {
-                if (!tag.matches(record.identifier)) continue;
-                records.* += 1;
-                tagged = true;
+                records.* += @intFromBool(tag.matches(record.identifier));
             }
 
             try self.duplicates.add("", record.identifier, sequence);
             if (self.analysis) |analysis| {
-                const role: inputs.Role = if (tagged) .decoy else counts.role;
+                const role: inputs.Role = if (inputs.movedByTag(self.decoy_tag, record.identifier)) .decoy else counts.role;
                 try analysis.add(role, "", record.identifier, sequence);
             }
         }
+        counts.byte_order_mark = reader.byteOrderMark();
     }
 
     /// The finished report's contents.
@@ -130,29 +135,31 @@ pub const Checker = struct {
 
 /// Reads every input to the end, leniently, and writes the `zpx.check-report.v2` document to
 /// `writer`; returns whether no record is malformed. `extra_tags` are prefixes looked for besides
-/// the common tags; `analysis`, when set, takes every record for the peptide section; it needs
-/// the `records` section. Duplicates spill to `scratch`. When the check stops in an input,
+/// the common tags, and `decoy_tag` the declared tag that puts records on the decoy side;
+/// `analysis`, when set, takes every record for the peptide section; it needs the `records`
+/// section. Duplicates spill to `scratch`. When the check stops in an input,
 /// `failure` says which and where.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
     job_inputs: *const inputs.Inputs,
     extra_tags: []const []const u8,
+    decoy_tag: ?[]const u8,
     analysis: ?*overlap.Analysis,
     scratch: *spill.Scratch,
     writer: *std.Io.Writer,
     failure: *inputs.Failure,
 ) !bool {
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
-    var checker = try Checker.init(allocator, extra_tags, analysis, scratch);
+    var checker = try Checker.init(allocator, extra_tags, decoy_tag, analysis, scratch);
     defer checker.deinit();
     var counts: [inputs.MAX_INPUTS]InputCounts = undefined;
     for (job_inputs.items(), 0..) |input, index| {
         counts[index] = .{ .path = input.path, .role = input.role };
-        var opened = try inputs.open(allocator, io, job_inputs, index, failure);
+        var opened = try inputs.open(allocator, io, job_inputs, index, .{ .lenient = &checker.issues }, failure);
         defer opened.deinit();
         checker.readInput(&opened.reader, &counts[index]) catch |err| {
-            opened.recordFailure(index, failure);
+            if (opened.failure(index)) |found| failure.* = found;
             return err;
         };
     }
@@ -196,7 +203,7 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
     const MalformedIssue = struct { input: []const u8, line: usize, column: usize, kind: []const u8, byte: ?u8 };
     var first: [fasta.IssueLog.capacity]MalformedIssue = undefined;
     for (checker.issues.first[0..checker.issues.len], 0..) |issue, index| first[index] = .{
-        .input = issue.source,
+        .input = report.inputs[issue.input].path,
         .line = issue.line,
         .column = issue.column,
         .kind = @tagName(issue.kind),
@@ -251,10 +258,10 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
         .schema = "zpx.check-report.v2",
         .inputs = listed[0..report.inputs.len],
         .roles = .{
-            .targets = RoleCounts{ .records = checker.role_records.get(.targets), .residues = checker.role_residues.get(.targets) },
-            .contaminants = RoleCounts{ .records = checker.role_records.get(.contaminants), .residues = checker.role_residues.get(.contaminants) },
+            .targets = RoleCounts{ .records = checker.role_records.get(.target), .residues = checker.role_residues.get(.target) },
+            .contaminants = RoleCounts{ .records = checker.role_records.get(.contaminant), .residues = checker.role_residues.get(.contaminant) },
             .entrapment = RoleCounts{ .records = checker.role_records.get(.entrapment), .residues = checker.role_residues.get(.entrapment) },
-            .decoy_inputs = RoleCounts{ .records = checker.role_records.get(.decoy_inputs), .residues = checker.role_residues.get(.decoy_inputs) },
+            .decoy_inputs = RoleCounts{ .records = checker.role_records.get(.decoy), .residues = checker.role_residues.get(.decoy) },
         },
         .residues = LetterCounts("ABCDEFGHIJKLMNOPQRSTUVWXYZ"){ .counts = &checker.residues },
         .records_with = LetterCounts(RARE_LETTERS){ .counts = &checker.records_with },

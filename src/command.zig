@@ -27,9 +27,10 @@ pub const Diagnostic = struct {
     rule: document.Diagnostic = .{},
 };
 
-/// Opens a FASTA input, recording the path and cause in `diagnostic` when it cannot.
-pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, diagnostic: ?*Diagnostic) !inputs.Opened {
-    return inputs.openPath(allocator, io, path) catch |err| {
+/// Opens a FASTA input, input `input` of the job, reading strictly; records the path and cause in
+/// `diagnostic` when it cannot.
+pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, input: u16, diagnostic: ?*Diagnostic) !inputs.Opened {
+    return inputs.openPath(allocator, io, path, input, .strict) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         describeInput(.{ .input = 0, .cause = err }, path, diagnostic);
         return error.InputOpenFailed;
@@ -61,10 +62,9 @@ pub fn describeFailure(failure: inputs.Failure, job_inputs: []const inputs.Input
 /// Records where `opened` failed, when the failure was in the input. `InputTooLarge` from a
 /// record the reader returned (a protein whose mass sum overflows) names that record.
 pub fn recordInputFailure(opened: *const inputs.Opened, path: []const u8, err: anyerror, diagnostic: ?*Diagnostic) void {
-    var failure: inputs.Failure = .{};
-    opened.recordFailure(0, &failure);
-    if (failure.input == null and err == error.InputTooLarge and opened.reader.ordinal > 0) {
-        failure = .{ .input = 0, .record = opened.reader.ordinal - 1 };
+    var failure: inputs.Failure = opened.failure(0) orelse .{};
+    if (failure.input == null and err == error.InputTooLarge and opened.reader.count() > 0) {
+        failure = .{ .input = 0, .record = opened.reader.count() - 1 };
     }
     describeInput(failure, path, diagnostic);
 }
@@ -322,7 +322,8 @@ pub const SetOptions = struct {
             return err;
         };
         if (self.specificity == .none and self.missed_seen) return error.MissedWithNonSpecific;
-        const input_value = if (mode == .inspection) "" else self.input orelse return error.MissingInput;
+        // `zpx digest` reads one input; `zpx space` takes its own.
+        const input_value = if (mode == .digest) self.input orelse return error.MissingInput else "";
         if (self.definition_path) |path| {
             if (self.rule.given() or self.missed_seen or self.length_seen or self.specificity_seen or self.initiator_met or mass_seen or self.ambiguity != null) {
                 return error.ConflictingDefinition;

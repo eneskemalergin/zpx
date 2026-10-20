@@ -38,7 +38,7 @@ pub fn run(
     }
     const parsed = try set.finish(allocator, io, &owned_rule, &owned_definition, .set, diagnostic);
 
-    try request.inputs.add(.{ .path = parsed.input, .role = .target });
+    if (request.targets == 0) return error.MissingInput;
     if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
     var settings = space.Settings{ .set = parsed.options.set, .modifications = parsed.options.modifications };
@@ -46,8 +46,8 @@ pub fn run(
     if (request.identity) |policy| settings.identity = policy;
     var built = try space.Space.init(allocator, settings);
     defer built.deinit();
-    for (request.inputs.items()) |input| {
-        var opened = try command.openInput(allocator, io, input.path, diagnostic);
+    for (request.inputs.items(), 0..) |input, index| {
+        var opened = try command.openInput(allocator, io, input.path, @intCast(index), diagnostic);
         defer opened.deinit();
         built.add(&opened.reader, input.role) catch |err| {
             command.recordInputFailure(&opened, input.path, err, diagnostic);
@@ -70,7 +70,7 @@ pub fn run(
 }
 
 const HELP_TEXT =
-    "Usage: zpx space INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
+    "Usage: zpx space INPUT... RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
     "                 [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
     "                 [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
     "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan]\n" ++
@@ -80,7 +80,7 @@ const HELP_TEXT =
     "Writes the search space of one set definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, and its decoy.\n" ++
     "RULE is --digest NAME, --rule-file PATH, or --cut-after RESIDUES|--cut-before RESIDUES with optional --restrict RESIDUES; RULE and the digestion and modification options are those of zpx digest (see zpx digest --help).\n" ++
     "--mass bounds each peptidoform's mass, its modifications included.\n" ++
-    "INPUT holds the targets; --contaminants and --entrapment add target-side inputs, and --decoy-input a database that already holds decoys (it needs --decoys none). Each may repeat. One input may be - for standard input.\n" ++
+    "Each INPUT is a target input, read in the order given; --contaminants and --entrapment add target-side inputs, and --decoy-input a database that already holds decoys (it needs --decoys none). Each may repeat. One input may be - for standard input.\n" ++
     "Defaults: --decoys enzyme-reverse --identity il --format tsv\n" ++
     "\n" ++
     "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side. --decoys none makes no decoys.\n" ++
@@ -124,6 +124,7 @@ const Request = struct {
     decoys: ?space.Decoys = null,
     identity: ?identity.Policy = null,
     format: ?Format = null,
+    targets: usize = 0,
 
     /// Takes `arg` and its value when `arg` is one of these options; false when it is not.
     fn take(self: *Request, arg: []const u8, args: *cli.Args) !bool {
@@ -137,6 +138,10 @@ const Request = struct {
         } else if (std.mem.eql(u8, arg, "--format")) {
             if (self.format != null) return error.RepeatedOption;
             self.format = std.meta.stringToEnum(Format, try args.requireValue()) orelse return error.InvalidFormat;
+        } else if (arg.len == 0 or arg[0] != '-' or std.mem.eql(u8, arg, "-")) {
+            // Every positional input is a target.
+            try self.inputs.add(.{ .path = arg, .role = .target });
+            self.targets += 1;
         } else return false;
         return true;
     }
