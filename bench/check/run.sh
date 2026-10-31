@@ -47,7 +47,8 @@ else
 fi
 export OPENMS_HOME_PATH=$results/openms-home
 scratch=$(mktemp -d /var/tmp/zpx-bench-check.XXXXXX)
-trap 'rm -rf -- "$scratch"' EXIT
+# The scratch directory is flat: every file is written directly into it.
+trap 'rm -f -- "$scratch"/* && rmdir -- "$scratch"' EXIT
 
 py=("$PYTHON" -I -B "$ADAPTERS/check.py")
 fileinfo=("$FILEINFO" -threads 1 -no_progress -in)

@@ -47,7 +47,8 @@ else
     results=$(bench_latest "$suite")
 fi
 scratch=$(mktemp -d /var/tmp/zpx-bench-space.XXXXXX)
-trap 'rm -rf -- "$scratch"' EXIT
+# The scratch directory is flat: every file is written directly into it.
+trap 'rm -f -- "$scratch"/* && rmdir -- "$scratch"' EXIT
 
 # zebrac splits commands on spaces, so the declarations carry no quotes.
 definition="--digest trypsin-low --missed 2 --length 7:50 --mass 500:5000 --fixed [+57.0216]@C --variable [+15.9949]@M --max-variable 2"

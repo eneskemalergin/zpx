@@ -46,7 +46,8 @@ else
 fi
 export OPENMS_HOME_PATH=$results/openms-home
 scratch=$(mktemp -d /var/tmp/zpx-bench-digest.XXXXXX)
-trap 'rm -rf -- "$scratch"' EXIT
+# The scratch directory is flat: every file is written directly into it.
+trap 'rm -f -- "$scratch"/* && rmdir -- "$scratch"' EXIT
 
 py=("$PYTHON" -I -B -W ignore::UserWarning "$ADAPTERS/digest.py")
 # Rows of every tool as `identifier<TAB>peptide`, each protein's distinct peptides once, sorted.

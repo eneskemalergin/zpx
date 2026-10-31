@@ -27,7 +27,8 @@ jobs=${TOOL_JOBS:-8}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail 'TOOL_JOBS must be a positive integer'
 
 check_dir=$(mktemp -d "${TMPDIR:-/var/tmp}/zpx-peers.XXXXXX")
-trap 'rm -rf -- "$check_dir"' EXIT
+# The scratch directory is flat: every file is written directly into it.
+trap 'rm -f -- "$check_dir"/* && rmdir -- "$check_dir"' EXIT
 printf '>one\nAKAKR\n>rev_two\nAK\n' > "$check_dir/input.fa"
 
 source_tree() {
@@ -38,7 +39,10 @@ source_tree() {
         mv -- "$archive.part" "$archive"
     fi
     if [[ ! -d $tools_dir/src/$name ]]; then
-        local unpack=$check_dir/$name
+        # Unpacked beside its destination and moved there whole; a failed unpack stays for the
+        # user to inspect and remove.
+        local unpack=$tools_dir/src/$name.part
+        [[ ! -e $unpack ]] || fail "an earlier unpack failed; remove $unpack and run again"
         mkdir "$unpack"
         tar -xzf "$archive" -C "$unpack" --strip-components=1
         mv -- "$unpack" "$tools_dir/src/$name"
