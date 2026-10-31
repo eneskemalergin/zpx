@@ -213,7 +213,6 @@ fn validateRuleFileKeys(
     if (document.unknownKey(object, allowed)) |key| return invalidRuleField(diagnostic, key, "unknown field");
 }
 
-/// The first key of `object` that `allowed` does not list, or null.
 fn parsePocketRule(
     object: *const std.json.ObjectMap,
     diagnostic: ?*document.Diagnostic,
