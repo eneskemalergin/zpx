@@ -399,7 +399,7 @@ test "[unit] - [mass]: residues stay within 6 nanodaltons of Pyteomics' older el
     };
     const table = Residues.standard();
     for (pyteomics) |entry| {
-        const theirs: i64 = @intFromFloat(@round(entry[1] * 1e9));
+        const theirs: i64 = @round(entry[1] * 1e9);
         const bound: u64 = switch (entry[0]) {
             'C', 'M' => 200,
             'U' => 600,
