@@ -1040,7 +1040,7 @@ test "[integration] - [decoy command]: two target inputs give what their concate
     var whole_text: [8192]u8 = undefined;
     const split_json = try directory.dir.readFile(std.testing.io, "split.json", &split_text);
     const whole_json = try directory.dir.readFile(std.testing.io, "whole.json", &whole_text);
-    // Each input is listed with its own records; every count after the list is the same.
+    // Each input is listed with its path and role; every count after the list is the same.
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, split_json, "\"role\": \"target\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, whole_json, "\"role\": \"target\""));
     const split_roles = std.mem.indexOf(u8, split_json, "\"roles\"").?;

@@ -196,7 +196,7 @@ fn expectContextPrefixes(
 }
 
 // Non-specific spans ignore the missed-cleavage limit; `missed` still reports their internal sites.
-// The initiator start adds bond 1 as a start boundary only, as `docs/digest.md` defines it.
+// The initiator start adds bond 1 as a start boundary only: it ends no span and is never missed.
 fn scalarSpans(
     specificity: cleavage.Specificity,
     initiator: bool,

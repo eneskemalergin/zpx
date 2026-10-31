@@ -436,7 +436,7 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
     }
 }
 
-test "[property] - [search space]: the tier 1 proteome of the goldens equals a plain construction" {
+test "[property] - [search space]: the golden fixture, alone and with every input role, equals a plain construction" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -726,7 +726,7 @@ test "[integration] - [space command]: writes the reviewed rows, counts, and pla
     try std.testing.expectEqualStrings(from_options, from_file);
 }
 
-test "[integration] - [space command]: the tier 1 proteome matches its reviewed goldens" {
+test "[integration] - [space command]: the golden fixture's rows match their reviewed goldens" {
     // One peptide in two proteins (AMMLK, SAMPLER), I and L forms (SAMPIER, SAMPLER), decoys
     // equal to targets exactly (DLLGR, GLLDR) and only under I = L (GLIDR), two modification
     // sites (AMMLK), and a fixed modification (GICR).
