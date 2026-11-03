@@ -17,9 +17,23 @@ Each suite here runs one zpx job beside the tools that do the same job in other 
 zpx against the fastest other tool of each workload, from each suite's latest full run. Times are means; memory is the mean peak resident set.
 
 <!-- summary -->
+| Suite                      | Workload                            | zpx (s) | zpx (MiB) | Fastest other tool   | Tool (s) | Tool (MiB) | Time × | RSS × |
+| :------------------------- | :---------------------------------- | ------: | --------: | :------------------- | -------: | ---------: | -----: | ----: |
+| [digest](digest/REPORT.md) | Tryptic peptides, human             |   0.082 |       1.1 | Sage                 |    0.563 |       33.6 |  6.85× | 31.9× |
+| [digest](digest/REPORT.md) | Semi-tryptic peptides, human        |   0.879 |       1.1 | Sage                 |     9.80 |       72.0 |  11.2× | 68.5× |
+| [digest](digest/REPORT.md) | Tryptic peptides, Swiss-Prot        |    1.47 |       1.1 | Sage                 |    10.36 |        633 |  7.05× |  602× |
+| [forms](forms/REPORT.md)   | Peptidoforms, human                 |   0.470 |       1.8 | pyOpenMS             |    10.67 |        128 |  22.7× | 70.9× |
+| [decoy](decoy/REPORT.md)   | Reversed decoys, human              |   0.011 |       1.4 | OpenMS DecoyDatabase |    0.347 |       46.9 |  32.8× | 34.5× |
+| [decoy](decoy/REPORT.md)   | Peptide-reversed decoys, human      |   0.023 |       1.4 | pyOpenMS             |     1.79 |        123 |  77.3× | 90.2× |
+| [decoy](decoy/REPORT.md)   | Shuffled decoys, human              |   0.036 |       1.4 | Pyteomics            |     3.02 |       73.5 |  83.9× | 54.0× |
+| [decoy](decoy/REPORT.md)   | Peptide-reversed decoys, Swiss-Prot |   0.434 |       1.4 | OpenMS DecoyDatabase |    48.14 |        386 |   111× |  284× |
+| [check](check/REPORT.md)   | Database check, human               |   0.030 |      14.1 | OpenMS FileInfo      |    0.333 |       49.5 |  11.1× | 3.51× |
+| [check](check/REPORT.md)   | Database check, mouse               |   0.039 |      14.8 | OpenMS FileInfo      |    0.436 |       50.8 |  11.1× | 3.44× |
+| [check](check/REPORT.md)   | Database check, Swiss-Prot          |   0.845 |       249 | OpenMS FileInfo      |     6.05 |        468 |  7.16× | 1.88× |
+| [space](space/REPORT.md)   | Search space, human                 |    2.49 |      37.5 | Sage                 |    23.90 |      2,140 |  9.61× | 57.0× |
 <!-- /summary -->
 
-- Time x and RSS x: the other tool's value over zpx's. Above 1x, the other tool takes more.
+- Time × and RSS ×: the other tool's value over zpx's. Above 1×, the other tool takes more.
 - The space suite also builds two larger spaces once with each tool under a 40 GiB cap; its report has them.
 
 ## How the suites measure

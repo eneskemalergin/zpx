@@ -48,7 +48,8 @@ def main():
     header = ["Suite", "Workload", "zpx (s)", "zpx (MiB)", "Fastest other tool", "Tool (s)", "Tool (MiB)", "Time ×", "RSS ×"]
     table = report.table(header, rows, "llrrlrrrr")
     readme = BENCH / "README.md"
-    text = re.sub(r"(<!-- summary -->\n).*?(\n<!-- /summary -->)", lambda m: m.group(1) + table + m.group(2), readme.read_text(), flags=re.S)
+    # The block between the markers may be empty, as it is before the first summary.
+    text = re.sub(r"(<!-- summary -->\n)(?:.*?\n)?(<!-- /summary -->)", lambda m: m.group(1) + table + "\n" + m.group(2), readme.read_text(), flags=re.S)
     readme.write_text(text)
     print(table)
 

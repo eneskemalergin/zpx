@@ -41,7 +41,7 @@ ALL PASSED
 ## Run provenance
 
 - **zpx:** 0.0.1-dev
-- **Source commit:** 74b6a24
+- **Source commit:** b6dd52a
 - **Zig:** 0.16.0
 - **zebrac:** zebrac 0.6.2
 - **Sage:** sage 0.14.6
