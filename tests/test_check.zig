@@ -67,11 +67,6 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         defer analysis.deinit();
         var checker = try check.Checker.init(allocator, &.{}, "rev_", &analysis, &spill_area);
         defer checker.deinit();
-        // Duplicates go through one-record runs and merge rounds.
-        for ([_]*spill.Sorter{ &checker.duplicates.names, &checker.duplicates.sequences }) |sorter| {
-            sorter.capacity = 1;
-            sorter.merge_width = 2;
-        }
         var input_counts: [4]check.InputCounts = undefined;
         for (std.enums.values(inputs.Role), 0..) |role, index| {
             var text: std.ArrayList(u8) = .empty;

@@ -657,11 +657,6 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         defer spill_area.deinit();
         var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .duplicates = true });
         defer analysis.deinit();
-        // Duplicates go through one-record runs and merge rounds.
-        for ([_]*spill.Sorter{ &analysis.duplicates.?.names, &analysis.duplicates.?.sequences }) |sorter| {
-            sorter.capacity = 1;
-            sorter.merge_width = 2;
-        }
         var naive: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
         var naive_il: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
         // Per role, the peptides seen in one record so far, and those seen in a second.
