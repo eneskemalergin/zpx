@@ -5,12 +5,12 @@ const std = @import("std");
 
 const cleavage = @import("cleavage");
 const fasta = @import("fasta");
-const identity = @import("identity");
 const inputs = @import("inputs");
 const overlap = @import("overlap");
 const random = @import("random");
 const residue = @import("residue");
 const rules = @import("rules");
+const spill = @import("spill");
 const transform = @import("transform");
 
 pub const Method = enum {
@@ -177,92 +177,356 @@ pub const Decoyer = struct {
 /// `checked_len` residues whose shuffle equals a target-side piece under I = L is shuffled again,
 /// up to `attempts` times, and then left as the target's piece. Attempt `a` of piece `k` shuffles
 /// the target's piece afresh from `random.pieceSeed(protein_seed, k, a)`.
+///
+/// Collisions are found in fixed memory, in three steps: `addTargetSide` takes every target-side
+/// protein, `addTarget` every target that gets entrapment, in reading order, and `finish` joins
+/// the attempts it could not settle with the target side's pieces, both sorted on the scratch
+/// place. A piece of `checked_len` letters is checked against a bitmap of the target side's
+/// pieces of that length. A longer piece's attempt is settled at once when it repeats the
+/// target's piece, which collides, or an earlier attempt, which it agrees with, or when a Bloom
+/// filter of the longer target-side pieces shows it absent; only the rest are joined. `addTarget`
+/// spools each protein as far as it is settled; each writing pass, started by `begin`, reads the
+/// proteins back with `make` and draws again only the pieces the join settled.
 pub const Entrapper = struct {
     allocator: std.mem.Allocator,
+    scratch: *spill.Scratch,
     finder: cleavage.SiteFinder,
     classes: transform.Classes,
     seed: u64,
-    /// Target-side pieces of at least `checked_len` residues, for the collision check.
-    store: identity.Store,
-    pieces: std.ArrayList(identity.Span) = .empty,
-    index: ?identity.Index = null,
+    copies: u8,
+    /// The pieces made, drawn again, and kept, complete after `finish`.
+    counts: EntrapmentCounts = .{},
+    /// Bit `n` is set when a target-side piece of `checked_len` letters folds to the letters
+    /// numbered `n` (base 26).
+    fives: []u64,
+    /// A blocked Bloom filter of the other target-side pieces, folded: `BLOOM_PROBES` bits a hash
+    /// sets in one 512-bit block per piece. Absent bits prove a piece absent; bytes decide the rest.
+    bloom: []u64,
+    /// The target side's pieces that `fives` does not settle, folded; sorted from the first
+    /// `addTarget` on, so their last buffer leaves memory before the attempts fill theirs.
+    pieces: spill.Sorter,
+    sorted_pieces: ?spill.Sorted = null,
+    /// Attempts the filters do not settle, each a distinct arrangement of its piece: keyed by the
+    /// folded attempt, valued by the piece's position, the attempt, and the piece's start and length.
+    candidates: spill.Sorter,
+    /// For each piece with an attempt the filters do not settle: its position and an attempt that
+    /// collides with nothing, or `KEPT`, valued by the piece's start and length. A piece's least
+    /// such attempt is its final one.
+    finals: spill.Sorter,
+    /// Each protein of each copy, in reading order, with every piece the filters settled final and
+    /// every other at its first attempt.
+    proteins: ?spill.Spool = null,
+    /// After `finish`: `finals` sorted.
+    retried: ?spill.Sorted = null,
+    /// A writing pass's readers of `proteins` and `retried`.
+    reader: ?spill.SpoolReader = null,
+    retried_reader: ?spill.Reader = null,
+    read_buffer: []u8 = &.{},
+    /// The writing pass's next piece in `retried`: its position and final attempt, then its start
+    /// and length.
+    next_retried: ?[POSITION_LEN + 1 + 8]u8 = null,
+    stage: enum { target_side, targets, writing } = .target_side,
     sites: std.ArrayList(usize) = .empty,
     positions: std.ArrayList(u32) = .empty,
     out: std.ArrayList(u8) = .empty,
+    folded: std.ArrayList(u8) = .empty,
+    /// One piece's attempts after the first.
+    attempt: std.ArrayList(u8) = .empty,
+    /// One piece's folded target, then its distinct joined attempts, each the piece's length.
+    drawn: std.ArrayList(u8) = .empty,
+    /// One protein's pieces whose filter blocks are being fetched.
+    pending: std.ArrayList(Pending) = .empty,
 
     pub const checked_len = 5;
     pub const attempts = 20;
 
-    pub fn init(allocator: std.mem.Allocator, rule: rules.Rule, seed: u64) Entrapper {
+    /// A piece's position: its input, record, and copy, and its index among the protein's pieces,
+    /// big-endian, so byte order is reading order.
+    const POSITION_LEN = 11;
+    /// The final attempt of a piece every attempt of which collides.
+    const KEPT: u8 = 0xff;
+    const FIVES = 26 * 26 * 26 * 26 * 26;
+    const BLOOM_BITS = 1 << 27;
+    const BLOCK_WORDS = 8;
+    const BLOOM_PROBES = 6;
+    const SPOOL_BUFFER_BYTES = 128 << 10;
+
+    /// A piece whose filter bit is being fetched: its index and place, and its hash, or the number
+    /// of its letters when `five`.
+    const Pending = struct { k: u32, start: u32, end: u32, hash: u64, five: bool };
+
+    pub fn init(allocator: std.mem.Allocator, rule: rules.Rule, seed: u64, copies: u8, scratch: *spill.Scratch) error{OutOfMemory}!Entrapper {
+        const fives = try allocator.alloc(u64, (FIVES + 63) / 64);
+        errdefer allocator.free(fives);
+        @memset(fives, 0);
+        const bloom = try allocator.alloc(u64, BLOOM_BITS / 64);
+        @memset(bloom, 0);
         return .{
             .allocator = allocator,
+            .scratch = scratch,
             .finder = .init(rule),
             .classes = .init(rule),
             .seed = seed,
-            .store = .init(allocator),
+            .copies = copies,
+            .fives = fives,
+            .bloom = bloom,
+            .pieces = .init(allocator, scratch),
+            .candidates = .init(allocator, scratch),
+            .finals = .init(allocator, scratch),
         };
     }
 
     pub fn deinit(self: *Entrapper) void {
-        if (self.index) |*index| index.deinit();
-        self.store.deinit();
-        self.pieces.deinit(self.allocator);
+        if (self.reader) |*reader| reader.deinit();
+        if (self.retried_reader) |*reader| reader.deinit();
+        if (self.retried) |*retried| retried.deinit();
+        if (self.sorted_pieces) |*pieces| pieces.deinit();
+        if (self.proteins) |*proteins| proteins.deinit();
+        self.pieces.deinit();
+        self.candidates.deinit();
+        self.finals.deinit();
+        self.allocator.free(self.fives);
+        self.allocator.free(self.bloom);
+        self.allocator.free(self.read_buffer);
         self.sites.deinit(self.allocator);
         self.positions.deinit(self.allocator);
         self.out.deinit(self.allocator);
+        self.folded.deinit(self.allocator);
+        self.attempt.deinit(self.allocator);
+        self.drawn.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
     }
 
-    /// Adds a target-side protein's pieces to the collision index. Every target-side protein comes
-    /// before the first `make`, which builds the index over the store.
+    /// Adds a target-side protein's pieces, which entrapment pieces must not equal. Every
+    /// target-side protein, each target that gets entrapment among them, comes before the first
+    /// `addTarget`.
     pub fn addTargetSide(self: *Entrapper, sequence: []const u8) !void {
-        if (self.index != null) return error.TargetSideAfterEntrapment;
+        if (self.stage != .target_side) return error.TargetSideAfterEntrapment;
         const sites = try self.findSites(sequence);
-        const offset = try self.store.append(sequence);
+        const folded = foldAll(try self.prepare(sequence.len), sequence);
+        // Each piece's bit is fetched first and set after, so the fetches overlap.
+        self.pending.clearRetainingCapacity();
         var start: usize = 0;
-        for (sites) |end| {
-            if (end - start >= checked_len) {
-                try self.pieces.append(self.allocator, .{ .offset = @intCast(offset + start), .len = @intCast(end - start) });
-            }
-            start = end;
+        for (sites, 0..) |end, k| {
+            defer start = end;
+            if (end - start < checked_len) continue;
+            const piece = folded[start..end];
+            const five = if (piece.len == checked_len) fiveNumber(piece) else null;
+            const hash = if (five) |number| number else std.hash.Wyhash.hash(0, piece);
+            if (five) |number| @prefetch(&self.fives[number / 64], .{ .rw = .write }) else @prefetch(&self.bloom[blockOf(hash)], .{ .rw = .write });
+            try self.pending.append(self.allocator, .{ .k = @intCast(k), .start = @intCast(start), .end = @intCast(end), .hash = hash, .five = five != null });
+            if (five == null) try self.pieces.add(&.{piece}, &.{});
+        }
+        for (self.pending.items) |piece| {
+            if (piece.five) setBit(self.fives, @intCast(piece.hash)) else self.bloomAdd(piece.hash);
         }
     }
 
-    fn finishIndex(self: *Entrapper) !void {
-        var set = try identity.PeptideSet.init(self.allocator, self.store.residues.items, self.pieces.items, .il);
-        defer set.deinit();
-        self.pieces.clearAndFree(self.allocator);
-        self.index = try identity.Index.init(self.allocator, &set);
+    /// Adds a target that gets entrapment and spools its copies: every attempt of each piece up to
+    /// the first that the filters show collides with nothing. Targets come in reading order, after
+    /// every target-side protein.
+    pub fn addTarget(self: *Entrapper, record: fasta.Record) !void {
+        switch (self.stage) {
+            .target_side => try self.startTargets(),
+            .targets => {},
+            .writing => return error.TargetAfterFinish,
+        }
+        const sequence = record.sequence;
+        const sites = try self.findSites(sequence);
+        const folded_buffer = try self.prepare(sequence.len);
+        const out = self.out.items[0..sequence.len];
+        for (1..@as(usize, self.copies) + 1) |copy| {
+            const protein_seed = self.proteinSeed(record, @intCast(copy));
+            @memcpy(out, sequence);
+            var start: usize = 0;
+            for (sites, 0..) |end, k| {
+                defer start = end;
+                self.counts.pieces += 1;
+                self.draw(out[start..end], protein_seed, k, 1);
+            }
+            // Each first attempt's filter bit is fetched first and tested after, so the fetches
+            // overlap.
+            const folded = foldAll(folded_buffer, out);
+            self.pending.clearRetainingCapacity();
+            start = 0;
+            for (sites, 0..) |end, k| {
+                defer start = end;
+                if (end - start < checked_len) continue;
+                const piece = folded[start..end];
+                const five = if (piece.len == checked_len and fiveNumber(sequence[start..end]) != null) fiveNumber(piece) else null;
+                const hash = if (five) |number| number else std.hash.Wyhash.hash(0, piece);
+                if (five) |number| @prefetch(&self.fives[number / 64], .{}) else @prefetch(&self.bloom[blockOf(hash)], .{});
+                try self.pending.append(self.allocator, .{ .k = @intCast(k), .start = @intCast(start), .end = @intCast(end), .hash = hash, .five = five != null });
+            }
+            for (self.pending.items) |found| {
+                const piece = out[found.start..found.end];
+                const target = sequence[found.start..found.end];
+                if (found.five) {
+                    if (hasBit(self.fives, @intCast(found.hash))) self.settleFive(piece, target, protein_seed, found.k);
+                } else if (self.bloomHas(found.hash)) {
+                    const position = positionOf(record, @intCast(copy), found.k);
+                    try self.drawAttempts(target, folded[found.start..found.end], protein_seed, position, found);
+                }
+            }
+            _ = try self.proteins.?.add(&.{out}, &.{});
+        }
+    }
+
+    fn startTargets(self: *Entrapper) !void {
+        self.stage = .targets;
+        self.sorted_pieces = try self.pieces.finish();
+        self.proteins = try .init(self.allocator, self.scratch, SPOOL_BUFFER_BYTES);
+    }
+
+    /// Draws a piece of `checked_len` letters whose first attempt collides until an attempt is
+    /// absent from `fives`, or keeps the target's piece.
+    fn settleFive(self: *Entrapper, piece: []u8, target: []const u8, protein_seed: u64, k: usize) void {
+        self.counts.pieces_reshuffled += 1;
+        for (2..attempts + 1) |attempt| {
+            self.redraw(piece, target, protein_seed, k, @intCast(attempt));
+            var folded: [checked_len]u8 = undefined;
+            if (!hasBit(self.fives, fiveNumber(fold(&folded, piece)).?)) return;
+        }
+        @memcpy(piece, target);
+        self.counts.pieces_kept += 1;
+    }
+
+    /// Draws one longer piece's attempts in turn, from the first, which the filters could not
+    /// settle and `first` holds folded, until they show one collides with nothing, keeping for the
+    /// join each attempt they cannot settle.
+    fn drawAttempts(self: *Entrapper, target: []const u8, first: []const u8, protein_seed: u64, position: [POSITION_LEN]u8, found: Pending) !void {
+        const len = target.len;
+        try self.drawn.resize(self.allocator, len);
+        _ = fold(self.drawn.items[0..len], target);
+        try self.attempt.resize(self.allocator, 2 * len);
+        const piece = self.attempt.items[0..len];
+        var place: [8]u8 = undefined;
+        std.mem.writeInt(u32, place[0..4], found.start, .big);
+        std.mem.writeInt(u32, place[4..8], found.end - found.start, .big);
+        var settled: u8 = KEPT;
+        attempt: for (1..attempts + 1) |attempt| {
+            const folded = if (attempt == 1) first else blk: {
+                self.redraw(piece, target, protein_seed, found.k, @intCast(attempt));
+                break :blk fold(self.attempt.items[len..][0..len], piece);
+            };
+            // The target's own piece collides; a repeat agrees with the arrangement it repeats.
+            var earlier: usize = 0;
+            while (earlier < self.drawn.items.len) : (earlier += len) {
+                if (std.mem.eql(u8, self.drawn.items[earlier..][0..len], folded)) continue :attempt;
+            }
+            if (attempt > 1 and !self.bloomHas(std.hash.Wyhash.hash(0, folded))) {
+                settled = @intCast(attempt);
+                break;
+            }
+            const attempt_byte = [_]u8{@intCast(attempt)};
+            try self.candidates.add(&.{folded}, &.{ &position, &attempt_byte, &place });
+            try self.drawn.appendSlice(self.allocator, folded);
+        }
+        try self.finals.add(&.{ &position, &[_]u8{settled} }, &.{&place});
+    }
+
+    /// Joins the attempts the filters could not settle with the target side's pieces, both sorted:
+    /// each that collides with nothing joins its piece's final attempts. Then counts the pieces
+    /// drawn again and kept.
+    pub fn finish(self: *Entrapper) !void {
+        if (self.stage == .writing) return;
+        if (self.stage == .target_side) try self.startTargets();
+        self.stage = .writing;
+        try self.proteins.?.finish();
+        {
+            var pieces = self.sorted_pieces.?;
+            self.sorted_pieces = null;
+            defer pieces.deinit();
+            var candidates = try self.candidates.finish();
+            defer candidates.deinit();
+            var targets = try pieces.reader();
+            defer targets.deinit();
+            var current = try targets.next();
+            var drawn = try candidates.reader();
+            defer drawn.deinit();
+            while (try drawn.next()) |candidate| {
+                const collides = while (current) |piece| {
+                    switch (std.mem.order(u8, piece.key, candidate.key)) {
+                        .lt => current = try targets.next(),
+                        .eq => break true,
+                        .gt => break false,
+                    }
+                } else false;
+                if (!collides) try self.finals.add(&.{candidate.value[0 .. POSITION_LEN + 1]}, &.{candidate.value[POSITION_LEN + 1 ..]});
+            }
+        }
+        self.retried = try self.finals.finish();
+        try self.openPass();
+        while (self.next_retried) |found| {
+            const final = found[POSITION_LEN];
+            if (final != 1) self.counts.pieces_reshuffled += 1;
+            if (final == KEPT) self.counts.pieces_kept += 1;
+            try self.advanceRetried(found[0..POSITION_LEN]);
+        }
+    }
+
+    /// Starts a writing pass: `make` then takes the targets in reading order again.
+    pub fn begin(self: *Entrapper) !void {
+        try self.finish();
+        try self.openPass();
+    }
+
+    /// Opens the spooled proteins and the retried pieces from their first records.
+    fn openPass(self: *Entrapper) !void {
+        if (self.reader) |*reader| reader.deinit();
+        self.reader = null;
+        if (self.retried_reader) |*reader| reader.deinit();
+        self.retried_reader = null;
+        if (self.read_buffer.len == 0) self.read_buffer = try self.allocator.alloc(u8, SPOOL_BUFFER_BYTES);
+        self.reader = try self.proteins.?.reader(0, self.read_buffer);
+        self.retried_reader = try self.retried.?.reader();
+        try self.advanceRetried(null);
     }
 
     /// The entrapment protein of copy `copy` (1 based) of `record`, valid until the next call.
-    pub fn make(self: *Entrapper, record: fasta.Record, copy: u8, counts: *EntrapmentCounts) ![]const u8 {
-        if (self.index == null) try self.finishIndex();
-        const index = &self.index.?;
+    /// Targets come in the order `addTarget` took them, in a pass `begin` started.
+    pub fn make(self: *Entrapper, record: fasta.Record, copy: u8) ![]const u8 {
+        const reader = if (self.reader) |*found| found else return error.EntrapmentBeforeBegin;
         const sequence = record.sequence;
-        const sites = try self.findSites(sequence);
-        try self.out.resize(self.allocator, sequence.len);
-        try self.positions.resize(self.allocator, sequence.len);
-        const out = self.out.items;
-        @memcpy(out, sequence);
-        const protein_seed = self.proteinSeed(record, copy);
-        var start: usize = 0;
-        for (sites, 0..) |end, k| {
-            const piece = out[start..end];
-            counts.pieces += 1;
-            var attempt: u8 = 1;
-            while (true) : (attempt += 1) {
-                self.shuffle(piece, sequence[start..end], protein_seed, k, attempt);
-                if (piece.len < checked_len or !index.contains(piece)) break;
-                if (attempt == attempts) {
-                    @memcpy(piece, sequence[start..end]);
-                    counts.pieces_kept += 1;
-                    break;
-                }
+        const spooled = (try reader.next()) orelse return error.EntrapmentOutOfOrder;
+        if (spooled.key.len != sequence.len) return error.EntrapmentOutOfOrder;
+        const protein = positionOf(record, copy, 0);
+        const patched = if (self.next_retried) |found| std.mem.eql(u8, found[0 .. POSITION_LEN - 4], protein[0 .. POSITION_LEN - 4]) else false;
+        if (!patched) return spooled.key;
+        _ = try self.prepare(sequence.len);
+        const out = self.out.items[0..sequence.len];
+        @memcpy(out, spooled.key);
+        var protein_seed: ?u64 = null;
+        while (self.next_retried) |found| {
+            if (!std.mem.eql(u8, found[0 .. POSITION_LEN - 4], protein[0 .. POSITION_LEN - 4])) break;
+            const final = found[POSITION_LEN];
+            const start = std.mem.readInt(u32, found[POSITION_LEN + 1 ..][0..4], .big);
+            const len = std.mem.readInt(u32, found[POSITION_LEN + 5 ..][0..4], .big);
+            const piece = out[start..][0..len];
+            const target = sequence[start..][0..len];
+            if (final == KEPT) {
+                @memcpy(piece, target);
+            } else if (final != 1) {
+                const seed = protein_seed orelse self.proteinSeed(record, copy);
+                protein_seed = seed;
+                self.redraw(piece, target, seed, std.mem.readInt(u32, found[7..11], .big), final);
             }
-            if (attempt > 1) counts.pieces_reshuffled += 1;
-            start = end;
+            try self.advanceRetried(found[0..POSITION_LEN]);
         }
         return out;
+    }
+
+    /// Moves `next_retried` to the next piece after `used`, passing over its later attempts.
+    fn advanceRetried(self: *Entrapper, used: ?*const [POSITION_LEN]u8) !void {
+        self.next_retried = null;
+        while (try self.retried_reader.?.next()) |record| {
+            if (used) |position| if (std.mem.eql(u8, record.key[0..POSITION_LEN], position)) continue;
+            var found: [POSITION_LEN + 1 + 8]u8 = undefined;
+            @memcpy(found[0 .. POSITION_LEN + 1], record.key[0 .. POSITION_LEN + 1]);
+            @memcpy(found[POSITION_LEN + 1 ..], record.value[0..8]);
+            self.next_retried = found;
+            return;
+        }
     }
 
     /// The seed copy `copy` of `record` draws its pieces from.
@@ -272,17 +536,101 @@ pub const Entrapper = struct {
     }
 
     /// Writes attempt `attempt` of piece `k` to `piece`: the target's piece `target`, shuffled
-    /// within the rule's classes. `piece` and `target` have one length, at most the longest
-    /// protein `make` has seen.
-    pub fn shuffle(self: *Entrapper, piece: []u8, target: []const u8, protein_seed: u64, k: usize, attempt: u8) void {
+    /// within the rule's classes.
+    fn redraw(self: *Entrapper, piece: []u8, target: []const u8, protein_seed: u64, k: usize, attempt: u8) void {
         @memcpy(piece, target);
+        self.draw(piece, protein_seed, k, attempt);
+    }
+
+    /// Shuffles `piece`, which holds the target's piece `k`, into attempt `attempt`.
+    fn draw(self: *Entrapper, piece: []u8, protein_seed: u64, k: usize, attempt: u8) void {
         transform.shuffleWithinClasses(piece, &self.classes, random.pieceSeed(protein_seed, k, attempt), self.positions.items);
+    }
+
+    /// Sizes the buffers for a protein of `len` residues, and returns its folding buffer.
+    fn prepare(self: *Entrapper, len: usize) ![]u8 {
+        try self.out.resize(self.allocator, len);
+        try self.positions.resize(self.allocator, len);
+        try self.folded.resize(self.allocator, len);
+        return self.folded.items;
     }
 
     /// The ends of `sequence`'s pieces: its sites, then its length (none for an empty protein).
     fn findSites(self: *Entrapper, sequence: []const u8) ![]const usize {
         const boundaries = try self.finder.boundaries(self.allocator, &self.sites, sequence);
         return if (sequence.len == 0) boundaries[0..0] else boundaries[1..];
+    }
+
+    fn positionOf(record: fasta.Record, copy: u8, k: usize) [POSITION_LEN]u8 {
+        var position: [POSITION_LEN]u8 = undefined;
+        std.mem.writeInt(u16, position[0..2], record.input, .big);
+        std.mem.writeInt(u32, position[2..6], record.number, .big);
+        position[6] = copy;
+        std.mem.writeInt(u32, position[7..11], @intCast(k), .big);
+        return position;
+    }
+
+    /// `sequence` with I written as L, into `out`, which holds at least its length; eight letters
+    /// at a time.
+    fn foldAll(out: []u8, sequence: []const u8) []u8 {
+        var at: usize = 0;
+        while (at + 8 <= sequence.len) : (at += 8) {
+            std.mem.writeInt(u64, out[at..][0..8], residue.foldWord(std.mem.readInt(u64, sequence[at..][0..8], .little)), .little);
+        }
+        for (out[at..sequence.len], sequence[at..]) |*into, letter| into.* = residue.foldLetter(letter);
+        return out[0..sequence.len];
+    }
+
+    /// `piece` with I written as L, into `out`, which has its length.
+    fn fold(out: []u8, piece: []const u8) []u8 {
+        for (out, piece) |*into, letter| into.* = residue.foldLetter(letter);
+        return out;
+    }
+
+    /// The number (base 26) of the first `checked_len` bytes, when they are all letters.
+    fn fiveNumber(piece: []const u8) ?u32 {
+        var number: u32 = 0;
+        for (piece[0..checked_len]) |byte| {
+            const letter = byte -% 'A';
+            if (letter >= 26) return null;
+            number = number * 26 + letter;
+        }
+        return number;
+    }
+
+    fn setBit(bits: []u64, number: u32) void {
+        bits[number / 64] |= @as(u64, 1) << @intCast(number % 64);
+    }
+
+    fn hasBit(bits: []const u64, number: u32) bool {
+        return bits[number / 64] & (@as(u64, 1) << @intCast(number % 64)) != 0;
+    }
+
+    /// The first word of the block a piece's hash chooses.
+    fn blockOf(hash: u64) usize {
+        return @as(usize, @intCast(hash >> 40)) % (BLOOM_BITS / 512) * BLOCK_WORDS;
+    }
+
+    /// Sets the piece's bits in its block: `BLOOM_PROBES` 9-bit fields of a second hash.
+    fn bloomAdd(self: *Entrapper, hash: u64) void {
+        const block = self.bloom[blockOf(hash)..][0..BLOCK_WORDS];
+        var spread = hash *% 0x9e3779b97f4a7c15;
+        for (0..BLOOM_PROBES) |_| {
+            const bit: u9 = @truncate(spread);
+            block[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
+            spread >>= 9;
+        }
+    }
+
+    fn bloomHas(self: *const Entrapper, hash: u64) bool {
+        const block = self.bloom[blockOf(hash)..][0..BLOCK_WORDS];
+        var spread = hash *% 0x9e3779b97f4a7c15;
+        for (0..BLOOM_PROBES) |_| {
+            const bit: u9 = @truncate(spread);
+            if (block[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) == 0) return false;
+            spread >>= 9;
+        }
+        return true;
     }
 };
 
@@ -377,6 +725,8 @@ pub const Job = struct {
     /// Takes every written record, for the overlap section, when set; it needs the `duplicates`
     /// section.
     analysis: ?*overlap.Analysis = null,
+    /// Where entrapment generation sorts its pieces.
+    scratch: *spill.Scratch,
 };
 
 /// What `run` returns.
@@ -387,8 +737,9 @@ pub const Result = struct {
 };
 
 /// Writes the target-decoy database of `job` to `writer`. Each input is read once per pass: once
-/// for `interleaved` and `decoys-only`, twice for `targets-first`, and once more first to index
-/// target-side pieces for entrapment generation. When the job stops in an input, `failure` says
+/// for `interleaved` and `decoys-only`, twice for `targets-first`, and, for entrapment generation,
+/// first once more for the target side's pieces and the targets once more for their first
+/// attempts. When the job stops in an input, `failure` says
 /// which and where.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *inputs.Failure) !Result {
     if (job.options.entrapment_copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
@@ -408,17 +759,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     if (job.options.entrapment_copies > 0) {
         try checkTag(job.options.entrapment_tag);
         const profile = job.options.profile orelse return error.MissingDecoyRule;
-        entrapper = Entrapper.init(allocator, profile.rule, job.options.seed);
-        // A first pass indexes every target-side piece, which entrapment pieces must not equal.
-        for (job.inputs.items(), 0..) |input, index| {
-            if (input.role == .decoy) continue;
-            var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
-            defer opened.deinit();
-            while (opened.reader.next() catch |err| {
-                if (opened.failure(index)) |found| failure.* = found;
-                return err;
-            }) |record| try entrapper.?.addTargetSide(record.sequence);
+        entrapper = try Entrapper.init(allocator, profile.rule, job.options.seed, job.options.entrapment_copies, job.scratch);
+        const generator = &entrapper.?;
+        // A first pass takes every target-side piece, which entrapment pieces must not equal; a
+        // second, the first attempts of the pieces of the targets that get entrapment.
+        for ([_]bool{ true, false }) |target_side| {
+            for (job.inputs.items(), 0..) |input, index| {
+                if (input.role == .decoy or (!target_side and input.role != .target)) continue;
+                var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
+                defer opened.deinit();
+                while (opened.reader.next() catch |err| {
+                    if (opened.failure(index)) |found| failure.* = found;
+                    return err;
+                }) |record| {
+                    if (target_side) {
+                        try generator.addTargetSide(record.sequence);
+                    } else if (!inputs.movedByTag(job.options.tag, record.identifier)) {
+                        try generator.addTarget(record);
+                    }
+                }
+            }
         }
+        try generator.finish();
     }
 
     var result: Result = .{};
@@ -429,6 +791,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         .@"decoys-only" => &.{.decoys},
     };
     for (passes) |pass| {
+        if (entrapper) |*generator| try generator.begin();
         for (job.inputs.items(), 0..) |input, index| {
             if (input.role == .decoy) continue;
             var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
@@ -450,6 +813,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
             return err;
         };
     }
+    if (entrapper) |*generator| result.counts.entrapment = generator.counts;
     if (job.analysis) |analysis| {
         result.overlap = try analysis.finish();
         result.overlap.?.duplicates = try analysis.duplicateCounts();
@@ -501,13 +865,11 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Recor
     const options = decoyer.options;
     const counts = output.counts;
     const counting = pass != .targets;
-    // Every pass makes the same proteins; only the counting pass counts their pieces.
-    var discarded: EntrapmentCounts = .{};
     for (1..@as(usize, options.entrapment_copies) + 1) |copy| {
         // The copy's name (entrapment tag, copy number, `_`), then its decoy's (tag, copy's name).
         var name_buffer: [3 * MAX_TAG_LEN + 8]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buffer, "{s}{d}_", .{ options.entrapment_tag, copy }) catch unreachable;
-        const sequence = try entrapper.make(record, @intCast(copy), if (counting) &counts.entrapment else &discarded);
+        const sequence = try entrapper.make(record, @intCast(copy));
         const entrapment = fasta.Record{
             .input = record.input,
             .number = record.number,

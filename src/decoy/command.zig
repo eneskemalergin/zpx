@@ -53,6 +53,7 @@ pub fn run(
         .order = request.order,
         .inputs = &request.inputs,
         .analysis = if (analysis) |*found| found else null,
+        .scratch = &scratch,
     };
     const result = decoy.run(allocator, io, job, writer, &failure) catch |err| {
         if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, request.inputs.items(), diagnostic);
@@ -89,6 +90,7 @@ const HELP_TEXT =
     "\n" ++
     "--entrapment-copies N (1 to 16) writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 times, else left as the target's.\n" ++
     "--order targets-first and --entrapment-copies read the target-side inputs more than once, so they need paths, not -.\n" ++
+    "Entrapment generation sorts the target side's pieces, and the shuffles that may equal one, on scratch disk in about 55 MiB of memory whatever the input: about 1 byte per target-side residue, and 1 to 1.6 bytes per target residue for each copy, in a directory under $TMPDIR, else /var/tmp, removed at exit; --in-memory keeps them in memory instead.\n" ++
     "\n" ++
     "--report PATH writes a zpx.decoy-report.v2 JSON document: the settings; per role, the records and residues read and the decoys written; the tagged records passed; and the entrapment pieces shuffled.\n" ++
     "--overlap DEFINITION adds an overlap section to the report (it needs --report). DEFINITION is a zpx.definition.v2 file (v1 is also read), as --definition elsewhere; every record read and every decoy written is digested under it.\n" ++
