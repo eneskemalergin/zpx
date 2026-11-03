@@ -13,11 +13,11 @@ const std = @import("std");
 const mass = @import("mass");
 
 /// Decimal masses are compared as integers in units of 1e-10 Da, the finest Unimod prints.
-const scale_digits = 10;
+const SCALE_DIGITS = 10;
 
 /// Unimod's positions, in the order `src/mods/unimod.zig` declares them.
-const positions = [_][]const u8{ "Anywhere", "Any N-term", "Any C-term", "Protein N-term", "Protein C-term" };
-const position_names = [_][]const u8{ "anywhere", "any_n_term", "any_c_term", "protein_n_term", "protein_c_term" };
+const POSITIONS = [_][]const u8{ "Anywhere", "Any N-term", "Any C-term", "Protein N-term", "Protein C-term" };
+const POSITION_NAMES = [_][]const u8{ "anywhere", "any_n_term", "any_c_term", "protein_n_term", "protein_c_term" };
 
 /// A residue letter, or 'n' and 'c' for the termini.
 const Site = struct { site: u8, position: u8 };
@@ -87,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
         const tabulated = try attribute(arena, delta_tag, "mono_mass");
         // The tabulated mass is the sum printed to its decimals: within half its last unit.
         const decimals = if (std.mem.indexOfScalar(u8, tabulated, '.')) |dot| tabulated.len - dot - 1 else 0;
-        const half_unit = @divExact(std.math.pow(i128, 10, scale_digits - decimals), 2);
+        const half_unit = @divExact(std.math.pow(i128, 10, SCALE_DIGITS - decimals), 2);
         if (@abs(sum - try scaled(tabulated)) > half_unit) return fail(accession, "composition does not give the tabulated mass");
         var sites: std.ArrayList(Site) = .empty;
         var specificities = Tags.init(body, "<umod:specificity ");
@@ -102,7 +102,7 @@ pub fn main(init: std.process.Init) !void {
             else
                 return fail(accession, site_text);
             const position_text = try attribute(arena, specificity, "position");
-            const position: u8 = for (positions, 0..) |known, index| {
+            const position: u8 = for (POSITIONS, 0..) |known, index| {
                 if (std.mem.eql(u8, known, position_text)) break @intCast(index);
             } else return fail(accession, position_text);
             const entry = Site{ .site = site, .position = position };
@@ -164,7 +164,7 @@ pub fn main(init: std.process.Init) !void {
         if (sites_spaced) try out.writeAll(" ");
         for (record.sites, 0..) |site, index| {
             if (index > 0) try out.writeAll(", ");
-            try out.print(".{{ '{c}', .{s} }}", .{ site.site, position_names[site.position] });
+            try out.print(".{{ '{c}', .{s} }}", .{ site.site, POSITION_NAMES[site.position] });
         }
         try out.writeAll(if (sites_spaced) " } },\n" else "} },\n");
     }
@@ -264,7 +264,7 @@ fn scaled(text: []const u8) !i128 {
     const dot = std.mem.indexOfScalar(u8, rest, '.');
     const whole = if (dot) |at| rest[0..at] else rest;
     const fraction = if (dot) |at| rest[at + 1 ..] else "";
-    if (whole.len == 0 or fraction.len > scale_digits) return error.InvalidNumber;
+    if (whole.len == 0 or fraction.len > SCALE_DIGITS) return error.InvalidNumber;
     var value: i128 = try std.fmt.parseInt(i128, whole, 10);
     var digits: usize = 0;
     for (fraction) |byte| {
@@ -272,6 +272,6 @@ fn scaled(text: []const u8) !i128 {
         value = value * 10 + (byte - '0');
         digits += 1;
     }
-    while (digits < scale_digits) : (digits += 1) value *= 10;
+    while (digits < SCALE_DIGITS) : (digits += 1) value *= 10;
     return if (negative) -value else value;
 }

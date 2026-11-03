@@ -583,7 +583,7 @@ test "[fuzz] - [declarations]: any text is a declaration placed as the reference
 }
 
 /// The longest protein a declaration fuzz input places on: every span is checked.
-const max_fuzz_protein = 12;
+const MAX_FUZZ_PROTEIN = 12;
 
 /// A fixed and a variable declaration, then a protein: the forms of every span equal the
 /// reference enumeration's; the plan refuses only with its named errors, and never refuses as a
@@ -595,7 +595,7 @@ fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
     var plan = mods.Plan{};
     var fixed: std.ArrayList(mods.Declaration) = .empty;
     var variable: std.ArrayList(mods.Declaration) = .empty;
-    var texts: [2][fuzz.max_part]u8 = undefined;
+    var texts: [2][fuzz.MAX_PART]u8 = undefined;
     for ([_]mods.Kind{ .fixed, .variable }, &texts) |kind, *buffer| {
         const text = buffer[0..smith.slice(buffer)];
         const declaration = mods.parseDeclaration(text) catch |err| switch (err) {
@@ -610,7 +610,7 @@ fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
     try plan.setMaxVariable(2);
     plan.checkResidues() catch return;
 
-    var letters: [max_fuzz_protein]u8 = undefined;
+    var letters: [MAX_FUZZ_PROTEIN]u8 = undefined;
     const protein = letters[0..smith.slice(&letters)];
     for (protein) |*letter| letter.* = "ACDEFGHIKLMNPQRSTVWY"[letter.* % 20];
     var placer = mods.Placer.init(allocator, &plan);

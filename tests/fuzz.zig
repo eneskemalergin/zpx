@@ -7,7 +7,7 @@ const std = @import("std");
 const options = @import("fuzz_options");
 
 /// The most bytes one part of a mutated input holds.
-pub const max_part = 4096;
+pub const MAX_PART = 4096;
 
 /// A target: it reads each part of its input with one `Smith.slice`.
 pub const Target = fn (void, *std.testing.Smith) anyerror!void;
@@ -24,9 +24,9 @@ pub fn run(comptime target: Target, comptime corpus: []const []const []const u8)
 
     var prng = std.Random.DefaultPrng.init(0xf022);
     const random = prng.random();
-    var parts: [4][max_part]u8 = undefined;
+    var parts: [4][MAX_PART]u8 = undefined;
     var lens: [4]usize = undefined;
-    var input: [4 * (4 + max_part)]u8 = undefined;
+    var input: [4 * (4 + MAX_PART)]u8 = undefined;
     for (0..options.rounds) |_| {
         const entry = corpus[random.uintLessThan(usize, corpus.len)];
         var len: usize = 0;
@@ -52,16 +52,16 @@ fn encode(comptime parts: []const []const u8) []const u8 {
 }
 
 /// Letters a swap puts in: residues, ambiguity codes, and lowercase.
-const letters = "ACDEFGHIKLMNPQRSTVWYBJOUXZacdkmnrst";
+const LETTERS = "ACDEFGHIKLMNPQRSTVWYBJOUXZacdkmnrst";
 
 /// Bytes that carry meaning in FASTA, JSON, and declarations, so mutations reach past syntax.
-const tokens = "\n\r\t >[]{}\":,@^-+.0123456789eEAKRPCMNQGXBJZUOakr\x00\x01\x7f\xff";
+const TOKENS = "\n\r\t >[]{}\":,@^-+.0123456789eEAKRPCMNQGXBJZUOakr\x00\x01\x7f\xff";
 
 /// Copies `part` into `out` and changes it in one place, or in a few with falling odds: a letter
 /// replaced by a letter, a byte replaced by any byte or a token, a byte inserted, a range
 /// removed, or a range copied over another place. Letter swaps keep most documents well formed,
 /// so mutations reach past the syntax into what the parsers accept.
-fn mutate(random: std.Random, part: []const u8, out: *[max_part]u8) usize {
+fn mutate(random: std.Random, part: []const u8, out: *[MAX_PART]u8) usize {
     var len: usize = @min(part.len, out.len);
     @memcpy(out[0..len], part[0..len]);
     var changes: usize = 1;
@@ -70,18 +70,18 @@ fn mutate(random: std.Random, part: []const u8, out: *[max_part]u8) usize {
         switch (random.uintLessThan(u8, 8)) {
             5, 6, 7 => if (len > 0) {
                 const at = random.uintLessThan(usize, len);
-                if (std.ascii.isAlphabetic(out[at])) out[at] = letters[random.uintLessThan(usize, letters.len)];
+                if (std.ascii.isAlphabetic(out[at])) out[at] = LETTERS[random.uintLessThan(usize, LETTERS.len)];
             },
             0 => if (len > 0) {
                 out[random.uintLessThan(usize, len)] = random.int(u8);
             },
             1 => if (len > 0) {
-                out[random.uintLessThan(usize, len)] = tokens[random.uintLessThan(usize, tokens.len)];
+                out[random.uintLessThan(usize, len)] = TOKENS[random.uintLessThan(usize, TOKENS.len)];
             },
             2 => if (len < out.len) {
                 const at = random.uintAtMost(usize, len);
                 std.mem.copyBackwards(u8, out[at + 1 .. len + 1], out[at..len]);
-                out[at] = tokens[random.uintLessThan(usize, tokens.len)];
+                out[at] = TOKENS[random.uintLessThan(usize, TOKENS.len)];
                 len += 1;
             },
             3 => if (len > 0) {

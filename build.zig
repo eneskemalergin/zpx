@@ -12,7 +12,7 @@ const Module = struct {
 };
 
 /// The product's modules, each after every module it imports.
-const modules = [_]Module{
+const MODULES = [_]Module{
     .{ .name = "cli", .path = "src/cli.zig" },
     .{ .name = "fasta", .path = "src/fasta.zig", .tests = true },
     .{ .name = "inputs", .path = "src/inputs.zig", .imports = &.{"fasta"}, .tests = true },
@@ -46,13 +46,13 @@ const modules = [_]Module{
 };
 
 /// The modules `src/root.zig` gathers into the package.
-const package_imports = [_][]const u8{ "check", "cleavage", "compare", "decoy", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "overlap", "random", "residue", "rules", "space", "transform" };
+const PACKAGE_IMPORTS = [_][]const u8{ "check", "cleavage", "compare", "decoy", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "overlap", "random", "residue", "rules", "space", "transform" };
 
 /// The modules `src/main.zig` dispatches to, besides the package.
-const command_imports = [_][]const u8{ "check_command", "cli", "command", "decoy_command", "digest_command", "mods_command", "rules_command", "space_command" };
+const COMMAND_IMPORTS = [_][]const u8{ "check_command", "cli", "command", "decoy_command", "digest_command", "mods_command", "rules_command", "space_command" };
 
 /// The cross-module contracts under `tests/`.
-const test_files = [_]Module{
+const TEST_FILES = [_]Module{
     .{ .name = "test_fasta", .path = "tests/test_fasta.zig", .imports = &.{ "fasta", "fuzz", "inputs", "residue" } },
     .{ .name = "test_digest", .path = "tests/test_digest.zig", .imports = &.{ "cleavage", "cli", "command", "compare", "definition", "digest", "digest_command", "document", "fasta", "fuzz", "mass", "mods", "residue", "rules", "rules_command" } },
     .{ .name = "test_decoy", .path = "tests/test_decoy.zig", .imports = &.{ "cleavage", "cli", "command", "decoy", "decoy_command", "digest", "fasta", "inputs", "mass", "overlap", "random", "residue", "rules", "spill", "transform" } },
@@ -71,7 +71,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run every module's tests, the suites under tests/, and the examples");
     var built = std.StringHashMap(*std.Build.Module).init(b.allocator);
-    for (modules) |module| {
+    for (MODULES) |module| {
         const made = createModule(b, &built, module.path, module.imports, target, optimize);
         built.put(module.name, made) catch @panic("out of memory");
         if (module.tests) addTests(b, test_step, made);
@@ -83,17 +83,17 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    for (package_imports) |name| package_module.addImport(name, built.get(name).?);
+    for (PACKAGE_IMPORTS) |name| package_module.addImport(name, built.get(name).?);
     // The version the package declares, so it is written once.
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
     package_module.addOptions("build_options", build_options);
     built.put("zpx", package_module) catch @panic("out of memory");
 
-    const executable_module = createModule(b, &built, "src/main.zig", &(command_imports ++ .{"zpx"}), target, optimize);
+    const executable_module = createModule(b, &built, "src/main.zig", &(COMMAND_IMPORTS ++ .{"zpx"}), target, optimize);
     executable_module.strip = optimize == .ReleaseFast;
     b.installArtifact(b.addExecutable(.{ .name = "zpx", .root_module = executable_module }));
-    addTests(b, test_step, createModule(b, &built, "src/main.zig", &(command_imports ++ .{"zpx"}), target, optimize));
+    addTests(b, test_step, createModule(b, &built, "src/main.zig", &(COMMAND_IMPORTS ++ .{"zpx"}), target, optimize));
 
     // The fuzz driver the test files share, and how many mutations each target runs.
     const fuzz_options = b.addOptions();
@@ -102,7 +102,7 @@ pub fn build(b: *std.Build) void {
     fuzz_module.addOptions("fuzz_options", fuzz_options);
     built.put("fuzz", fuzz_module) catch @panic("out of memory");
 
-    for (test_files) |file| addTests(b, test_step, createModule(b, &built, file.path, file.imports, target, optimize));
+    for (TEST_FILES) |file| addTests(b, test_step, createModule(b, &built, file.path, file.imports, target, optimize));
 
     // Regenerates `src/mods/unimod.zig` from a Unimod snapshot: zig build unimod -- UNIMOD_XML DATE
     const unimod_generator = b.addExecutable(.{

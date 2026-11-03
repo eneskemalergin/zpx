@@ -349,7 +349,7 @@ fn placementLess(a: space.Placement, b: space.Placement) bool {
     return a.len < b.len;
 }
 
-const pool = [_]struct { mods.Kind, []const u8 }{
+const POOL = [_]struct { mods.Kind, []const u8 }{
     .{ .variable, "[Oxidation]@M" },
     .{ .variable, "[Phospho]@S,T,Y^2" },
     .{ .variable, "[Acetyl]@Protein-N-term,K" },
@@ -363,7 +363,7 @@ const pool = [_]struct { mods.Kind, []const u8 }{
     .{ .fixed, "[Formyl]@Protein-N-term:M" },
 };
 
-const profiles = [_][]const u8{ "trypsin", "lys-c", "asp-n-before-d", "no-cleavage", "trypsin-no-proline" };
+const PROFILES = [_][]const u8{ "trypsin", "lys-c", "asp-n-before-d", "no-cleavage", "trypsin-no-proline" };
 
 test "[property] - [search space]: entries, masses, occurrences, decoys, and collisions equal a plain construction" {
     var prng = std.Random.DefaultPrng.init(0x5ace);
@@ -375,7 +375,7 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
         const allocator = arena.allocator();
 
         var plan = mods.Plan{};
-        for (pool) |entry| {
+        for (POOL) |entry| {
             if (random.uintLessThan(u8, 3) != 0) continue;
             plan.add(entry[0], entry[1]) catch continue;
         }
@@ -411,7 +411,7 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
         const min_len = 1 + random.uintLessThan(usize, 3);
         var settings = space.Settings{
             .set = .{
-                .profile = try rules.resolve(profiles[random.uintLessThan(usize, profiles.len)]),
+                .profile = try rules.resolve(PROFILES[random.uintLessThan(usize, PROFILES.len)]),
                 .specificity = specificity,
                 .missed = random.uintLessThan(usize, 3),
                 .min_len = min_len,

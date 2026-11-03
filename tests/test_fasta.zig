@@ -545,7 +545,7 @@ test "[fuzz] - [protein reader]: any bytes read alike through short reads, and l
 
 fn fuzzReader(_: void, smith: *std.testing.Smith) !void {
     const allocator = std.testing.allocator;
-    var input: [fuzz.max_part]u8 = undefined;
+    var input: [fuzz.MAX_PART]u8 = undefined;
     const bytes = input[0..smith.slice(&input)];
 
     var whole = std.Io.Reader.fixed(bytes);

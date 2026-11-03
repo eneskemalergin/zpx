@@ -2732,17 +2732,17 @@ test "[fuzz] - [definition file]: any document parses to a set whose spans keep 
 }
 
 /// The longest residue sequence a fuzz target digests.
-const max_fuzz_sequence = 160;
+const MAX_FUZZ_SEQUENCE = 160;
 
 /// A residue sequence from the fuzzer's bytes, every byte a letter.
-fn fuzzSequence(smith: *std.testing.Smith, out: *[max_fuzz_sequence]u8) []const u8 {
+fn fuzzSequence(smith: *std.testing.Smith, out: *[MAX_FUZZ_SEQUENCE]u8) []const u8 {
     const sequence = out[0..smith.slice(out)];
     for (sequence) |*byte| byte.* = 'A' + byte.* % 26;
     return sequence;
 }
 
 fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
-    var document: [fuzz.max_part]u8 = undefined;
+    var document: [fuzz.MAX_PART]u8 = undefined;
     const bytes = document[0..smith.slice(&document)];
     var diagnostic: DocumentDiagnostic = .{};
     var owned = rules.file.compile(std.testing.allocator, bytes, &diagnostic) catch |err| switch (err) {
@@ -2753,10 +2753,10 @@ fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
         },
     };
     defer owned.deinit();
-    var letters: [max_fuzz_sequence]u8 = undefined;
+    var letters: [MAX_FUZZ_SEQUENCE]u8 = undefined;
     const sequence = fuzzSequence(smith, &letters);
-    var expected: [max_fuzz_sequence]usize = undefined;
-    var actual: [max_fuzz_sequence]usize = undefined;
+    var expected: [MAX_FUZZ_SEQUENCE]usize = undefined;
+    var actual: [MAX_FUZZ_SEQUENCE]usize = undefined;
     const rule = owned.profile().rule;
     const want = oracleSites(rule, sequence, &expected);
     try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..cleavage.findSites(rule, sequence, &actual)]);
@@ -2764,7 +2764,7 @@ fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
 
 fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
     const allocator = std.testing.allocator;
-    var document: [fuzz.max_part]u8 = undefined;
+    var document: [fuzz.MAX_PART]u8 = undefined;
     const bytes = document[0..smith.slice(&document)];
     var diagnostic: DocumentDiagnostic = .{};
     var parsed = definition.parse(allocator, bytes, &diagnostic) catch |err| switch (err) {
@@ -2775,7 +2775,7 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
         },
     };
     defer parsed.deinit();
-    var letters: [max_fuzz_sequence]u8 = undefined;
+    var letters: [MAX_FUZZ_SEQUENCE]u8 = undefined;
     const sequence = fuzzSequence(smith, &letters);
     var spans = try digest.Spans.init(allocator, parsed.set, .all);
     defer spans.deinit();
@@ -2791,7 +2791,7 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
 /// Digest settings the determinism properties run under: residue and context rules, every
 /// specificity, missed cleavages, length and mass windows, the initiator, and a fixed
 /// modification.
-const determinism_settings = [_][]const []const u8{
+const DETERMINISM_SETTINGS = [_][]const []const u8{
     &.{ "--digest", "trypsin" },
     &.{ "--cut-after", "K", "--specificity", "semi", "--missed", "1", "--length", "2:9", "--initiator-met" },
     &.{ "--digest", "trypsin", "--missed", "2", "--mass", "300:1500", "--fixed", "[+57.021464]@C" },
@@ -2913,7 +2913,7 @@ test "[property] - [digest]: shards of an input, merged, give the rows and count
         for (cuts[1..shard_count]) |*cut| cut.* = random.uintAtMost(usize, proteins.len);
         cuts[shard_count] = proteins.len;
         std.mem.sort(usize, cuts[0 .. shard_count + 1], {}, std.sort.asc(usize));
-        const settings = determinism_settings[trial % determinism_settings.len];
+        const settings = DETERMINISM_SETTINGS[trial % DETERMINISM_SETTINGS.len];
         for ([_][]const u8{ "tsv", "fasta", "count" }) |format| {
             var outputs: [5][]const u8 = undefined;
             var records: [5]usize = undefined;
@@ -2940,7 +2940,7 @@ test "[property] - [digest]: CRLF, lowercase, unwrapped, and ragged layouts give
         defer _ = arena.reset(.retain_capacity);
         const allocator = arena.allocator();
         const proteins = try randomProteins(allocator, random, random.uintAtMost(usize, 24));
-        const settings = determinism_settings[trial % determinism_settings.len];
+        const settings = DETERMINISM_SETTINGS[trial % DETERMINISM_SETTINGS.len];
         for ([_][]const u8{ "tsv", "fasta", "count" }) |format| {
             const expected = try digestFile(allocator, directory.dir, "wrapped.fa", try writeLayout(allocator, random, proteins, .wrapped), settings, format);
             for ([_]Layout{ .crlf, .lowercase, .unwrapped, .ragged }) |layout| {
@@ -2970,7 +2970,7 @@ test "[property] - [digest]: under reject, records holding ambiguity codes give 
             rejected += @intFromBool(holds);
             copy.* = .{ protein[0], if (holds) "" else protein[1] };
         }
-        const settings = determinism_settings[trial % determinism_settings.len];
+        const settings = DETERMINISM_SETTINGS[trial % DETERMINISM_SETTINGS.len];
         var rejecting: [16][]const u8 = undefined;
         @memcpy(rejecting[0..settings.len], settings);
         rejecting[settings.len] = "--ambiguity";
