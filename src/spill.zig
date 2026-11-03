@@ -483,28 +483,30 @@ pub const Reader = struct {
 };
 
 /// Records written once and read back in the order written, any number of times, from the first
-/// record or from the offset `add` returned for one. On disk a spool holds its write buffer
-/// alone; in memory mode, its records.
+/// record or from the offset `add` returned for one. Records that fit the write buffer stay in it,
+/// and then nothing is written; past that, on disk a spool holds its write buffer alone, and in
+/// memory mode, its records.
 pub const Spool = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
     buffer: []u8,
-    run: RunWriter,
+    /// The run, once the records outgrow the buffer; until then they are its first `len` bytes.
+    run: ?RunWriter = null,
     /// Bytes written: the offset of the next record.
     len: u64 = 0,
     writing: bool = true,
 
     /// A spool with a write buffer of `buffer_bytes`.
     pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, buffer_bytes: usize) Error!Spool {
-        const buffer = try allocator.alloc(u8, buffer_bytes);
-        errdefer allocator.free(buffer);
-        return .{ .allocator = allocator, .scratch = scratch, .buffer = buffer, .run = try RunWriter.open(scratch, buffer) };
+        return .{ .allocator = allocator, .scratch = scratch, .buffer = try allocator.alloc(u8, buffer_bytes) };
     }
 
     /// Removes the records.
     pub fn deinit(self: *Spool) void {
-        if (self.writing) self.run.close() catch {};
-        self.scratch.freeRun(self.run.id);
+        if (self.run) |*run| {
+            if (self.writing) run.close() catch {};
+            self.scratch.freeRun(run.id);
+        }
         self.allocator.free(self.buffer);
     }
 
@@ -513,15 +515,55 @@ pub const Spool = struct {
     pub fn add(self: *Spool, key: []const []const u8, value: []const []const u8) Error!u64 {
         std.debug.assert(self.writing);
         const offset = self.len;
-        self.len += try self.run.parts(key, value);
+        if (self.run == null) {
+            const key_len = joinedLen(key);
+            const value_len = joinedLen(value);
+            if (key_len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32)) return error.InputTooLarge;
+            var lengths: [10]u8 = undefined;
+            const key_end = putVarint(&lengths, @intCast(key_len));
+            const end = key_end + putVarint(lengths[key_end..], @intCast(value_len));
+            const len = end + key_len + value_len;
+            const used: usize = @intCast(self.len);
+            if (used + len <= self.buffer.len) {
+                var at = used;
+                @memcpy(self.buffer[at..][0..end], lengths[0..end]);
+                at += end;
+                for (key) |part| {
+                    @memcpy(self.buffer[at..][0..part.len], part);
+                    at += part.len;
+                }
+                for (value) |part| {
+                    @memcpy(self.buffer[at..][0..part.len], part);
+                    at += part.len;
+                }
+                self.len += len;
+                return offset;
+            }
+            try self.openRun();
+        }
+        self.len += try self.run.?.parts(key, value);
         return offset;
+    }
+
+    /// Moves the records out of the buffer into a new run, which writes through the buffer.
+    fn openRun(self: *Spool) Error!void {
+        const used: usize = @intCast(self.len);
+        var run = try RunWriter.open(self.scratch, self.buffer);
+        if (run.file != null) {
+            // The buffered records are the file writer's first bytes.
+            run.writer().advance(used);
+        } else {
+            run.writer().writeAll(self.buffer[0..used]) catch return error.OutOfMemory;
+        }
+        self.scratch.written += used;
+        self.run = run;
     }
 
     /// Ends writing; reading starts after it.
     pub fn finish(self: *Spool) Error!void {
         std.debug.assert(self.writing);
         self.writing = false;
-        try self.run.close();
+        if (self.run) |*run| try run.close();
     }
 
     /// Reads the records from the one at `offset` on, with a read buffer of `buffer`, which must
@@ -529,12 +571,17 @@ pub const Spool = struct {
     pub fn reader(self: *const Spool, offset: u64, buffer: []u8) Error!SpoolReader {
         std.debug.assert(!self.writing and offset <= self.len);
         const scratch = self.scratch;
-        var cursor = Cursor{ .id = self.run.id };
+        const run = self.run orelse {
+            var cursor = Cursor{ .id = 0 };
+            cursor.fixed = .fixed(self.buffer[@intCast(offset)..@intCast(self.len)]);
+            return .{ .allocator = self.allocator, .scratch = scratch, .cursor = cursor };
+        };
+        var cursor = Cursor{ .id = run.id };
         if (scratch.place == .memory) {
-            cursor.fixed = .fixed(scratch.memory_runs.items[self.run.id].items[@intCast(offset)..]);
+            cursor.fixed = .fixed(scratch.memory_runs.items[run.id].items[@intCast(offset)..]);
         } else {
             var name: [16]u8 = undefined;
-            cursor.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, self.run.id), .{}) catch |err| return scratch.fail(err);
+            cursor.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, run.id), .{}) catch |err| return scratch.fail(err);
             cursor.file_reader = cursor.file.?.reader(scratch.io, buffer);
             cursor.file_reader.seekTo(offset) catch |err| {
                 cursor.file.?.close(scratch.io);
@@ -921,10 +968,11 @@ test "[property] - [spill]: a spool reads back its records in order, twice and f
         random.bytes(value[0..value_len]);
         record.* = .{ .key = key[0..key_len], .value = value[0..value_len] };
     }
-    for ([_]Place{ .memory, .{ .disk = parent } }) |place| {
+    // A 64-byte buffer opens a run at once; 1 MiB holds every record, and writes nothing.
+    for ([_]Place{ .memory, .{ .disk = parent } }) |place| for ([_]usize{ 64, 1 << 20 }) |buffer_bytes| {
         var scratch = Scratch.init(allocator, io, place);
         defer scratch.deinit();
-        var spool = try Spool.init(allocator, &scratch, 64);
+        var spool = try Spool.init(allocator, &scratch, buffer_bytes);
         defer spool.deinit();
         for (records, &offsets) |record, *offset| {
             const split = record.value.len / 3;
@@ -955,7 +1003,8 @@ test "[property] - [spill]: a spool reads back its records in order, twice and f
         var past_end = try spool.reader(spool.len, &buffer);
         defer past_end.deinit();
         try std.testing.expectEqual(null, try past_end.next());
-    }
+        try std.testing.expectEqual(buffer_bytes == 64, scratch.written > 0);
+    };
 }
 
 test "[unit] - [spill]: 256 spools written in turn each read back their own records, holding only their write buffers on disk" {
@@ -976,8 +1025,10 @@ test "[unit] - [spill]: 256 spools written in turn each read back their own reco
         spool.* = try Spool.init(allocator, &scratch, 512);
         made += 1;
     }
-    const held = counting.allocated_bytes - counting.freed_bytes;
+    // By round 20 every spool has outgrown its buffer and opened its run.
+    var held: usize = 0;
     for (0..40) |round| {
+        if (round == 20) held = counting.allocated_bytes - counting.freed_bytes;
         for (&spools, 0..) |*spool, index| {
             var key: [4]u8 = undefined;
             std.mem.writeInt(u32, &key, @intCast(index * 1000 + round), .big);

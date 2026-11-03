@@ -1031,7 +1031,11 @@ test "[unit] - [decoy job]: the report names every setting and count" {
 fn runCommand(args: []const []const u8, buffer: []u8, diagnostic: *command.Diagnostic) ![]const u8 {
     var cursor = cli.Args.init(args);
     var writer = std.Io.Writer.fixed(buffer);
-    try decoy_command.run(std.testing.allocator, std.testing.io, &cursor, &writer, diagnostic);
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(parent);
+    try decoy_command.run(std.testing.allocator, std.testing.io, &cursor, parent, &writer, diagnostic);
     return writer.buffered();
 }
 
