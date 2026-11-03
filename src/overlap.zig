@@ -178,14 +178,13 @@ pub const Example = struct {
 };
 
 /// Records whose identifier, or whose sequence, equals an earlier record's, counted in fixed
-/// memory through `spill`: identifiers and sequences are sorted, and each run of equal keys counts
-/// beyond its first. Disk use is one copy of every identifier and sequence.
+/// memory through `spill`: identifiers and sequences are sorted, and each group of equal keys
+/// counts beyond its first. Disk use is one copy of every identifier and sequence.
 pub const Duplicates = struct {
     allocator: std.mem.Allocator,
     names: spill.Sorter,
-    /// Keyed by sequence, a zero byte, the record number (big-endian), then the identifier: equal
-    /// sequences sort together in input order, the first record's identifier in its key.
-    /// Sequences hold only letters, so the zero byte ends the sequence.
+    /// Keyed by sequence, valued by the record number (big-endian) and the identifier: equal
+    /// sequences sort together in input order, the first record's identifier first.
     sequences: spill.Sorter,
     records: u64 = 0,
 
@@ -201,11 +200,10 @@ pub const Duplicates = struct {
     /// Adds one record. Its identifier is `prefix` followed by `identifier`, as a decoy's tag
     /// written in front of its target's identifier.
     pub fn add(self: *Duplicates, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
-        try self.names.addParts(&.{ prefix, identifier });
-        var record: [9]u8 = undefined;
-        record[0] = 0;
-        std.mem.writeInt(u64, record[1..9], self.records, .big);
-        try self.sequences.addParts(&.{ sequence, &record, prefix, identifier });
+        try self.names.add(&.{ prefix, identifier }, &.{});
+        var record: [8]u8 = undefined;
+        std.mem.writeInt(u64, &record, self.records, .big);
+        try self.sequences.add(&.{sequence}, &.{ &record, prefix, identifier });
         self.records += 1;
     }
 
@@ -232,49 +230,44 @@ pub const Duplicates = struct {
         defer identifier_examples.deinit(self.allocator);
         var sequence_examples: std.ArrayList(Example) = .empty;
         defer sequence_examples.deinit(self.allocator);
-        result.identifiers = try countRuns(self.allocator, &self.names, max_examples, &identifier_examples, false);
-        result.sequences = try countRuns(self.allocator, &self.sequences, max_examples, &sequence_examples, true);
+        result.identifiers = try countGroups(self.allocator, &self.names, max_examples, &identifier_examples, false);
+        result.sequences = try countGroups(self.allocator, &self.sequences, max_examples, &sequence_examples, true);
         result.identifier_examples = try identifier_examples.toOwnedSlice(self.allocator);
         result.sequence_examples = try sequence_examples.toOwnedSlice(self.allocator);
         return result;
     }
 
-    /// Counts keys beyond the first of each run of equal keys, listing the first runs of two or
-    /// more. With `sequence_keys`, keys compare up to their zero byte, and an example is labeled by
-    /// the identifier at the end of its first key.
-    fn countRuns(allocator: std.mem.Allocator, sorter: *spill.Sorter, max_examples: usize, examples: *std.ArrayList(Example), sequence_keys: bool) spill.Error!u64 {
-        var merger = try sorter.finish();
-        defer merger.deinit();
-        var group: std.ArrayList(u8) = .empty;
-        defer group.deinit(allocator);
+    /// Counts records beyond the first of each group of equal keys, listing the first groups of
+    /// two or more: by their key, or with `by_identifier`, by the identifier in their first
+    /// record's value.
+    fn countGroups(allocator: std.mem.Allocator, sorter: *spill.Sorter, max_examples: usize, examples: *std.ArrayList(Example), by_identifier: bool) spill.Error!u64 {
+        var sorted = try sorter.finish();
+        defer sorted.deinit();
+        var reader = try sorted.reader();
+        defer reader.deinit();
+        var groups = spill.Groups(spill.wholeKey).init(allocator, &reader);
+        defer groups.deinit();
         var label: std.ArrayList(u8) = .empty;
         defer label.deinit(allocator);
-        var size: u32 = 0;
         var duplicates: u64 = 0;
-        while (true) {
-            const record = try merger.next();
-            const key: ?[]const u8 = if (record) |found| (if (sequence_keys) found[0..std.mem.indexOfScalar(u8, found, 0).?] else found) else null;
-            if (key != null and size > 0 and std.mem.eql(u8, key.?, group.items)) {
-                size += 1;
-                continue;
-            }
-            if (size >= 2) {
-                duplicates += size - 1;
-                if (examples.items.len < max_examples) {
-                    const text = try allocator.dupe(u8, if (sequence_keys) label.items else group.items);
-                    errdefer allocator.free(text);
-                    try examples.append(allocator, .{ .identifier = text, .records = size });
-                }
-            }
-            const found = record orelse return duplicates;
-            group.clearRetainingCapacity();
-            try group.appendSlice(allocator, key.?);
-            if (sequence_keys) {
+        while (try groups.nextGroup()) {
+            const first = (try groups.next()).?;
+            var size: u32 = 1;
+            const listed = examples.items.len < max_examples;
+            if (listed and by_identifier) {
                 label.clearRetainingCapacity();
-                try label.appendSlice(allocator, found[key.?.len + 9 ..]);
+                try label.appendSlice(allocator, first.value[8..]);
             }
-            size = 1;
+            while (try groups.next()) |_| size += 1;
+            if (size < 2) continue;
+            duplicates += size - 1;
+            if (listed) {
+                const text = try allocator.dupe(u8, if (by_identifier) label.items else groups.key.items);
+                errdefer allocator.free(text);
+                try examples.append(allocator, .{ .identifier = text, .records = size });
+            }
         }
+        return duplicates;
     }
 };
 

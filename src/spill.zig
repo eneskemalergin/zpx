@@ -4,7 +4,9 @@
 //! what disk mode writes. Records that fit one buffer never leave it, and then no scratch
 //! directory is made.
 //!
-//! A record is a key, compared byte by byte.
+//! A record is a key and a value, each framed by its length as a LEB128 varint. Records come out
+//! by key bytes, then value bytes: one total order, so the output never depends on the buffer
+//! size, the fan-in, or the place.
 
 const std = @import("std");
 
@@ -128,6 +130,12 @@ pub const Scratch = struct {
     }
 };
 
+/// A key and its value, borrowed from the sorted data until the next read.
+pub const Record = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
 /// Sorts records in fixed memory. `capacity` and `merge_width` are `BUFFER_BYTES` and `FAN_IN`
 /// except in tests, which lower them so that every path spills and merges in rounds.
 pub const Sorter = struct {
@@ -135,7 +143,7 @@ pub const Sorter = struct {
     scratch: *Scratch,
     capacity: usize = BUFFER_BYTES,
     merge_width: usize = FAN_IN,
-    /// Keys, packed in the order added.
+    /// Each record's key and value, packed in the order added.
     bytes: std.ArrayList(u8) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     /// Runs written, in the order of the records they hold.
@@ -146,9 +154,10 @@ pub const Sorter = struct {
     radix_counts: []u32 = &.{},
 
     /// `prefix` is the key's first 8 bytes, big-endian, padded with zero bytes: integer order is
-    /// byte order on those bytes.
-    const Entry = struct { prefix: u64, start: u32, key_len: u32 };
-    /// Buffer bytes one record costs besides its key: its entry and the radix sort's copy.
+    /// byte order on those bytes. The value follows the key in `bytes`.
+    const Entry = struct { prefix: u64, start: u32, key_len: u32, value_len: u32 };
+    /// Buffer bytes one record costs besides its key and value: its entry and the radix sort's
+    /// copy.
     const entry_cost = 2 * @sizeOf(Entry);
 
     pub fn init(allocator: std.mem.Allocator, scratch: *Scratch) Sorter {
@@ -165,49 +174,53 @@ pub const Sorter = struct {
         self.allocator.free(self.radix_counts);
     }
 
-    pub fn add(self: *Sorter, key: []const u8) Error!void {
-        return self.addParts(&.{key});
-    }
-
-    /// Adds a record whose key is `parts` joined, without joining them first.
-    pub fn addParts(self: *Sorter, parts: []const []const u8) Error!void {
-        var key_len: usize = 0;
-        for (parts) |part| key_len += part.len;
+    /// Adds a record whose key is `key` joined and whose value is `value` joined, without joining
+    /// them first.
+    pub fn add(self: *Sorter, key: []const []const u8, value: []const []const u8) Error!void {
+        const key_len = joinedLen(key);
+        const value_len = joinedLen(value);
+        const len = key_len + value_len;
         const used = self.bytes.items.len + self.entries.items.len * entry_cost;
-        if (self.entries.items.len > 0 and used + key_len + entry_cost > self.capacity) try self.spill();
-        if (self.bytes.items.len + key_len > std.math.maxInt(u32)) return error.InputTooLarge;
+        if (self.entries.items.len > 0 and used + len + entry_cost > self.capacity) try self.spill();
+        if (self.bytes.items.len + len > std.math.maxInt(u32)) return error.InputTooLarge;
         const start = self.bytes.items.len;
-        try self.bytes.ensureUnusedCapacity(self.allocator, key_len);
-        for (parts) |part| self.bytes.appendSliceAssumeCapacity(part);
-        const key = self.bytes.items[start..][0..key_len];
-        var prefix: [8]u8 = @splat(0);
-        @memcpy(prefix[0..@min(8, key_len)], key[0..@min(8, key_len)]);
+        try self.bytes.ensureUnusedCapacity(self.allocator, len);
+        for (key) |part| self.bytes.appendSliceAssumeCapacity(part);
+        for (value) |part| self.bytes.appendSliceAssumeCapacity(part);
         try self.entries.append(self.allocator, .{
-            .prefix = std.mem.readInt(u64, &prefix, .big),
+            .prefix = prefixOf(self.bytes.items[start..][0..key_len]),
             .start = @intCast(start),
             .key_len = @intCast(key_len),
+            .value_len = @intCast(value_len),
         });
     }
 
-    fn keyOf(self: *const Sorter, entry: Entry) []const u8 {
-        return self.bytes.items[entry.start..][0..entry.key_len];
+    fn joinedLen(parts: []const []const u8) usize {
+        var len: usize = 0;
+        for (parts) |part| len += part.len;
+        return len;
+    }
+
+    fn recordOf(bytes: []const u8, entry: Entry) Record {
+        const record = bytes[entry.start..][0 .. entry.key_len + entry.value_len];
+        return .{ .key = record[0..entry.key_len], .value = record[entry.key_len..] };
     }
 
     fn lessThan(self: *const Sorter, a: Entry, b: Entry) bool {
-        return std.mem.order(u8, self.keyOf(a), self.keyOf(b)) == .lt;
+        return order(recordOf(self.bytes.items, a), recordOf(self.bytes.items, b)) == .lt;
     }
 
-    fn prefixOf(entry: Entry) u64 {
+    fn entryPrefix(entry: Entry) u64 {
         return entry.prefix;
     }
 
     /// A radix sort by the 8-byte prefix, then, within each run of equal prefixes, a sort by the
-    /// whole key.
+    /// whole key and value.
     fn sortBuffer(self: *Sorter) Error!void {
         const entries = self.entries.items;
         if (self.radix_counts.len == 0) self.radix_counts = try self.allocator.alloc(u32, 1 << 16);
         try self.radix_scratch.resize(self.allocator, entries.len);
-        sort.radix(Entry, 16, entries, self.radix_scratch.items, self.radix_counts, prefixOf);
+        sort.radix(Entry, 16, entries, self.radix_scratch.items, self.radix_counts, entryPrefix);
         var at: usize = 0;
         while (at < entries.len) {
             var end = at + 1;
@@ -222,18 +235,24 @@ pub const Sorter = struct {
         if (self.write_buffer.len == 0) self.write_buffer = try self.allocator.alloc(u8, WRITE_BYTES);
         var run = try RunWriter.open(self.scratch, self.write_buffer);
         try self.runs.append(self.allocator, run.id);
-        for (self.entries.items) |entry| try run.record(self.keyOf(entry));
+        for (self.entries.items) |entry| try run.record(recordOf(self.bytes.items, entry));
         try run.close();
         self.bytes.clearRetainingCapacity();
         self.entries.clearRetainingCapacity();
     }
 
-    /// Ends adding and returns the records in order. Merges runs in rounds of `merge_width` until
-    /// at most that many remain.
-    pub fn finish(self: *Sorter) Error!Merger {
+    /// Ends adding and returns the records in order, which the sorted data takes over: the sorter
+    /// is empty again. Merges runs in rounds of `merge_width` until at most that many remain.
+    pub fn finish(self: *Sorter) Error!Sorted {
+        var sorted = Sorted{ .allocator = self.allocator, .scratch = self.scratch };
         if (self.runs.items.len == 0) {
             try self.sortBuffer();
-            return .{ .sorter = self };
+            sorted.bytes = self.bytes;
+            sorted.entries = self.entries;
+            self.bytes = .empty;
+            self.entries = .empty;
+            self.radix_scratch.clearAndFree(self.allocator);
+            return sorted;
         }
         if (self.entries.items.len > 0) try self.spill();
         self.bytes.clearAndFree(self.allocator);
@@ -241,29 +260,62 @@ pub const Sorter = struct {
         self.radix_scratch.clearAndFree(self.allocator);
         while (self.runs.items.len > self.merge_width) {
             var next: std.ArrayList(u32) = .empty;
-            errdefer next.deinit(self.allocator);
+            errdefer {
+                for (next.items) |id| self.scratch.freeRun(id);
+                next.deinit(self.allocator);
+            }
             var at: usize = 0;
             while (at < self.runs.items.len) : (at += self.merge_width) {
                 const group = self.runs.items[at..@min(at + self.merge_width, self.runs.items.len)];
-                var merger = try Merger.open(self, group);
-                defer merger.deinit();
+                var reader = try Reader.open(self.allocator, self.scratch, group);
+                defer reader.deinit();
                 var run = try RunWriter.open(self.scratch, self.write_buffer);
                 try next.append(self.allocator, run.id);
-                while (try merger.next()) |key| try run.record(key);
+                while (try reader.next()) |record| try run.record(record);
                 try run.close();
-                for (group) |id| self.scratch.freeRun(id);
             }
+            for (self.runs.items) |id| self.scratch.freeRun(id);
             self.runs.deinit(self.allocator);
             self.runs = next;
         }
-        return Merger.open(self, self.runs.items);
+        sorted.runs = self.runs;
+        self.runs = .empty;
+        return sorted;
     }
 };
 
-/// The records of a finished sorter, in order: the sorted buffer, or a merge of runs.
-pub const Merger = struct {
-    sorter: *Sorter,
-    /// Without runs: the next entry of the sorted buffer.
+/// Records in order, from `Sorter.finish`: the sorted buffer, or runs to merge. They can be read
+/// any number of times, one reader at a time.
+pub const Sorted = struct {
+    allocator: std.mem.Allocator,
+    scratch: *Scratch,
+    /// Without runs: the sorted buffer.
+    bytes: std.ArrayList(u8) = .empty,
+    entries: std.ArrayList(Sorter.Entry) = .empty,
+    runs: std.ArrayList(u32) = .empty,
+
+    /// Frees the buffer and removes the runs.
+    pub fn deinit(self: *Sorted) void {
+        self.bytes.deinit(self.allocator);
+        self.entries.deinit(self.allocator);
+        for (self.runs.items) |id| self.scratch.freeRun(id);
+        self.runs.deinit(self.allocator);
+    }
+
+    /// A reader from the first record; it borrows the sorted data.
+    pub fn reader(self: *const Sorted) Error!Reader {
+        if (self.runs.items.len > 0) return Reader.open(self.allocator, self.scratch, self.runs.items);
+        return .{ .allocator = self.allocator, .scratch = self.scratch, .bytes = self.bytes.items, .entries = self.entries.items };
+    }
+};
+
+/// Reads sorted records: the entries of a sorted buffer, or a merge of runs.
+pub const Reader = struct {
+    allocator: std.mem.Allocator,
+    scratch: *Scratch,
+    /// Without runs: the sorted buffer and its next entry.
+    bytes: []const u8 = &.{},
+    entries: []const Sorter.Entry = &.{},
     index: usize = 0,
     cursors: []Cursor = &.{},
     heap: []u32 = &.{},
@@ -271,15 +323,13 @@ pub const Merger = struct {
     /// The cursor whose record `next` returned last, to advance on the next call.
     pending: ?u32 = null,
 
-    fn open(sorter: *Sorter, runs: []const u32) Error!Merger {
-        const allocator = sorter.allocator;
-        const scratch = sorter.scratch;
-        var merger = Merger{ .sorter = sorter };
-        errdefer merger.deinit();
-        merger.cursors = try allocator.alloc(Cursor, runs.len);
-        for (merger.cursors, runs) |*cursor, id| cursor.* = .{ .id = id };
-        merger.heap = try allocator.alloc(u32, runs.len);
-        for (merger.cursors) |*cursor| {
+    fn open(allocator: std.mem.Allocator, scratch: *Scratch, runs: []const u32) Error!Reader {
+        var self = Reader{ .allocator = allocator, .scratch = scratch };
+        errdefer self.deinit();
+        self.cursors = try allocator.alloc(Cursor, runs.len);
+        for (self.cursors, runs) |*cursor, id| cursor.* = .{ .id = id };
+        self.heap = try allocator.alloc(u32, runs.len);
+        for (self.cursors) |*cursor| {
             if (scratch.place == .memory) {
                 cursor.fixed = .fixed(scratch.memory_runs.items[cursor.id].items);
             } else {
@@ -288,41 +338,39 @@ pub const Merger = struct {
                 cursor.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, cursor.id), .{}) catch |err| return scratch.fail(err);
                 cursor.file_reader = cursor.file.?.readerStreaming(scratch.io, cursor.buffer);
             }
-            try cursor.advance(scratch);
+            try cursor.advance(allocator, scratch);
         }
-        for (merger.cursors, 0..) |*cursor, index| {
+        for (self.cursors, 0..) |*cursor, index| {
             if (cursor.done) continue;
-            merger.heap[merger.size] = @intCast(index);
-            merger.size += 1;
-            merger.siftUp(merger.size - 1);
+            self.heap[self.size] = @intCast(index);
+            self.size += 1;
+            self.siftUp(self.size - 1);
         }
-        return merger;
+        return self;
     }
 
-    pub fn deinit(self: *Merger) void {
-        const allocator = self.sorter.allocator;
+    pub fn deinit(self: *Reader) void {
         for (self.cursors) |*cursor| {
-            if (cursor.file) |file| file.close(self.sorter.scratch.io);
-            allocator.free(cursor.buffer);
-            cursor.long.deinit(allocator);
+            if (cursor.file) |file| file.close(self.scratch.io);
+            self.allocator.free(cursor.buffer);
+            cursor.long.deinit(self.allocator);
         }
-        allocator.free(self.cursors);
-        allocator.free(self.heap);
+        self.allocator.free(self.cursors);
+        self.allocator.free(self.heap);
     }
 
-    /// The next key, valid until the next call.
-    pub fn next(self: *Merger) Error!?[]const u8 {
-        const sorter = self.sorter;
+    /// The next record, valid until the next call.
+    pub fn next(self: *Reader) Error!?Record {
         if (self.cursors.len == 0) {
-            if (self.index == sorter.entries.items.len) return null;
-            const entry = sorter.entries.items[self.index];
+            if (self.index == self.entries.len) return null;
+            const entry = self.entries[self.index];
             self.index += 1;
-            return sorter.keyOf(entry);
+            return Sorter.recordOf(self.bytes, entry);
         }
         if (self.pending) |top| {
             self.pending = null;
             const cursor = &self.cursors[top];
-            try cursor.advance(sorter.scratch);
+            try cursor.advance(self.allocator, self.scratch);
             if (cursor.done) {
                 self.size -= 1;
                 self.heap[0] = self.heap[self.size];
@@ -332,14 +380,17 @@ pub const Merger = struct {
         if (self.size == 0) return null;
         const top = self.heap[0];
         self.pending = top;
-        return self.cursors[top].key;
+        return self.cursors[top].record;
     }
 
-    fn less(self: *const Merger, a: u32, b: u32) bool {
-        return std.mem.order(u8, self.cursors[a].key, self.cursors[b].key) == .lt;
+    fn less(self: *const Reader, a: u32, b: u32) bool {
+        const first = &self.cursors[a];
+        const second = &self.cursors[b];
+        if (first.prefix != second.prefix) return first.prefix < second.prefix;
+        return order(first.record, second.record) == .lt;
     }
 
-    fn siftUp(self: *Merger, start: usize) void {
+    fn siftUp(self: *Reader, start: usize) void {
         var at = start;
         while (at > 0) {
             const parent = (at - 1) / 2;
@@ -349,7 +400,7 @@ pub const Merger = struct {
         }
     }
 
-    fn siftDown(self: *Merger, start: usize) void {
+    fn siftDown(self: *Reader, start: usize) void {
         var at = start;
         while (true) {
             var smallest = at;
@@ -362,6 +413,84 @@ pub const Merger = struct {
         }
     }
 };
+
+/// Hands out sorted records a group at a time: a group is the records whose keys agree on their
+/// first `compared(key)` bytes, which must be one length for every key of a group. The group's
+/// compared bytes stay readable in `key` until the next group starts.
+pub fn Groups(comptime compared: fn (key: []const u8) usize) type {
+    return struct {
+        allocator: std.mem.Allocator,
+        reader: *Reader,
+        key: std.ArrayList(u8) = .empty,
+        /// The current group's first record, not yet handed out.
+        first: ?Record = null,
+        /// The next group's first record, read past the current group's end.
+        ahead: ?Record = null,
+        started: bool = false,
+        done: bool = false,
+
+        const Self = @This();
+
+        pub fn init(allocator: std.mem.Allocator, reader: *Reader) Self {
+            return .{ .allocator = allocator, .reader = reader };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.key.deinit(self.allocator);
+        }
+
+        /// Starts the next group, passing over what the current one has left; false when no
+        /// records remain.
+        pub fn nextGroup(self: *Self) Error!bool {
+            if (self.started) {
+                while (try self.next()) |_| {}
+            }
+            const first = self.ahead orelse (try self.reader.next()) orelse return false;
+            self.ahead = null;
+            self.started = true;
+            self.key.clearRetainingCapacity();
+            try self.key.appendSlice(self.allocator, first.key[0..compared(first.key)]);
+            self.first = first;
+            return true;
+        }
+
+        /// The current group's next record, valid until the next call, or null at the group's
+        /// end.
+        pub fn next(self: *Self) Error!?Record {
+            if (self.first) |record| {
+                self.first = null;
+                return record;
+            }
+            if (self.ahead != null or self.done) return null;
+            const record = (try self.reader.next()) orelse {
+                self.done = true;
+                return null;
+            };
+            if (std.mem.eql(u8, record.key[0..compared(record.key)], self.key.items)) return record;
+            self.ahead = record;
+            return null;
+        }
+    };
+}
+
+/// Groups by the whole key.
+pub fn wholeKey(key: []const u8) usize {
+    return key.len;
+}
+
+/// A key's first 8 bytes, big-endian, padded with zero bytes.
+fn prefixOf(key: []const u8) u64 {
+    if (key.len >= 8) return std.mem.readInt(u64, key[0..8], .big);
+    var prefix: [8]u8 = @splat(0);
+    @memcpy(prefix[0..key.len], key);
+    return std.mem.readInt(u64, &prefix, .big);
+}
+
+/// Record order: by key bytes, then value bytes.
+fn order(a: Record, b: Record) std.math.Order {
+    const by_key = std.mem.order(u8, a.key, b.key);
+    return if (by_key != .eq) by_key else std.mem.order(u8, a.value, b.value);
+}
 
 const READ_BYTES = 64 << 10;
 const WRITE_BYTES = 128 << 10;
@@ -406,15 +535,48 @@ const RunWriter = struct {
         }
     }
 
-    fn record(self: *RunWriter, key: []const u8) Error!void {
+    /// Writes the key's length and the value's as LEB128 varints, then the key and the value.
+    fn record(self: *RunWriter, found: Record) Error!void {
         const out = self.writer();
-        var len: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len, @intCast(key.len), .little);
-        out.writeAll(&len) catch return self.failed();
-        out.writeAll(key) catch return self.failed();
-        self.scratch.written += 4 + key.len;
+        var lengths: [10]u8 = undefined;
+        const key_end = putVarint(&lengths, @intCast(found.key.len));
+        const end = key_end + putVarint(lengths[key_end..], @intCast(found.value.len));
+        out.writeAll(lengths[0..end]) catch return self.failed();
+        out.writeAll(found.key) catch return self.failed();
+        out.writeAll(found.value) catch return self.failed();
+        self.scratch.written += end + found.key.len + found.value.len;
     }
 };
+
+/// Writes `value` as a LEB128 varint at the start of `out`, which holds at least 5 bytes, and
+/// returns its length.
+fn putVarint(out: []u8, value: u32) usize {
+    var rest = value;
+    var len: usize = 0;
+    while (rest >= 0x80) : (rest >>= 7) {
+        out[len] = @as(u8, @truncate(rest)) | 0x80;
+        len += 1;
+    }
+    out[len] = @intCast(rest);
+    return len + 1;
+}
+
+/// Reads a LEB128 varint of at most 32 bits, from the buffered bytes when they hold it.
+fn takeVarint(in: *std.Io.Reader) std.Io.Reader.TakeLeb128Error!u32 {
+    const buffered = in.buffered();
+    if (buffered.len >= 5) {
+        var value: u32 = 0;
+        for (buffered[0..5], 0..) |byte, index| {
+            value |= @as(u32, byte & 0x7f) << @intCast(7 * index);
+            if (byte < 0x80) {
+                in.toss(index + 1);
+                return value;
+            }
+        }
+        return error.Overflow;
+    }
+    return in.takeLeb128(u32);
+}
 
 /// Reads one run back, a record at a time. A record that fits the read buffer is borrowed from
 /// it until the next `advance`; a longer one is copied into `long`.
@@ -423,7 +585,9 @@ const Cursor = struct {
     file_reader: std.Io.File.Reader = undefined,
     fixed: std.Io.Reader = undefined,
     buffer: []u8 = &.{},
-    key: []const u8 = &.{},
+    record: Record = .{ .key = &.{}, .value = &.{} },
+    /// The record's first 8 key bytes, as `Sorter.Entry.prefix`.
+    prefix: u64 = 0,
     long: std.ArrayList(u8) = .empty,
     done: bool = false,
     id: u32,
@@ -436,30 +600,34 @@ const Cursor = struct {
         return scratch.fail(if (self.file != null) self.file_reader.err orelse error.ReadFailed else error.ReadFailed);
     }
 
-    fn advance(self: *Cursor, scratch: *Scratch) Error!void {
+    fn advance(self: *Cursor, allocator: std.mem.Allocator, scratch: *Scratch) Error!void {
         const in = self.reader();
-        var len: [4]u8 = undefined;
-        in.readSliceAll(&len) catch |err| switch (err) {
+        const key_len = takeVarint(in) catch |err| switch (err) {
             error.EndOfStream => {
                 self.done = true;
                 return;
             },
             else => return self.failed(scratch),
         };
-        const key_len = std.mem.readInt(u32, &len, .little);
-        if (in.buffer.len >= key_len) {
-            self.key = in.take(key_len) catch return self.failed(scratch);
-            return;
-        }
-        try self.long.resize(scratch.allocator, key_len);
-        in.readSliceAll(self.long.items) catch return self.failed(scratch);
-        self.key = self.long.items;
+        const value_len = takeVarint(in) catch return self.failed(scratch);
+        const len = @as(usize, key_len) + value_len;
+        const bytes = if (in.buffer.len >= len) in.take(len) catch return self.failed(scratch) else blk: {
+            try self.long.resize(allocator, len);
+            in.readSliceAll(self.long.items) catch return self.failed(scratch);
+            break :blk self.long.items;
+        };
+        self.record = .{ .key = bytes[0..key_len], .value = bytes[key_len..] };
+        self.prefix = prefixOf(self.record.key);
     }
 };
 
 // --- Tests ---
 
-test "[property] - [spill]: keys come out sorted, at every buffer size, on disk and in memory" {
+fn upToZero(key: []const u8) usize {
+    return std.mem.indexOfScalar(u8, key, 0) orelse key.len;
+}
+
+test "[property] - [spill]: records come out by key, then value, at every buffer size and fan-in, on disk and in memory, and read twice alike" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -469,21 +637,25 @@ test "[property] - [spill]: keys come out sorted, at every buffer size, on disk 
 
     var prng = std.Random.DefaultPrng.init(0x5917);
     const random = prng.random();
-    var bytes: [300][12]u8 = undefined;
-    var keys: [300][]const u8 = undefined;
+    var key_bytes: [300][12]u8 = undefined;
+    var value_bytes: [300][6]u8 = undefined;
+    var records: [300]Record = undefined;
     for (0..30) |round| {
-        const count = random.uintAtMost(usize, keys.len);
-        for (keys[0..count], bytes[0..count]) |*key, *buffer| {
-            const len = random.uintAtMost(usize, buffer.len);
-            // Few letters, so equal keys and shared prefixes occur.
-            for (buffer[0..len]) |*byte| byte.* = "ABC"[random.uintLessThan(usize, 3)];
-            key.* = buffer[0..len];
+        const count = random.uintAtMost(usize, records.len);
+        for (records[0..count], key_bytes[0..count], value_bytes[0..count]) |*record, *key, *value| {
+            // Few letters, so equal keys, equal records, and shared prefixes occur.
+            const key_len = random.uintAtMost(usize, key.len);
+            for (key[0..key_len]) |*byte| byte.* = "ABC"[random.uintLessThan(usize, 3)];
+            const value_len = random.uintAtMost(usize, value.len);
+            for (value[0..value_len]) |*byte| byte.* = "xy"[random.uintLessThan(usize, 2)];
+            record.* = .{ .key = key[0..key_len], .value = value[0..value_len] };
         }
-        var expected: [300][]const u8 = undefined;
-        @memcpy(expected[0..count], keys[0..count]);
-        std.sort.insertion([]const u8, expected[0..count], {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
+        var expected: [300]Record = undefined;
+        @memcpy(expected[0..count], records[0..count]);
+        std.sort.insertion(Record, expected[0..count], {}, struct {
+            fn less(_: void, a: Record, b: Record) bool {
+                const by_key = std.mem.order(u8, a.key, b.key);
+                return by_key == .lt or (by_key == .eq and std.mem.order(u8, a.value, b.value) == .lt);
             }
         }.less);
         for ([_]Place{ .memory, .{ .disk = parent } }) |place| {
@@ -494,15 +666,57 @@ test "[property] - [spill]: keys come out sorted, at every buffer size, on disk 
                 defer sorter.deinit();
                 sorter.capacity = capacity;
                 sorter.merge_width = 2 + round % 3;
-                for (keys[0..count]) |key| try sorter.add(key);
-                var merger = try sorter.finish();
-                defer merger.deinit();
-                var seen: usize = 0;
-                while (try merger.next()) |key| : (seen += 1) try std.testing.expectEqualStrings(expected[seen], key);
-                try std.testing.expectEqual(count, seen);
+                for (records[0..count]) |record| {
+                    const split = record.key.len / 2;
+                    try sorter.add(&.{ record.key[0..split], record.key[split..] }, &.{record.value});
+                }
+                var sorted = try sorter.finish();
+                defer sorted.deinit();
+                for (0..2) |_| {
+                    var reader = try sorted.reader();
+                    defer reader.deinit();
+                    var seen: usize = 0;
+                    while (try reader.next()) |record| : (seen += 1) {
+                        try std.testing.expectEqualStrings(expected[seen].key, record.key);
+                        try std.testing.expectEqualStrings(expected[seen].value, record.value);
+                    }
+                    try std.testing.expectEqual(count, seen);
+                }
             }
         }
     }
+}
+
+test "[unit] - [spill]: groups hand out the records of one compared key, passing over a group left unread" {
+    const allocator = std.testing.allocator;
+    var scratch = Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var sorter = Sorter.init(allocator, &scratch);
+    defer sorter.deinit();
+    sorter.capacity = 1;
+    sorter.merge_width = 2;
+    for ([_][2][]const u8{
+        .{ "AC", "1" }, .{ "AB\x00y", "2" }, .{ "", "3" }, .{ "AB\x00x", "4" }, .{ "AB", "5" }, .{ "AC", "0" },
+    }) |record| try sorter.add(&.{record[0]}, &.{record[1]});
+    var sorted = try sorter.finish();
+    defer sorted.deinit();
+    var reader = try sorted.reader();
+    defer reader.deinit();
+    var groups = Groups(upToZero).init(allocator, &reader);
+    defer groups.deinit();
+
+    try std.testing.expect(try groups.nextGroup());
+    try std.testing.expectEqualStrings("", groups.key.items);
+    try std.testing.expectEqualStrings("3", (try groups.next()).?.value);
+    try std.testing.expectEqual(null, try groups.next());
+    try std.testing.expect(try groups.nextGroup());
+    try std.testing.expectEqualStrings("AB", groups.key.items);
+    for ([_][]const u8{ "5", "4", "2" }) |value| try std.testing.expectEqualStrings(value, (try groups.next()).?.value);
+    try std.testing.expectEqual(null, try groups.next());
+    try std.testing.expect(try groups.nextGroup());
+    try std.testing.expectEqualStrings("AC", groups.key.items);
+    try std.testing.expectEqualStrings("0", (try groups.next()).?.value);
+    try std.testing.expect(!try groups.nextGroup());
 }
 
 test "[unit] - [spill]: records that fit one buffer make no directory, and a spilled sort removes its directory" {
@@ -518,24 +732,26 @@ test "[unit] - [spill]: records that fit one buffer make no directory, and a spi
     for (0..100) |index| {
         var key: [8]u8 = undefined;
         std.mem.writeInt(u64, &key, 99 - index, .big);
-        try sorter.add(&key);
+        try sorter.add(&.{&key}, &.{});
     }
-    var merger = try sorter.finish();
+    var sorted = try sorter.finish();
+    var reader = try sorted.reader();
     var previous: u64 = 0;
-    while (try merger.next()) |found| {
-        const key = std.mem.readInt(u64, found[0..8], .big);
+    while (try reader.next()) |found| {
+        const key = std.mem.readInt(u64, found.key[0..8], .big);
         try std.testing.expect(key >= previous);
         previous = key;
     }
-    merger.deinit();
+    reader.deinit();
+    sorted.deinit();
     try std.testing.expectEqual(null, scratch.dir);
     try std.testing.expectEqual(0, scratch.written);
 
     sorter.capacity = 1;
-    for (0..10) |_| try sorter.add("key");
+    for (0..10) |_| try sorter.add(&.{"key"}, &.{"value"});
     var spilled = try sorter.finish();
-    spilled.deinit();
     try std.testing.expect(scratch.written > 0);
+    spilled.deinit();
     const name = scratch.name;
     sorter.deinit();
     scratch.deinit();
@@ -548,8 +764,8 @@ test "[failure] - [spill]: an unusable scratch parent fails with its path and ca
     var sorter = Sorter.init(std.testing.allocator, &scratch);
     defer sorter.deinit();
     sorter.capacity = 1;
-    try sorter.add("a");
-    try std.testing.expectError(error.ScratchFailed, sorter.add("b"));
+    try sorter.add(&.{"a"}, &.{});
+    try std.testing.expectError(error.ScratchFailed, sorter.add(&.{"b"}, &.{}));
     try std.testing.expectEqualStrings("/nonexistent/zpx-scratch-parent", scratch.path);
     try std.testing.expectEqual(error.FileNotFound, scratch.cause.?);
 }
