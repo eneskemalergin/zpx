@@ -434,6 +434,134 @@ test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies 
     try std.testing.expect(!std.mem.eql(u8, &first, try entrapper.make(record, 2, &again)));
 }
 
+/// Fisher-Yates within each class from the definition: classes in increasing order, each over its
+/// positions from the last down, each drawing from `generator`.
+fn shuffleWithinClassesWith(piece: []u8, classes: *const transform.Classes, generator: *random.Generator, positions: []u32) void {
+    for (0..26) |class| {
+        var len: usize = 0;
+        for (piece, 0..) |byte, position| {
+            if (classes.of[byte] != class) continue;
+            positions[len] = @intCast(position);
+            len += 1;
+        }
+        var i = len;
+        while (i > 1) {
+            i -= 1;
+            const j = generator.below(i + 1);
+            std.mem.swap(u8, &piece[positions[i]], &piece[positions[j]]);
+        }
+    }
+}
+
+/// The sequential reference of entrapment generation: piece `k`'s attempts drawn in turn from
+/// their own seeds, each checked against a plain list of the target side's pieces of five or more
+/// residues under I = L, until one is absent or every attempt is taken.
+fn referenceEntrapment(rule: rules.Rule, seed: u64, target_side: *const NaiveSet, record: fasta.Record, copy: u8, out: []u8, counts: *decoy.EntrapmentCounts) !void {
+    const finder = cleavage.SiteFinder.init(rule);
+    const classes = transform.Classes.init(rule);
+    var sites: [200]usize = undefined;
+    var positions: [200]u32 = undefined;
+    const sequence = record.sequence;
+    const site_count = if (sequence.len == 0) 0 else finder.find(sequence, &sites);
+    sites[site_count] = sequence.len;
+    const copy_part = [_]u8{copy};
+    const protein_seed = random.contentSeed(seed, &.{ "entrapment", &copy_part, record.identifier, sequence });
+    var start: usize = 0;
+    const ends = if (sequence.len == 0) sites[0..0] else sites[0 .. site_count + 1];
+    for (ends, 0..) |end, k| {
+        const piece = out[start..end];
+        counts.pieces += 1;
+        var attempt: u8 = 1;
+        while (attempt <= decoy.Entrapper.attempts) : (attempt += 1) {
+            @memcpy(piece, sequence[start..end]);
+            // Each attempt's own generator, made whether or not the piece draws.
+            var generator = random.Generator.init(random.pieceSeed(protein_seed, k, attempt));
+            shuffleWithinClassesWith(piece, &classes, &generator, &positions);
+            var folded: [200]u8 = undefined;
+            for (piece, folded[0..piece.len]) |byte, *into| into.* = residue.foldLetter(byte);
+            if (piece.len < decoy.Entrapper.checked_len or !target_side.has(folded[0..piece.len])) break;
+        }
+        if (attempt > 1) counts.pieces_reshuffled += 1;
+        if (attempt > decoy.Entrapper.attempts) {
+            @memcpy(piece, sequence[start..end]);
+            counts.pieces_kept += 1;
+        }
+        start = end;
+    }
+}
+
+test "[property] - [entrapment]: every generated protein and count equals the sequential reference with a plain set" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    const target_path = try std.fs.path.join(allocator, &.{ parent, "targets.fa" });
+    defer allocator.free(target_path);
+    const extra_path = try std.fs.path.join(allocator, &.{ parent, "entrapment.fa" });
+    defer allocator.free(extra_path);
+    const profile = try rules.resolve("trypsin-low");
+    var generator = random.Generator.init(77);
+    for (0..12) |round| {
+        // Short pieces over few letters, so shuffles land on target-side pieces, are drawn
+        // again, and some are kept.
+        var files: [2]std.Io.Writer.Allocating = .{ .init(allocator), .init(allocator) };
+        defer for (&files) |*file| file.deinit();
+        var target_side: NaiveSet = .{};
+        defer target_side.deinit(allocator);
+        var finder = cleavage.SiteFinder.init(profile.rule);
+        for (&files, 0..) |*file, which| {
+            for (0..@as(usize, @intCast(generator.below(25)))) |number| {
+                var sequence: [60]u8 = undefined;
+                const len: usize = @intCast(generator.below(sequence.len));
+                for (sequence[0..len]) |*byte| byte.* = "AAGGLIK"[@intCast(generator.below(7))];
+                try file.writer.print(">{c}{d}\n{s}\n", .{ "TE"[which], number, sequence[0..len] });
+                var sites: [60]usize = undefined;
+                const count = if (len == 0) 0 else finder.find(sequence[0..len], &sites);
+                sites[count] = len;
+                var start: usize = 0;
+                for (sites[0 .. count + @intFromBool(len > 0)]) |end| {
+                    if (end - start >= decoy.Entrapper.checked_len) try target_side.add(allocator, sequence[start..end], true);
+                    start = end;
+                }
+            }
+        }
+        target_side.finish(allocator);
+        try directory.dir.writeFile(io, .{ .sub_path = "targets.fa", .data = files[0].written() });
+        try directory.dir.writeFile(io, .{ .sub_path = "entrapment.fa", .data = files[1].written() });
+
+        const copies: u8 = @intCast(1 + round % 3);
+        const seed = generator.next();
+        const job_inputs = try inputs.Inputs.init(&.{ .{ .path = target_path, .role = .target }, .{ .path = extra_path, .role = .entrapment } });
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        var failure: inputs.Failure = .{};
+        const result = try decoy.run(allocator, io, .{ .options = .{ .profile = profile, .entrapment_copies = copies, .seed = seed }, .inputs = &job_inputs }, &output.writer, &failure);
+
+        var expected_counts: decoy.EntrapmentCounts = .{};
+        var targets = std.Io.Reader.fixed(files[0].written());
+        var target_reader = fasta.Reader.init(allocator, &targets, 0, .strict);
+        defer target_reader.deinit();
+        var written = std.Io.Reader.fixed(output.written());
+        var written_reader = fasta.Reader.init(allocator, &written, 0, .strict);
+        defer written_reader.deinit();
+        while (try target_reader.next()) |record| {
+            // The target, then its decoy, then each copy and its decoy.
+            _ = (try written_reader.next()).?;
+            _ = (try written_reader.next()).?;
+            for (1..@as(usize, copies) + 1) |copy| {
+                var expected: [60]u8 = undefined;
+                try referenceEntrapment(profile.rule, seed, &target_side, record, @intCast(copy), expected[0..record.sequence.len], &expected_counts);
+                const made = (try written_reader.next()).?;
+                try std.testing.expectEqualStrings(expected[0..record.sequence.len], made.sequence);
+                _ = (try written_reader.next()).?;
+            }
+        }
+        try std.testing.expectEqual(expected_counts, result.counts.entrapment);
+    }
+}
+
 // --- Overlap ---
 
 const NaiveSet = struct {

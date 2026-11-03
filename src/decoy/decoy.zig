@@ -175,7 +175,8 @@ pub const Decoyer = struct {
 /// piece is shuffled within the rule's letter classes (`transform.Classes`), so the entrapment
 /// protein keeps the target's sites, piece lengths, and composition. A piece of at least
 /// `checked_len` residues whose shuffle equals a target-side piece under I = L is shuffled again,
-/// up to `attempts` times, and then left as the target's piece.
+/// up to `attempts` times, and then left as the target's piece. Attempt `a` of piece `k` shuffles
+/// the target's piece afresh from `random.pieceSeed(protein_seed, k, a)`.
 pub const Entrapper = struct {
     allocator: std.mem.Allocator,
     finder: cleavage.SiteFinder,
@@ -243,27 +244,39 @@ pub const Entrapper = struct {
         try self.positions.resize(self.allocator, sequence.len);
         const out = self.out.items;
         @memcpy(out, sequence);
-        const copy_part = [_]u8{copy};
-        var generator = random.Generator.init(random.contentSeed(self.seed, &.{ "entrapment", &copy_part, record.identifier, sequence }));
+        const protein_seed = self.proteinSeed(record, copy);
         var start: usize = 0;
-        for (sites) |end| {
+        for (sites, 0..) |end, k| {
             const piece = out[start..end];
             counts.pieces += 1;
-            var tries: usize = 0;
-            while (true) {
-                transform.shuffleWithinClasses(piece, &self.classes, &generator, self.positions.items);
+            var attempt: u8 = 1;
+            while (true) : (attempt += 1) {
+                self.shuffle(piece, sequence[start..end], protein_seed, k, attempt);
                 if (piece.len < checked_len or !index.contains(piece)) break;
-                tries += 1;
-                if (tries == attempts) {
+                if (attempt == attempts) {
                     @memcpy(piece, sequence[start..end]);
                     counts.pieces_kept += 1;
                     break;
                 }
             }
-            if (tries > 0) counts.pieces_reshuffled += 1;
+            if (attempt > 1) counts.pieces_reshuffled += 1;
             start = end;
         }
         return out;
+    }
+
+    /// The seed copy `copy` of `record` draws its pieces from.
+    pub fn proteinSeed(self: *const Entrapper, record: fasta.Record, copy: u8) u64 {
+        const copy_part = [_]u8{copy};
+        return random.contentSeed(self.seed, &.{ "entrapment", &copy_part, record.identifier, record.sequence });
+    }
+
+    /// Writes attempt `attempt` of piece `k` to `piece`: the target's piece `target`, shuffled
+    /// within the rule's classes. `piece` and `target` have one length, at most the longest
+    /// protein `make` has seen.
+    pub fn shuffle(self: *Entrapper, piece: []u8, target: []const u8, protein_seed: u64, k: usize, attempt: u8) void {
+        @memcpy(piece, target);
+        transform.shuffleWithinClasses(piece, &self.classes, random.pieceSeed(protein_seed, k, attempt), self.positions.items);
     }
 
     /// The ends of `sequence`'s pieces: its sites, then its length (none for an empty protein).
