@@ -63,7 +63,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         }
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
+        var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{});
         defer analysis.deinit();
         var checker = try check.Checker.init(allocator, &.{}, "rev_", &analysis, &spill_area);
         defer checker.deinit();
@@ -156,10 +156,11 @@ test "[property] - [check]: every count equals a naive recount of the records" {
                     }
                 }
             }
-            try std.testing.expectEqual(occurrences, report.records.occurrences.values[group]);
-            try std.testing.expectEqual(shared, report.records.shared.values[group]);
-            const found = report.overlap.?.peptides;
-            try std.testing.expectEqual(distinct, ([4]usize{ found.targets, found.contaminants, found.entrapment, found.decoys })[group]);
+            const found = report.peptides.?;
+            try std.testing.expectEqual(occurrences, byRole(found.occurrences)[group]);
+            try std.testing.expectEqual(shared, byRole(found.shared)[group]);
+            try std.testing.expectEqual(distinct, byRole(found.distinct)[group]);
+            try std.testing.expectEqual(distinct - shared, byRole(found.unique)[group]);
         }
     }
 }
@@ -173,20 +174,17 @@ const Summary = struct {
     duplicate_sequences: usize,
     identifier_examples: usize,
     sequence_examples: usize,
-    occurrences: [4]usize,
-    shared: [4]usize,
-    peptides: [4]usize,
-    shared_exact: usize,
-    shared_il: usize,
-    unique_ratio: f64,
-    length_distance: f64,
-    mass_distance: f64,
+    peptides: overlap.Peptides,
 };
+
+fn byRole(counts: overlap.ByRole) [4]usize {
+    return .{ counts.target, counts.contaminant, counts.entrapment, counts.decoy };
+}
 
 fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const Record) !Summary {
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .records = true });
+    var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{});
     defer analysis.deinit();
     var checker = try check.Checker.init(allocator, &.{}, "rev_", &analysis, &spill_area);
     defer checker.deinit();
@@ -205,7 +203,6 @@ fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const
     }
     var report = try checker.finish(&input_counts);
     defer report.deinit(allocator);
-    const found = report.overlap.?;
     return .{
         .residues = checker.residues,
         .records_with = checker.records_with,
@@ -214,14 +211,7 @@ fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const
         .duplicate_sequences = report.duplicates.sequences,
         .identifier_examples = report.duplicates.identifier_examples.len,
         .sequence_examples = report.duplicates.sequence_examples.len,
-        .occurrences = report.records.occurrences.values,
-        .shared = report.records.shared.values,
-        .peptides = .{ found.peptides.targets, found.peptides.contaminants, found.peptides.entrapment, found.peptides.decoys },
-        .shared_exact = found.shared_exact,
-        .shared_il = found.shared_il,
-        .unique_ratio = found.unique_ratio.value,
-        .length_distance = found.length_distance.value,
-        .mass_distance = found.mass_distance.value,
+        .peptides = report.peptides.?,
     };
 }
 
@@ -271,6 +261,68 @@ test "[integration] - [check command]: clean and malformed databases match their
     try std.testing.expectEqualStrings(@embedFile("golden/check/malformed.json"), malformed.output);
 }
 
+/// The report's top-level `peptides` section, from its key to its closing brace.
+fn peptideSection(report: []const u8) []const u8 {
+    const start = std.mem.indexOf(u8, report, "\n  \"peptides\": {").?;
+    const end = std.mem.indexOfPos(u8, report, start, "\n  }").?;
+    return report[start .. end + 4];
+}
+
+test "[integration] - [check]: a decoy database gives the peptide section of its decoy report, byte for byte" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .missed = 1, .min_len = 3, .max_len = 30 };
+    var scratch = spill.Scratch.init(allocator, io, .memory);
+    defer scratch.deinit();
+    var failure: inputs.Failure = .{};
+
+    var written: std.Io.Writer.Allocating = .init(allocator);
+    defer written.deinit();
+    var decoy_report: std.Io.Writer.Allocating = .init(allocator);
+    defer decoy_report.deinit();
+    {
+        var analysis = try overlap.Analysis.init(allocator, set, .standard(), &scratch, .{ .duplicates = true });
+        defer analysis.deinit();
+        const job_inputs = try inputs.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
+        const result = try decoy.run(allocator, io, .{ .options = .{}, .inputs = &job_inputs, .analysis = &analysis, .scratch = &scratch }, &written.writer, &failure);
+        try decoy.writeReport(&decoy_report.writer, job_inputs.items(), .{}, .interleaved, null, result);
+    }
+    try directory.dir.writeFile(io, .{ .sub_path = "database.fa", .data = written.written() });
+    const path = try directory.dir.realPathFileAlloc(io, "database.fa", allocator);
+    defer allocator.free(path);
+
+    var check_report: std.Io.Writer.Allocating = .init(allocator);
+    defer check_report.deinit();
+    var analysis = try overlap.Analysis.init(allocator, set, .standard(), &scratch, .{});
+    defer analysis.deinit();
+    _ = try check.run(allocator, io, &(try inputs.Inputs.init(&.{.{ .path = path, .role = .target }})), &.{}, "rev_", &analysis, &scratch, &check_report.writer, &failure);
+    try std.testing.expectEqualStrings(peptideSection(decoy_report.written()), peptideSection(check_report.written()));
+}
+
+test "[integration] - [check command]: the report names the declared tag, each input's byte-order mark, and bad description bytes" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "marked.fa", .data = "\xEF\xBB\xBF>a one\x01two\nACDKAAK\n>rev_b\nKAADKCA\n" });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "marked.fa", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var buffer: [16384]u8 = undefined;
+    const found = try runCheck(&.{ path, "tests/data/decoy.fa", "--definition", "tests/data/decoy-overlap.json", "--decoy-tag", "rev_" }, &buffer);
+    try std.testing.expect(!found.valid);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
+    defer parsed.deinit();
+    const report = parsed.value.object;
+    try std.testing.expectEqualStrings("zpx.check-report.v3", report.get("schema").?.string);
+    try std.testing.expectEqualStrings("rev_", report.get("settings").?.object.get("decoy_tag").?.string);
+    const listed = report.get("inputs").?.array.items;
+    try std.testing.expect(listed[0].object.get("byte_order_mark").?.bool);
+    try std.testing.expect(!listed[1].object.get("byte_order_mark").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), report.get("malformed").?.object.get("count").?.object.get("invalid_description_byte").?.integer);
+    // The declared tag moves rev_b to the decoy side.
+    try std.testing.expect(report.get("peptides").?.object.get("distinct").?.object.get("decoy").?.integer > 0);
+}
+
 test "[integration] - [check command]: a definition's fixed modifications move peptides into its mass window" {
     // ACK weighs 320.15 Da, and 377.17 Da with carbamidomethyl on C; the window starts at 350.
     var buffer: [16384]u8 = undefined;
@@ -278,7 +330,7 @@ test "[integration] - [check command]: a definition's fixed modifications move p
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
     defer parsed.deinit();
     const occurrences = parsed.value.object.get("peptides").?.object.get("occurrences").?;
-    try std.testing.expectEqual(@as(i64, 1), occurrences.object.get("targets").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), occurrences.object.get("target").?.integer);
 }
 
 test "[unit] - [check]: notes each input that starts with a byte-order mark, and reads it as without one" {
@@ -302,7 +354,7 @@ test "[unit] - [check]: notes each input that starts with a byte-order mark, and
     try std.testing.expectEqual(@as(usize, 0), checker.issues.total());
 }
 
-test "[failure] - [check]: refuses an invalid extra tag, standard input twice, and an analysis without records" {
+test "[failure] - [check]: refuses an invalid extra tag and standard input twice" {
     const allocator = std.testing.allocator;
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
@@ -315,9 +367,6 @@ test "[failure] - [check]: refuses an invalid extra tag, standard input twice, a
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{""}, null, null, &spill_area, &writer, &failure));
     const stdin = inputs.Input{ .path = "-", .role = .target };
     try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{ stdin, stdin })), &.{}, null, null, &spill_area, &writer, &failure));
-    var analysis = try overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, .{});
-    defer analysis.deinit();
-    try std.testing.expectError(error.AnalysisWithoutRecords, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{}, null, &analysis, &spill_area, &writer, &failure));
 }
 
 test "[failure] - [check command]: rejects incomplete and repeated requests" {

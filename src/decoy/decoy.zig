@@ -732,8 +732,9 @@ pub const Job = struct {
 /// What `run` returns.
 pub const Result = struct {
     counts: Counts = .{},
-    /// The overlap section, when the job has an analysis.
-    overlap: ?overlap.Overlap = null,
+    /// The peptide and duplicates sections, when the job has an analysis.
+    peptides: ?overlap.Peptides = null,
+    duplicates: ?overlap.DuplicateCounts = null,
 };
 
 /// Writes the target-decoy database of `job` to `writer`. Each input is read once per pass: once
@@ -815,23 +816,25 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     }
     if (entrapper) |*generator| result.counts.entrapment = generator.counts;
     if (job.analysis) |analysis| {
-        result.overlap = try analysis.finish();
-        result.overlap.?.duplicates = try analysis.duplicateCounts();
+        result.peptides = try analysis.finish();
+        result.duplicates = try analysis.duplicateCounts();
     }
     return result;
 }
 
-/// The `zpx.decoy-report.v2` document: the request and the counts of the passes that read every
-/// record. It holds nothing about time or host, so equal runs give equal reports. The rule is
-/// named when the method or entrapment generation uses it.
-pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, options: Options, order: Order, counts: Counts, overlap_definition: ?[]const u8, found: ?overlap.Overlap) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
+/// The `zpx.decoy-report.v3` document: the request, the counts of the passes that read every
+/// record, and the job's peptide and duplicates sections. It holds nothing about time or host, so
+/// equal runs give equal reports. The rule is named when the method or entrapment generation uses
+/// it.
+pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, options: Options, order: Order, overlap_definition: ?[]const u8, result: Result) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
+    const counts = result.counts;
     const uses_rule = options.method.usesRule() or options.entrapment_copies > 0;
     const rule = if (uses_rule) (options.profile orelse return error.MissingDecoyRule).canonical_id else null;
     const ReportInput = struct { path: []const u8, role: []const u8 };
     var listed: [inputs.MAX_INPUTS]ReportInput = undefined;
     for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
-        .schema = "zpx.decoy-report.v2",
+        .schema = "zpx.decoy-report.v3",
         .settings = .{
             .inputs = listed[0..job_inputs.len],
             .method = @tagName(options.method),
@@ -847,15 +850,16 @@ pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, opt
             .overlap = overlap_definition,
         },
         .roles = .{
-            .targets = counts.read.get(.target),
-            .contaminants = counts.read.get(.contaminant),
+            .target = counts.read.get(.target),
+            .contaminant = counts.read.get(.contaminant),
             .entrapment = counts.read.get(.entrapment),
             .generated_entrapment = counts.generated_entrapment,
-            .decoy_inputs = counts.read.get(.decoy),
+            .decoy = counts.read.get(.decoy),
         },
         .tagged_records = counts.tagged,
         .entrapment = if (options.entrapment_copies > 0) counts.entrapment else null,
-        .overlap = found,
+        .peptides = result.peptides,
+        .duplicates = result.duplicates,
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
 }

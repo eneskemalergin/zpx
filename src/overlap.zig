@@ -8,17 +8,7 @@ const digest = @import("digest");
 const identity = @import("identity");
 const inputs = @import("inputs");
 const mass = @import("mass");
-const sort = @import("sort");
 const spill = @import("spill");
-
-/// Per-group counts kept besides the overlap with the `records` section.
-pub const RecordCounts = struct {
-    /// Spans before deduplication.
-    occurrences: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
-    /// Distinct peptides found in two or more records of the group; repeats within one record
-    /// count once.
-    shared: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
-};
 
 /// Takes every record a job reads or writes and compares their peptides under one set definition:
 /// `add` each record, then `finish` once. It holds every added residue and 8 bytes per peptide
@@ -26,34 +16,26 @@ pub const RecordCounts = struct {
 pub const Analysis = struct {
     allocator: std.mem.Allocator,
     spans: digest.Spans,
-    /// Residue masses with the definition's fixed modifications, for the peptides' masses.
-    residue_masses: mass.Residues,
-    /// With the `records` section, `finish` also fills it: occurrences and shared peptides per
-    /// group.
-    records: ?RecordCounts = null,
     residues: identity.Store,
     peptides: std.enums.EnumArray(inputs.Role, [BUCKETS]SpanChunks) = .initFill(@splat(.{})),
-    /// Each record's first residue in the store, ascending, with the `records` section: the
-    /// owners of shared peptides.
+    /// Each record's first residue in the store, ascending: the owners of shared peptides.
     record_starts: std.ArrayList(u32) = .empty,
     /// With the `duplicates` section: duplicate identifiers and sequences.
     duplicates: ?Duplicates = null,
 
-    /// What an analysis counts besides the overlap: `decoy` needs `duplicates`, `check` needs
-    /// `records`.
-    pub const Sections = struct { duplicates: bool = false, records: bool = false };
+    /// What an analysis counts besides the peptides: `decoy` needs `duplicates`; `check` counts
+    /// them on its own.
+    pub const Sections = struct { duplicates: bool = false };
 
     /// Spills to `scratch`. `residue_masses` holds the definition's fixed modifications on
-    /// residues anywhere (`mods.Plan.residues`).
+    /// residues anywhere (`mods.Plan.residues`), for its mass window.
     pub fn init(allocator: std.mem.Allocator, set: digest.SpanSet, residue_masses: mass.Residues, scratch: *spill.Scratch, sections: Sections) !Analysis {
         var span_set = set;
         span_set.residues = residue_masses;
         return .{
             .allocator = allocator,
             .spans = try digest.Spans.init(allocator, span_set, .bounding),
-            .residue_masses = residue_masses,
             .residues = .init(allocator),
-            .records = if (sections.records) .{} else null,
             .duplicates = if (sections.duplicates) Duplicates.init(allocator, scratch) else null,
         };
     }
@@ -74,7 +56,7 @@ pub const Analysis = struct {
     pub fn add(self: *Analysis, role: inputs.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
         if (self.duplicates) |*duplicates| try duplicates.add(prefix, identifier, sequence);
         const offset = try self.residues.append(sequence);
-        if (self.records != null) try self.record_starts.append(self.allocator, offset);
+        try self.record_starts.append(self.allocator, offset);
         const stored = self.residues.residues.items[offset..][0..sequence.len];
         // A record the set rejects has no peptides; it still counts for duplicates.
         if (self.spans.set.rejects(stored)) return;
@@ -90,16 +72,16 @@ pub const Analysis = struct {
 
     /// Compares the groups bucket by bucket. Each bucket's group is sorted once, under I = L then
     /// bytes, which answers the exact and the I = L questions together; the target side is a
-    /// merge of its groups (or the one group that has peptides). Each side's masses are collected
-    /// over the buckets and sorted once for the distance.
-    pub fn finish(self: *Analysis) !Overlap {
+    /// merge of its groups (or the one group that has peptides).
+    pub fn finish(self: *Analysis) !Peptides {
         const allocator = self.allocator;
         const residues = self.residues.residues.items;
-        var result: Overlap = .{};
+        var result: Peptides = .{};
+        var occurrences: std.enums.EnumArray(inputs.Role, usize) = .initFill(0);
+        var distinct: std.enums.EnumArray(inputs.Role, usize) = .initFill(0);
+        var shared: std.enums.EnumArray(inputs.Role, usize) = .initFill(0);
         var lengths: [2]std.ArrayList(usize) = .{ .empty, .empty };
         defer for (&lengths) |*list| list.deinit(allocator);
-        var masses: [2]std.ArrayList(mass.Mass) = .{ .empty, .empty };
-        defer for (&masses) |*list| list.deinit(allocator);
         const record_starts = self.record_starts.items;
         var entrapment_known: usize = 0;
         var entrapment_all: usize = 0;
@@ -115,32 +97,23 @@ pub const Analysis = struct {
             for (std.enums.values(inputs.Role), &sets.values) |role, *set| {
                 const spans = try self.peptides.getPtr(role)[bucket].take(allocator);
                 defer allocator.free(spans);
-                if (self.records) |*records| {
-                    set.* = try identity.PeptideSet.initCounting(allocator, residues, spans, .exact, record_starts);
-                    records.occurrences.getPtr(role).* += spans.len;
-                    for (set.counts) |owners| records.shared.getPtr(role).* += @intFromBool(owners >= 2);
-                } else {
-                    set.* = try identity.PeptideSet.init(allocator, residues, spans, .exact);
-                }
+                set.* = try identity.PeptideSet.initCounting(allocator, residues, spans, .exact, record_starts);
+                occurrences.getPtr(role).* += spans.len;
+                distinct.getPtr(role).* += set.count();
+                for (set.counts) |owners| shared.getPtr(role).* += @intFromBool(owners >= 2);
                 made += 1;
             }
             const targets, const contaminants, const entrapment, const decoys = .{ sets.getPtr(.target), sets.getPtr(.contaminant), sets.getPtr(.entrapment), sets.getPtr(.decoy) };
-            result.peptides.targets += targets.count();
-            result.peptides.contaminants += contaminants.count();
-            result.peptides.entrapment += entrapment.count();
-            result.peptides.decoys += decoys.count();
 
             var merged = try mergeNonEmpty(allocator, &.{ targets, contaminants, entrapment });
             defer merged.deinit();
             const target_side = merged.set();
             result.target_side += target_side.count();
             result.decoys += decoys.count();
-            result.shared_exact += target_side.countShared(decoys);
+            result.collisions_exact += target_side.countShared(decoys);
+            result.collisions_il += target_side.countSharedIl(decoys);
             try addLengths(allocator, &lengths[0], target_side);
             try addLengths(allocator, &lengths[1], decoys);
-            try addMasses(allocator, &masses[0], target_side, self.residue_masses);
-            try addMasses(allocator, &masses[1], decoys, self.residue_masses);
-            result.shared_il += target_side.countSharedIl(decoys);
             if (any_entrapment) {
                 var known_merged = try mergeNonEmpty(allocator, &.{ targets, contaminants });
                 defer known_merged.deinit();
@@ -151,12 +124,16 @@ pub const Analysis = struct {
             }
         }
 
-        result.unique_ratio = .of(ratio(result.decoys, result.target_side));
+        var unique = distinct;
+        for (&unique.values, shared.values) |*out, both| out.* -= both;
+        result.occurrences = .of(occurrences);
+        result.distinct = .of(distinct);
+        result.shared = .of(shared);
+        result.unique = .of(unique);
+        result.distinct_ratio = .of(ratio(result.decoys, result.target_side));
         result.length_distance = .of(lengthDistance(lengths[0].items, lengths[1].items, result.target_side, result.decoys));
-        for (&masses) |*list| try sortMasses(allocator, list.items);
-        result.mass_distance = .of(massDistance(masses[0].items, masses[1].items));
         if (any_entrapment) {
-            result.entrapment_shared_il = entrapment_shared;
+            result.entrapment_known_il = entrapment_shared;
             result.entrapment_ratio = .of(ratio(entrapment_all - entrapment_shared, entrapment_known));
         }
         return result;
@@ -284,28 +261,41 @@ pub const Fixed = struct {
     }
 };
 
-/// The overlap section. The target side is the targets, contaminants, and entrapment; the decoys
-/// are every decoy, generated or read. `shared_exact` and `shared_il` count target-side peptides
-/// also among the decoys, exactly and under I = L; `unique_ratio` is distinct decoy peptides over
-/// distinct target-side ones; `length_distance` is the total variation distance between their
-/// length distributions, and `mass_distance` the Kolmogorov-Smirnov statistic between their
-/// masses. With entrapment, `entrapment_shared_il` counts entrapment peptides also among the
-/// targets and contaminants under I = L, and `entrapment_ratio` is the other entrapment peptides
-/// over those known ones.
-pub const Overlap = struct {
-    /// Distinct peptides per group, exact.
-    peptides: struct { targets: usize = 0, contaminants: usize = 0, entrapment: usize = 0, decoys: usize = 0 } = .{},
+/// The peptide section of the decoy and check reports, one layout in both. Per role (`ByRole`):
+/// `occurrences`, spans before deduplication; `distinct` peptides; `shared`, distinct peptides
+/// found in two or more of the role's records; `unique`, distinct less shared. The target side is
+/// the targets, contaminants, and entrapment; the decoys are every decoy, generated or read.
+/// `collisions_exact` and `collisions_il` count target-side peptides also among the decoys,
+/// exactly and under I = L; `distinct_ratio` is distinct decoy peptides over distinct target-side
+/// ones; `length_distance` is the total variation distance between their length distributions.
+/// With entrapment, `entrapment_known_il` counts entrapment peptides also among the targets and
+/// contaminants under I = L, and `entrapment_ratio` is the other entrapment peptides over those
+/// known ones; both are null without entrapment.
+pub const Peptides = struct {
+    occurrences: ByRole = .{},
+    distinct: ByRole = .{},
+    shared: ByRole = .{},
+    unique: ByRole = .{},
     target_side: usize = 0,
     decoys: usize = 0,
-    shared_exact: usize = 0,
-    shared_il: usize = 0,
-    unique_ratio: Fixed = .of(0),
+    collisions_exact: usize = 0,
+    collisions_il: usize = 0,
+    distinct_ratio: Fixed = .of(0),
     length_distance: Fixed = .of(0),
-    mass_distance: Fixed = .of(0),
-    entrapment_shared_il: ?usize = null,
+    entrapment_known_il: ?usize = null,
     entrapment_ratio: ?Fixed = null,
-    /// Filled by `Analysis.duplicateCounts`, which `finish` leaves to the caller that reports it.
-    duplicates: DuplicateCounts = .{},
+};
+
+/// Counts by role, written with the roles' names.
+pub const ByRole = struct {
+    target: usize = 0,
+    contaminant: usize = 0,
+    entrapment: usize = 0,
+    decoy: usize = 0,
+
+    pub fn of(values: std.enums.EnumArray(inputs.Role, usize)) ByRole {
+        return .{ .target = values.get(.target), .contaminant = values.get(.contaminant), .entrapment = values.get(.entrapment), .decoy = values.get(.decoy) };
+    }
 };
 
 /// How many records repeat an earlier record's identifier, and its sequence.
@@ -415,56 +405,4 @@ fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: u
         total += @abs(in_a / na - in_b / nb);
     }
     return total / 2;
-}
-
-/// The two-sample Kolmogorov-Smirnov statistic between two mass multisets, each sorted
-/// ascending.
-fn massDistance(a: []const mass.Mass, b: []const mass.Mass) f64 {
-    if (a.len == 0 or b.len == 0) return 0;
-    var below_a: usize = 0;
-    var below_b: usize = 0;
-    var largest: f64 = 0;
-    while (below_a < a.len and below_b < b.len) {
-        const value = @min(a[below_a], b[below_b]);
-        while (below_a < a.len and a[below_a] == value) below_a += 1;
-        while (below_b < b.len and b[below_b] == value) below_b += 1;
-        largest = @max(largest, @abs(@as(f64, @floatFromInt(below_a)) / @as(f64, @floatFromInt(a.len)) - @as(f64, @floatFromInt(below_b)) / @as(f64, @floatFromInt(b.len))));
-    }
-    return largest;
-}
-
-/// Appends the neutral masses of the set's peptides that have one. Peptides are summed in store
-/// order, so the residues are read from front to back.
-fn addMasses(allocator: std.mem.Allocator, masses: *std.ArrayList(mass.Mass), set: *const identity.PeptideSet, table: mass.Residues) !void {
-    const spans = try set.distinctSpans(allocator);
-    defer allocator.free(spans);
-    try sortByOffset(allocator, spans);
-    try masses.ensureUnusedCapacity(allocator, spans.len);
-    peptides: for (spans) |span| {
-        var total = mass.WATER;
-        for (set.residues[span.offset..][0..span.len]) |byte| {
-            const residue_mass = table.masses[byte - 'A'];
-            if (residue_mass == 0) continue :peptides;
-            total += residue_mass;
-        }
-        masses.appendAssumeCapacity(total);
-    }
-}
-
-/// Spans by increasing offset, a byte of it at a time.
-fn sortByOffset(allocator: std.mem.Allocator, spans: []identity.Span) !void {
-    try sort.radixAlloc(allocator, identity.Span, 8, spans, struct {
-        fn of(span: identity.Span) u32 {
-            return span.offset;
-        }
-    }.of);
-}
-
-/// Ascending, sixteen bits at a time.
-fn sortMasses(allocator: std.mem.Allocator, values: []u64) !void {
-    try sort.radixAlloc(allocator, u64, 16, values, struct {
-        fn of(value: u64) u64 {
-            return value;
-        }
-    }.of);
 }
