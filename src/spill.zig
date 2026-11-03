@@ -6,7 +6,8 @@
 //!
 //! A record is a key and a value, each framed by its length as a LEB128 varint. Records come out
 //! by key bytes, then value bytes: one total order, so the output never depends on the buffer
-//! size, the fan-in, or the place.
+//! size, the fan-in, or the place. A spool keeps records in the order written instead, on the same
+//! scratch place.
 
 const std = @import("std");
 
@@ -193,12 +194,6 @@ pub const Sorter = struct {
             .key_len = @intCast(key_len),
             .value_len = @intCast(value_len),
         });
-    }
-
-    fn joinedLen(parts: []const []const u8) usize {
-        var len: usize = 0;
-        for (parts) |part| len += part.len;
-        return len;
     }
 
     fn recordOf(bytes: []const u8, entry: Entry) Record {
@@ -414,6 +409,88 @@ pub const Reader = struct {
     }
 };
 
+/// Records written once and read back in the order written, any number of times, from the first
+/// record or from the offset `add` returned for one. On disk a spool holds its write buffer
+/// alone; in memory mode, its records.
+pub const Spool = struct {
+    allocator: std.mem.Allocator,
+    scratch: *Scratch,
+    buffer: []u8,
+    run: RunWriter,
+    /// Bytes written: the offset of the next record.
+    len: u64 = 0,
+    writing: bool = true,
+
+    /// A spool with a write buffer of `buffer_bytes`.
+    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, buffer_bytes: usize) Error!Spool {
+        const buffer = try allocator.alloc(u8, buffer_bytes);
+        errdefer allocator.free(buffer);
+        return .{ .allocator = allocator, .scratch = scratch, .buffer = buffer, .run = try RunWriter.open(scratch, buffer) };
+    }
+
+    /// Removes the records.
+    pub fn deinit(self: *Spool) void {
+        if (self.writing) self.run.close() catch {};
+        self.scratch.freeRun(self.run.id);
+        self.allocator.free(self.buffer);
+    }
+
+    /// Appends a record whose key is `key` joined and whose value is `value` joined, and returns
+    /// its offset.
+    pub fn add(self: *Spool, key: []const []const u8, value: []const []const u8) Error!u64 {
+        std.debug.assert(self.writing);
+        const offset = self.len;
+        self.len += try self.run.parts(key, value);
+        return offset;
+    }
+
+    /// Ends writing; reading starts after it.
+    pub fn finish(self: *Spool) Error!void {
+        std.debug.assert(self.writing);
+        self.writing = false;
+        try self.run.close();
+    }
+
+    /// Reads the records from the one at `offset` on, with a read buffer of `buffer`, which must
+    /// outlive the reader.
+    pub fn reader(self: *const Spool, offset: u64, buffer: []u8) Error!SpoolReader {
+        std.debug.assert(!self.writing and offset <= self.len);
+        const scratch = self.scratch;
+        var cursor = Cursor{ .id = self.run.id };
+        if (scratch.place == .memory) {
+            cursor.fixed = .fixed(scratch.memory_runs.items[self.run.id].items[@intCast(offset)..]);
+        } else {
+            var name: [16]u8 = undefined;
+            cursor.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, self.run.id), .{}) catch |err| return scratch.fail(err);
+            cursor.file_reader = cursor.file.?.reader(scratch.io, buffer);
+            cursor.file_reader.seekTo(offset) catch |err| {
+                cursor.file.?.close(scratch.io);
+                return scratch.fail(err);
+            };
+        }
+        return .{ .allocator = self.allocator, .scratch = scratch, .cursor = cursor };
+    }
+};
+
+/// Reads a spool's records in order.
+pub const SpoolReader = struct {
+    allocator: std.mem.Allocator,
+    scratch: *Scratch,
+    cursor: Cursor,
+
+    pub fn deinit(self: *SpoolReader) void {
+        if (self.cursor.file) |file| file.close(self.scratch.io);
+        self.cursor.long.deinit(self.allocator);
+    }
+
+    /// The next record, valid until the next call, or null after the last.
+    pub fn next(self: *SpoolReader) Error!?Record {
+        try self.cursor.advance(self.allocator, self.scratch);
+        if (self.cursor.done) return null;
+        return self.cursor.record;
+    }
+};
+
 /// Hands out sorted records a group at a time: a group is the records whose keys agree on their
 /// first `compared(key)` bytes, which must be one length for every key of a group. The group's
 /// compared bytes stay readable in `key` until the next group starts.
@@ -478,6 +555,12 @@ pub fn wholeKey(key: []const u8) usize {
     return key.len;
 }
 
+fn joinedLen(parts: []const []const u8) usize {
+    var len: usize = 0;
+    for (parts) |part| len += part.len;
+    return len;
+}
+
 /// A key's first 8 bytes, big-endian, padded with zero bytes.
 fn prefixOf(key: []const u8) u64 {
     if (key.len >= 8) return std.mem.readInt(u64, key[0..8], .big);
@@ -533,6 +616,24 @@ const RunWriter = struct {
         } else {
             scratch.memory_runs.items[self.id] = self.allocating.toArrayList();
         }
+    }
+
+    /// Writes a record whose key and value are `key` and `value` joined, as `record` frames it,
+    /// and returns its length.
+    fn parts(self: *RunWriter, key: []const []const u8, value: []const []const u8) Error!usize {
+        const out = self.writer();
+        const key_len = joinedLen(key);
+        const value_len = joinedLen(value);
+        if (key_len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32)) return error.InputTooLarge;
+        var lengths: [10]u8 = undefined;
+        const key_end = putVarint(&lengths, @intCast(key_len));
+        const end = key_end + putVarint(lengths[key_end..], @intCast(value_len));
+        out.writeAll(lengths[0..end]) catch return self.failed();
+        for (key) |part| out.writeAll(part) catch return self.failed();
+        for (value) |part| out.writeAll(part) catch return self.failed();
+        const len = end + key_len + value_len;
+        self.scratch.written += len;
+        return len;
     }
 
     /// Writes the key's length and the value's as LEB128 varints, then the key and the value.
@@ -684,6 +785,105 @@ test "[property] - [spill]: records come out by key, then value, at every buffer
                 }
             }
         }
+    }
+}
+
+test "[property] - [spill]: a spool reads back its records in order, twice and from any record's offset, on disk and in memory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+
+    var prng = std.Random.DefaultPrng.init(0x5900);
+    const random = prng.random();
+    var key_bytes: [400][20]u8 = undefined;
+    var value_bytes: [400][300]u8 = undefined;
+    var records: [400]Record = undefined;
+    var offsets: [400]u64 = undefined;
+    for (records[0..], key_bytes[0..], value_bytes[0..]) |*record, *key, *value| {
+        const key_len = random.uintAtMost(usize, key.len);
+        random.bytes(key[0..key_len]);
+        // Some values pass the varint's one-byte lengths and the small read buffer below.
+        const value_len = random.uintAtMost(usize, value.len);
+        random.bytes(value[0..value_len]);
+        record.* = .{ .key = key[0..key_len], .value = value[0..value_len] };
+    }
+    for ([_]Place{ .memory, .{ .disk = parent } }) |place| {
+        var scratch = Scratch.init(allocator, io, place);
+        defer scratch.deinit();
+        var spool = try Spool.init(allocator, &scratch, 64);
+        defer spool.deinit();
+        for (records, &offsets) |record, *offset| {
+            const split = record.value.len / 3;
+            offset.* = try spool.add(&.{record.key}, &.{ record.value[0..split], record.value[split..] });
+        }
+        try spool.finish();
+        var buffer: [128]u8 = undefined;
+        for (0..2) |_| {
+            var reader = try spool.reader(0, &buffer);
+            defer reader.deinit();
+            for (records) |record| {
+                const found = (try reader.next()).?;
+                try std.testing.expectEqualSlices(u8, record.key, found.key);
+                try std.testing.expectEqualSlices(u8, record.value, found.value);
+            }
+            try std.testing.expectEqual(null, try reader.next());
+        }
+        for (0..50) |_| {
+            const first = random.uintLessThan(usize, records.len);
+            var reader = try spool.reader(offsets[first], &buffer);
+            defer reader.deinit();
+            for (records[first..@min(first + 3, records.len)]) |record| {
+                const found = (try reader.next()).?;
+                try std.testing.expectEqualSlices(u8, record.key, found.key);
+                try std.testing.expectEqualSlices(u8, record.value, found.value);
+            }
+        }
+        var past_end = try spool.reader(spool.len, &buffer);
+        defer past_end.deinit();
+        try std.testing.expectEqual(null, try past_end.next());
+    }
+}
+
+test "[unit] - [spill]: 256 spools written in turn each read back their own records, holding only their write buffers on disk" {
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(parent);
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counting.allocator();
+
+    var scratch = Scratch.init(allocator, io, .{ .disk = parent });
+    defer scratch.deinit();
+    var spools: [256]Spool = undefined;
+    var made: usize = 0;
+    defer for (spools[0..made]) |*spool| spool.deinit();
+    for (&spools) |*spool| {
+        spool.* = try Spool.init(allocator, &scratch, 512);
+        made += 1;
+    }
+    const held = counting.allocated_bytes - counting.freed_bytes;
+    for (0..40) |round| {
+        for (&spools, 0..) |*spool, index| {
+            var key: [4]u8 = undefined;
+            std.mem.writeInt(u32, &key, @intCast(index * 1000 + round), .big);
+            _ = try spool.add(&.{&key}, &.{"value of some length"});
+        }
+    }
+    try std.testing.expectEqual(held, counting.allocated_bytes - counting.freed_bytes);
+    var buffer: [64]u8 = undefined;
+    for (&spools, 0..) |*spool, index| {
+        try spool.finish();
+        var reader = try spool.reader(0, &buffer);
+        defer reader.deinit();
+        for (0..40) |round| {
+            const found = (try reader.next()).?;
+            try std.testing.expectEqual(index * 1000 + round, std.mem.readInt(u32, found.key[0..4], .big));
+        }
+        try std.testing.expectEqual(null, try reader.next());
     }
 }
 
