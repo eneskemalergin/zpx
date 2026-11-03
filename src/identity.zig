@@ -19,6 +19,49 @@ pub const Policy = enum {
     il,
 };
 
+/// The most bytes `writeKey` writes for a peptide of `len` residues.
+pub fn keyBytes(len: usize) usize {
+    return len + 1 + (len + 7) / 8;
+}
+
+/// Writes the key of `peptide` to the start of `out`, which holds at least
+/// `keyBytes(peptide.len)` bytes, and returns it: the residues with I written as L, a zero byte,
+/// then one bit per I or L in order (0 for I, 1 for L), packed from the high bit and padded with
+/// zero bits. Byte order on keys is the canonical order of peptides, by residues with I read as L
+/// and then as written; `comparedLen` says how much of a key each policy compares.
+pub fn writeKey(out: []u8, peptide: []const u8) []const u8 {
+    var bits_at = peptide.len + 1;
+    var bits: u8 = 0;
+    var bit: u8 = 0x80;
+    for (peptide, out[0..peptide.len]) |letter, *folded| {
+        folded.* = residue.foldLetter(letter);
+        if (folded.* != 'L') continue;
+        if (letter == 'L') bits |= bit;
+        bit >>= 1;
+        if (bit == 0) {
+            out[bits_at] = bits;
+            bits_at += 1;
+            bits = 0;
+            bit = 0x80;
+        }
+    }
+    out[peptide.len] = 0;
+    if (bit != 0x80) {
+        out[bits_at] = bits;
+        bits_at += 1;
+    }
+    return out[0..bits_at];
+}
+
+/// How many leading bytes of a key decide equality under `policy`: under `il` the folded
+/// residues and their zero byte, under `exact` the whole key.
+pub fn comparedLen(key: []const u8, policy: Policy) usize {
+    return switch (policy) {
+        .exact => key.len,
+        .il => std.mem.indexOfScalar(u8, key, 0).? + 1,
+    };
+}
+
 /// A span of a residue store.
 pub const Span = struct {
     offset: u32,
@@ -842,6 +885,35 @@ test "[failure] - [identity]: a set frees what it holds after any shrink or allo
         try std.testing.expectEqual(@as(usize, 3), set.count());
         try std.testing.expectEqual(@as(usize, 3), merged.count());
         if (!failing.has_induced_failure) break;
+    }
+}
+
+test "[property] - [identity]: key order is the canonical order, and each policy's compared bytes decide its equality" {
+    var prng = std.Random.DefaultPrng.init(0x1d3);
+    const random = prng.random();
+    var peptides: [300][12]u8 = undefined;
+    var lens: [300]usize = undefined;
+    var keys: [300][keyBytes(12)]u8 = undefined;
+    var key_lens: [300]usize = undefined;
+    for (&peptides, &lens, &keys, &key_lens) |*peptide, *len, *key, *key_len| {
+        // Rich in I and L, with letters on both sides of them, so folded ties and short prefixes occur.
+        len.* = random.uintAtMost(usize, 12);
+        for (peptide[0..len.*]) |*letter| letter.* = "IILLAKY"[random.uintLessThan(usize, 7)];
+        key_len.* = writeKey(key, peptide[0..len.*]).len;
+    }
+    for (0..peptides.len) |i| {
+        const a = peptides[i][0..lens[i]];
+        const a_key = keys[i][0..key_lens[i]];
+        for (0..peptides.len) |j| {
+            const b = peptides[j][0..lens[j]];
+            const b_key = keys[j][0..key_lens[j]];
+            const folded = orderFolded(a, b);
+            const canonical = if (folded != .eq) folded else orderBytes(a, b);
+            try std.testing.expectEqual(canonical, std.mem.order(u8, a_key, b_key));
+            const il_len = comparedLen(a_key, .il);
+            try std.testing.expectEqual(folded == .eq, il_len == comparedLen(b_key, .il) and std.mem.eql(u8, a_key[0..il_len], b_key[0..il_len]));
+            try std.testing.expectEqual(std.mem.eql(u8, a, b), std.mem.eql(u8, a_key[0..comparedLen(a_key, .exact)], b_key[0..comparedLen(b_key, .exact)]));
+        }
     }
 }
 
