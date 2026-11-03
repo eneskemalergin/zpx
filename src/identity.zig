@@ -30,36 +30,67 @@ pub fn keyBytes(len: usize) usize {
 /// zero bits. Byte order on keys is the canonical order of peptides, by residues with I read as L
 /// and then as written; `comparedLen` says how much of a key each policy compares.
 pub fn writeKey(out: []u8, peptide: []const u8) []const u8 {
-    var bits_at = peptide.len + 1;
-    var bits: u8 = 0;
-    var bit: u8 = 0x80;
-    for (peptide, out[0..peptide.len]) |letter, *folded| {
+    var bits = KeyBits{ .out = out, .at = peptide.len + 1 };
+    // Eight residues at a time, visiting only the I and L among them.
+    var at: usize = 0;
+    while (at + 8 <= peptide.len) : (at += 8) {
+        const folded = residue.foldWord(std.mem.readInt(u64, peptide[at..][0..8], .little));
+        std.mem.writeInt(u64, out[at..][0..8], folded, .little);
+        const differ = folded ^ (@as(u64, 'L') * 0x0101010101010101);
+        const low7: u64 = 0x7f7f7f7f7f7f7f7f;
+        var leucines = ~(((differ & low7) +% low7) | differ) & 0x8080808080808080;
+        while (leucines != 0) : (leucines &= leucines - 1) bits.push(peptide[at + @ctz(leucines) / 8] == 'L');
+    }
+    for (peptide[at..], out[at..peptide.len]) |letter, *folded| {
         folded.* = residue.foldLetter(letter);
-        if (folded.* != 'L') continue;
-        if (letter == 'L') bits |= bit;
-        bit >>= 1;
-        if (bit == 0) {
-            out[bits_at] = bits;
-            bits_at += 1;
-            bits = 0;
-            bit = 0x80;
-        }
+        if (folded.* == 'L') bits.push(letter == 'L');
     }
     out[peptide.len] = 0;
-    if (bit != 0x80) {
-        out[bits_at] = bits;
-        bits_at += 1;
-    }
-    return out[0..bits_at];
+    return out[0..bits.finish()];
 }
+
+/// The I/L bits of a key, packed from the high bit as they come.
+const KeyBits = struct {
+    out: []u8,
+    at: usize,
+    bits: u8 = 0,
+    bit: u8 = 0x80,
+
+    fn push(self: *KeyBits, leucine: bool) void {
+        if (leucine) self.bits |= self.bit;
+        self.bit >>= 1;
+        if (self.bit == 0) {
+            self.out[self.at] = self.bits;
+            self.at += 1;
+            self.bits = 0;
+            self.bit = 0x80;
+        }
+    }
+
+    /// Writes the last partial byte and returns the key's length.
+    fn finish(self: *KeyBits) usize {
+        if (self.bit != 0x80) {
+            self.out[self.at] = self.bits;
+            self.at += 1;
+        }
+        return self.at;
+    }
+};
 
 /// How many leading bytes of a key decide equality under `policy`: under `il` the folded
 /// residues and their zero byte, under `exact` the whole key.
 pub fn comparedLen(key: []const u8, policy: Policy) usize {
-    return switch (policy) {
-        .exact => key.len,
-        .il => std.mem.indexOfScalar(u8, key, 0).? + 1,
-    };
+    if (policy == .exact) return key.len;
+    // The first zero byte, eight bytes at a time.
+    var at: usize = 0;
+    while (at + 8 <= key.len) : (at += 8) {
+        const word = std.mem.readInt(u64, key[at..][0..8], .little);
+        const low7: u64 = 0x7f7f7f7f7f7f7f7f;
+        const zeros = ~(((word & low7) +% low7) | word) & 0x8080808080808080;
+        if (zeros != 0) return at + @ctz(zeros) / 8 + 1;
+    }
+    while (key[at] != 0) at += 1;
+    return at + 1;
 }
 
 /// A span of a residue store.

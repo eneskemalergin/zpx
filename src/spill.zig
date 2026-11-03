@@ -16,8 +16,9 @@ const sort = @import("sort");
 /// The sort buffer: 16 MiB sorted faster than 64 or 256 MiB in every measured case, its pieces
 /// staying in the CPU caches.
 pub const BUFFER_BYTES = 16 << 20;
-/// Runs merged at once. Each holds one read buffer of `READ_BYTES` while merging.
-pub const FAN_IN = 256;
+/// Runs merged at once, 8 GiB of records: each holds one read buffer of `READ_BYTES` while
+/// merging, 16 MiB in all, and up to that many runs need no merge round.
+pub const FAN_IN = 512;
 
 /// Where runs go: a new directory under `disk`, a parent directory, or memory.
 pub const Place = union(enum) {
@@ -180,14 +181,34 @@ pub const Sorter = struct {
     pub fn add(self: *Sorter, key: []const []const u8, value: []const []const u8) Error!void {
         const key_len = joinedLen(key);
         const value_len = joinedLen(value);
-        const len = key_len + value_len;
+        const room = try self.reserve(key_len + value_len);
+        var at: usize = 0;
+        for (key) |part| {
+            @memcpy(room[at..][0..part.len], part);
+            at += part.len;
+        }
+        for (value) |part| {
+            @memcpy(room[at..][0..part.len], part);
+            at += part.len;
+        }
+        try self.commit(key_len, value_len);
+    }
+
+    /// Room for one record of at most `len` bytes, for a caller that writes its key and then its
+    /// value in place, and then calls `commit` with their lengths before any other call.
+    pub fn reserve(self: *Sorter, len: usize) Error![]u8 {
         const used = self.bytes.items.len + self.entries.items.len * entry_cost;
         if (self.entries.items.len > 0 and used + len + entry_cost > self.capacity) try self.spill();
         if (self.bytes.items.len + len > std.math.maxInt(u32)) return error.InputTooLarge;
-        const start = self.bytes.items.len;
         try self.bytes.ensureUnusedCapacity(self.allocator, len);
-        for (key) |part| self.bytes.appendSliceAssumeCapacity(part);
-        for (value) |part| self.bytes.appendSliceAssumeCapacity(part);
+        return self.bytes.unusedCapacitySlice()[0..len];
+    }
+
+    /// Adds the record `reserve` gave room for: its first `key_len` bytes are the key, the next
+    /// `value_len` the value.
+    pub fn commit(self: *Sorter, key_len: usize, value_len: usize) Error!void {
+        const start = self.bytes.items.len;
+        self.bytes.items.len += key_len + value_len;
         try self.entries.append(self.allocator, .{
             .prefix = prefixOf(self.bytes.items[start..][0..key_len]),
             .start = @intCast(start),
@@ -216,13 +237,52 @@ pub const Sorter = struct {
         if (self.radix_counts.len == 0) self.radix_counts = try self.allocator.alloc(u32, 1 << 16);
         try self.radix_scratch.resize(self.allocator, entries.len);
         sort.radix(Entry, 16, entries, self.radix_scratch.items, self.radix_counts, entryPrefix);
+        self.sortTies(entries, 1);
+    }
+
+    /// The most key words a tie is sorted by before the whole record decides it.
+    const TIE_WORDS = 4;
+
+    /// Sorts each run of entries with equal prefixes, whose first `8 * depth` key bytes are equal:
+    /// by the next 8 key bytes, loaded once each into the prefix, then each tie in turn one word
+    /// further. Small runs, runs whose keys all end within the word, and runs past `TIE_WORDS`
+    /// are sorted by the whole record.
+    fn sortTies(self: *const Sorter, entries: []Entry, depth: usize) void {
         var at: usize = 0;
         while (at < entries.len) {
             var end = at + 1;
             while (end < entries.len and entries[end].prefix == entries[at].prefix) end += 1;
-            if (end - at > 1) std.sort.pdq(Entry, entries[at..end], self, lessThan);
+            const run = entries[at..end];
             at = end;
+            if (run.len < 2) continue;
+            const start = 8 * depth;
+            var longer = false;
+            for (run) |entry| longer = longer or entry.key_len > start;
+            if (run.len <= 8) {
+                std.sort.insertion(Entry, run, self, lessThan);
+                continue;
+            }
+            if (!longer or depth > TIE_WORDS) {
+                std.sort.pdq(Entry, run, self, lessThan);
+                continue;
+            }
+            for (run, 0..) |*entry, index| {
+                if (index + PREFETCH_AHEAD < run.len) @prefetch(&self.bytes.items[run[index + PREFETCH_AHEAD].start + start], .{});
+                entry.prefix = prefixOf(keyFrom(self.bytes.items, entry.*, start));
+            }
+            std.sort.pdq(Entry, run, {}, prefixLess);
+            self.sortTies(run, depth + 1);
         }
+    }
+
+    /// The key's bytes from `start` on, none when it is shorter.
+    fn keyFrom(bytes: []const u8, entry: Entry, start: usize) []const u8 {
+        if (entry.key_len <= start) return &.{};
+        return bytes[entry.start + start ..][0 .. entry.key_len - start];
+    }
+
+    fn prefixLess(_: void, a: Entry, b: Entry) bool {
+        return a.prefix < b.prefix;
     }
 
     fn spill(self: *Sorter) Error!void {
@@ -230,7 +290,12 @@ pub const Sorter = struct {
         if (self.write_buffer.len == 0) self.write_buffer = try self.allocator.alloc(u8, WRITE_BYTES);
         var run = try RunWriter.open(self.scratch, self.write_buffer);
         try self.runs.append(self.allocator, run.id);
-        for (self.entries.items) |entry| try run.record(recordOf(self.bytes.items, entry));
+        const entries = self.entries.items;
+        for (entries, 0..) |entry, index| {
+            // Sorted entries point all over the buffer: fetch a later record while writing this one.
+            if (index + PREFETCH_AHEAD < entries.len) @prefetch(&self.bytes.items[entries[index + PREFETCH_AHEAD].start], .{});
+            try run.record(recordOf(self.bytes.items, entry));
+        }
         try run.close();
         self.bytes.clearRetainingCapacity();
         self.entries.clearRetainingCapacity();
@@ -313,6 +378,9 @@ pub const Reader = struct {
     entries: []const Sorter.Entry = &.{},
     index: usize = 0,
     cursors: []Cursor = &.{},
+    /// Each cursor's record's first 8 key bytes, as `Sorter.Entry.prefix`, kept apart from the
+    /// cursors so the merge's comparisons read one small array.
+    prefixes: []u64 = &.{},
     heap: []u32 = &.{},
     size: usize = 0,
     /// The cursor whose record `next` returned last, to advance on the next call.
@@ -324,7 +392,8 @@ pub const Reader = struct {
         self.cursors = try allocator.alloc(Cursor, runs.len);
         for (self.cursors, runs) |*cursor, id| cursor.* = .{ .id = id };
         self.heap = try allocator.alloc(u32, runs.len);
-        for (self.cursors) |*cursor| {
+        self.prefixes = try allocator.alloc(u64, runs.len);
+        for (self.cursors, self.prefixes) |*cursor, *prefix| {
             if (scratch.place == .memory) {
                 cursor.fixed = .fixed(scratch.memory_runs.items[cursor.id].items);
             } else {
@@ -334,6 +403,7 @@ pub const Reader = struct {
                 cursor.file_reader = cursor.file.?.readerStreaming(scratch.io, cursor.buffer);
             }
             try cursor.advance(allocator, scratch);
+            prefix.* = prefixOf(cursor.record.key);
         }
         for (self.cursors, 0..) |*cursor, index| {
             if (cursor.done) continue;
@@ -351,6 +421,7 @@ pub const Reader = struct {
             cursor.long.deinit(self.allocator);
         }
         self.allocator.free(self.cursors);
+        self.allocator.free(self.prefixes);
         self.allocator.free(self.heap);
     }
 
@@ -359,6 +430,7 @@ pub const Reader = struct {
         if (self.cursors.len == 0) {
             if (self.index == self.entries.len) return null;
             const entry = self.entries[self.index];
+            if (self.index + PREFETCH_AHEAD < self.entries.len) @prefetch(&self.bytes[self.entries[self.index + PREFETCH_AHEAD].start], .{});
             self.index += 1;
             return Sorter.recordOf(self.bytes, entry);
         }
@@ -366,6 +438,7 @@ pub const Reader = struct {
             self.pending = null;
             const cursor = &self.cursors[top];
             try cursor.advance(self.allocator, self.scratch);
+            self.prefixes[top] = prefixOf(cursor.record.key);
             if (cursor.done) {
                 self.size -= 1;
                 self.heap[0] = self.heap[self.size];
@@ -379,10 +452,10 @@ pub const Reader = struct {
     }
 
     fn less(self: *const Reader, a: u32, b: u32) bool {
-        const first = &self.cursors[a];
-        const second = &self.cursors[b];
-        if (first.prefix != second.prefix) return first.prefix < second.prefix;
-        return order(first.record, second.record) == .lt;
+        const first = self.prefixes[a];
+        const second = self.prefixes[b];
+        if (first != second) return first < second;
+        return order(self.cursors[a].record, self.cursors[b].record) == .lt;
     }
 
     fn siftUp(self: *Reader, start: usize) void {
@@ -561,6 +634,24 @@ fn joinedLen(parts: []const []const u8) usize {
     return len;
 }
 
+/// How many entries ahead a pass over sorted entries fetches its record.
+const PREFETCH_AHEAD = 8;
+
+/// Records up to this length are written in place, a word at a time.
+const SHORT_RECORD = 64;
+
+/// Copies `source` into `dest`, which has its length: eight bytes at a time, the last word
+/// overlapping the one before; a short record's parts do not repay a call to `memcpy`.
+fn copy(dest: []u8, source: []const u8) void {
+    if (source.len < 8) {
+        for (dest, source) |*into, byte| into.* = byte;
+        return;
+    }
+    var at: usize = 0;
+    while (at + 8 <= source.len) : (at += 8) dest[at..][0..8].* = source[at..][0..8].*;
+    if (at < source.len) dest[source.len - 8 ..][0..8].* = source[source.len - 8 ..][0..8].*;
+}
+
 /// A key's first 8 bytes, big-endian, padded with zero bytes.
 fn prefixOf(key: []const u8) u64 {
     if (key.len >= 8) return std.mem.readInt(u64, key[0..8], .big);
@@ -571,11 +662,26 @@ fn prefixOf(key: []const u8) u64 {
 
 /// Record order: by key bytes, then value bytes.
 fn order(a: Record, b: Record) std.math.Order {
-    const by_key = std.mem.order(u8, a.key, b.key);
-    return if (by_key != .eq) by_key else std.mem.order(u8, a.value, b.value);
+    const by_key = orderBytes(a.key, b.key);
+    return if (by_key != .eq) by_key else orderBytes(a.value, b.value);
 }
 
-const READ_BYTES = 64 << 10;
+/// Byte order, eight bytes at a time as big-endian words.
+fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
+    const n = @min(a.len, b.len);
+    var at: usize = 0;
+    while (at + 8 <= n) : (at += 8) {
+        const x = std.mem.readInt(u64, a[at..][0..8], .big);
+        const y = std.mem.readInt(u64, b[at..][0..8], .big);
+        if (x != y) return std.math.order(x, y);
+    }
+    while (at < n) : (at += 1) {
+        if (a[at] != b[at]) return std.math.order(a[at], b[at]);
+    }
+    return std.math.order(a.len, b.len);
+}
+
+const READ_BYTES = 32 << 10;
 const WRITE_BYTES = 128 << 10;
 
 /// Writes one run's records, to its file or its memory.
@@ -642,10 +748,18 @@ const RunWriter = struct {
         var lengths: [10]u8 = undefined;
         const key_end = putVarint(&lengths, @intCast(found.key.len));
         const end = key_end + putVarint(lengths[key_end..], @intCast(found.value.len));
+        const len = end + found.key.len + found.value.len;
+        self.scratch.written += len;
+        if (len <= SHORT_RECORD) {
+            const room = out.writableSlice(len) catch return self.failed();
+            copy(room[0..end], lengths[0..end]);
+            copy(room[end..][0..found.key.len], found.key);
+            copy(room[end + found.key.len ..], found.value);
+            return;
+        }
         out.writeAll(lengths[0..end]) catch return self.failed();
         out.writeAll(found.key) catch return self.failed();
         out.writeAll(found.value) catch return self.failed();
-        self.scratch.written += end + found.key.len + found.value.len;
     }
 };
 
@@ -687,8 +801,6 @@ const Cursor = struct {
     fixed: std.Io.Reader = undefined,
     buffer: []u8 = &.{},
     record: Record = .{ .key = &.{}, .value = &.{} },
-    /// The record's first 8 key bytes, as `Sorter.Entry.prefix`.
-    prefix: u64 = 0,
     long: std.ArrayList(u8) = .empty,
     done: bool = false,
     id: u32,
@@ -718,7 +830,6 @@ const Cursor = struct {
             break :blk self.long.items;
         };
         self.record = .{ .key = bytes[0..key_len], .value = bytes[key_len..] };
-        self.prefix = prefixOf(self.record.key);
     }
 };
 

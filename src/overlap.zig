@@ -1,6 +1,7 @@
-//! What the decoy and check reports compare across a whole job: the peptides of each group, every
-//! record stored once and digested under a set definition and compared as sorted sets
-//! (`identity`), and the records whose identifier or sequence repeats an earlier one's.
+//! What the decoy and check reports compare across a whole job: the peptides of each role, every
+//! record digested under a set definition and its peptide occurrences sorted on the scratch place
+//! by the keys of `identity`, and the records whose identifier or sequence repeats an earlier
+//! one's.
 
 const std = @import("std");
 
@@ -11,15 +12,18 @@ const mass = @import("mass");
 const spill = @import("spill");
 
 /// Takes every record a job reads or writes and compares their peptides under one set definition:
-/// `add` each record, then `finish` once. It holds every added residue and 8 bytes per peptide
-/// occurrence; duplicates spill to the scratch place.
+/// `add` each record, then `finish` once. Every peptide occurrence is sorted on the scratch place,
+/// in memory set by constants, and one pass over the sorted occurrences counts the section;
+/// duplicates spill there too.
 pub const Analysis = struct {
     allocator: std.mem.Allocator,
     spans: digest.Spans,
-    residues: identity.Store,
-    peptides: std.enums.EnumArray(inputs.Role, [BUCKETS]SpanChunks) = .initFill(@splat(.{})),
-    /// Each record's first residue in the store, ascending: the owners of shared peptides.
-    record_starts: std.ArrayList(u32) = .empty,
+    /// Every peptide occurrence: keyed by the peptide's key (`identity.writeKey`), valued by its
+    /// role and its record's number, big-endian, so the occurrences of one peptide in one role
+    /// come together, in record order.
+    occurrences: spill.Sorter,
+    /// Records added so far: the next record's number.
+    records: u64 = 0,
     /// With the `duplicates` section: duplicate identifiers and sequences.
     duplicates: ?Duplicates = null,
 
@@ -35,19 +39,15 @@ pub const Analysis = struct {
         return .{
             .allocator = allocator,
             .spans = try digest.Spans.init(allocator, span_set, .bounding),
-            .residues = .init(allocator),
+            .occurrences = .init(allocator, scratch),
             .duplicates = if (sections.duplicates) Duplicates.init(allocator, scratch) else null,
         };
     }
 
     pub fn deinit(self: *Analysis) void {
         self.spans.deinit();
-        self.residues.deinit();
-        for (&self.peptides.values) |*group| {
-            for (group) |*chunks| chunks.deinit(self.allocator);
-        }
+        self.occurrences.deinit();
         if (self.duplicates) |*duplicates| duplicates.deinit();
-        self.record_starts.deinit(self.allocator);
     }
 
     /// Adds one written record: its name (`prefix` and `identifier`), its sequence, and the
@@ -55,88 +55,36 @@ pub const Analysis = struct {
     /// decoy group: generated ones, decoy inputs, and tagged records passed through.
     pub fn add(self: *Analysis, role: inputs.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
         if (self.duplicates) |*duplicates| try duplicates.add(prefix, identifier, sequence);
-        const offset = try self.residues.append(sequence);
-        try self.record_starts.append(self.allocator, offset);
-        const stored = self.residues.residues.items[offset..][0..sequence.len];
+        var value: [VALUE_LEN]u8 = undefined;
+        value[0] = @intFromEnum(role);
+        std.mem.writeInt(u40, value[1..VALUE_LEN], @intCast(self.records), .big);
+        self.records += 1;
         // A record the set rejects has no peptides; it still counts for duplicates.
-        if (self.spans.set.rejects(stored)) return;
-        try self.spans.prepare(stored);
+        if (self.spans.set.rejects(sequence)) return;
+        try self.spans.prepare(sequence);
         var cursor = try self.spans.cursor();
-        const lists = self.peptides.getPtr(role);
         while (cursor.next()) |window| {
-            const first = stored[window.start];
-            const bucket: usize = if (first == 'I') 'L' - 'A' else first - 'A';
-            try lists[bucket].append(self.allocator, .{ .offset = offset + @as(u32, @intCast(window.start)), .len = @intCast(window.end - window.start) });
+            const peptide = sequence[window.start..window.end];
+            const room = try self.occurrences.reserve(identity.keyBytes(peptide.len) + VALUE_LEN);
+            const key_len = identity.writeKey(room, peptide).len;
+            room[key_len..][0..VALUE_LEN].* = value;
+            try self.occurrences.commit(key_len, VALUE_LEN);
         }
     }
 
-    /// Compares the groups bucket by bucket. Each bucket's group is sorted once, under I = L then
-    /// bytes, which answers the exact and the I = L questions together; the target side is a
-    /// merge of its groups (or the one group that has peptides).
+    /// Counts the section in one pass over the sorted occurrences: each peptide, exactly, within
+    /// each group of peptides equal under I = L.
     pub fn finish(self: *Analysis) !Peptides {
         const allocator = self.allocator;
-        const residues = self.residues.residues.items;
-        var result: Peptides = .{};
-        var occurrences: std.enums.EnumArray(inputs.Role, usize) = .initFill(0);
-        var distinct: std.enums.EnumArray(inputs.Role, usize) = .initFill(0);
-        var shared: std.enums.EnumArray(inputs.Role, usize) = .initFill(0);
-        var lengths: [2]std.ArrayList(usize) = .{ .empty, .empty };
-        defer for (&lengths) |*list| list.deinit(allocator);
-        const record_starts = self.record_starts.items;
-        var entrapment_known: usize = 0;
-        var entrapment_all: usize = 0;
-        var entrapment_shared: usize = 0;
-        // The entrapment ratio needs the known peptides of every bucket, but only with entrapment.
-        var any_entrapment = false;
-        for (self.peptides.get(.entrapment)) |chunks| any_entrapment = any_entrapment or chunks.count() > 0;
-
-        for (0..BUCKETS) |bucket| {
-            var sets: std.enums.EnumArray(inputs.Role, identity.PeptideSet) = undefined;
-            var made: usize = 0;
-            defer for (sets.values[0..made]) |*set| set.deinit();
-            for (std.enums.values(inputs.Role), &sets.values) |role, *set| {
-                const spans = try self.peptides.getPtr(role)[bucket].take(allocator);
-                defer allocator.free(spans);
-                set.* = try identity.PeptideSet.initCounting(allocator, residues, spans, .exact, record_starts);
-                occurrences.getPtr(role).* += spans.len;
-                distinct.getPtr(role).* += set.count();
-                for (set.counts) |owners| shared.getPtr(role).* += @intFromBool(owners >= 2);
-                made += 1;
-            }
-            const targets, const contaminants, const entrapment, const decoys = .{ sets.getPtr(.target), sets.getPtr(.contaminant), sets.getPtr(.entrapment), sets.getPtr(.decoy) };
-
-            var merged = try mergeNonEmpty(allocator, &.{ targets, contaminants, entrapment });
-            defer merged.deinit();
-            const target_side = merged.set();
-            result.target_side += target_side.count();
-            result.decoys += decoys.count();
-            result.collisions_exact += target_side.countShared(decoys);
-            result.collisions_il += target_side.countSharedIl(decoys);
-            try addLengths(allocator, &lengths[0], target_side);
-            try addLengths(allocator, &lengths[1], decoys);
-            if (any_entrapment) {
-                var known_merged = try mergeNonEmpty(allocator, &.{ targets, contaminants });
-                defer known_merged.deinit();
-                const known = known_merged.set();
-                entrapment_known += known.ilCount();
-                entrapment_all += entrapment.ilCount();
-                entrapment_shared += entrapment.countSharedIl(known);
-            }
-        }
-
-        var unique = distinct;
-        for (&unique.values, shared.values) |*out, both| out.* -= both;
-        result.occurrences = .of(occurrences);
-        result.distinct = .of(distinct);
-        result.shared = .of(shared);
-        result.unique = .of(unique);
-        result.distinct_ratio = .of(ratio(result.decoys, result.target_side));
-        result.length_distance = .of(lengthDistance(lengths[0].items, lengths[1].items, result.target_side, result.decoys));
-        if (any_entrapment) {
-            result.entrapment_known_il = entrapment_shared;
-            result.entrapment_ratio = .of(ratio(entrapment_all - entrapment_shared, entrapment_known));
-        }
-        return result;
+        var sorted = try self.occurrences.finish();
+        defer sorted.deinit();
+        var reader = try sorted.reader();
+        defer reader.deinit();
+        var counter: Counter = .{ .allocator = allocator };
+        defer counter.deinit();
+        while (try reader.next()) |record| try counter.add(record);
+        try counter.endGroup();
+        return counter.result();
     }
 
     /// The duplicates section; needs the `duplicates` section.
@@ -146,6 +94,150 @@ pub const Analysis = struct {
         return .{ .identifiers = result.identifiers, .sequences = result.sequences };
     }
 };
+
+/// An occurrence's value: its role, then its record's number in 40 bits.
+const VALUE_LEN = 6;
+
+const TARGET_SIDE: u8 = 1 << @intFromEnum(inputs.Role.target) | 1 << @intFromEnum(inputs.Role.contaminant) | 1 << @intFromEnum(inputs.Role.entrapment);
+const KNOWN: u8 = 1 << @intFromEnum(inputs.Role.target) | 1 << @intFromEnum(inputs.Role.contaminant);
+const DECOY: u8 = 1 << @intFromEnum(inputs.Role.decoy);
+const ENTRAPMENT: u8 = 1 << @intFromEnum(inputs.Role.entrapment);
+
+/// Counts sorted occurrences: a peptide ends where its key changes, and a group of peptides equal
+/// under I = L where the key's compared bytes under I = L change.
+const Counter = struct {
+    allocator: std.mem.Allocator,
+    occurrences: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
+    distinct: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
+    shared: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
+    lengths: [2]std.ArrayList(usize) = .{ .empty, .empty },
+    target_side: usize = 0,
+    decoys: usize = 0,
+    collisions_exact: usize = 0,
+    collisions_il: usize = 0,
+    entrapment_known: usize = 0,
+    entrapment_all: usize = 0,
+    entrapment_shared: usize = 0,
+    /// The current peptide's key and the length of its compared bytes under I = L, its roles, and
+    /// per role how many of its records were seen (counted up to two) and the last of them.
+    key: std.ArrayList(u8) = .empty,
+    il_len: usize = 0,
+    started: bool = false,
+    roles: u8 = 0,
+    records: [4]u8 = @splat(0),
+    last_record: [4][VALUE_LEN - 1]u8 = undefined,
+    /// The roles of the current group under I = L.
+    group_roles: u8 = 0,
+
+    fn deinit(self: *Counter) void {
+        for (&self.lengths) |*list| list.deinit(self.allocator);
+        self.key.deinit(self.allocator);
+    }
+
+    fn add(self: *Counter, record: spill.Record) !void {
+        const same_peptide = self.started and std.mem.eql(u8, record.key, self.key.items);
+        if (!same_peptide) {
+            // Residues hold no zero byte, so a key with its zero where the current one has it, and
+            // the same bytes before, has the same residues under I = L.
+            const il_len = self.il_len;
+            const same_group = self.started and record.key.len >= il_len and record.key[il_len - 1] == 0 and std.mem.eql(u8, record.key[0..il_len], self.key.items[0..il_len]);
+            if (self.started) {
+                try self.endPeptide();
+                if (!same_group) self.endIlGroup();
+            }
+            if (!same_group) self.il_len = identity.comparedLen(record.key, .il);
+            self.started = true;
+            try self.key.resize(self.allocator, record.key.len);
+            copy(self.key.items, record.key);
+        }
+        const role = record.value[0];
+        self.occurrences.values[role] += 1;
+        const bit = @as(u8, 1) << @intCast(role);
+        const number = record.value[1..VALUE_LEN];
+        if (self.roles & bit == 0) {
+            self.roles |= bit;
+            self.records[role] = 1;
+            self.last_record[role] = number.*;
+        } else if (self.records[role] == 1 and !std.mem.eql(u8, &self.last_record[role], number)) {
+            self.records[role] = 2;
+        }
+    }
+
+    /// Counts the current peptide.
+    fn endPeptide(self: *Counter) !void {
+        const len = self.il_len - 1;
+        for (0..4) |role| {
+            if (self.roles & (@as(u8, 1) << @intCast(role)) == 0) continue;
+            self.distinct.values[role] += 1;
+            self.shared.values[role] += @intFromBool(self.records[role] >= 2);
+        }
+        const target_side = self.roles & TARGET_SIDE != 0;
+        const decoy = self.roles & DECOY != 0;
+        if (target_side) try countLength(self.allocator, &self.lengths[0], len);
+        if (decoy) try countLength(self.allocator, &self.lengths[1], len);
+        self.target_side += @intFromBool(target_side);
+        self.decoys += @intFromBool(decoy);
+        self.collisions_exact += @intFromBool(target_side and decoy);
+        self.group_roles |= self.roles;
+        self.roles = 0;
+    }
+
+    /// Counts the current group of peptides equal under I = L.
+    fn endIlGroup(self: *Counter) void {
+        const roles = self.group_roles;
+        self.collisions_il += @intFromBool(roles & TARGET_SIDE != 0 and roles & DECOY != 0);
+        self.entrapment_known += @intFromBool(roles & KNOWN != 0);
+        self.entrapment_all += @intFromBool(roles & ENTRAPMENT != 0);
+        self.entrapment_shared += @intFromBool(roles & ENTRAPMENT != 0 and roles & KNOWN != 0);
+        self.group_roles = 0;
+    }
+
+    /// Counts the last peptide and group.
+    fn endGroup(self: *Counter) !void {
+        if (!self.started) return;
+        try self.endPeptide();
+        self.endIlGroup();
+    }
+
+    fn result(self: *const Counter) Peptides {
+        var unique = self.distinct;
+        for (&unique.values, self.shared.values) |*out, both| out.* -= both;
+        var found: Peptides = .{
+            .occurrences = .of(self.occurrences),
+            .distinct = .of(self.distinct),
+            .shared = .of(self.shared),
+            .unique = .of(unique),
+            .target_side = self.target_side,
+            .decoys = self.decoys,
+            .collisions_exact = self.collisions_exact,
+            .collisions_il = self.collisions_il,
+            .distinct_ratio = .of(ratio(self.decoys, self.target_side)),
+            .length_distance = .of(lengthDistance(self.lengths[0].items, self.lengths[1].items, self.target_side, self.decoys)),
+        };
+        if (self.occurrences.get(.entrapment) > 0) {
+            found.entrapment_known_il = self.entrapment_shared;
+            found.entrapment_ratio = .of(ratio(self.entrapment_all - self.entrapment_shared, self.entrapment_known));
+        }
+        return found;
+    }
+};
+
+/// Copies a key into `dest`, which has its length, eight bytes at a time, the last word
+/// overlapping the one before: a key is too short to repay a call to `memcpy`.
+fn copy(dest: []u8, source: []const u8) void {
+    if (source.len < 8) {
+        for (dest, source) |*into, byte| into.* = byte;
+        return;
+    }
+    var at: usize = 0;
+    while (at + 8 <= source.len) : (at += 8) dest[at..][0..8].* = source[at..][0..8].*;
+    if (at < source.len) dest[source.len - 8 ..][0..8].* = source[source.len - 8 ..][0..8].*;
+}
+
+fn countLength(allocator: std.mem.Allocator, counts: *std.ArrayList(usize), len: usize) !void {
+    if (len >= counts.items.len) try counts.appendNTimes(allocator, 0, len + 1 - counts.items.len);
+    counts.items[len] += 1;
+}
 
 /// A duplicated identifier or sequence: the identifier, or the identifier of the first record
 /// holding the sequence, and how many records hold it.
@@ -300,93 +392,6 @@ pub const ByRole = struct {
 
 /// How many records repeat an earlier record's identifier, and its sequence.
 pub const DuplicateCounts = struct { identifiers: usize = 0, sequences: usize = 0 };
-
-/// Peptides are kept per group and per bucket, the bucket being the first letter with I read as
-/// L: equal peptides, exact or under I = L, always share a bucket, so each bucket is compared on
-/// its own and freed, and only one bucket's sets exist at a time.
-const BUCKETS = 26;
-
-/// Spans in fixed chunks of eight pages, so collecting never copies, and the chunks come from
-/// the page allocator, so a finished bucket's memory goes back to the system at once instead of
-/// into a general allocator's free lists.
-const SpanChunks = struct {
-    chunks: std.ArrayList(*[chunk_len]identity.Span) = .empty,
-    /// Spans in the last chunk.
-    fill: usize = chunk_len,
-
-    const chunk_len = 4096;
-
-    const chunk_allocator = std.heap.page_allocator;
-
-    fn append(self: *SpanChunks, allocator: std.mem.Allocator, span: identity.Span) !void {
-        if (self.fill == chunk_len) {
-            const chunk = try chunk_allocator.create([chunk_len]identity.Span);
-            errdefer chunk_allocator.destroy(chunk);
-            try self.chunks.append(allocator, chunk);
-            self.fill = 0;
-        }
-        self.chunks.items[self.chunks.items.len - 1][self.fill] = span;
-        self.fill += 1;
-    }
-
-    fn count(self: *const SpanChunks) usize {
-        if (self.chunks.items.len == 0) return 0;
-        return (self.chunks.items.len - 1) * chunk_len + self.fill;
-    }
-
-    /// Moves every span into one array, freeing the chunks.
-    fn take(self: *SpanChunks, allocator: std.mem.Allocator) ![]identity.Span {
-        const spans = try allocator.alloc(identity.Span, self.count());
-        var at: usize = 0;
-        for (self.chunks.items, 0..) |chunk, index| {
-            const used = if (index + 1 == self.chunks.items.len) self.fill else chunk_len;
-            @memcpy(spans[at..][0..used], chunk[0..used]);
-            at += used;
-        }
-        self.deinit(allocator);
-        return spans;
-    }
-
-    fn deinit(self: *SpanChunks, allocator: std.mem.Allocator) void {
-        for (self.chunks.items) |chunk| chunk_allocator.destroy(chunk);
-        self.chunks.deinit(allocator);
-        self.* = .{};
-    }
-};
-
-/// A merge of the sets that have peptides, borrowing the set when only one has.
-const Merged = struct {
-    owned: ?identity.PeptideSet,
-    borrowed: ?*const identity.PeptideSet,
-
-    fn set(self: *const Merged) *const identity.PeptideSet {
-        return if (self.owned) |*owned| owned else self.borrowed.?;
-    }
-
-    fn deinit(self: *Merged) void {
-        if (self.owned) |*owned| owned.deinit();
-    }
-};
-
-fn mergeNonEmpty(allocator: std.mem.Allocator, sets: []const *const identity.PeptideSet) !Merged {
-    var nonempty: [8]*const identity.PeptideSet = undefined;
-    var count: usize = 0;
-    for (sets) |set| {
-        if (set.count() == 0) continue;
-        nonempty[count] = set;
-        count += 1;
-    }
-    if (count <= 1) return .{ .owned = null, .borrowed = if (count == 1) nonempty[0] else sets[0] };
-    return .{ .owned = try identity.PeptideSet.merge(allocator, nonempty[0..count]), .borrowed = null };
-}
-
-fn addLengths(allocator: std.mem.Allocator, counts: *std.ArrayList(usize), set: *const identity.PeptideSet) !void {
-    for (0..set.count()) |index| {
-        const len = set.peptide(index).len;
-        if (len >= counts.items.len) try counts.appendNTimes(allocator, 0, len + 1 - counts.items.len);
-        counts.items[len] += 1;
-    }
-}
 
 fn ratio(numerator: usize, denominator: usize) f64 {
     if (denominator == 0) return 0;
