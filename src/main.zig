@@ -19,11 +19,13 @@ pub fn main(init: std.process.Init) !void {
     _ = cursor.next() orelse return error.MissingExecutableArgument;
 
     // Row output can be gigabytes; 64 KiB per write keeps the syscall count low on files and pipes.
+    // Both streams write where the file's offset stands, after whatever a shell or an earlier
+    // command wrote to the same file, never from its start.
     var stdout_buffer: [64 * 1024]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(init.io, &stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
 
     var stderr_buffer: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(init.io, &stderr_buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
 
     var exit_code = try run(
         init.gpa,

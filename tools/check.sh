@@ -331,6 +331,19 @@ expect_error 1 $'one peptide mass occurs more often than the build holds at once
 expect_error 2 'rule has no single cleavage side' space tests/data/digest.fa --digest formic-acid
 expect_error 2 'invalid decoy method' space tests/data/digest.fa --digest trypsin --decoys shuffle
 
+# --- Shared output files ---
+
+# Output and diagnostics land where the file's offset stands, between what is written there
+# before and after them.
+{ printf 'before\n'; "$binary" digest tests/data/digest.fa --digest trypsin --format count; printf 'after\n'; } \
+    > "$check_dir/shared.out"
+printf 'before\n%s\nafter\n' $'records=4\tresidues=19\tsites=4\toccurrences=7' > "$check_dir/shared.expected"
+cmp -- "$check_dir/shared.expected" "$check_dir/shared.out"
+"$binary" digest 2> "$check_dir/alone.err" || true
+{ printf 'before\n' >&2; "$binary" digest || true; printf 'after\n' >&2; } 2> "$check_dir/shared.err"
+{ printf 'before\n'; cat -- "$check_dir/alone.err"; printf 'after\n'; } > "$check_dir/shared-err.expected"
+cmp -- "$check_dir/shared-err.expected" "$check_dir/shared.err"
+
 # --- Output failure checks ---
 
 printf 'error: output write failed\n' > "$check_dir/write-error.expected"
