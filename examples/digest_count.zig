@@ -12,8 +12,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 3) return error.Usage;
 
+    // Streaming writes go where the file's offset stands, after what a shell already wrote there.
     var buffer: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
 
