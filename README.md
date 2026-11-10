@@ -90,7 +90,7 @@ The same jobs are available as the `zpx` package module, exported by `build.zig`
 
 ## Status
 
-Early development. The commands, their output, and the API may still change; nothing is promised until a release. Next comes mapping peptides back to proteins.
+Early development. The commands, their output, and the API may still change; nothing is promised until a release. Mapping peptides back to proteins is in scope and not built yet.
 
 zpx stops at the neutral peptide and its mass. It does not read spectra, score matches, estimate FDR, or infer proteins.
 
