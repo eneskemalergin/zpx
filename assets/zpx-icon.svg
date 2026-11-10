@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-labelledby="title description">
+  <title id="title">zpx</title>
+  <desc id="description">The orange Z of the Zig logo and the letters px, over a cream protein cut at three orange marks into four orange peptides, on a dark tile with an orange border.</desc>
+  <rect x="3" y="3" width="154" height="154" rx="27" fill="#151515" stroke="#f7a41d" stroke-width="3"/>
+  <g fill="#f7a41d" transform="translate(20.07 27.52) scale(0.39)"><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/></g>
+  <path d="M72.81 42L80 42L80.8 46.59Q83.34 41.26 88.94 41.26Q94.11 41.26 97.04 45.54Q99.96 49.82 99.96 57.36Q99.96 64.91 97.04 69.16Q94.11 73.41 89 73.41Q83.61 73.41 80.8 68.3L80.8 84.27L72.81 84.27L72.81 42ZM86.4 66.74Q88.92 66.74 90.43 64.13Q91.95 61.52 91.95 57.12Q91.95 52.83 90.49 50.32Q89.03 47.82 86.48 47.82Q83.89 47.82 82.34 50.41Q80.8 52.99 80.8 57.28Q80.8 61.58 82.33 64.16Q83.86 66.74 86.4 66.74ZM115.25 56.65L104.83 42L114.18 42L119.27 51.13L124.38 42L133.73 42L123.42 56.65L134.64 72.62L125.28 72.62L119.27 62.31L113.28 72.62L103.93 72.62L115.25 56.65Z" fill="#f4eed7"/>
+  <rect x="28" y="100.5" width="104" height="6" rx="3" fill="#f4eed7"/>
+  <path d="M49.8 111L62.36 96M84.12 111L96.68 96M105.96 111L118.52 96" stroke="#f7a41d" stroke-width="3" stroke-linecap="round"/>
+  <g fill="#f7a41d"><rect x="26.85" y="117" width="23.08" height="9" rx="4.5"/><rect x="57.93" y="117" width="29.32" height="9" rx="4.5"/><rect x="94.95" y="117" width="16.84" height="9" rx="4.5"/><rect x="118.79" y="117" width="14.76" height="9" rx="4.5"/></g>
+</svg>

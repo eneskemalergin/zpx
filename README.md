@@ -1,15 +1,21 @@
 <!-- markdownlint-disable MD033 MD041 -->
 
-<h1 align="center">zpx</h1>
+<p align="center">
+  <img src="assets/zpx-icon.svg" alt="zpx" width="180">
+</p>
 
 <p align="center">
   Exactly defined peptide sets from protein FASTA. Streaming, native, in Zig.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0">
-  <img src="https://img.shields.io/badge/status-early%20development-C17D10?style=flat-square" alt="Status: early development">
+  <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0"></a>
+  <a href="#status"><img src="https://img.shields.io/badge/status-early%20development-C17D10?style=flat-square" alt="Status: early development"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-4B9D6E?style=flat-square" alt="Apache 2.0"></a>
+</p>
+
+<p align="center">
+  <a href="#commands">Commands</a> | <a href="#quick-start">Quick start</a> | <a href="#definition-files">Definition files</a> | <a href="#rule-files">Rule files</a> | <a href="#zig-api">Zig API</a> | <a href="#status">Status</a>
 </p>
 
 ---
@@ -96,12 +102,14 @@ zpx stops at the neutral peptide and its mass. It does not read spectra, score m
 
 ## License
 
-Apache 2.0. See [LICENSE](LICENSE). The Unimod table in `src/mods/unimod.zig` is derived from Unimod and distributed under the Design Science License ([DSL.txt](DSL.txt)); [NOTICE](NOTICE) has the details.
+Apache 2.0. See [LICENSE](LICENSE). The Unimod table in `src/mods/unimod.zig` is derived from Unimod and distributed under the Design Science License ([DSL.txt](DSL.txt)). The logo and icons in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0. [NOTICE](NOTICE) has the details.
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/footer-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/footer-light.svg">
+    <img src="assets/footer-light.svg" alt="" width="480">
+  </picture>
+</p>
 
-<p align="center"><em>
-Cut after each K,<br>
-a thousand fragments counted,<br>
-none of them misplaced.
-</em></p>
+<p align="center"><sub>Cut after each K,<br>a thousand fragments counted,<br>none of them misplaced.</sub></p>

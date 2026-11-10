@@ -2,7 +2,7 @@ zpx
 Copyright 2026 Enes Kemal Ergin
 
 zpx is licensed under the Apache License, Version 2.0 (LICENSE), except for the
-Unimod-derived file below.
+Unimod-derived file and the logo files below.
 
 src/mods/unimod.zig, "the zpx Unimod table", is derived from Unimod
 (https://www.unimod.org), Copyright (C) 2002-2006 Unimod, which is distributed under the
@@ -12,3 +12,12 @@ distributed under the same license. It was generated from the Unimod snapshot of
 monoisotopic mass, elemental composition, and sites, and leaves out everything else. The rest of
 zpx is not derived from Unimod; its aggregation with the table does not bring it under the
 Design Science License.
+
+The Z in assets/zpx-icon.svg, assets/footer-dark.svg, and assets/footer-light.svg is the
+logomark of the Zig logo, https://github.com/ziglang/logo, by the Zig Software Foundation,
+licensed under the Creative Commons Attribution-ShareAlike 4.0 International License,
+https://creativecommons.org/licenses/by-sa/4.0/.
+
+Changes: the Z is scaled and recolored, and combined with zpx's own drawing. These adapted files
+are licensed under CC BY-SA 4.0 as well, not under the Apache License; the assets/ directory is not
+part of the Zig package. The material is provided as is, without warranties, as the license states.
