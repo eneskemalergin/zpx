@@ -289,6 +289,7 @@ const Tuning = struct {
     slice_bytes: u64 = SLICE_BYTES,
     pass_slices: usize = PASS_SLICES,
     spool_buffer: usize = SLICE_SPOOL_BUFFER,
+    divide_bins: usize = DIVIDE_BINS,
     layout: ?Layout = null,
 };
 
@@ -451,8 +452,14 @@ const EMPTY_PLAN = mods.Plan{};
 const BIN_SHIFT = 30;
 const LINEAR_BINS = 1 << 16;
 const BIN_COUNT = LINEAR_BINS + 64 - 46;
-/// A crowded bin is counted again in up to this many parts.
-const PART_COUNT = 1 << 16;
+/// A crowded bin is counted again in up to this many parts, about 0.26 mDa each for a whole bin.
+const PART_BITS = 12;
+const PART_COUNT = 1 << PART_BITS;
+/// A range wider than a linear bin is counted again in up to this many parts, a stretch of
+/// buckets per pass over the proteins: few passes for the sparse masses past 2^46 nDa.
+const WIDE_PART_BITS = 16;
+/// Crowded bins counted again in one pass over the proteins: 16 MiB of part counts at most.
+const DIVIDE_BINS = 256;
 /// The widest bucket a slice sorts: an item holds its mass within the bucket in 32 bits.
 const MAX_BUCKET_WIDTH: u64 = 1 << 32;
 
@@ -797,13 +804,22 @@ pub const Space = struct {
         try self.countPass(true, count_forms);
         self.forms_counted = count_forms;
 
+        var crowded_bins = try CrowdedBins.init(allocator, self.tuning.divide_bins, self.layout == .arena);
+        defer crowded_bins.deinit(allocator);
         var current: ?Slice = null;
         for (self.bins, 0..) |count, bin| {
             if (count == 0) continue;
             const residues = if (self.layout == .arena) self.bin_residues[bin] else 0;
-            if (self.crowded(count, residues) or binHigh(bin) - binLow(bin) >= MAX_BUCKET_WIDTH) {
+            if (binHigh(bin) - binLow(bin) >= MAX_BUCKET_WIDTH) {
                 try self.flush(&current);
-                try self.divide(@max(binLow(bin), self.span_min), @min(binHigh(bin), self.span_max));
+                try self.divide(@max(binLow(bin), self.span_min), @min(binHigh(bin), self.span_max), null);
+                continue;
+            }
+            if (self.crowded(count, residues)) {
+                try self.flush(&current);
+                if (crowded_bins.slotOf(bin) == null) try self.countCrowded(&crowded_bins, bin);
+                const counted = crowded_bins.division(crowded_bins.slotOf(bin).?);
+                try self.divide(counted.low, counted.high, counted);
                 continue;
             }
             try self.pack(&current, .{ .min = binLow(bin), .max = binHigh(bin), .first = bin, .last = bin, .spans = count, .residues = residues });
@@ -907,50 +923,58 @@ pub const Space = struct {
         }
     }
 
-    /// Counts the span occurrences of peptide masses `low` to `high` again, in up to
-    /// `PART_COUNT` parts, each a bucket no wider than `MAX_BUCKET_WIDTH`, and adds slices of
-    /// whole parts; a part still too crowded is divided again, down to one exact mass.
-    fn divide(self: *Space, low: u64, high: u64) !void {
+    /// Divides peptide masses `low` to `high` into parts as `partShift` sets them, each a bucket
+    /// no wider than `MAX_BUCKET_WIDTH`, counted again in a pass of their own unless `counted`
+    /// holds them, and adds slices of whole parts; a part still too crowded is divided again,
+    /// down to one exact mass.
+    fn divide(self: *Space, low: u64, high: u64, counted: ?Division) !void {
         const allocator = self.allocator;
-        // Wider than `PART_COUNT` buckets can cover: one pass per stretch they can.
-        const stretch = MAX_BUCKET_WIDTH * PART_COUNT;
-        if (high - low >= stretch) {
+        // Wider than the buckets of one pass can cover: one pass per stretch they can.
+        const stretch = MAX_BUCKET_WIDTH << WIDE_PART_BITS;
+        if (counted == null and high - low >= stretch) {
             var stretch_low = low;
             while (true) {
                 const stretch_high = if (high - stretch_low >= stretch) stretch_low + (stretch - 1) else high;
-                try self.divide(stretch_low, stretch_high);
+                try self.divide(stretch_low, stretch_high, null);
                 if (stretch_high == high) return;
                 stretch_low = stretch_high + 1;
             }
         }
-        const width = high - low;
-        const bits: u7 = 64 - @as(u7, @clz(width));
-        const shift: u6 = if (bits > 16) @intCast(bits - 16) else 0;
-        const part_count: usize = @intCast((width >> shift) + 1);
-        std.debug.assert(part_count <= PART_COUNT);
-        const parts = try allocator.alloc(u64, part_count);
-        defer allocator.free(parts);
-        @memset(parts, 0);
-        const part_residues = try allocator.alloc(u64, if (self.layout == .arena) part_count else 0);
-        defer allocator.free(part_residues);
-        @memset(part_residues, 0);
+        var owned: ?Division = null;
+        defer if (owned) |division| {
+            allocator.free(division.parts);
+            allocator.free(division.residues);
+        };
+        const division = counted orelse blk: {
+            const shift = partShift(low, high);
+            const part_count: usize = @intCast(((high - low) >> shift) + 1);
+            const parts = try allocator.alloc(u64, part_count);
+            const part_residues = allocator.alloc(u64, if (self.layout == .arena) part_count else 0) catch |err| {
+                allocator.free(parts);
+                return err;
+            };
+            @memset(parts, 0);
+            @memset(part_residues, 0);
+            owned = .{ .low = low, .high = high, .shift = shift, .parts = parts, .residues = part_residues };
 
-        var spans = try digest.Spans.init(allocator, self.spanSet(low, high), .bounding);
-        defer spans.deinit();
-        var proteins = try ProteinReader.init(self);
-        defer proteins.deinit();
-        while (try proteins.next()) |stored| {
-            const protein = stored.residues;
-            if (protein.len == 0) continue;
-            try spans.prepare(protein);
-            var counter = PartCounter{ .parts = parts, .residues = part_residues, .low = low, .shift = shift };
-            try eachSpan(&spans, self.settings.set.specificity, &counter);
-        }
-
+            var spans = try digest.Spans.init(allocator, self.spanSet(low, high), .bounding);
+            defer spans.deinit();
+            var proteins = try ProteinReader.init(self);
+            defer proteins.deinit();
+            while (try proteins.next()) |stored| {
+                const protein = stored.residues;
+                if (protein.len == 0) continue;
+                try spans.prepare(protein);
+                var counter = PartCounter{ .parts = parts, .residues = part_residues, .low = low, .shift = shift };
+                try eachSpan(&spans, self.settings.set.specificity, &counter);
+            }
+            break :blk owned.?;
+        };
+        const shift = division.shift;
         var current: ?Slice = null;
-        for (parts, 0..) |count, part| {
+        for (division.parts, 0..) |count, part| {
             if (count == 0) continue;
-            const residues = if (self.layout == .arena) part_residues[part] else 0;
+            const residues = if (self.layout == .arena) division.residues[part] else 0;
             const part_low = low + (@as(u64, part) << shift);
             const part_high = @min(high, part_low + ((@as(u64, 1) << shift) - 1));
             if (self.crowded(count, residues)) {
@@ -962,12 +986,38 @@ pub const Space = struct {
                     self.overfull = .{ .mass = part_low, .spans = count, .capacity = holds };
                     return error.PeptideMassTooCrowded;
                 }
-                try self.divide(part_low, part_high);
+                try self.divide(part_low, part_high, null);
                 continue;
             }
             try self.pack(&current, .{ .min = part_low, .max = part_high, .first = part, .last = part, .whole = false, .low = low, .shift = shift, .spans = count, .residues = residues });
         }
         try self.flush(&current);
+    }
+
+    /// Counts the parts of the crowded bins from `first` on, as many as `crowded_bins` holds, in
+    /// one pass over the proteins.
+    fn countCrowded(self: *Space, crowded_bins: *CrowdedBins, first: usize) !void {
+        crowded_bins.clear();
+        var bin = first;
+        while (bin < LINEAR_BINS and crowded_bins.len < crowded_bins.bins.len) : (bin += 1) {
+            const residues = if (self.layout == .arena) self.bin_residues[bin] else 0;
+            if (self.bins[bin] == 0 or !self.crowded(self.bins[bin], residues)) continue;
+            const low = @max(binLow(bin), self.span_min);
+            const high = @min(binHigh(bin), self.span_max);
+            crowded_bins.add(bin, low, high, partShift(low, high));
+        }
+        const last = crowded_bins.division(crowded_bins.len - 1);
+        var spans = try digest.Spans.init(self.allocator, self.spanSet(crowded_bins.division(0).low, last.high), .bounding);
+        defer spans.deinit();
+        var proteins = try ProteinReader.init(self);
+        defer proteins.deinit();
+        while (try proteins.next()) |stored| {
+            const protein = stored.residues;
+            if (protein.len == 0) continue;
+            try spans.prepare(protein);
+            var counter = CrowdedCounter{ .crowded_bins = crowded_bins };
+            try eachSpan(&spans, self.settings.set.specificity, &counter);
+        }
     }
 
     /// Adds `unit`, one bin or one part of a divided range, to the slice being packed, or starts
@@ -1892,6 +1942,99 @@ const PlanCounter = struct {
     }
 };
 
+/// The width of the parts of `low` to `high`, as a shift: at most `1 << PART_BITS` of them, or
+/// `1 << WIDE_PART_BITS` for a range wider than a linear bin.
+fn partShift(low: u64, high: u64) u6 {
+    const most: u7 = if (high - low >= 1 << BIN_SHIFT) WIDE_PART_BITS else PART_BITS;
+    const bits: u7 = 64 - @as(u7, @clz(high - low));
+    return if (bits > most) @intCast(bits - most) else 0;
+}
+
+/// The part counts of one divided range: span occurrences per part of `1 << shift` peptide
+/// masses from `low`, and their residues with spooled proteins.
+const Division = struct {
+    low: u64,
+    high: u64,
+    shift: u6,
+    parts: []u64,
+    residues: []u64,
+};
+
+/// The part counts of crowded bins counted in one pass, a slot each, and the slot of each bin.
+const CrowdedBins = struct {
+    /// Per slot: its bin, range, and part width; its counts are slot `i` of `parts` and
+    /// `residues`, `PART_COUNT` each.
+    bins: []Division,
+    parts: []u64,
+    residues: []u64,
+    len: usize = 0,
+    /// The slot of each linear bin counted, `NO_SLOT` for the others.
+    slots: []u16,
+
+    const NO_SLOT = std.math.maxInt(u16);
+
+    fn init(allocator: std.mem.Allocator, count: usize, with_residues: bool) !CrowdedBins {
+        std.debug.assert(count > 0 and count < NO_SLOT);
+        const bins = try allocator.alloc(Division, count);
+        errdefer allocator.free(bins);
+        const parts = try allocator.alloc(u64, count * PART_COUNT);
+        errdefer allocator.free(parts);
+        const residues = try allocator.alloc(u64, if (with_residues) count * PART_COUNT else 0);
+        errdefer allocator.free(residues);
+        const slots = try allocator.alloc(u16, LINEAR_BINS);
+        @memset(slots, NO_SLOT);
+        return .{ .bins = bins, .parts = parts, .residues = residues, .slots = slots };
+    }
+
+    fn deinit(self: *CrowdedBins, allocator: std.mem.Allocator) void {
+        allocator.free(self.bins);
+        allocator.free(self.parts);
+        allocator.free(self.residues);
+        allocator.free(self.slots);
+    }
+
+    fn clear(self: *CrowdedBins) void {
+        for (self.bins[0..self.len]) |counted| self.slots[binOf(counted.low)] = NO_SLOT;
+        self.len = 0;
+    }
+
+    fn add(self: *CrowdedBins, bin: usize, low: u64, high: u64, shift: u6) void {
+        const slot = self.len;
+        const part_count: usize = @intCast(((high - low) >> shift) + 1);
+        const parts = self.parts[slot * PART_COUNT ..][0..part_count];
+        @memset(parts, 0);
+        const residues = if (self.residues.len == 0) self.residues else self.residues[slot * PART_COUNT ..][0..part_count];
+        @memset(residues, 0);
+        self.bins[slot] = .{ .low = low, .high = high, .shift = shift, .parts = parts, .residues = residues };
+        self.slots[bin] = @intCast(slot);
+        self.len += 1;
+    }
+
+    fn slotOf(self: *const CrowdedBins, bin: usize) ?usize {
+        if (bin >= LINEAR_BINS or self.slots[bin] == NO_SLOT) return null;
+        return self.slots[bin];
+    }
+
+    fn division(self: *const CrowdedBins, slot: usize) Division {
+        return self.bins[slot];
+    }
+};
+
+/// The counting pass of crowded bins over one protein: every span of a bin counted into its
+/// part, the spans of the bins between passed over.
+const CrowdedCounter = struct {
+    crowded_bins: *CrowdedBins,
+
+    inline fn span(self: *CrowdedCounter, start: usize, end: usize, base: u64) !void {
+        const slot = self.crowded_bins.slots[binOf(base)];
+        if (slot == CrowdedBins.NO_SLOT) return;
+        const division = self.crowded_bins.bins[slot];
+        const part: usize = @intCast((base - division.low) >> division.shift);
+        division.parts[part] += 1;
+        if (division.residues.len != 0) division.residues[part] += end - start;
+    }
+};
+
 /// The counting pass of a divided bin over one protein: every span into its part, with its
 /// residues when `residues` is not empty.
 const PartCounter = struct {
@@ -2622,8 +2765,8 @@ test "[property] - [search space]: every slice size, pass size, and layout gives
     try plan.add(.fixed, "[Carbamidomethyl]@C");
     try plan.setMaxVariable(2);
     // Slices of the constants, of a few occurrences or bytes each, which divides crowded bins
-    // down to single masses; one slice per pass, two, and as many as allowed; spools that
-    // outgrow a small buffer.
+    // down to single masses, their parts counted one, two, or many bins to a pass; one slice
+    // per pass, two, and as many as allowed; spools that outgrow a small buffer.
     const tunings = [_]Tuning{
         .{ .layout = .arena },
         .{ .capacity = 8 },
@@ -2632,6 +2775,8 @@ test "[property] - [search space]: every slice size, pass size, and layout gives
         .{ .layout = .arena, .capacity = 8, .pass_slices = 2 },
         .{ .layout = .arena, .capacity = 8, .spool_buffer = 64 },
         .{ .layout = .arena, .capacity = 3 },
+        .{ .capacity = 3, .divide_bins = 1 },
+        .{ .layout = .arena, .capacity = 8, .divide_bins = 2 },
         .{ .layout = .arena, .slice_bytes = 4000, .spool_buffer = 64 },
         .{ .layout = .arena, .slice_bytes = 4000, .pass_slices = 1 },
     };
@@ -2701,5 +2846,61 @@ test "[failure] - [search space]: one exact peptide mass more crowded than a sli
         try std.testing.expectEqual(@as(u64, 64), built.overfull.spans);
         const holds: u64 = if (tuning.capacity == 10) 10 else 40 * 40 / (@sizeOf(Item) + HEADER_BYTES + 1);
         try std.testing.expectEqual(holds, built.overfull.capacity);
+    }
+}
+
+/// Plans and builds a small semi-specific space in slices of six occurrences, which divides two
+/// crowded bins, each counted in a pass of its own, in `layout`.
+fn planCrowded(allocator: std.mem.Allocator, layout: Layout) !void {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(1);
+    const random = prng.random();
+    for (0..3) |record| {
+        try text.print(allocator, ">r{d}\n", .{record});
+        for (0..30) |_| try text.append(allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
+        try text.append(allocator, '\n');
+    }
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    const settings = Settings{ .set = .{ .profile = try rules.resolve("trypsin"), .specificity = .semi, .missed = 2 } };
+    var built = try Space.initTuned(allocator, settings, &scratch, .{ .capacity = 6, .divide_bins = 1, .layout = layout });
+    defer built.deinit();
+    var source = std.Io.Reader.fixed(text.items);
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    try built.add(&reader, .target);
+    _ = try built.plan();
+    var divided: usize = 0;
+    for (built.slices.items) |slice| divided += @intFromBool(!slice.whole);
+    try std.testing.expectEqual(@as(usize, 2), divided);
+    var entries = try built.iterator();
+    defer entries.deinit();
+    while (try entries.next()) |_| {}
+}
+
+/// Plans the non-specific space of 64 A in slices of ten occurrences: each length's spans share
+/// one exact mass, divided again twice, finer each time, before the plan fails at it.
+fn planCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    const settings = Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none }, .decoys = .none };
+    var built = try Space.initTuned(allocator, settings, &scratch, .{ .capacity = 10, .layout = layout });
+    defer built.deinit();
+    var source = std.Io.Reader.fixed(">r\n" ++ "A" ** 64 ++ "\n");
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    try built.add(&reader, .target);
+    _ = built.plan() catch |err| switch (err) {
+        error.PeptideMassTooCrowded => return,
+        else => return err,
+    };
+    return error.TestExpectedCrowdedMass;
+}
+
+test "[failure] - [search space]: a plan and build failing at any allocation free what they made" {
+    for ([_]Layout{ .store, .arena }) |layout| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, planCrowded, .{layout});
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, planCrowdedMass, .{layout});
     }
 }
