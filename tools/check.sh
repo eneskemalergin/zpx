@@ -324,7 +324,7 @@ space_decoys=${BASH_REMATCH[2]}
 "$binary" "${space_args[@]}" --in-memory | cmp -- "$check_dir/space.tsv" -
 
 awk 'BEGIN { printf ">r\n"; for (i = 0; i < 1600000; i++) printf "A"; printf "\n" }' > "$check_dir/poly-a.fa"
-expect_error 1 $'one peptide mass occurs more often than the build holds at once\n  detail: peptide mass 515.270361164 Da occurs 1599994 times; a slice holds 390167' \
+expect_error 1 $'one peptide mass occurs more often than the build holds at once\n  detail: peptide mass 515.270361164 Da occurs 1599994 times; a slice holds 1572864' \
     space "$check_dir/poly-a.fa" --digest no-cleavage --specificity none --length 7:7 --format plan
 expect_error 1 $'one peptide mass occurs more often than the build holds at once\n  detail: peptide mass 515.270361164 Da occurs 1599994 times; a slice holds 1572864' \
     space "$check_dir/poly-a.fa" --digest no-cleavage --specificity none --length 7:7 --format plan --in-memory

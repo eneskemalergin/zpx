@@ -50,7 +50,8 @@ pub const Decoys = enum { @"enzyme-reverse", none };
 pub const SLICE_CAPACITY: usize = 3 << 19;
 
 /// Bytes one slice holds with spooled proteins: each span occurrence's 16-byte item and, in the
-/// slice's arena, its header and residues.
+/// slice's arena, its header and residues. One exact peptide mass past it takes a slice of its
+/// own, up to `SLICE_CAPACITY` occurrences.
 pub const SLICE_BYTES: u64 = 16 << 20;
 
 /// The slices one pass serves at most, each after the first with a spool and its write buffer of
@@ -980,10 +981,13 @@ pub const Space = struct {
             if (self.crowded(count, residues)) {
                 try self.flush(&current);
                 if (shift == 0) {
-                    // How many of this mass's occurrences, at their mean size, a slice holds.
-                    var holds: u64 = self.tuning.capacity;
-                    if (self.layout == .arena) holds = @min(holds, @as(u64, @intCast(@as(u128, self.tuning.slice_bytes) * count / sliceBytes(.arena, count, residues))));
-                    self.overfull = .{ .mass = part_low, .spans = count, .capacity = holds };
+                    // One exact mass past a slice's bytes takes a slice of its own while its
+                    // occurrences fit `capacity` and its arena 32-bit offsets.
+                    if (count <= self.tuning.capacity and arenaBytes(count, residues) <= std.math.maxInt(u32)) {
+                        try self.slices.append(allocator, .{ .min = part_low, .max = part_high, .first = part, .last = part, .whole = false, .low = low, .shift = shift, .spans = count, .residues = residues });
+                        continue;
+                    }
+                    self.overfull = .{ .mass = part_low, .spans = count, .capacity = self.tuning.capacity };
                     return error.PeptideMassTooCrowded;
                 }
                 try self.divide(part_low, part_high, null);
@@ -2827,12 +2831,12 @@ test "[property] - [search space]: peptides past 70 kDa, in wide bins divided in
     });
 }
 
-test "[failure] - [search space]: one exact peptide mass more crowded than a slice holds is named, with what a slice holds" {
+test "[failure] - [search space]: one exact peptide mass past the occurrences a slice holds is named; past its bytes, it takes a slice of its own" {
     const allocator = std.testing.allocator;
     const settings = Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none } };
     // A, 64 times: the spans of each length share one exact mass.
     const text = ">r\n" ++ "A" ** 64 ++ "\n";
-    for ([_]Tuning{ .{ .capacity = 10 }, .{ .layout = .arena, .capacity = 10 }, .{ .layout = .arena, .slice_bytes = 40 * 40 } }) |tuning| {
+    for ([_]Tuning{ .{ .capacity = 10 }, .{ .layout = .arena, .capacity = 10 } }) |tuning| {
         var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer scratch.deinit();
         var built = try Space.initTuned(allocator, settings, &scratch, tuning);
@@ -2844,8 +2848,17 @@ test "[failure] - [search space]: one exact peptide mass more crowded than a sli
         try std.testing.expectError(error.PeptideMassTooCrowded, built.plan());
         // The lightest mass that crowds is the one-residue span, A, at 64 places.
         try std.testing.expectEqual(@as(u64, 64), built.overfull.spans);
-        const holds: u64 = if (tuning.capacity == 10) 10 else 40 * 40 / (@sizeOf(Item) + HEADER_BYTES + 1);
-        try std.testing.expectEqual(holds, built.overfull.capacity);
+        try std.testing.expectEqual(@as(u64, 10), built.overfull.capacity);
+    }
+    // Slices of 1,600 bytes: the 64 occurrences of A, 2,368 bytes, take a slice of their own and
+    // give the entries of the build with the constants.
+    const inputs_one = [_]TestInput{.{ .role = .target, .text = text }};
+    const expected = try testSpace(allocator, settings, &inputs_one, null, .{});
+    defer allocator.free(expected);
+    for ([_]?Layout{ .arena, null }) |layout| {
+        const actual = try testSpace(allocator, settings, &inputs_one, null, .{ .layout = layout, .slice_bytes = 40 * 40 });
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
     }
 }
 
