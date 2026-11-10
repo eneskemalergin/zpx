@@ -1,9 +1,13 @@
 {
-  "schema": "zpx.check-report.v2",
+  "schema": "zpx.check-report.v3",
+  "settings": {
+    "decoy_tag": null
+  },
   "inputs": [
     {
       "path": "tests/data/check-malformed.fa",
       "role": "target",
+      "byte_order_mark": false,
       "records": 5,
       "residues": 40,
       "empty_records": 0,
@@ -12,11 +16,11 @@
     }
   ],
   "roles": {
-    "targets": {
+    "target": {
       "records": 5,
       "residues": 40
     },
-    "contaminants": {
+    "contaminant": {
       "records": 0,
       "residues": 0
     },
@@ -24,7 +28,7 @@
       "records": 0,
       "residues": 0
     },
-    "decoy_inputs": {
+    "decoy": {
       "records": 0,
       "residues": 0
     }
@@ -70,6 +74,7 @@
       "sequence_before_header": 1,
       "empty_identifier": 1,
       "invalid_identifier_byte": 1,
+      "invalid_description_byte": 0,
       "invalid_sequence_byte": 2
     },
     "first": [

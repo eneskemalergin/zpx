@@ -17,6 +17,7 @@ pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
     args: *cli.Args,
+    scratch_parent: []const u8,
     writer: *std.Io.Writer,
     diagnostic: ?*command.Diagnostic,
 ) !void {
@@ -27,7 +28,7 @@ pub fn run(
     defer if (owned_rule) |*rule| rule.deinit();
     const request = try parse(allocator, io, args, &owned_rule, diagnostic);
 
-    var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(request.in_memory));
+    var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, request.in_memory));
     defer scratch.deinit();
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
@@ -53,6 +54,7 @@ pub fn run(
         .order = request.order,
         .inputs = &request.inputs,
         .analysis = if (analysis) |*found| found else null,
+        .scratch = &scratch,
     };
     const result = decoy.run(allocator, io, job, writer, &failure) catch |err| {
         if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, request.inputs.items(), diagnostic);
@@ -61,7 +63,7 @@ pub fn run(
         };
         return err;
     };
-    if (request.report) |path| try writeReportFile(io, path, &request, result.counts, result.overlap, diagnostic);
+    if (request.report) |path| try writeReportFile(io, path, &request, result, diagnostic);
 }
 
 const HELP_TEXT =
@@ -89,11 +91,12 @@ const HELP_TEXT =
     "\n" ++
     "--entrapment-copies N (1 to 16) writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 times, else left as the target's.\n" ++
     "--order targets-first and --entrapment-copies read the target-side inputs more than once, so they need paths, not -.\n" ++
+    "Entrapment generation sorts the target side's pieces, and the shuffles that may equal one, on scratch disk in about 55 MiB of memory whatever the input: about 1 byte per target-side residue, and 1 to 1.6 bytes per target residue for each copy, in a directory under $TMPDIR, else /var/tmp, removed at exit (a killed job leaves it behind); --in-memory keeps them in memory instead.\n" ++
     "\n" ++
-    "--report PATH writes a zpx.decoy-report.v2 JSON document: the settings; per role, the records and residues read and the decoys written; the tagged records passed; and the entrapment pieces shuffled.\n" ++
-    "--overlap DEFINITION adds an overlap section to the report (it needs --report). DEFINITION is a zpx.definition.v2 file (v1 is also read), as --definition elsewhere; every record read and every decoy written is digested under it.\n" ++
-    "The section gives distinct peptides per role; target-side peptides also among the decoys, exact and under I = L; distinct decoy peptides over distinct target-side peptides; the total variation distance between their length distributions and the Kolmogorov-Smirnov statistic between their mass distributions; the entrapment ratio; and duplicate identifiers and sequences.\n" ++
-    "It holds every written residue and 8 bytes per peptide occurrence in memory. Duplicates are counted by sorting every identifier and sequence on scratch disk, in about 35 MiB of memory: about 2.4 bytes per input residue, since decoys double what is written, in a directory under $TMPDIR, else /var/tmp, removed at exit. It reads and writes at disk speed: use a fast SSD.\n" ++
+    "--report PATH writes a zpx.decoy-report.v3 JSON document: the settings; per role, the records and residues read and the decoys written; the tagged records passed; the entrapment pieces shuffled; and with --overlap, the peptide and duplicates sections.\n" ++
+    "--overlap DEFINITION adds the peptide section to the report (it needs --report). DEFINITION is a zpx.definition.v2 file (v1 is also read), as --definition elsewhere; every record read and every decoy written is digested under it.\n" ++
+    "The section gives per role the occurrences, distinct peptides, peptides shared by two or more records, and unique ones; distinct peptides per side; target-side peptides also among the decoys, exactly and under I = L; distinct decoy peptides over distinct target-side peptides; the total variation distance between their length distributions; and with entrapment, its peptides also among the targets and contaminants and the entrapment ratio. The duplicates section counts duplicate identifiers and sequences.\n" ++
+    "Every peptide occurrence is sorted on scratch disk, about 26 bytes each: about 10 bytes per input residue full tryptic and 160 semi-specific, since decoys double what is written. Duplicates are counted by sorting every identifier and sequence there too, about 2.4 bytes per input residue. The job holds about 55 MiB of memory whatever the input, and writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
     "--in-memory keeps that scratch data in memory instead, as much memory as the disk it saves; use it only where the scratch disk is slow or small.\n" ++
     "Output from a failed command may be partial and must be discarded.\n";
 
@@ -108,7 +111,7 @@ const Request = struct {
     in_memory: bool = false,
 };
 
-fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts: decoy.Counts, found: ?overlap.Overlap, diagnostic: ?*command.Diagnostic) !void {
+fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, result: decoy.Result, diagnostic: ?*command.Diagnostic) !void {
     errdefer if (diagnostic) |detail| {
         detail.source = path;
     };
@@ -119,7 +122,7 @@ fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, counts
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
-    decoy.writeReport(&file_writer.interface, request.inputs.items(), request.options, request.order, counts, request.overlap, found) catch {
+    decoy.writeReport(&file_writer.interface, request.inputs.items(), request.options, request.order, request.overlap, result) catch {
         if (diagnostic) |detail| detail.cause = file_writer.err;
         return error.ReportWriteFailed;
     };

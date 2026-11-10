@@ -73,6 +73,13 @@ pub const Generator = struct {
     }
 };
 
+/// The seed of attempt `attempt` at piece `piece` of a generated protein whose seed is
+/// `protein_seed`: `mix(mix(protein_seed ^ piece) ^ attempt)`, so each piece and each attempt
+/// draws on its own, whatever the other pieces drew.
+pub fn pieceSeed(protein_seed: u64, piece: u64, attempt: u64) u64 {
+    return mix(mix(protein_seed ^ piece) ^ attempt);
+}
+
 const GOLDEN_GAMMA: u64 = 0x9e3779b97f4a7c15;
 
 /// SplitMix64's output function (Steele, Lea, Flood 2014) applied to `value + GOLDEN_GAMMA`:

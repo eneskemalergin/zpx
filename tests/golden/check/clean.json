@@ -1,9 +1,13 @@
 {
-  "schema": "zpx.check-report.v2",
+  "schema": "zpx.check-report.v3",
+  "settings": {
+    "decoy_tag": null
+  },
   "inputs": [
     {
       "path": "tests/data/decoy.fa",
       "role": "target",
+      "byte_order_mark": false,
       "records": 5,
       "residues": 115,
       "empty_records": 1,
@@ -13,6 +17,7 @@
     {
       "path": "tests/data/decoy-contaminants.fa",
       "role": "contaminant",
+      "byte_order_mark": false,
       "records": 2,
       "residues": 55,
       "empty_records": 0,
@@ -22,6 +27,7 @@
     {
       "path": "tests/data/decoy-decoys.fa",
       "role": "decoy",
+      "byte_order_mark": false,
       "records": 2,
       "residues": 9,
       "empty_records": 0,
@@ -30,11 +36,11 @@
     }
   ],
   "roles": {
-    "targets": {
+    "target": {
       "records": 5,
       "residues": 115
     },
-    "contaminants": {
+    "contaminant": {
       "records": 2,
       "residues": 55
     },
@@ -42,7 +48,7 @@
       "records": 0,
       "residues": 0
     },
-    "decoy_inputs": {
+    "decoy": {
       "records": 2,
       "residues": 9
     }
@@ -88,6 +94,7 @@
       "sequence_before_header": 0,
       "empty_identifier": 0,
       "invalid_identifier_byte": 0,
+      "invalid_description_byte": 0,
       "invalid_sequence_byte": 0
     },
     "first": []
@@ -109,34 +116,36 @@
   ],
   "peptides": {
     "occurrences": {
-      "targets": 25,
-      "contaminants": 3,
+      "target": 25,
+      "contaminant": 3,
       "entrapment": 0,
-      "decoys": 3
+      "decoy": 3
     },
     "distinct": {
-      "targets": 25,
-      "contaminants": 3,
+      "target": 25,
+      "contaminant": 3,
       "entrapment": 0,
-      "decoys": 3
+      "decoy": 3
     },
     "shared": {
-      "targets": 0,
-      "contaminants": 0,
+      "target": 0,
+      "contaminant": 0,
       "entrapment": 0,
-      "decoys": 0
+      "decoy": 0
     },
     "unique": {
-      "targets": 25,
-      "contaminants": 3,
+      "target": 25,
+      "contaminant": 3,
       "entrapment": 0,
-      "decoys": 3
+      "decoy": 3
     },
-    "shared_exact": 0,
-    "shared_il": 0,
-    "unique_ratio": 0.107143,
+    "target_side": 28,
+    "decoys": 3,
+    "collisions_exact": 0,
+    "collisions_il": 0,
+    "distinct_ratio": 0.107143,
     "length_distance": 0.714286,
-    "mass_distance": 0.928571,
+    "entrapment_known_il": null,
     "entrapment_ratio": null
   },
   "valid": true

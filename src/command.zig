@@ -37,13 +37,10 @@ pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, inp
     };
 }
 
-/// The parent of every job's scratch directory: `$TMPDIR` when `main` finds it set, else
-/// `/var/tmp`. Never `/tmp`, which many systems hold in memory.
-pub var scratch_parent: []const u8 = "/var/tmp";
-
-/// Where a job spills: memory with `--in-memory`, else a directory under `scratch_parent`.
-pub fn scratchPlace(in_memory: bool) spill.Place {
-    return if (in_memory) .memory else .{ .disk = scratch_parent };
+/// Where a job spills: memory with `--in-memory`, else a directory under `parent`, the scratch
+/// parent `main` resolves.
+pub fn scratchPlace(parent: []const u8, in_memory: bool) spill.Place {
+    return if (in_memory) .memory else .{ .disk = parent };
 }
 
 /// Fills `diagnostic` from a failed scratch directory: its path and the cause.

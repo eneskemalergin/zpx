@@ -17,9 +17,6 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var cursor = cli.Args.init(args);
     _ = cursor.next() orelse return error.MissingExecutableArgument;
-    if (init.environ_map.get("TMPDIR")) |directory| {
-        if (directory.len > 0) command.scratch_parent = directory;
-    }
 
     // Row output can be gigabytes; 64 KiB per write keeps the syscall count low on files and pipes.
     var stdout_buffer: [64 * 1024]u8 = undefined;
@@ -32,6 +29,7 @@ pub fn main(init: std.process.Init) !void {
         init.gpa,
         init.io,
         &cursor,
+        scratchParent(init.environ_map.get("TMPDIR")),
         &stdout_writer.interface,
         &stderr_writer.interface,
     );
@@ -71,10 +69,18 @@ const HELP_TEXT =
 
 // --- Command dispatch ---
 
+/// The parent of every job's scratch directory: `TMPDIR` when it is set and nonempty, else
+/// `/var/tmp`, never `/tmp`, which many systems hold in memory.
+fn scratchParent(tmpdir: ?[]const u8) []const u8 {
+    const directory = tmpdir orelse return "/var/tmp";
+    return if (directory.len > 0) directory else "/var/tmp";
+}
+
 fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
     args: *cli.Args,
+    scratch_parent: []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !cli.Status {
@@ -96,7 +102,9 @@ fn run(
     inline for (COMMANDS) |entry| {
         if (std.mem.eql(u8, first, entry[0])) {
             var diagnostic: command.Diagnostic = .{};
-            const outcome = entry[1](allocator, io, args, stdout, &diagnostic) catch |err| {
+            // The commands whose jobs spill take the scratch parent.
+            const spills = @typeInfo(@TypeOf(entry[1])).@"fn".params.len == 6;
+            const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &diagnostic) else entry[1](allocator, io, args, stdout, &diagnostic)) catch |err| {
                 if (diagnostic.value == null and cli.namesArgument(err)) diagnostic.value = args.last;
                 try writeDiagnostic(stderr, err, diagnostic);
                 return if (isUsageError(err)) .usage else .failure;
@@ -111,8 +119,8 @@ fn run(
     return .usage;
 }
 
-/// The commands by name. Each takes the allocator, I/O, its arguments, standard output, and a
-/// diagnostic to fill on failure.
+/// The commands by name. Each takes the allocator, I/O, its arguments, the scratch parent when its
+/// job spills, standard output, and a diagnostic to fill on failure.
 const COMMANDS = .{
     .{ "digest", digest_command.run },
     .{ "rules", rules_command.run },
@@ -260,6 +268,7 @@ fn runForTest(args: []const []const u8, stdout_buffer: []u8, stderr_buffer: []u8
         std.testing.allocator,
         std.testing.io,
         &test_args,
+        "/nonexistent/zpx-scratch-parent",
         &stdout,
         &stderr,
     );
@@ -274,6 +283,13 @@ fn runForTest(args: []const []const u8, stdout_buffer: []u8, stderr_buffer: []u8
 }
 
 // --- Tests ---
+
+test "[unit] - [zpx]: the scratch parent is TMPDIR when set and nonempty, else /var/tmp" {
+    try std.testing.expectEqualStrings("/scratch/fast", scratchParent("/scratch/fast"));
+    try std.testing.expectEqualStrings("/tmp", scratchParent("/tmp"));
+    try std.testing.expectEqualStrings("/var/tmp", scratchParent(""));
+    try std.testing.expectEqualStrings("/var/tmp", scratchParent(null));
+}
 
 test "[unit] - [zpx]: writes help to stdout for empty and explicit help arguments" {
     var stdout_buffer: [2048]u8 = undefined;

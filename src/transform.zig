@@ -238,9 +238,9 @@ pub const Classes = struct {
 };
 
 /// Shuffles `piece` in place within each class: for each class, Fisher-Yates over the positions
-/// holding it, from the last down, each swapping with a draw among the positions before it.
-/// `positions` must hold at least `piece.len` entries.
-pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, generator: *random.Generator, positions: []u32) void {
+/// holding it, from the last down, each swapping with a draw among the positions before it, from
+/// `random.Generator.init(seed)`. `positions` must hold at least `piece.len` entries.
+pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, seed: u64, positions: []u32) void {
     // The classes present, then, class by class in increasing order, one scan collecting that
     // class's positions: pieces hold few classes, and scans carry no chains of counters.
     // Shuffling within a class keeps every position's class, so later scans see the same classes.
@@ -249,6 +249,7 @@ pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, generator: *ra
         const class = classes.of[byte];
         if (class != Classes.fixed) present |= @as(u32, 1) << @intCast(class);
     }
+    var generator = random.Generator.init(seed);
     var rest = present;
     while (rest != 0) : (rest &= rest - 1) {
         const class: u8 = @ctz(rest);

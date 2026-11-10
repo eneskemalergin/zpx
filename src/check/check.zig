@@ -60,12 +60,8 @@ pub const Checker = struct {
 
     /// `extra_tags` are prefixes to look for besides the common tags, and `decoy_tag` the declared
     /// one (`inputs.movedByTag`), each a valid decoy tag (`decoy.checkTag`); tags found are reported
-    /// and move no record unless declared. `analysis` needs the `records` section. Duplicates spill
-    /// to `scratch`.
-    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag, AnalysisWithoutRecords }!Checker {
-        if (analysis) |found| {
-            if (found.records == null) return error.AnalysisWithoutRecords;
-        }
+    /// and move no record unless declared. Duplicates spill to `scratch`.
+    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag }!Checker {
         if (decoy_tag) |tag| try decoy.checkTag(tag);
         var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis, .decoy_tag = decoy_tag };
         for (COMMON_TAGS) |tag| checker.addTag(tag);
@@ -125,19 +121,16 @@ pub const Checker = struct {
     pub fn finish(self: *Checker, input_counts: []const InputCounts) !Report {
         var report = Report{ .checker = self, .inputs = input_counts, .duplicates = try self.duplicates.finish(MAX_EXAMPLES) };
         errdefer report.deinit(self.allocator);
-        if (self.analysis) |analysis| {
-            report.overlap = try analysis.finish();
-            report.records = analysis.records.?;
-        }
+        if (self.analysis) |analysis| report.peptides = try analysis.finish();
         return report;
     }
 };
 
-/// Reads every input to the end, leniently, and writes the `zpx.check-report.v2` document to
+/// Reads every input to the end, leniently, and writes the `zpx.check-report.v3` document to
 /// `writer`; returns whether no record is malformed. `extra_tags` are prefixes looked for besides
 /// the common tags, and `decoy_tag` the declared tag that puts records on the decoy side;
-/// `analysis`, when set, takes every record for the peptide section; it needs the `records`
-/// section. Duplicates spill to `scratch`. When the check stops in an input,
+/// `analysis`, when set, takes every record for the peptide section. Duplicates spill to
+/// `scratch`. When the check stops in an input,
 /// `failure` says which and where.
 pub fn run(
     allocator: std.mem.Allocator,
@@ -173,8 +166,7 @@ pub const Report = struct {
     checker: *const Checker,
     inputs: []const InputCounts,
     duplicates: overlap.Duplicates.Result,
-    overlap: ?overlap.Overlap = null,
-    records: overlap.RecordCounts = .{},
+    peptides: ?overlap.Peptides = null,
 
     pub fn deinit(self: *Report, allocator: std.mem.Allocator) void {
         self.duplicates.deinit(allocator);
@@ -185,14 +177,15 @@ pub const Report = struct {
     }
 };
 
-/// Writes the `zpx.check-report.v2` document.
+/// Writes the `zpx.check-report.v3` document.
 pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     const checker = report.checker;
-    const ReportInput = struct { path: []const u8, role: []const u8, records: usize, residues: usize, empty_records: usize, shortest: ?usize, longest: usize };
+    const ReportInput = struct { path: []const u8, role: []const u8, byte_order_mark: bool, records: usize, residues: usize, empty_records: usize, shortest: ?usize, longest: usize };
     var listed: [inputs.MAX_INPUTS]ReportInput = undefined;
     for (report.inputs, 0..) |input, index| listed[index] = .{
         .path = input.path,
         .role = @tagName(input.role),
+        .byte_order_mark = input.byte_order_mark,
         .records = input.records,
         .residues = input.residues,
         .empty_records = input.empty_records,
@@ -219,49 +212,15 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
         tag_len += 1;
     }
 
-    const Peptides = struct {
-        occurrences: PerRole,
-        distinct: PerRole,
-        shared: PerRole,
-        unique: PerRole,
-        shared_exact: usize,
-        shared_il: usize,
-        unique_ratio: overlap.Fixed,
-        length_distance: overlap.Fixed,
-        mass_distance: overlap.Fixed,
-        entrapment_ratio: ?overlap.Fixed,
-    };
-    const peptides: ?Peptides = if (report.overlap) |found| blk: {
-        const distinct = std.enums.EnumArray(inputs.Role, usize).init(.{
-            .target = found.peptides.targets,
-            .contaminant = found.peptides.contaminants,
-            .entrapment = found.peptides.entrapment,
-            .decoy = found.peptides.decoys,
-        });
-        var unique = distinct;
-        for (&unique.values, report.records.shared.values) |*out, shared| out.* -= shared;
-        break :blk .{
-            .occurrences = .of(report.records.occurrences),
-            .distinct = .of(distinct),
-            .shared = .of(report.records.shared),
-            .unique = .of(unique),
-            .shared_exact = found.shared_exact,
-            .shared_il = found.shared_il,
-            .unique_ratio = found.unique_ratio,
-            .length_distance = found.length_distance,
-            .mass_distance = found.mass_distance,
-            .entrapment_ratio = found.entrapment_ratio,
-        };
-    } else null;
-
     try std.json.Stringify.value(.{
-        .schema = "zpx.check-report.v2",
+        .schema = "zpx.check-report.v3",
+        .settings = .{ .decoy_tag = checker.decoy_tag },
         .inputs = listed[0..report.inputs.len],
         .roles = .{
-            .targets = RoleCounts{ .records = checker.role_records.get(.target), .residues = checker.role_residues.get(.target) },
-            .contaminants = RoleCounts{ .records = checker.role_records.get(.contaminant), .residues = checker.role_residues.get(.contaminant) },
+            .target = RoleCounts{ .records = checker.role_records.get(.target), .residues = checker.role_residues.get(.target) },
+            .contaminant = RoleCounts{ .records = checker.role_records.get(.contaminant), .residues = checker.role_residues.get(.contaminant) },
             .entrapment = RoleCounts{ .records = checker.role_records.get(.entrapment), .residues = checker.role_residues.get(.entrapment) },
-            .decoy_inputs = RoleCounts{ .records = checker.role_records.get(.decoy), .residues = checker.role_residues.get(.decoy) },
+            .decoy = RoleCounts{ .records = checker.role_records.get(.decoy), .residues = checker.role_residues.get(.decoy) },
         },
         .residues = LetterCounts("ABCDEFGHIJKLMNOPQRSTUVWXYZ"){ .counts = &checker.residues },
         .records_with = LetterCounts(RARE_LETTERS){ .counts = &checker.records_with },
@@ -270,6 +229,7 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
                 .sequence_before_header = counts.get(.sequence_before_header),
                 .empty_identifier = counts.get(.empty_identifier),
                 .invalid_identifier_byte = counts.get(.invalid_identifier_byte),
+                .invalid_description_byte = counts.get(.invalid_description_byte),
                 .invalid_sequence_byte = counts.get(.invalid_sequence_byte),
             },
             .first = first[0..checker.issues.len],
@@ -280,7 +240,7 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
             .examples = .{ .identifiers = report.duplicates.identifier_examples, .sequences = report.duplicates.sequence_examples },
         },
         .decoy_tags = tags[0..tag_len],
-        .peptides = peptides,
+        .peptides = report.peptides,
         .valid = report.valid(),
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
@@ -325,14 +285,3 @@ fn LetterCounts(comptime letters: []const u8) type {
         }
     };
 }
-
-const PerRole = struct {
-    targets: usize,
-    contaminants: usize,
-    entrapment: usize,
-    decoys: usize,
-
-    fn of(values: std.enums.EnumArray(inputs.Role, usize)) PerRole {
-        return .{ .targets = values.get(.target), .contaminants = values.get(.contaminant), .entrapment = values.get(.entrapment), .decoys = values.get(.decoy) };
-    }
-};
