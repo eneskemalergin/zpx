@@ -55,8 +55,9 @@ pub const SLICE_CAPACITY: usize = 3 << 19;
 pub const SLICE_BYTES: u64 = 16 << 20;
 
 /// The slices one pass serves at most, each after the first with a spool and its write buffer of
-/// `SLICE_SPOOL_BUFFER`: at most 4 GiB of spools at once, each no larger than its slice.
-const PASS_SLICES = 256;
+/// `SLICE_SPOOL_BUFFER`. A pass also ends before its spools would hold more than `PASS_SLICES - 1`
+/// slices' bytes, a crowded mass's own slice counted at its size: at most 2 GiB of spools at once.
+const PASS_SLICES = 128;
 const SLICE_SPOOL_BUFFER = 64 << 10;
 
 /// The write buffers of the protein and identifier spools, and each spool's read buffer.
@@ -866,9 +867,19 @@ pub const Space = struct {
         return self.counts;
     }
 
-    /// The slice after the last of a pass starting at slice `first`.
+    /// The slice after the last of a pass starting at slice `first`: at most `pass_slices`, and
+    /// the spools of those after the first no larger than `pass_slices - 1` slices' bytes.
     fn passEnd(self: *const Space, first: usize) usize {
-        return @min(first + self.tuning.pass_slices, self.slices.items.len);
+        const last = @min(first + self.tuning.pass_slices, self.slices.items.len);
+        const budget = @as(u64, self.tuning.pass_slices - 1) * self.tuning.slice_bytes;
+        var spooled: u64 = 0;
+        var end = first + 1;
+        while (end < last) : (end += 1) {
+            const slice = self.slices.items[end];
+            spooled += arenaBytes(slice.spans, slice.residues);
+            if (spooled > budget) break;
+        }
+        return end;
     }
 
     /// Whether span occurrences holding `residues` residues in all are more than a slice holds.
@@ -2972,14 +2983,57 @@ test "[failure] - [search space]: one exact peptide mass past the occurrences a 
         try std.testing.expectEqual(@as(u64, 10), built.overfull.capacity);
     }
     // Slices of 1,600 bytes: the 64 occurrences of A, 2,368 bytes, take a slice of their own and
-    // give the entries of the build with the constants.
+    // give the entries of the build with the constants, in memory and on disk, and with passes
+    // whose spools hold one or two slices' bytes.
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(parent);
     const inputs_one = [_]TestInput{.{ .role = .target, .text = text }};
     const expected = try testSpace(allocator, settings, &inputs_one, null, .{});
     defer allocator.free(expected);
-    for ([_]?Layout{ .arena, null }) |layout| {
-        const actual = try testSpace(allocator, settings, &inputs_one, null, .{ .layout = layout, .slice_bytes = 40 * 40 });
+    for ([_]Tuning{
+        .{ .layout = .arena, .slice_bytes = 40 * 40 },
+        .{ .slice_bytes = 40 * 40 },
+        .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = 2, .spool_buffer = 64 },
+        .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = 3, .spool_buffer = 64 },
+    }) |tuning| for ([_]?[]const u8{ null, parent }) |place| {
+        const actual = try testSpace(allocator, settings, &inputs_one, place, tuning);
         defer allocator.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
+    };
+}
+
+test "[property] - [search space]: a pass spools at most its slices' bytes less one, a crowded mass's own slice counted at its size" {
+    const allocator = std.testing.allocator;
+    const settings = Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none } };
+    // A, 64 times: each length's spans share one exact mass, and from length 9 on, that mass's
+    // own slice has more arena bytes than a slice of 1,600 bytes.
+    const text = ">r\n" ++ "A" ** 64 ++ "\n";
+    for ([_]usize{ 2, 3 }) |pass_slices| {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var built = try Space.initTuned(allocator, settings, &scratch, .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = pass_slices });
+        defer built.deinit();
+        var source = std.Io.Reader.fixed(text);
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, .target);
+        const counts = try built.plan();
+        const slices = built.slices.items;
+        var first: usize = 0;
+        var passes: usize = 0;
+        while (first < slices.len) : (passes += 1) {
+            const end = built.passEnd(first);
+            try std.testing.expect(end > first);
+            var spooled: u64 = 0;
+            for (slices[first + 1 .. end]) |slice| spooled += arenaBytes(slice.spans, slice.residues);
+            try std.testing.expect(spooled <= (pass_slices - 1) * 40 * 40);
+            first = end;
+        }
+        try std.testing.expectEqual(counts.passes, passes);
+        // The bytes, not the slice count alone, ended some pass.
+        try std.testing.expect(passes > (slices.len + pass_slices - 1) / pass_slices);
     }
 }
 
