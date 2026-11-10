@@ -1,10 +1,17 @@
 //! The search space of one set definition: every distinct target peptidoform with its exact mass,
 //! the proteins it occurs in, its decoy, and whether that decoy collides with a target.
 //!
-//! The inputs are read once into a protein store. A planning pass counts every span of the set
-//! exactly, binned by peptide mass, without building anything. The build then runs in mass slices
-//! of at most `SLICE_CAPACITY` span occurrences, so it holds the store and a fixed working set
-//! however large the space. A bin too crowded for one slice is counted again, finer, and split.
+//! The inputs are read once: spooled to scratch with their identifiers, or with the scratch place
+//! in memory, into a protein store. A planning pass counts every span of the set exactly, binned
+//! by peptide mass, without building anything. The build then runs in mass slices of a fixed
+//! size, so its memory does not grow with the space. A bin too crowded for one slice is counted
+//! again, finer, and split.
+//!
+//! With spooled proteins, one pass over them serves several slices: it collects the first slice in
+//! memory and writes each span occurrence of the others to its slice's spool, and each slice is
+//! then read back alone. An occurrence carries its residues into the slice's arena, so a slice
+//! never reads the proteins, and memory holds one slice and the spools' write buffers. With the
+//! proteins in memory, each slice reads them again and points into them.
 //!
 //! A slice holds span occurrences, not peptidoforms. Equal peptides are merged first, and each
 //! distinct peptide's modified forms are expanded once, as its entries are handed out. Equal
@@ -29,6 +36,7 @@ const output = @import("output");
 const residue = @import("residue");
 const rules = @import("rules");
 const sort = @import("sort");
+const spill = @import("spill");
 const transform = @import("transform");
 
 /// How decoys are made. `enzyme-reverse` reverses each distinct target peptidoform and keeps its
@@ -40,6 +48,18 @@ pub const Decoys = enum { @"enzyme-reverse", none };
 /// Span occurrences one slice holds: 24 MiB at 16 bytes each. Fixed, so the build's memory does
 /// not grow with the space.
 pub const SLICE_CAPACITY: usize = 3 << 19;
+
+/// Bytes one slice holds with spooled proteins: each span occurrence's 16-byte item and, in the
+/// slice's arena, its header and residues.
+pub const SLICE_BYTES: u64 = 16 << 20;
+
+/// The slices one pass serves at most, each after the first with a spool and its write buffer of
+/// `SLICE_SPOOL_BUFFER`: at most 4 GiB of spools at once, each no larger than its slice.
+const PASS_SLICES = 256;
+const SLICE_SPOOL_BUFFER = 64 << 10;
+
+/// The write buffers of the protein and identifier spools, and each spool's read buffer.
+const SPOOL_BUFFER = 128 << 10;
 
 /// The set definition of one search space.
 pub const Settings = struct {
@@ -67,6 +87,11 @@ pub const Counts = struct {
     /// Mass slices the build runs in, and the span occurrences of the largest.
     slices: usize = 0,
     largest: u64 = 0,
+    /// Passes the build makes over the proteins, and the bytes it writes to scratch: the
+    /// spooled proteins and identifiers, and the slice spools of every pass that outgrow their
+    /// write buffers.
+    passes: usize = 0,
+    scratch_bytes: u64 = 0,
     /// Distinct target entries, decoy entries, and decoys flagged as collisions.
     targets: u64 = 0,
     decoys: u64 = 0,
@@ -127,7 +152,9 @@ pub const Occurrences = struct {
     items: []const Item,
     mask: u8,
     count: usize,
-    space: *const Space,
+    slice: *const Iterator,
+    /// The slice the items belong to, as the iterator counts them.
+    generation: usize,
 
     pub fn len(self: Occurrences) usize {
         return self.count;
@@ -138,21 +165,42 @@ pub const Occurrences = struct {
     }
 
     /// How many records hold the entry, the roles of their inputs, and the representative
-    /// occurrence, in one walk.
+    /// occurrence with its record, in one walk.
     pub fn spread(self: Occurrences) Spread {
-        const records = self.space.records.items;
-        var result: Spread = .{ .records = 0, .sources = .{}, .first = undefined };
-        // Occurrences come in store order: a record's are adjacent.
+        const space = self.slice.space;
+        var result: Spread = .{ .records = 0, .sources = .{}, .first = undefined, .holder = undefined };
+        // Occurrences come in reading order: a record's are adjacent.
+        if (space.layout == .arena) {
+            const arena = self.slice.arena.items;
+            var last: u32 = 0;
+            for (self.items) |*item| {
+                if (!self.holds(item)) continue;
+                const index = headerRecord(arena, item.offset);
+                if (result.records != 0 and index == last) continue;
+                const holder = self.slice.holder(headerName(arena, item.offset));
+                if (result.records == 0) {
+                    const start = headerStart(arena, item.offset);
+                    result.first = .{ .record = index, .start = start, .end = start + item.len };
+                    result.holder = holder;
+                }
+                last = index;
+                result.records += 1;
+                result.sources.insert(holder.role);
+            }
+            return result;
+        }
+        const records = space.records.items;
         var end: u32 = 0;
         for (self.items) |*item| {
             if (!self.holds(item) or (result.records != 0 and item.offset < end)) continue;
-            const index = self.space.recordAt(item.offset);
+            const index = space.recordAt(item.offset);
             const stored = records[index];
             if (result.records == 0) {
                 const start = item.offset - stored.offset;
                 result.first = .{ .record = index, .start = start, .end = start + item.len };
+                result.holder = space.storedRecord(index);
             }
-            end = self.space.recordEnd(index);
+            end = space.recordEnd(index);
             result.records += 1;
             result.sources.insert(stored.role);
         }
@@ -160,10 +208,10 @@ pub const Occurrences = struct {
     }
 
     /// Whether two entries have the same occurrences, as a decoy and its target do: the same
-    /// span occurrences, held by the same forms.
+    /// span occurrences of one slice, held by the same forms.
     pub fn same(self: Occurrences, other: Occurrences) bool {
-        return self.mask == other.mask and self.items.len == other.items.len and
-            self.items.len != 0 and self.items[0].offset == other.items[0].offset and self.items[0].len == other.items[0].len;
+        return self.mask == other.mask and self.generation == other.generation and
+            self.items.len == other.items.len and self.items.ptr == other.items.ptr;
     }
 
     fn holds(self: Occurrences, item: *const Item) bool {
@@ -181,27 +229,34 @@ pub const OccurrenceIterator = struct {
 
     pub fn next(self: *OccurrenceIterator) ?Occurrence {
         const occurrences = self.occurrences;
-        const records = occurrences.space.records.items;
+        const space = occurrences.slice.space;
         while (self.index < occurrences.items.len) {
             const item = &occurrences.items[self.index];
             self.index += 1;
             if (!occurrences.holds(item)) continue;
-            if (item.offset >= self.end) {
-                self.record = occurrences.space.recordAt(item.offset);
-                self.end = occurrences.space.recordEnd(self.record);
+            if (space.layout == .arena) {
+                const arena = occurrences.slice.arena.items;
+                const start = headerStart(arena, item.offset);
+                return .{ .record = headerRecord(arena, item.offset), .start = start, .end = start + item.len };
             }
-            const start = item.offset - records[self.record].offset;
+            if (item.offset >= self.end) {
+                self.record = space.recordAt(item.offset);
+                self.end = space.recordEnd(self.record);
+            }
+            const start = item.offset - space.records.items[self.record].offset;
             return .{ .record = self.record, .start = start, .end = start + item.len };
         }
         return null;
     }
 };
 
-/// The records an entry occurs in, the roles of their inputs, and its representative occurrence.
+/// The records an entry occurs in, the roles of their inputs, and its representative occurrence
+/// and record. The holder's identifier borrows the iterator until the next slice.
 pub const Spread = struct {
     records: usize,
     sources: std.EnumSet(inputs.Role),
     first: Occurrence,
+    holder: RecordView,
 };
 
 /// One entry of the space. `residues` borrows the iterator's state until its next `next` call.
@@ -223,6 +278,113 @@ pub const Entry = struct {
 /// Store offsets per block of the record index: 1,024, about four bytes per kilobase.
 const RECORD_BLOCK_SHIFT = 10;
 
+/// Where a slice's span occurrences find their residues: in the protein store, which holds every
+/// input in memory, or in the slice's arena, which holds each occurrence's header and residues.
+const Layout = enum { store, arena };
+
+/// The build's sizes, the constants above unless tests lower them to exercise slicing and passes,
+/// and its layout, by default the store with the scratch place in memory and slice arenas on disk.
+const Tuning = struct {
+    capacity: usize = SLICE_CAPACITY,
+    slice_bytes: u64 = SLICE_BYTES,
+    pass_slices: usize = PASS_SLICES,
+    spool_buffer: usize = SLICE_SPOOL_BUFFER,
+    layout: ?Layout = null,
+};
+
+/// A span occurrence in a slice's arena and in a slice's log: these bytes, then its residues.
+/// Little-endian: the peptide mass (8 bytes), the record (4), the start (4), the length (2), the
+/// ends as `Item.ends` (1), and the input role (1). Once the slice's items are laid out, the last
+/// four bytes hold the record's place among the slice's identifiers instead.
+const HEADER_BYTES = 20;
+
+fn writeHeader(out: *[HEADER_BYTES]u8, peptide_mass: u64, record_index: u32, start: u32, len: u16, ends: u8, role: inputs.Role) void {
+    std.mem.writeInt(u64, out[0..8], peptide_mass, .little);
+    std.mem.writeInt(u32, out[8..12], record_index, .little);
+    std.mem.writeInt(u32, out[12..16], start, .little);
+    std.mem.writeInt(u16, out[16..18], len, .little);
+    out[18] = ends;
+    out[19] = @intFromEnum(role);
+}
+
+/// The fields of the header before the residues at `offset` in `arena`.
+fn headerMass(arena: []const u8, offset: usize) u64 {
+    return std.mem.readInt(u64, arena[offset - 20 ..][0..8], .little);
+}
+
+fn headerRecord(arena: []const u8, offset: usize) u32 {
+    return std.mem.readInt(u32, arena[offset - 12 ..][0..4], .little);
+}
+
+fn headerStart(arena: []const u8, offset: usize) u32 {
+    return std.mem.readInt(u32, arena[offset - 8 ..][0..4], .little);
+}
+
+fn headerLen(arena: []const u8, offset: usize) u16 {
+    return std.mem.readInt(u16, arena[offset - 4 ..][0..2], .little);
+}
+
+fn headerEnds(arena: []const u8, offset: usize) u8 {
+    return arena[offset - 2];
+}
+
+fn headerRole(arena: []const u8, offset: usize) inputs.Role {
+    return @enumFromInt(arena[offset - 1]);
+}
+
+/// The record's place among the slice's identifiers, written over the length, ends, and role.
+fn headerName(arena: []const u8, offset: usize) u32 {
+    return std.mem.readInt(u32, arena[offset - 4 ..][0..4], .little);
+}
+
+/// The record and start of the occurrence at `offset`, as one number in their order.
+fn headerPlace(arena: []const u8, offset: usize) u64 {
+    return @as(u64, headerRecord(arena, offset)) << 32 | headerStart(arena, offset);
+}
+
+/// A record of the identifier spool as a `RecordView`: its key the identifier, its value the
+/// input, ordinal, and role.
+fn identifierView(value: []const u8, identifier: []const u8) RecordView {
+    return .{
+        .input = std.mem.readInt(u16, value[0..2], .little),
+        .ordinal = std.mem.readInt(u32, value[2..6], .little),
+        .identifier = identifier,
+        .role = @enumFromInt(value[6]),
+    };
+}
+
+/// One record a slice's occurrences hold: its input, ordinal, role, and identifier in
+/// `Iterator.identifiers`.
+const Holder = struct {
+    input: u16,
+    role: inputs.Role,
+    ordinal: u32,
+    start: u32,
+    len: u32,
+};
+
+/// Marks a bin of `Iterator.slice_of` divided among slices: the value names the first.
+const DIVIDED: u32 = 1 << 31;
+
+/// Bytes a slice's span occurrences take in memory: an item each and, with spooled proteins,
+/// their headers and residues in the arena.
+fn sliceBytes(layout: Layout, spans: u64, residues: u64) u64 {
+    return switch (layout) {
+        .store => spans * @sizeOf(Item),
+        .arena => spans * (@sizeOf(Item) + HEADER_BYTES) + residues,
+    };
+}
+
+/// The bytes `spool` wrote to scratch: all of them once it outgrew its write buffer.
+fn spoolWritten(spool: spill.Spool) u64 {
+    return if (spool.run != null) spool.len else 0;
+}
+
+/// Bytes a slice's arena and log take: each occurrence's header and residues.
+fn arenaBytes(spans: u64, residues: u64) u64 {
+    return spans * HEADER_BYTES + residues;
+}
+
 /// The longest peptide in a space: slots, one past each residue, are 16-bit.
 const MAX_PEPTIDE_LEN = std.math.maxInt(u16) - 1;
 
@@ -233,7 +395,8 @@ const Item = struct {
     /// first), and the first four residues, I read as L, seven bits each, zero past the end (bits
     /// 3 to 30).
     key: u64,
-    /// Where the span's residues start in the protein store; the record follows from it.
+    /// Where the span's residues start: in the protein store, where the record follows from it,
+    /// or in the slice's arena, after the occurrence's header.
     offset: u32,
     len: u16,
     /// Bit 0 when the span starts its protein (after an initiator methionine too), bit 1 when it
@@ -355,6 +518,8 @@ const Slice = struct {
     shift: u6 = 0,
     counts: usize = 0,
     spans: u64,
+    /// The span occurrences' residues, counted with spooled proteins.
+    residues: u64 = 0,
 };
 
 // --- The space ---
@@ -378,24 +543,40 @@ pub const Space = struct {
     /// Every modification sits on a residue anywhere, so a peptide without a residue some
     /// variable one takes has one form.
     anywhere_only: bool,
+    /// The store with the scratch place in memory, else slice arenas and spooled proteins.
+    layout: Layout,
+    scratch: *spill.Scratch,
+    /// With spooled proteins: each stored record's residues and role, and its identifier, input,
+    /// ordinal, and role, in reading order. Finished by the plan.
+    proteins: ?spill.Spool = null,
+    identifiers: ?spill.Spool = null,
+    sealed: bool = false,
+    /// With the proteins in memory: their residues, identifiers, and records.
     residues: std.ArrayList(u8) = .empty,
     names: std.ArrayList(u8) = .empty,
     records: std.ArrayList(Record) = .empty,
+    /// Records stored, in memory or spooled.
+    stored: usize = 0,
     inputs: u16 = 0,
     counts: Counts = .{},
     slices: std.ArrayList(Slice) = .empty,
     /// Per block of `1 << RECORD_BLOCK_SHIFT` store offsets: the record holding its first.
     record_index: std.ArrayList(u32) = .empty,
-    /// Span occurrences per mass bin, from the planning pass, and per part of the bins divided.
+    /// Span occurrences per mass bin, from the planning pass, and per part of the bins divided;
+    /// with spooled proteins, their residues per bin, and no part counts, which each slice counts.
     bins: []u64 = &.{},
+    bin_residues: []u64 = &.{},
     part_counts: std.ArrayList(u64) = .empty,
+    /// The bytes of the largest slice's arena.
+    largest_arena: u64 = 0,
     planned: bool = false,
     /// `counts.occurrences` and `counts.peptidoforms` come from a counting pass, not only from a build.
     forms_counted: bool = false,
-    /// Span occurrences one slice holds: `SLICE_CAPACITY`, lowered by tests to exercise slicing.
-    capacity: usize = SLICE_CAPACITY,
+    tuning: Tuning,
+    /// The identifier `record` read last from the identifier spool.
+    identifier: std.ArrayList(u8) = .empty,
     /// After `error.PeptideMassTooCrowded`: the peptide mass and its span occurrences.
-    overfull: struct { mass: u64 = 0, spans: u64 = 0 } = .{},
+    overfull: struct { mass: u64 = 0, spans: u64 = 0, capacity: u64 = 0 } = .{},
     /// After `error.InputTooLarge` (a protein whose mass sum overflows) or `error.PeptideTooLong`
     /// from the planning pass: the stored record it stopped in, for `record`.
     stopped: ?usize = null,
@@ -404,8 +585,15 @@ pub const Space = struct {
     /// (`InvalidMass`), a fixed modification that leaves a residue without a positive mass
     /// (`ResidueWithoutMass`), I and L of unequal mass under the I = L policy (`IlMassMismatch`),
     /// and generated decoys from a rule whose cleavage residues sit on no one side
-    /// (`RuleWithoutCleavageSide`).
-    pub fn init(allocator: std.mem.Allocator, settings: Settings) !Space {
+    /// (`RuleWithoutCleavageSide`). With `scratch` in memory, the proteins are held in memory and
+    /// each slice reads them again; on disk, they are spooled there, with the slices a pass serves
+    /// past its first. `scratch` must outlive the space.
+    pub fn init(allocator: std.mem.Allocator, settings: Settings, scratch: *spill.Scratch) !Space {
+        return initTuned(allocator, settings, scratch, .{});
+    }
+
+    /// `init` with the build's sizes and layout of `tuning`.
+    fn initTuned(allocator: std.mem.Allocator, settings: Settings, scratch: *spill.Scratch, tuning: Tuning) !Space {
         try cleavage.checkLengths(settings.set.min_len, settings.set.max_len);
         const modifications = settings.modifications orelse &EMPTY_PLAN;
         try modifications.checkResidues();
@@ -416,7 +604,7 @@ pub const Space = struct {
         if (window.min > window.max) return error.InvalidMass;
         const bounds = modifications.deltaBounds();
         const unbounded = std.math.maxInt(mass.Mass);
-        return .{
+        var result: Space = .{
             .allocator = allocator,
             .settings = settings,
             .modifications = modifications,
@@ -429,10 +617,21 @@ pub const Space = struct {
             .single_form = modifications.onlyResidueFixed(),
             .every_form = settings.set.mass == null and !modifications.capped and modifications.formsHaveMass(settings.set.min_len),
             .anywhere_only = modifications.anywhereOnly(),
+            .layout = tuning.layout orelse if (scratch.place == .memory) .store else .arena,
+            .tuning = tuning,
+            .scratch = scratch,
         };
+        if (result.layout == .arena) {
+            result.proteins = try spill.Spool.init(allocator, scratch, SPOOL_BUFFER);
+            errdefer result.proteins.?.deinit();
+            result.identifiers = try spill.Spool.init(allocator, scratch, SPOOL_BUFFER);
+        }
+        return result;
     }
 
     pub fn deinit(self: *Space) void {
+        if (self.proteins) |*spool| spool.deinit();
+        if (self.identifiers) |*spool| spool.deinit();
         self.residues.deinit(self.allocator);
         self.names.deinit(self.allocator);
         self.records.deinit(self.allocator);
@@ -440,13 +639,15 @@ pub const Space = struct {
         self.part_counts.deinit(self.allocator);
         self.record_index.deinit(self.allocator);
         self.allocator.free(self.bins);
+        self.allocator.free(self.bin_residues);
+        self.identifier.deinit(self.allocator);
     }
 
-    /// Reads every record of one input into the store. Inputs are numbered in the order they are
-    /// added. A decoy input, a database that already holds decoys, needs `decoys = none`. Inputs
+    /// Reads every record of one input: into the store, or spooled with its identifier. Inputs
+    /// are numbered in the order they are added. A decoy input, a database that already holds decoys, needs `decoys = none`. Inputs
     /// come before the plan: once `plan` or `iterator` has run, `add` fails with `AlreadyPlanned`.
     pub fn add(self: *Space, reader: *fasta.Reader, role: inputs.Role) !void {
-        if (self.planned) return error.AlreadyPlanned;
+        if (self.planned or self.sealed) return error.AlreadyPlanned;
         if (role == .decoy and self.settings.decoys != .none) return error.DecoyInputWithDecoys;
         if (self.inputs == std.math.maxInt(u16)) return error.TooManyInputs;
         const input = self.inputs;
@@ -459,28 +660,66 @@ pub const Space = struct {
                 self.counts.rejected += 1;
                 continue;
             }
-            const offset = self.residues.items.len;
-            if (protein.sequence.len > std.math.maxInt(u32) - offset) return error.InputTooLarge;
-            if (protein.identifier.len > std.math.maxInt(u32) - self.names.items.len) return error.InputTooLarge;
-            if (self.records.items.len == std.math.maxInt(u32)) return error.InputTooLarge;
-            const name_offset = self.names.items.len;
-            try self.residues.appendSlice(self.allocator, protein.sequence);
-            try self.names.appendSlice(self.allocator, protein.identifier);
-            try self.records.append(self.allocator, .{
-                .offset = @intCast(offset),
-                .name_offset = @intCast(name_offset),
-                .ordinal = protein.number,
-                .input = input,
-                .role = role,
-            });
+            if (self.stored == std.math.maxInt(u32)) return error.InputTooLarge;
+            switch (self.layout) {
+                .store => {
+                    const offset = self.residues.items.len;
+                    if (protein.sequence.len > std.math.maxInt(u32) - offset) return error.InputTooLarge;
+                    if (protein.identifier.len > std.math.maxInt(u32) - self.names.items.len) return error.InputTooLarge;
+                    const name_offset = self.names.items.len;
+                    try self.residues.appendSlice(self.allocator, protein.sequence);
+                    try self.names.appendSlice(self.allocator, protein.identifier);
+                    try self.records.append(self.allocator, .{
+                        .offset = @intCast(offset),
+                        .name_offset = @intCast(name_offset),
+                        .ordinal = protein.number,
+                        .input = input,
+                        .role = role,
+                    });
+                },
+                .arena => {
+                    const role_byte = [1]u8{@intFromEnum(role)};
+                    _ = try self.proteins.?.add(&.{protein.sequence}, &.{&role_byte});
+                    var value: [7]u8 = undefined;
+                    std.mem.writeInt(u16, value[0..2], input, .little);
+                    std.mem.writeInt(u32, value[2..6], protein.number, .little);
+                    value[6] = @intFromEnum(role);
+                    _ = try self.identifiers.?.add(&.{protein.identifier}, &.{&value});
+                },
+            }
+            self.stored += 1;
             self.counts.records += 1;
             self.counts.residues += protein.sequence.len;
         }
     }
 
-    /// Stored record `index`, as `Occurrence.record` and `stopped` name it. The identifier borrows
-    /// the space.
-    pub fn record(self: *const Space, index: usize) RecordView {
+    /// Ends the inputs: the spools are read from here on.
+    fn seal(self: *Space) !void {
+        if (self.sealed) return;
+        self.sealed = true;
+        if (self.proteins) |*spool| try spool.finish();
+        if (self.identifiers) |*spool| try spool.finish();
+    }
+
+    /// Stored record `index`, as `Occurrence.record` and `stopped` name it. With the proteins in
+    /// memory, the identifier borrows the space; with spooled proteins, it is read from the
+    /// identifier spool, one record after another, and borrows the space until the next call.
+    pub fn record(self: *Space, index: usize) !RecordView {
+        if (self.layout == .store) return self.storedRecord(index);
+        try self.seal();
+        const buffer = try self.allocator.alloc(u8, SPOOL_BUFFER);
+        defer self.allocator.free(buffer);
+        var reader = try self.identifiers.?.reader(0, buffer);
+        defer reader.deinit();
+        for (0..index) |_| _ = try reader.next() orelse return error.PlanMismatch;
+        const found = try reader.next() orelse return error.PlanMismatch;
+        self.identifier.clearRetainingCapacity();
+        try self.identifier.appendSlice(self.allocator, found.key);
+        return identifierView(found.value, self.identifier.items);
+    }
+
+    /// Stored record `index` with the proteins in memory.
+    fn storedRecord(self: *const Space, index: usize) RecordView {
         const records = self.records.items;
         const stored = records[index];
         const name_end = if (index + 1 < records.len) records[index + 1].name_offset else self.names.items.len;
@@ -527,9 +766,10 @@ pub const Space = struct {
     }
 
     /// Counts every span and peptidoform exactly, without building any, and divides the peptide
-    /// masses into slices of at most `capacity` span occurrences. Plans once; later calls return
-    /// the same counts. Fails with `error.PeptideMassTooCrowded` when one exact peptide mass
-    /// occurs more often than a slice holds (`overfull` names it).
+    /// masses into slices of at most `SLICE_CAPACITY` span occurrences and, with spooled
+    /// proteins, `SLICE_BYTES` bytes. Plans once; later calls return the same counts. Fails with
+    /// `error.PeptideMassTooCrowded` when one exact peptide mass occurs more often than a slice
+    /// holds (`overfull` names it).
     pub fn plan(self: *Space) !Counts {
         return self.planWith(true);
     }
@@ -542,41 +782,75 @@ pub const Space = struct {
             return self.counts;
         }
         const allocator = self.allocator;
-        try self.indexRecords();
+        try self.seal();
+        if (self.layout == .store) try self.indexRecords();
         if (self.bins.len == 0) self.bins = try allocator.alloc(u64, BIN_COUNT);
-        const histogram = self.bins;
-        @memset(histogram, 0);
+        @memset(self.bins, 0);
+        if (self.layout == .arena) {
+            if (self.bin_residues.len == 0) self.bin_residues = try allocator.alloc(u64, BIN_COUNT);
+            @memset(self.bin_residues, 0);
+        }
         self.slices.clearRetainingCapacity();
         self.part_counts.clearRetainingCapacity();
         self.counts = .{ .records = self.counts.records, .residues = self.counts.residues, .rejected = self.counts.rejected };
 
-        try self.countPass(histogram, count_forms);
+        try self.countPass(true, count_forms);
         self.forms_counted = count_forms;
 
         var current: ?Slice = null;
-        for (histogram, 0..) |count, bin| {
+        for (self.bins, 0..) |count, bin| {
             if (count == 0) continue;
-            if (count > self.capacity or binHigh(bin) - binLow(bin) >= MAX_BUCKET_WIDTH) {
+            const residues = if (self.layout == .arena) self.bin_residues[bin] else 0;
+            if (self.crowded(count, residues) or binHigh(bin) - binLow(bin) >= MAX_BUCKET_WIDTH) {
                 try self.flush(&current);
                 try self.divide(@max(binLow(bin), self.span_min), @min(binHigh(bin), self.span_max));
                 continue;
             }
-            try self.pack(&current, .{ .min = binLow(bin), .max = binHigh(bin), .first = bin, .last = bin, .spans = count });
+            try self.pack(&current, .{ .min = binLow(bin), .max = binHigh(bin), .first = bin, .last = bin, .spans = count, .residues = residues });
         }
         try self.flush(&current);
+        self.largest_arena = 0;
         for (self.slices.items) |*slice| {
             slice.min = @max(slice.min, self.span_min);
             slice.max = @min(slice.max, self.span_max);
             self.counts.largest = @max(self.counts.largest, slice.spans);
+            if (self.layout == .arena) self.largest_arena = @max(self.largest_arena, arenaBytes(slice.spans, slice.residues));
         }
         self.counts.slices = self.slices.items.len;
+        self.counts.passes = 0;
+        self.counts.scratch_bytes = 0;
+        if (self.layout == .store) {
+            self.counts.passes = self.slices.items.len;
+        } else {
+            self.counts.scratch_bytes = spoolWritten(self.proteins.?) + spoolWritten(self.identifiers.?);
+            var first: usize = 0;
+            while (first < self.slices.items.len) {
+                const end = self.passEnd(first);
+                for (self.slices.items[first + 1 .. end]) |slice| {
+                    const bytes = arenaBytes(slice.spans, slice.residues);
+                    if (bytes > self.tuning.spool_buffer) self.counts.scratch_bytes += bytes;
+                }
+                self.counts.passes += 1;
+                first = end;
+            }
+        }
         self.planned = true;
         return self.counts;
     }
 
-    /// One pass over the store: every span into `histogram` and the skipped spans counted, when
-    /// `histogram` is given; with `count_forms`, every span's forms in the mass bounds.
-    fn countPass(self: *Space, histogram: ?[]u64, count_forms: bool) !void {
+    /// The slice after the last of a pass starting at slice `first`.
+    fn passEnd(self: *const Space, first: usize) usize {
+        return @min(first + self.tuning.pass_slices, self.slices.items.len);
+    }
+
+    /// Whether span occurrences holding `residues` residues in all are more than a slice holds.
+    fn crowded(self: *const Space, spans: u64, residues: u64) bool {
+        return spans > self.tuning.capacity or (self.layout == .arena and sliceBytes(.arena, spans, residues) > self.tuning.slice_bytes);
+    }
+
+    /// One pass over the proteins: with `binned`, every span into its bin and the skipped spans
+    /// counted; with `count_forms`, every span's forms in the mass bounds.
+    fn countPass(self: *Space, binned: bool, count_forms: bool) !void {
         const allocator = self.allocator;
         var spans = try digest.Spans.init(allocator, self.spanSet(self.span_min, self.span_max), .bounding);
         defer spans.deinit();
@@ -585,18 +859,29 @@ pub const Space = struct {
         var form_counter = mods.Counter.init(allocator, self.modifications);
         defer form_counter.deinit();
         const with_placer = count_forms and !self.single_form;
-        for (0..self.records.items.len) |index| {
+        var proteins = try ProteinReader.init(self);
+        defer proteins.deinit();
+        while (try proteins.next()) |stored| {
             errdefer |err| if (err == error.InputTooLarge or err == error.PeptideTooLong) {
-                self.stopped = index;
+                self.stopped = stored.index;
             };
-            const protein = self.sequence(index);
+            const protein = stored.residues;
             if (protein.len == 0) continue;
             try spans.prepare(protein);
-            if (histogram != null) self.counts.skipped += try spans.skipped();
+            if (binned) self.counts.skipped += try spans.skipped();
             if (with_placer) {
                 if (self.every_form) try form_counter.prepare(protein) else try placer.prepare(protein);
             }
-            var counter = PlanCounter{ .space = self, .spans = &spans, .placer = &placer, .form_counter = &form_counter, .protein_len = protein.len, .histogram = histogram, .count_forms = count_forms };
+            var counter = PlanCounter{
+                .space = self,
+                .spans = &spans,
+                .placer = &placer,
+                .form_counter = &form_counter,
+                .protein_len = protein.len,
+                .histogram = if (binned) self.bins else null,
+                .residue_histogram = if (binned and self.layout == .arena) self.bin_residues else null,
+                .count_forms = count_forms,
+            };
             try eachSpan(&spans, self.settings.set.specificity, &counter);
         }
     }
@@ -605,7 +890,7 @@ pub const Space = struct {
     fn countForms(self: *Space) !void {
         self.counts.occurrences = 0;
         self.counts.peptidoforms = 0;
-        try self.countPass(null, true);
+        try self.countPass(false, true);
         self.forms_counted = true;
     }
 
@@ -641,52 +926,65 @@ pub const Space = struct {
         const width = high - low;
         const bits: u7 = 64 - @as(u7, @clz(width));
         const shift: u6 = if (bits > 16) @intCast(bits - 16) else 0;
-        const parts = try allocator.alloc(u64, @intCast((width >> shift) + 1));
-        std.debug.assert(parts.len <= PART_COUNT);
+        const part_count: usize = @intCast((width >> shift) + 1);
+        std.debug.assert(part_count <= PART_COUNT);
+        const parts = try allocator.alloc(u64, part_count);
         defer allocator.free(parts);
         @memset(parts, 0);
+        const part_residues = try allocator.alloc(u64, if (self.layout == .arena) part_count else 0);
+        defer allocator.free(part_residues);
+        @memset(part_residues, 0);
 
         var spans = try digest.Spans.init(allocator, self.spanSet(low, high), .bounding);
         defer spans.deinit();
-        for (0..self.records.items.len) |index| {
-            const protein = self.sequence(index);
+        var proteins = try ProteinReader.init(self);
+        defer proteins.deinit();
+        while (try proteins.next()) |stored| {
+            const protein = stored.residues;
             if (protein.len == 0) continue;
             try spans.prepare(protein);
-            var counter = PartCounter{ .parts = parts, .low = low, .shift = shift };
+            var counter = PartCounter{ .parts = parts, .residues = part_residues, .low = low, .shift = shift };
             try eachSpan(&spans, self.settings.set.specificity, &counter);
         }
 
         var current: ?Slice = null;
         for (parts, 0..) |count, part| {
             if (count == 0) continue;
+            const residues = if (self.layout == .arena) part_residues[part] else 0;
             const part_low = low + (@as(u64, part) << shift);
             const part_high = @min(high, part_low + ((@as(u64, 1) << shift) - 1));
-            if (count > self.capacity) {
+            if (self.crowded(count, residues)) {
                 try self.flush(&current);
                 if (shift == 0) {
-                    self.overfull = .{ .mass = part_low, .spans = count };
+                    // How many of this mass's occurrences, at their mean size, a slice holds.
+                    var holds: u64 = self.tuning.capacity;
+                    if (self.layout == .arena) holds = @min(holds, @as(u64, @intCast(@as(u128, self.tuning.slice_bytes) * count / sliceBytes(.arena, count, residues))));
+                    self.overfull = .{ .mass = part_low, .spans = count, .capacity = holds };
                     return error.PeptideMassTooCrowded;
                 }
                 try self.divide(part_low, part_high);
                 continue;
             }
-            try self.pack(&current, .{ .min = part_low, .max = part_high, .first = part, .last = part, .whole = false, .low = low, .shift = shift, .spans = count });
+            try self.pack(&current, .{ .min = part_low, .max = part_high, .first = part, .last = part, .whole = false, .low = low, .shift = shift, .spans = count, .residues = residues });
         }
         try self.flush(&current);
     }
 
     /// Adds `unit`, one bin or one part of a divided range, to the slice being packed, or starts
-    /// a new slice with it when the current one cannot hold its span occurrences too.
+    /// a new slice with it when the current one cannot hold its span occurrences too. With the
+    /// proteins in memory, a slice of parts keeps their counts to lay out its buckets; with
+    /// spooled proteins, each slice counts its own.
     fn pack(self: *Space, current: *?Slice, unit: Slice) !void {
         const allocator = self.allocator;
         if (current.*) |*slice| {
-            if (slice.spans + unit.spans <= self.capacity) {
-                if (!slice.whole) {
+            if (!self.crowded(slice.spans + unit.spans, slice.residues + unit.residues)) {
+                if (!slice.whole and self.layout == .store) {
                     // Empty parts between keep their zero counts: buckets are contiguous.
                     for (slice.last + 1..unit.first) |_| try self.part_counts.append(allocator, 0);
                     try self.part_counts.append(allocator, unit.spans);
                 }
                 slice.spans += unit.spans;
+                slice.residues += unit.residues;
                 slice.max = unit.max;
                 slice.last = unit.last;
                 return;
@@ -694,7 +992,7 @@ pub const Space = struct {
             try self.slices.append(allocator, slice.*);
         }
         current.* = unit;
-        if (!unit.whole) {
+        if (!unit.whole and self.layout == .store) {
             current.*.?.counts = self.part_counts.items.len;
             try self.part_counts.append(allocator, unit.spans);
         }
@@ -724,8 +1022,27 @@ pub const Space = struct {
         const starts = try allocator.alloc(u32, BIN_COUNT + 1);
         errdefer allocator.free(starts);
         const cursors = try allocator.alloc(u32, BIN_COUNT);
+        errdefer allocator.free(cursors);
+        var arena: std.ArrayList(u8) = .empty;
+        errdefer arena.deinit(allocator);
+        // With spooled proteins: the largest slice's arena, which slice holds each bin, and a
+        // buffer to read the spools with.
+        const slice_of = try allocator.alloc(u32, if (self.layout == .arena) BIN_COUNT else 0);
+        errdefer allocator.free(slice_of);
+        const read_buffer = try allocator.alloc(u8, if (self.layout == .arena) SPOOL_BUFFER else 0);
+        errdefer allocator.free(read_buffer);
+        if (self.layout == .arena) try arena.ensureTotalCapacityPrecise(allocator, @intCast(self.largest_arena));
         const expander = mods.Placer.init(allocator, self.modifications);
-        return .{ .space = self, .items = items, .starts = starts, .cursors = cursors, .expander = expander };
+        return .{
+            .space = self,
+            .items = items,
+            .starts = starts,
+            .cursors = cursors,
+            .arena = arena,
+            .slice_of = slice_of,
+            .read_buffer = read_buffer,
+            .expander = expander,
+        };
     }
 
     /// Writes an entry in ProForma 2.1, every modification inline: `[TERM]-` for the N-terminal
@@ -805,6 +1122,24 @@ pub const Iterator = struct {
     items: std.ArrayList(Item),
     starts: []u32,
     cursors: []u32,
+    /// With spooled proteins: the current slice's span occurrences in reading order, each its
+    /// header and residues, which its items point into.
+    arena: std.ArrayList(u8),
+    /// With spooled proteins: the slice of the current pass holding each bin's spans, `DIVIDED`
+    /// marking the first of several, and a buffer to read spools with.
+    slice_of: []u32,
+    read_buffer: []u8,
+    /// The spools of the current pass's slices after its first, each removed once read; the
+    /// pass's first slice and the slice after its last.
+    spools: std.ArrayList(?spill.Log) = .empty,
+    pass_first: usize = 0,
+    pass_end: usize = 0,
+    /// With spooled proteins and entries handed out: the records the current slice's occurrences
+    /// hold, their identifiers in `identifiers`.
+    holders: std.ArrayList(Holder) = .empty,
+    identifiers: std.ArrayList(u8) = .empty,
+    /// Whether slices read their records' identifiers: not when `finish` builds without output.
+    named: bool = true,
     /// Expands one distinct peptide into its forms.
     expander: mods.Placer,
     /// The variable candidates of the peptide being expanded, for plans with every modification on
@@ -838,6 +1173,13 @@ pub const Iterator = struct {
         self.items.deinit(allocator);
         allocator.free(self.starts);
         allocator.free(self.cursors);
+        self.arena.deinit(allocator);
+        allocator.free(self.slice_of);
+        allocator.free(self.read_buffer);
+        self.clearSpools();
+        self.spools.deinit(allocator);
+        self.holders.deinit(allocator);
+        self.identifiers.deinit(allocator);
         self.expander.deinit();
         self.candidates.deinit(allocator);
         if (self.spans) |*spans| spans.deinit();
@@ -865,6 +1207,7 @@ pub const Iterator = struct {
 
     /// Builds every remaining entry without handing it out, so `counts` holds the built totals.
     pub fn finish(self: *Iterator) !void {
+        self.named = false;
         while (true) {
             self.emit_at = self.emission.items.len;
             if (!try self.refill()) return;
@@ -878,7 +1221,7 @@ pub const Iterator = struct {
             if (self.position < self.items.items.len) {
                 try self.buildGroup();
             } else if (self.slice < self.space.slices.items.len) {
-                try self.buildSlice(self.space.slices.items[self.slice]);
+                try self.buildSlice(self.slice);
                 self.slice += 1;
             } else return false;
         }
@@ -891,7 +1234,7 @@ pub const Iterator = struct {
 
     fn entry(self: *const Iterator, run: *const Run, index: u32) Entry {
         const items = self.items.items[run.start..][0..run.len];
-        const occurrences: Occurrences = .{ .items = items, .mask = run.ends_present, .count = items.len, .space = self.space };
+        const occurrences: Occurrences = .{ .items = items, .mask = run.ends_present, .count = items.len, .slice = self, .generation = self.slice };
         if (run.single) {
             return .{
                 .id = self.group_id + run.first,
@@ -923,9 +1266,47 @@ pub const Iterator = struct {
         };
     }
 
-    /// Collects every span occurrence of one slice straight into its bucket, whose size the plan
-    /// counted, and sorts each bucket.
-    fn buildSlice(self: *Iterator, slice: Slice) !void {
+    /// Builds slice `index` into sorted items: from the proteins in memory, or from the arena,
+    /// filled by a new pass or from the slice's spool.
+    fn buildSlice(self: *Iterator, index: usize) !void {
+        const slice = self.space.slices.items[index];
+        self.current = slice;
+        self.bucket = 0;
+        self.runs.clearRetainingCapacity();
+        self.emission.clearRetainingCapacity();
+        self.emit_at = 0;
+        self.emit_form = 0;
+        self.position = 0;
+        switch (self.space.layout) {
+            .store => try self.collect(slice),
+            .arena => {
+                if (index >= self.pass_end) try self.distribute(index) else try self.readSpool(index);
+                try self.layArena(slice);
+                if (self.named) try self.nameRecords();
+            },
+        }
+    }
+
+    /// The bytes the items' offsets point into.
+    fn residueBase(self: *const Iterator) []const u8 {
+        return if (self.space.layout == .arena) self.arena.items else self.space.residues.items;
+    }
+
+    /// The record of a slice's occurrences that `name` places.
+    fn holder(self: *const Iterator, name: u32) RecordView {
+        const found = self.holders.items[name];
+        return .{ .input = found.input, .ordinal = found.ordinal, .identifier = self.identifiers.items[found.start..][0..found.len], .role = found.role };
+    }
+
+    /// Removes the current pass's spools.
+    fn clearSpools(self: *Iterator) void {
+        for (self.spools.items) |*slot| if (slot.*) |*spool| spool.deinit();
+        self.spools.clearRetainingCapacity();
+    }
+
+    /// Collects every span occurrence of one slice from the proteins in memory straight into its
+    /// bucket, whose size the plan counted, and sorts each bucket.
+    fn collect(self: *Iterator, slice: Slice) !void {
         const space = self.space;
         const buckets = slice.last - slice.first + 1;
         var start: u32 = 0;
@@ -936,14 +1317,7 @@ pub const Iterator = struct {
         }
         self.starts[buckets] = start;
         self.items.items.len = start;
-        self.current = slice;
-        self.bucket = 0;
         const items = self.items.items;
-        self.runs.clearRetainingCapacity();
-        self.emission.clearRetainingCapacity();
-        self.emit_at = 0;
-        self.emit_form = 0;
-        self.position = 0;
         if (self.spans) |*spans| spans.deinit();
         self.spans = null;
         self.spans = try digest.Spans.init(space.allocator, space.spanSet(slice.min, slice.max), .bounding);
@@ -965,7 +1339,152 @@ pub const Iterator = struct {
         }
         for (0..buckets) |bucket| {
             if (self.cursors[bucket] != self.starts[bucket + 1]) return error.PlanMismatch;
-            sortItems(items[self.starts[bucket]..self.starts[bucket + 1]], ItemOrder{ .residues = space.residues.items });
+            sortItems(items[self.starts[bucket]..self.starts[bucket + 1]], ItemOrder{ .residues = space.residues.items, .layout = .store });
+        }
+    }
+
+    /// Starts a pass at slice `first`: reads every protein once, collecting the span occurrences
+    /// of `first` into the arena and writing those of the slices after it, up to `pass_slices`
+    /// in all, each to its slice's spool.
+    fn distribute(self: *Iterator, first: usize) !void {
+        const space = self.space;
+        const allocator = space.allocator;
+        const slices = space.slices.items;
+        const end = space.passEnd(first);
+        self.clearSpools();
+        try self.spools.ensureTotalCapacity(allocator, end - first - 1);
+        for (first + 1..end) |_| self.spools.appendAssumeCapacity(try spill.Log.init(allocator, space.scratch, space.tuning.spool_buffer));
+        self.pass_first = first;
+        self.pass_end = end;
+        // From the last slice back, so a bin divided among several names the first.
+        var at = end;
+        while (at > first) {
+            at -= 1;
+            const slice = slices[at];
+            if (slice.whole) {
+                for (slice.first..slice.last + 1) |bin| self.slice_of[bin] = @intCast(at);
+            } else self.slice_of[binOf(slice.min)] = @as(u32, @intCast(at)) | DIVIDED;
+        }
+
+        self.arena.clearRetainingCapacity();
+        var spans = try digest.Spans.init(allocator, space.spanSet(slices[first].min, slices[end - 1].max), .bounding);
+        defer spans.deinit();
+        var proteins = try ProteinReader.init(space);
+        defer proteins.deinit();
+        while (try proteins.next()) |stored| {
+            if (stored.residues.len == 0) continue;
+            try spans.prepare(stored.residues);
+            var distributor = Distributor{
+                .iterator = self,
+                .slices = slices,
+                .record = @intCast(stored.index),
+                .protein = stored.residues,
+                .role = stored.role,
+                .initiator = spans.options.initiator_start,
+            };
+            try eachSpan(&spans, space.settings.set.specificity, &distributor);
+        }
+        for (self.spools.items) |*slot| try slot.*.?.finish();
+    }
+
+    /// Reads slice `index`'s log into the arena, then removes it.
+    fn readSpool(self: *Iterator, index: usize) !void {
+        const slot = &self.spools.items[index - self.pass_first - 1];
+        const len: usize = @intCast(slot.*.?.len);
+        if (len > self.arena.capacity) return error.PlanMismatch;
+        self.arena.items.len = len;
+        try slot.*.?.read(self.arena.items);
+        slot.*.?.deinit();
+        slot.* = null;
+    }
+
+    /// Lays the arena's span occurrences out as items in their buckets, counted by the plan for a
+    /// slice of whole bins and from the occurrences for a slice of parts, and sorts each bucket.
+    fn layArena(self: *Iterator, slice: Slice) !void {
+        const arena = self.arena.items;
+        const buckets = slice.last - slice.first + 1;
+        if (slice.whole) {
+            for (0..buckets) |bucket| self.cursors[bucket] = @intCast(self.space.bins[slice.first + bucket]);
+        } else {
+            @memset(self.cursors[0..buckets], 0);
+            var at: usize = 0;
+            while (at < arena.len) {
+                const offset = at + HEADER_BYTES;
+                const bucket = bucketOf(slice, headerMass(arena, offset));
+                if (bucket >= buckets) return error.PlanMismatch;
+                self.cursors[bucket] += 1;
+                at = offset + headerLen(arena, offset);
+            }
+        }
+        var start: u32 = 0;
+        for (0..buckets) |bucket| {
+            const count = self.cursors[bucket];
+            self.starts[bucket] = start;
+            self.cursors[bucket] = start;
+            start += count;
+        }
+        self.starts[buckets] = start;
+        if (start != slice.spans) return error.PlanMismatch;
+        self.items.items.len = start;
+        const items = self.items.items;
+        var at: usize = 0;
+        while (at < arena.len) {
+            const offset = at + HEADER_BYTES;
+            const len = headerLen(arena, offset);
+            const residues = arena[offset..][0..len];
+            const peptide_mass = headerMass(arena, offset);
+            const bucket = bucketOf(slice, peptide_mass);
+            if (bucket >= buckets or self.cursors[bucket] == self.starts[bucket + 1]) return error.PlanMismatch;
+            items[self.cursors[bucket]] = .{
+                .key = itemKey(@intCast(peptide_mass - bucketLow(slice, bucket)), inputs.sideOf(headerRole(arena, offset)), residues),
+                .offset = @intCast(offset),
+                .len = len,
+                .ends = headerEnds(arena, offset),
+            };
+            self.cursors[bucket] += 1;
+            at = offset + len;
+        }
+        for (0..buckets) |bucket| {
+            if (self.cursors[bucket] != self.starts[bucket + 1]) return error.PlanMismatch;
+            sortItems(items[self.starts[bucket]..self.starts[bucket + 1]], ItemOrder{ .residues = arena, .layout = .arena });
+        }
+    }
+
+    /// Reads the identifier of each record the slice's occurrences hold, beside the arena, which
+    /// holds them in reading order, and writes each occurrence's place among them into its header.
+    fn nameRecords(self: *Iterator) !void {
+        const space = self.space;
+        const allocator = space.allocator;
+        const arena = self.arena.items;
+        self.holders.clearRetainingCapacity();
+        self.identifiers.clearRetainingCapacity();
+        var reader = try space.identifiers.?.reader(0, self.read_buffer);
+        defer reader.deinit();
+        // The record `reader` reads next, and the last one named.
+        var next_record: usize = 0;
+        var last: usize = 0;
+        var at: usize = 0;
+        while (at < arena.len) {
+            const offset = at + HEADER_BYTES;
+            const index = headerRecord(arena, offset);
+            if (self.holders.items.len == 0 or index != last) {
+                while (next_record < index) : (next_record += 1) _ = try reader.next() orelse return error.PlanMismatch;
+                const found = try reader.next() orelse return error.PlanMismatch;
+                next_record += 1;
+                const named = identifierView(found.value, found.key);
+                try self.holders.append(allocator, .{
+                    .input = named.input,
+                    .role = named.role,
+                    .ordinal = @intCast(named.ordinal),
+                    .start = @intCast(self.identifiers.items.len),
+                    .len = @intCast(found.key.len),
+                });
+                try self.identifiers.appendSlice(allocator, found.key);
+                last = index;
+            }
+            const len = headerLen(arena, offset);
+            std.mem.writeInt(u32, arena[offset - 4 ..][0..4], @intCast(self.holders.items.len - 1), .little);
+            at = offset + len;
         }
     }
 
@@ -974,7 +1493,7 @@ pub const Iterator = struct {
     fn buildGroup(self: *Iterator) !void {
         const space = self.space;
         const allocator = space.allocator;
-        const store = space.residues.items;
+        const store = self.residueBase();
         const items = self.items.items;
         const start = self.position;
         while (start >= self.starts[self.bucket + 1]) self.bucket += 1;
@@ -1300,6 +1819,48 @@ inline fn eachSpan(spans: *const digest.Spans, specificity: cleavage.Specificity
     }
 }
 
+/// One stored record as a pass reads it: its place in reading order, residues, and input role.
+const Stored = struct {
+    index: usize,
+    residues: []const u8,
+    role: inputs.Role,
+};
+
+/// Reads the stored records in order, from the proteins in memory or the protein spool; spooled
+/// residues borrow the reader until the next call.
+const ProteinReader = struct {
+    space: *const Space,
+    index: usize = 0,
+    spooled: ?spill.SpoolReader = null,
+    buffer: []u8 = &.{},
+
+    fn init(space: *const Space) !ProteinReader {
+        var reader = ProteinReader{ .space = space };
+        if (space.layout == .arena) {
+            reader.buffer = try space.allocator.alloc(u8, SPOOL_BUFFER);
+            errdefer space.allocator.free(reader.buffer);
+            reader.spooled = try space.proteins.?.reader(0, reader.buffer);
+        }
+        return reader;
+    }
+
+    fn deinit(self: *ProteinReader) void {
+        if (self.spooled) |*spooled| spooled.deinit();
+        self.space.allocator.free(self.buffer);
+    }
+
+    fn next(self: *ProteinReader) !?Stored {
+        const index = self.index;
+        if (index == self.space.stored) return null;
+        self.index += 1;
+        if (self.spooled) |*spooled| {
+            const found = try spooled.next() orelse return error.PlanMismatch;
+            return .{ .index = index, .residues = found.key, .role = @enumFromInt(found.value[0]) };
+        }
+        return .{ .index = index, .residues = self.space.sequence(index), .role = self.space.records.items[index].role };
+    }
+};
+
 /// The planning pass over one protein: every span into its bin, and its forms counted.
 const PlanCounter = struct {
     space: *Space,
@@ -1308,6 +1869,8 @@ const PlanCounter = struct {
     form_counter: *mods.Counter,
     protein_len: usize,
     histogram: ?[]u64,
+    /// With spooled proteins: each bin's residues, which slices are packed by too.
+    residue_histogram: ?[]u64,
     count_forms: bool,
 
     fn span(self: *PlanCounter, start: usize, end: usize, base: u64) !void {
@@ -1316,6 +1879,7 @@ const PlanCounter = struct {
         // Slices hold every span in the window; one whose forms all miss the mass bounds gives
         // no entry.
         if (self.histogram) |histogram| histogram[binOf(base)] += 1;
+        if (self.residue_histogram) |residues| residues[binOf(base)] += end - start;
         if (!self.count_forms) return;
         const window = cleavage.Window{ .start = start, .end = end, .missed = 0 };
         const forms: u64 = if (space.single_form) 1 else if (space.every_form) (try self.form_counter.countSpan(spanContext(self.spans, window, self.protein_len))).forms else blk: {
@@ -1328,14 +1892,18 @@ const PlanCounter = struct {
     }
 };
 
-/// The counting pass of a divided bin over one protein: every span into its part.
+/// The counting pass of a divided bin over one protein: every span into its part, with its
+/// residues when `residues` is not empty.
 const PartCounter = struct {
     parts: []u64,
+    residues: []u64,
     low: u64,
     shift: u6,
 
-    inline fn span(self: *PartCounter, _: usize, _: usize, base: u64) !void {
-        self.parts[@intCast((base - self.low) >> self.shift)] += 1;
+    inline fn span(self: *PartCounter, start: usize, end: usize, base: u64) !void {
+        const part: usize = @intCast((base - self.low) >> self.shift);
+        self.parts[part] += 1;
+        if (self.residues.len != 0) self.residues[part] += end - start;
     }
 };
 
@@ -1364,6 +1932,50 @@ const Collector = struct {
             .ends = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & iterator.space.ends_used,
         };
         iterator.cursors[bucket] += 1;
+    }
+};
+
+/// A pass over one protein with spooled proteins: every span's header and residues into the
+/// arena for the pass's first slice, or to its slice's spool.
+const Distributor = struct {
+    iterator: *Iterator,
+    slices: []const Slice,
+    record: u32,
+    protein: []const u8,
+    role: inputs.Role,
+    initiator: bool,
+
+    inline fn span(self: *Distributor, start: usize, end: usize, base: u64) !void {
+        const iterator = self.iterator;
+        // The plan's slices hold every span of the pass; a span outside them is a defect.
+        var at: usize = iterator.slice_of[binOf(base)];
+        if (at & DIVIDED != 0) {
+            at &= ~@as(usize, DIVIDED);
+            while (at < iterator.pass_end and self.slices[at].max < base) at += 1;
+        }
+        if (at < iterator.pass_first or at >= iterator.pass_end or base < self.slices[at].min or base > self.slices[at].max) return error.PlanMismatch;
+        const protein_n = cleavage.startsProtein(start, self.initiator);
+        const protein_c = end == self.protein.len;
+        const ends = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & iterator.space.ends_used;
+        const residues = self.protein[start..end];
+        const len = HEADER_BYTES + residues.len;
+        const out = if (at == iterator.pass_first) blk: {
+            const arena = &iterator.arena;
+            if (arena.unusedCapacitySlice().len < len) return error.PlanMismatch;
+            arena.items.len += len;
+            break :blk arena.items[arena.items.len - len ..];
+        } else blk: {
+            const log = &iterator.spools.items[at - iterator.pass_first - 1].?;
+            if (len > log.buffer.len) {
+                var header: [HEADER_BYTES]u8 = undefined;
+                writeHeader(&header, base, self.record, @intCast(start), @intCast(residues.len), ends, self.role);
+                try log.append(&header);
+                return log.append(residues);
+            }
+            break :blk try log.writable(len);
+        };
+        writeHeader(out[0..HEADER_BYTES], base, self.record, @intCast(start), @intCast(residues.len), ends, self.role);
+        @memcpy(out[HEADER_BYTES..], residues);
     }
 };
 
@@ -1602,14 +2214,17 @@ fn sortSameKey(items: []Item, order: ItemOrder, budget: usize) void {
             },
         }
     }
-    sort.introsort(Item, items[less..greater], OffsetOrder{});
+    sort.introsort(Item, items[less..greater], PlaceOrder{ .order = order });
     sortSameKey(items[0..less], order, budget - 1);
     sortSameKey(items[greater..], order, budget - 1);
 }
 
-const OffsetOrder = struct {
-    pub fn lessThan(_: OffsetOrder, a: *const Item, b: *const Item) bool {
-        return a.offset < b.offset;
+/// Occurrences by their place in reading order.
+const PlaceOrder = struct {
+    order: ItemOrder,
+
+    pub fn lessThan(self: PlaceOrder, a: *const Item, b: *const Item) bool {
+        return self.order.place(a) < self.order.place(b);
     }
 };
 
@@ -1647,17 +2262,27 @@ fn orderPeptides(a: []const u8, b: []const u8) std.math.Order {
     return identity.orderBytes(a, b);
 }
 
-/// Peptide mass, then role, then residues (I read as L, then bytes), then the occurrence.
+/// Peptide mass, then role, then residues (I read as L, then bytes), then the occurrence's place
+/// in reading order. `residues` is what the items' offsets point into.
 const ItemOrder = struct {
     residues: []const u8,
+    layout: Layout,
 
     pub fn lessThan(self: ItemOrder, a: *const Item, b: *const Item) bool {
         if (a.key != b.key) return a.key < b.key;
         switch (orderPeptides(self.residues[a.offset..][0..a.len], self.residues[b.offset..][0..b.len])) {
             .lt => return true,
             .gt => return false,
-            .eq => return a.offset < b.offset,
+            .eq => return self.place(a) < self.place(b),
         }
+    }
+
+    /// The occurrence's place in reading order: its store offset, or its record and start.
+    fn place(self: ItemOrder, item: *const Item) u64 {
+        return switch (self.layout) {
+            .store => item.offset,
+            .arena => headerPlace(self.residues, item.offset),
+        };
     }
 
     /// The radix part of an occurrence at `depth`: its role, then its residue there (I read as L),
@@ -1844,7 +2469,7 @@ test "[unit] - [search space]: occurrences of one key sort as by comparison" {
         at += residues.len;
     }
     random.shuffle(Item, &items);
-    const order = ItemOrder{ .residues = &store };
+    const order = ItemOrder{ .residues = &store, .layout = .store };
     var expected = items;
     sort.introsort(Item, &expected, order);
     for ([_]usize{ 32, 1, 0 }) |budget| {
@@ -1923,5 +2548,158 @@ test "[unit] - [search space]: packed keys decode to their placements and mirror
             const mirrored = mirror(marks, len, side);
             try std.testing.expectEqual(placementKey(&mirrored), mirroredKey(&marks, len, side));
         }
+    }
+}
+
+/// One input of a test space: its role and FASTA text.
+const TestInput = struct { role: inputs.Role, text: []const u8 };
+
+/// Builds the space of `test_inputs` with `tuning` and its scratch in memory or under `parent`,
+/// and writes every entry, with its occurrences and spread, then the built counts, as text.
+fn testSpace(allocator: std.mem.Allocator, settings: Settings, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
+    var scratch = spill.Scratch.init(allocator, std.testing.io, if (parent) |path| .{ .disk = path } else .memory);
+    defer scratch.deinit();
+    var built = try Space.initTuned(allocator, settings, &scratch, tuning);
+    defer built.deinit();
+    for (test_inputs) |input| {
+        var source = std.Io.Reader.fixed(input.text);
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, input.role);
+    }
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    var entries = try built.iterator();
+    defer entries.deinit();
+    while (try entries.next()) |entry| {
+        try writer.print("{d} {s} ", .{ entry.id, @tagName(entry.role) });
+        try built.writePeptidoform(entry, writer);
+        try writer.print(" {d} {?d} {d}", .{ entry.mass, entry.pair, @intFromBool(entry.collision) });
+        var each = entry.occurrences.iterator();
+        while (each.next()) |occurrence| try writer.print(" {d}:{d}-{d}", .{ occurrence.record, occurrence.start, occurrence.end });
+        const spread = entry.occurrences.spread();
+        try writer.print(" | {d} {d}:{d}-{d} {s} {d} {d}", .{ spread.records, spread.first.record, spread.first.start, spread.first.end, spread.holder.identifier, spread.holder.input, spread.holder.ordinal });
+        for (std.enums.values(inputs.Role)) |role| {
+            if (spread.sources.contains(role)) try writer.print(" {s}", .{@tagName(role)});
+        }
+        try writer.writeByte('\n');
+    }
+    const counts = built.counts;
+    try writer.print("{d} {d} {d} {d} {d}\n", .{ counts.occurrences, counts.peptidoforms, counts.targets, counts.decoys, counts.collisions });
+    // A build on disk writes what its plan says it writes.
+    if (parent != null) try std.testing.expectEqual(counts.scratch_bytes, scratch.written);
+    return out.toOwnedSlice();
+}
+
+/// Builds the space of `test_inputs` with each of `tunings`, in memory and on disk, and checks
+/// that each gives the entries of the build with the constants in memory. A tuning whose slices
+/// cannot hold one exact peptide mass is passed over.
+fn expectTuningsAgree(settings: Settings, test_inputs: []const TestInput, tunings: []const Tuning) !void {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(parent);
+    const expected = try testSpace(allocator, settings, test_inputs, null, .{});
+    defer allocator.free(expected);
+    for ([_]?[]const u8{ null, parent }) |place| for (tunings) |tuning| {
+        const actual = testSpace(allocator, settings, test_inputs, place, tuning) catch |err| switch (err) {
+            error.PeptideMassTooCrowded => continue,
+            else => return err,
+        };
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    };
+}
+
+test "[property] - [search space]: every slice size, pass size, and layout gives the same entries" {
+    var prng = std.Random.DefaultPrng.init(0x51ce);
+    const random = prng.random();
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try plan.add(.variable, "[Phospho]@S,T,Y");
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.setMaxVariable(2);
+    // Slices of the constants, of a few occurrences or bytes each, which divides crowded bins
+    // down to single masses; one slice per pass, two, and as many as allowed; spools that
+    // outgrow a small buffer.
+    const tunings = [_]Tuning{
+        .{ .layout = .arena },
+        .{ .capacity = 8 },
+        .{ .capacity = 3 },
+        .{ .layout = .arena, .capacity = 8, .pass_slices = 1 },
+        .{ .layout = .arena, .capacity = 8, .pass_slices = 2 },
+        .{ .layout = .arena, .capacity = 8, .spool_buffer = 64 },
+        .{ .layout = .arena, .capacity = 3 },
+        .{ .layout = .arena, .slice_bytes = 4000, .spool_buffer = 64 },
+        .{ .layout = .arena, .slice_bytes = 4000, .pass_slices = 1 },
+    };
+    for (0..12) |trial| {
+        // Targets and a contaminant input, whose records share peptides now and then.
+        var texts: [2]std.ArrayList(u8) = .{ .empty, .empty };
+        defer for (&texts) |*text| text.deinit(std.testing.allocator);
+        for (&texts, 0..) |*text, input| {
+            for (0..3 + random.uintLessThan(usize, 4)) |record| {
+                try text.print(std.testing.allocator, ">i{d}r{d}\n", .{ input, record });
+                for (0..20 + random.uintLessThan(usize, 60)) |_| try text.append(std.testing.allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
+                try text.append(std.testing.allocator, '\n');
+            }
+        }
+        const test_inputs = [_]TestInput{ .{ .role = .target, .text = texts[0].items }, .{ .role = .contaminant, .text = texts[1].items } };
+        const settings = Settings{
+            .set = .{ .profile = try rules.resolve("trypsin"), .specificity = if (trial % 2 == 0) .semi else .full, .missed = 2 },
+            .modifications = &plan,
+        };
+        try expectTuningsAgree(settings, &test_inputs, &tunings);
+    }
+}
+
+test "[property] - [search space]: peptides past 70 kDa, in wide bins divided into parts, give the same entries in slices" {
+    var prng = std.Random.DefaultPrng.init(0x70da);
+    const random = prng.random();
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try plan.setMaxVariable(1);
+    // Prefixes and suffixes of 700 and 1,200 residues reach about 150 kDa.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    for ([_]usize{ 700, 1200 }, 0..) |len, record| {
+        try text.print(std.testing.allocator, ">w{d}\n", .{record});
+        for (0..len) |at| {
+            const oxidizable = at == len / 4 or at == len / 2 or at == 3 * len / 4;
+            try text.append(std.testing.allocator, if (oxidizable) 'M' else "WYRKAGS"[random.uintLessThan(usize, 7)]);
+        }
+        try text.append(std.testing.allocator, '\n');
+    }
+    const test_inputs = [_]TestInput{.{ .role = .target, .text = text.items }};
+    const settings = Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .semi }, .modifications = &plan };
+    try expectTuningsAgree(settings, &test_inputs, &.{
+        .{ .layout = .arena },
+        .{ .capacity = 7 },
+        .{ .layout = .arena, .capacity = 7, .pass_slices = 3 },
+        .{ .layout = .arena, .slice_bytes = 3000, .spool_buffer = 256 },
+    });
+}
+
+test "[failure] - [search space]: one exact peptide mass more crowded than a slice holds is named, with what a slice holds" {
+    const allocator = std.testing.allocator;
+    const settings = Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none } };
+    // A, 64 times: the spans of each length share one exact mass.
+    const text = ">r\n" ++ "A" ** 64 ++ "\n";
+    for ([_]Tuning{ .{ .capacity = 10 }, .{ .layout = .arena, .capacity = 10 }, .{ .layout = .arena, .slice_bytes = 40 * 40 } }) |tuning| {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var built = try Space.initTuned(allocator, settings, &scratch, tuning);
+        defer built.deinit();
+        var source = std.Io.Reader.fixed(text);
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, .target);
+        try std.testing.expectError(error.PeptideMassTooCrowded, built.plan());
+        // The lightest mass that crowds is the one-residue span, A, at 64 places.
+        try std.testing.expectEqual(@as(u64, 64), built.overfull.spans);
+        const holds: u64 = if (tuning.capacity == 10) 10 else 40 * 40 / (@sizeOf(Item) + HEADER_BYTES + 1);
+        try std.testing.expectEqual(holds, built.overfull.capacity);
     }
 }

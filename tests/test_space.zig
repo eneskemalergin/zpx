@@ -1,5 +1,5 @@
-//! Tests the search space against a plain construction from the definitions, the slicing against a
-//! single slice, and `zpx space` end to end.
+//! Tests the search space against a plain construction from the definitions, spooled proteins
+//! against proteins in memory, and `zpx space` end to end. `space.zig` tests the slicing.
 
 const std = @import("std");
 
@@ -15,6 +15,7 @@ const mods = @import("mods");
 const rules = @import("rules");
 const space = @import("space");
 const space_command = @import("space_command");
+const spill = @import("spill");
 const transform = @import("transform");
 
 /// One entry as text, so the oracle and the space compare without sharing code.
@@ -41,17 +42,38 @@ const Built = struct {
     counts: space.Counts,
 };
 
+/// Where a build's scratch goes: memory, which holds the proteins in memory, or a directory, where
+/// they and the slices each pass serves after its first are spooled.
+const Place = enum { memory, disk };
+
+/// Builds with spooled proteins, and checks that holding them in memory gives the same space.
 fn build(allocator: std.mem.Allocator, settings: space.Settings, inputs: []const Input) !Built {
-    return buildSliced(allocator, settings, inputs, space.SLICE_CAPACITY);
+    const spooled = try buildIn(allocator, settings, inputs, .disk);
+    const held = try buildIn(allocator, settings, inputs, .memory);
+    try expectSameRows(spooled.rows, held.rows, null, null);
+    // The space's counts; slices and passes are the build's, and differ.
+    inline for (.{ "records", "residues", "occurrences", "skipped", "rejected", "peptidoforms", "targets", "decoys", "collisions" }) |name| {
+        try std.testing.expectEqual(@field(spooled.counts, name), @field(held.counts, name));
+    }
+    return spooled;
 }
 
-/// Builds with slices of at most `capacity` span occurrences.
-/// The space works in the testing allocator, which frees what it grows and drops and checks it
-/// for leaks; the rows it hands out go to `allocator`.
-fn buildSliced(allocator: std.mem.Allocator, settings: space.Settings, inputs: []const Input, capacity: usize) !Built {
-    var built = try space.Space.init(std.testing.allocator, settings);
+/// A scratch place for one test: memory, or a directory in `directory`, whose path goes to
+/// `allocator`.
+fn scratchPlace(allocator: std.mem.Allocator, directory: *const std.testing.TmpDir, place: Place) !spill.Place {
+    if (place == .memory) return .memory;
+    return .{ .disk = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator) };
+}
+
+/// Builds with its scratch in `place`. The space works in the testing allocator, which frees what
+/// it grows and drops and checks it for leaks; the rows it hands out go to `allocator`.
+fn buildIn(allocator: std.mem.Allocator, settings: space.Settings, inputs: []const Input, place: Place) !Built {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, try scratchPlace(allocator, &directory, place));
+    defer scratch.deinit();
+    var built = try space.Space.init(std.testing.allocator, settings, &scratch);
     defer built.deinit();
-    built.capacity = capacity;
     for (inputs) |input| {
         var source = std.Io.Reader.fixed(input.text);
         var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
@@ -426,13 +448,7 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
             const low = (300 + random.uintLessThan(u64, 900)) * mass.PER_DALTON;
             settings.set.mass = .{ .min = low, .max = low + random.uintLessThan(u64, 1500) * mass.PER_DALTON };
         }
-        // Now and then in slices of a few spans, which divides crowded bins.
-        const capacity = if (random.boolean()) space.SLICE_CAPACITY else 2 + random.uintLessThan(usize, 6);
-        const built = buildSliced(allocator, settings, inputs.items, capacity) catch |err| switch (err) {
-            error.PeptideMassTooCrowded => try build(allocator, settings, inputs.items),
-            else => return err,
-        };
-        try expectMatchesOracle(allocator, settings, inputs.items, built);
+        try expectMatchesOracle(allocator, settings, inputs.items, try build(allocator, settings, inputs.items));
     }
 }
 
@@ -482,64 +498,6 @@ test "[property] - [search space]: peptides past 70 kDa, in wide mass bins, equa
     const inputs = [_]Input{.{ .role = .target, .text = text.items }};
     const settings = space.Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .semi }, .modifications = &plan };
     try expectMatchesOracle(allocator, settings, &inputs, try build(allocator, settings, &inputs));
-    try expectMatchesOracle(allocator, settings, &inputs, try buildSliced(allocator, settings, &inputs, 7));
-}
-
-test "[property] - [search space]: every slice size gives the same entries" {
-    var prng = std.Random.DefaultPrng.init(0xb0d9);
-    const random = prng.random();
-    var sliced_runs: usize = 0;
-    for (0..12) |_| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const allocator = arena.allocator();
-        var plan = mods.Plan{};
-        try plan.add(.variable, "[Oxidation]@M");
-        try plan.add(.variable, "[Phospho]@S,T,Y");
-        try plan.add(.fixed, "[Carbamidomethyl]@C");
-        try plan.setMaxVariable(2);
-        var text: std.ArrayList(u8) = .empty;
-        for (0..6) |record| {
-            try text.print(allocator, ">r{d}\n", .{record});
-            for (0..40 + random.uintLessThan(usize, 40)) |_| try text.append(allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
-            try text.append(allocator, '\n');
-        }
-        const inputs = [_]Input{.{ .role = .target, .text = text.items }};
-        const settings = space.Settings{
-            .set = .{
-                .profile = try rules.resolve("trypsin"),
-                .specificity = if (random.boolean()) .semi else .full,
-                .missed = 2,
-            },
-            .modifications = &plan,
-        };
-        const whole = try build(allocator, settings, &inputs);
-        // Slices of about a half, a quarter, and a sixteenth of the spans, then a few spans each,
-        // which divides crowded bins down to single masses.
-        const spans = whole.counts.occurrences;
-        for ([_]u64{ spans / 2, spans / 4, spans / 16, 8, 3 }) |requested| {
-            const capacity = @max(requested, 1);
-            const sliced = buildSliced(allocator, settings, &inputs, @intCast(capacity)) catch |err| switch (err) {
-                error.PeptideMassTooCrowded => continue,
-                else => return err,
-            };
-            // A slice smaller than the space can never hold it whole.
-            if (capacity < spans) try std.testing.expect(sliced.counts.slices > 1);
-            sliced_runs += @intFromBool(sliced.counts.slices > 1);
-            try std.testing.expectEqual(whole.rows.len, sliced.rows.len);
-            for (whole.rows, sliced.rows) |a, b| {
-                try std.testing.expectEqualStrings(a.text, b.text);
-                try std.testing.expectEqual(a.role, b.role);
-                try std.testing.expectEqual(a.mass, b.mass);
-                try std.testing.expectEqual(a.pair, b.pair);
-                try std.testing.expectEqual(a.collision, b.collision);
-                try std.testing.expectEqualSlices([3]usize, a.occurrences, b.occurrences);
-            }
-            try std.testing.expectEqual(whole.counts.targets, sliced.counts.targets);
-            try std.testing.expectEqual(whole.counts.collisions, sliced.counts.collisions);
-        }
-    }
-    try std.testing.expect(sliced_runs > 0);
 }
 
 test "[property] - [search space]: record order and input splits leave the entries unchanged" {
@@ -628,38 +586,48 @@ test "[integration] - [search space]: a second iteration gives the same entries 
     var plan = mods.Plan{};
     try plan.add(.variable, "[Oxidation]@M");
     try plan.setMaxVariable(1);
-    var built = try space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("trypsin") }, .modifications = &plan });
-    defer built.deinit();
-    var source = std.Io.Reader.fixed(@embedFile("data/space.fa"));
-    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
-    defer reader.deinit();
-    try built.add(&reader, .target);
-    var totals: [2]space.Counts = undefined;
-    var entries: [2]usize = .{ 0, 0 };
-    for (&totals, &entries) |*total, *count| {
-        var each = try built.iterator();
-        defer each.deinit();
-        while (try each.next()) |_| count.* += 1;
-        total.* = built.counts;
+    for ([_]Place{ .disk, .memory }) |place| {
+        var directory = std.testing.tmpDir(.{});
+        defer directory.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, try scratchPlace(arena.allocator(), &directory, place));
+        defer scratch.deinit();
+        var built = try space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("trypsin") }, .modifications = &plan }, &scratch);
+        defer built.deinit();
+        var source = std.Io.Reader.fixed(@embedFile("data/space.fa"));
+        var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, .target);
+        var totals: [2]space.Counts = undefined;
+        var entries: [2]usize = .{ 0, 0 };
+        for (&totals, &entries) |*total, *count| {
+            var each = try built.iterator();
+            defer each.deinit();
+            while (try each.next()) |_| count.* += 1;
+            total.* = built.counts;
+        }
+        try std.testing.expectEqual(entries[0], entries[1]);
+        try std.testing.expectEqual(totals[0], totals[1]);
+        try std.testing.expectEqual(@as(u64, entries[0]), totals[0].targets + totals[0].decoys);
+        // The plan's own count, span by span with the placer, equals the build's.
+        const planned = try built.plan();
+        try std.testing.expectEqual(totals[0].occurrences, planned.occurrences);
+        try std.testing.expectEqual(totals[0].peptidoforms, planned.peptidoforms);
     }
-    try std.testing.expectEqual(entries[0], entries[1]);
-    try std.testing.expectEqual(totals[0], totals[1]);
-    try std.testing.expectEqual(@as(u64, entries[0]), totals[0].targets + totals[0].decoys);
-    // The plan's own count, span by span with the placer, equals the build's.
-    const planned = try built.plan();
-    try std.testing.expectEqual(totals[0].occurrences, planned.occurrences);
-    try std.testing.expectEqual(totals[0].peptidoforms, planned.peptidoforms);
 }
 
-test "[failure] - [search space]: refuses definitions it cannot build, inputs after the plan, and a mass too crowded for a slice" {
+test "[failure] - [search space]: refuses definitions it cannot build and inputs after the plan" {
     var plan = mods.Plan{};
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
     const formic = space.Settings{ .set = .{ .profile = try rules.resolve("formic-acid") }, .modifications = &plan };
-    try std.testing.expectError(error.RuleWithoutCleavageSide, space.Space.init(std.testing.allocator, formic));
+    try std.testing.expectError(error.RuleWithoutCleavageSide, space.Space.init(std.testing.allocator, formic, &scratch));
     var fixed_i = mods.Plan{};
     try fixed_i.add(.fixed, "[+1]@I");
-    try std.testing.expectError(error.IlMassMismatch, space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("trypsin") }, .modifications = &fixed_i }));
+    try std.testing.expectError(error.IlMassMismatch, space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("trypsin") }, .modifications = &fixed_i }, &scratch));
 
-    var built = try space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("trypsin") }, .modifications = &plan });
+    var built = try space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("trypsin") }, .modifications = &plan }, &scratch);
     defer built.deinit();
     var source = std.Io.Reader.fixed(">d\nAK\n");
     var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
@@ -671,24 +639,22 @@ test "[failure] - [search space]: refuses definitions it cannot build, inputs af
     var late_reader = fasta.Reader.init(std.testing.allocator, &late, 0, .strict);
     defer late_reader.deinit();
     try std.testing.expectError(error.AlreadyPlanned, built.add(&late_reader, .target));
+}
 
-    // One exact peptide mass, A, occurring more often than a slice holds.
-    var tight = try space.Space.init(std.testing.allocator, .{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none }, .modifications = &plan });
-    defer tight.deinit();
-    tight.capacity = 10;
-    var many = std.Io.Reader.fixed(">r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
-    var many_reader = fasta.Reader.init(std.testing.allocator, &many, 0, .strict);
-    defer many_reader.deinit();
-    try tight.add(&many_reader, .target);
-    try std.testing.expectError(error.PeptideMassTooCrowded, tight.plan());
-    try std.testing.expectEqual(@as(u64, 64), tight.overfull.spans);
+/// Runs `zpx space` with its scratch under a test directory.
+fn runSpace(allocator: std.mem.Allocator, args: *cli.Args, writer: *std.Io.Writer, diagnostic: ?*command.Diagnostic) !void {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(parent);
+    try space_command.run(allocator, std.testing.io, args, parent, writer, diagnostic);
 }
 
 fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
     var cursor = cli.Args.init(args);
-    try space_command.run(allocator, std.testing.io, &cursor, &output.writer, null);
+    try runSpace(allocator, &cursor, &output.writer, null);
     return output.toOwnedSlice();
 }
 
@@ -714,10 +680,10 @@ test "[integration] - [space command]: writes the reviewed rows, counts, and pla
     );
     const counts = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "count" });
     defer allocator.free(counts);
-    try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\tslices=1\tlargest=7\ttargets=5\tdecoys=5\tcollisions=4\n", counts);
+    try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\ttargets=5\tdecoys=5\tcollisions=4\n", counts);
     const planned = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "plan" });
     defer allocator.free(planned);
-    try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\tslices=1\tlargest=7\n", planned);
+    try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\n", planned);
     // A definition file gives the same space as its options.
     const from_file = try runCommand(allocator, &.{ "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--format", "count" });
     defer allocator.free(from_file);
@@ -769,7 +735,7 @@ test "[failure] - [space command]: a protein whose mass sum overflows names its 
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     var diagnostic: command.Diagnostic = .{};
-    try std.testing.expectError(error.InputTooLarge, space_command.run(std.testing.allocator, std.testing.io, &args, &output.writer, &diagnostic));
+    try std.testing.expectError(error.InputTooLarge, runSpace(std.testing.allocator, &args, &output.writer, &diagnostic));
     try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", diagnostic.source.?);
     try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
 }

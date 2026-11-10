@@ -518,7 +518,7 @@ test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
     var stderr_buffer: [512]u8 = undefined;
     const counts = try runForTest(&.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--format", "count" }, &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, counts.exit_code);
-    try std.testing.expectEqualStrings("records=3\tresidues=50\toccurrences=9\tskipped=0\tpeptidoforms=9\tslices=1\tlargest=9\ttargets=7\tdecoys=7\tcollisions=3\n", counts.stdout);
+    try std.testing.expectEqualStrings("records=3\tresidues=50\toccurrences=9\tskipped=0\tpeptidoforms=9\ttargets=7\tdecoys=7\tcollisions=3\n", counts.stdout);
     try std.testing.expectEqualStrings("", counts.stderr);
 
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{

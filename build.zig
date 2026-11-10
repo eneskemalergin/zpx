@@ -40,13 +40,13 @@ const MODULES = [_]Module{
     .{ .name = "decoy_command", .path = "src/decoy/command.zig", .imports = &.{ "cli", "command", "decoy", "definition", "fasta", "inputs", "overlap", "rules", "spill" } },
     .{ .name = "check", .path = "src/check/check.zig", .imports = &.{ "decoy", "fasta", "inputs", "overlap", "spill" } },
     .{ .name = "check_command", .path = "src/check/command.zig", .imports = &.{ "check", "cli", "command", "decoy", "definition", "fasta", "inputs", "overlap", "spill" } },
-    .{ .name = "space", .path = "src/space/space.zig", .imports = &.{ "cleavage", "digest", "fasta", "identity", "inputs", "mass", "mods", "output", "residue", "rules", "sort", "transform" }, .tests = true },
-    .{ .name = "space_command", .path = "src/space/command.zig", .imports = &.{ "cli", "command", "definition", "digest", "identity", "inputs", "mass", "mods", "output", "rules", "space" } },
+    .{ .name = "space", .path = "src/space/space.zig", .imports = &.{ "cleavage", "digest", "fasta", "identity", "inputs", "mass", "mods", "output", "residue", "rules", "sort", "spill", "transform" }, .tests = true },
+    .{ .name = "space_command", .path = "src/space/command.zig", .imports = &.{ "cli", "command", "definition", "digest", "identity", "inputs", "mass", "mods", "output", "rules", "space", "spill" } },
     .{ .name = "mods_command", .path = "src/mods/command.zig", .imports = &.{ "cli", "command", "mass", "mods" }, .tests = true },
 };
 
 /// The modules `src/root.zig` gathers into the package.
-const PACKAGE_IMPORTS = [_][]const u8{ "check", "cleavage", "compare", "decoy", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "overlap", "random", "residue", "rules", "space", "transform" };
+const PACKAGE_IMPORTS = [_][]const u8{ "check", "cleavage", "compare", "decoy", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "overlap", "random", "residue", "rules", "space", "spill", "transform" };
 
 /// The modules `src/main.zig` dispatches to, besides the package.
 const COMMAND_IMPORTS = [_][]const u8{ "check_command", "cli", "command", "decoy_command", "digest_command", "mods_command", "rules_command", "space_command" };
@@ -58,7 +58,7 @@ const TEST_FILES = [_]Module{
     .{ .name = "test_decoy", .path = "tests/test_decoy.zig", .imports = &.{ "cleavage", "cli", "command", "decoy", "decoy_command", "digest", "fasta", "inputs", "mass", "overlap", "random", "residue", "rules", "spill", "transform" } },
     .{ .name = "test_check", .path = "tests/test_check.zig", .imports = &.{ "check", "check_command", "cli", "command", "decoy", "digest", "fasta", "inputs", "overlap", "random", "rules", "spill" } },
     .{ .name = "test_mods", .path = "tests/test_mods.zig", .imports = &.{ "cli", "command", "definition", "digest", "digest_command", "document", "fasta", "fuzz", "mass", "mods", "mods_command", "rules" } },
-    .{ .name = "test_space", .path = "tests/test_space.zig", .imports = &.{ "cleavage", "cli", "command", "fasta", "identity", "inputs", "mass", "mods", "rules", "space", "space_command", "transform" } },
+    .{ .name = "test_space", .path = "tests/test_space.zig", .imports = &.{ "cleavage", "cli", "command", "fasta", "identity", "inputs", "mass", "mods", "rules", "space", "space_command", "spill", "transform" } },
 };
 
 pub fn build(b: *std.Build) void {

@@ -298,11 +298,12 @@ done < "$check_dir/profiles.out"
 # --- Search space checks ---
 
 "$binary" space tests/data/digest.fa --digest trypsin --format count > "$check_dir/space-count.out"
-printf '%s\n' $'records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\tslices=1\tlargest=7\ttargets=5\tdecoys=5\tcollisions=4' \
+printf '%s\n' $'records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\ttargets=5\tdecoys=5\tcollisions=4' \
     > "$check_dir/space-count.expected"
 cmp -- "$check_dir/space-count.expected" "$check_dir/space-count.out"
 
-# A space larger than one slice: the rows agree with the counts.
+# A space of several slices, about 2 million span occurrences: the rows agree with the counts,
+# and the proteins held in memory give the same rows as the proteins spooled.
 awk 'BEGIN {
     srand(7)
     for (i = 0; i < 2000; i++) {
@@ -313,9 +314,6 @@ awk 'BEGIN {
 }' > "$check_dir/space.fa"
 space_args=(space "$check_dir/space.fa" --digest trypsin --specificity semi --missed 1
     --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M' --max-variable 2)
-space_plan=$("$binary" "${space_args[@]}" --format plan)
-[[ $space_plan =~ slices=([0-9]+) ]]
-(( BASH_REMATCH[1] > 1 ))
 space_count=$("$binary" "${space_args[@]}" --format count)
 [[ $space_count =~ targets=([0-9]+).decoys=([0-9]+) ]]
 space_targets=${BASH_REMATCH[1]}
@@ -323,10 +321,13 @@ space_decoys=${BASH_REMATCH[2]}
 "$binary" "${space_args[@]}" > "$check_dir/space.tsv"
 [[ $(awk -F '\t' '$2 == "target"' "$check_dir/space.tsv" | wc -l) -eq $space_targets ]]
 [[ $(awk -F '\t' '$2 == "decoy"' "$check_dir/space.tsv" | wc -l) -eq $space_decoys ]]
+"$binary" "${space_args[@]}" --in-memory | cmp -- "$check_dir/space.tsv" -
 
 awk 'BEGIN { printf ">r\n"; for (i = 0; i < 1600000; i++) printf "A"; printf "\n" }' > "$check_dir/poly-a.fa"
-expect_error 1 $'one peptide mass occurs more often than the build holds at once\n  detail: peptide mass 515.270361164 Da occurs 1599994 times; a slice holds 1572864' \
+expect_error 1 $'one peptide mass occurs more often than the build holds at once\n  detail: peptide mass 515.270361164 Da occurs 1599994 times; a slice holds 390167' \
     space "$check_dir/poly-a.fa" --digest no-cleavage --specificity none --length 7:7 --format plan
+expect_error 1 $'one peptide mass occurs more often than the build holds at once\n  detail: peptide mass 515.270361164 Da occurs 1599994 times; a slice holds 1572864' \
+    space "$check_dir/poly-a.fa" --digest no-cleavage --specificity none --length 7:7 --format plan --in-memory
 expect_error 2 'rule has no single cleavage side' space tests/data/digest.fa --digest formic-acid
 expect_error 2 'invalid decoy method' space tests/data/digest.fa --digest trypsin --decoys shuffle
 

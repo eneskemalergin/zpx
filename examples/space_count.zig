@@ -13,7 +13,11 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 3) return error.Usage;
 
-    var space = try zpx.space.Space.init(init.gpa, .{ .set = .{ .profile = try zpx.rules.resolve(args[2]) } });
+    // The proteins and the slices each pass serves after its first go to a scratch directory
+    // under /var/tmp, removed with the scratch; an engine passes its own.
+    var scratch = zpx.spill.Scratch.init(init.gpa, init.io, .{ .disk = "/var/tmp" });
+    defer scratch.deinit();
+    var space = try zpx.space.Space.init(init.gpa, .{ .set = .{ .profile = try zpx.rules.resolve(args[2]) } }, &scratch);
     defer space.deinit();
     var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();

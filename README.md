@@ -16,7 +16,7 @@
 
 zpx turns a protein database into the peptides a proteomics search will look for, and says exactly which ones: the enzyme rule, the specificity, the missed cleavages, the length and mass limits, and where each peptide sits in its protein. I am building it as the peptide side of my Zig mass-spectrometry tools, next to [zmz](https://github.com/eneskemalergin/zmz) and [mzBridge](https://github.com/eneskemalergin/mzBridge): digestion, decoys, and database checks for search engines and for people preparing their databases.
 
-It reads one protein at a time, so memory stays bounded by the longest protein. A job whose answer spans the whole database says what it holds: duplicate identifiers and sequences, the peptide comparisons, and entrapment generation are sorted on scratch disk in fixed memory, and the search space holds every input residue in memory. The same input and settings always give the same bytes.
+It reads one protein at a time, so memory stays bounded by the longest protein. A job whose answer spans the whole database says what it holds: duplicate identifiers and sequences, the peptide comparisons, and entrapment generation are sorted on scratch disk in fixed memory, and the search space spools its proteins and peptides to that disk and builds in fixed memory too. The same input and settings always give the same bytes.
 
 ## Commands
 
@@ -27,7 +27,7 @@ The executable is `zpx`:
 - `zpx decoy`: writes a target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminant, entrapment, and decoy inputs, shuffled-peptide entrapment proteins, and a JSON report of the target-decoy peptide overlap.
 - `zpx mods`: lists the compiled Unimod table, explains one modification (its record, delta, formula, and Unimod's sites), and finds the records, or pairs of records, whose mass matches a shift an open search observed.
 - `zpx check`: reads a database to the end and reports malformed records with their line and column, the residue census, duplicate identifiers and sequences, existing decoy tags, and per-role peptide counts.
-- `zpx space`: builds the target-decoy search space of a definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, its peptide-level decoy, and whether that decoy equals a target. Span and peptidoform counts come before the build; memory holds the input proteins, one byte per residue, and a fixed working set however large the space.
+- `zpx space`: builds the target-decoy search space of a definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, its peptide-level decoy, and whether that decoy equals a target. Span and peptidoform counts come before the build, which spools the proteins and works in slices of peptide mass, in the same memory however large the space.
 
 ## Quick start
 
