@@ -7,7 +7,7 @@
 //! A record is a key and a value, each framed by its length as a LEB128 varint. Records come out
 //! by key bytes, then value bytes: one total order, so the output never depends on the buffer
 //! size, the fan-in, or the place. A spool keeps records in the order written instead, on the same
-//! scratch place.
+//! scratch place, and a log keeps plain bytes, read back whole, for callers that lay out their own.
 
 const std = @import("std");
 
@@ -592,6 +592,98 @@ pub const Spool = struct {
     }
 };
 
+/// Bytes written once and read back whole, in the order written: a spool without record framing,
+/// for callers that lay out their own records. Bytes that fit the write buffer stay in it, and
+/// then nothing is written; past that, on disk a log holds its write buffer alone, and in memory
+/// mode, its bytes.
+pub const Log = struct {
+    allocator: std.mem.Allocator,
+    scratch: *Scratch,
+    buffer: []u8,
+    /// The run, once the bytes outgrow the buffer; until then they are its first `len` bytes.
+    run: ?RunWriter = null,
+    /// Bytes written.
+    len: u64 = 0,
+    writing: bool = true,
+
+    /// A log with a write buffer of `buffer_bytes`.
+    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, buffer_bytes: usize) Error!Log {
+        return .{ .allocator = allocator, .scratch = scratch, .buffer = try allocator.alloc(u8, buffer_bytes) };
+    }
+
+    /// Removes the bytes.
+    pub fn deinit(self: *Log) void {
+        if (self.run) |*run| {
+            if (self.writing) run.close() catch {};
+            self.scratch.freeRun(run.id);
+        }
+        self.allocator.free(self.buffer);
+    }
+
+    /// Room for the next `len` bytes, at most the write buffer's size, which the caller fills
+    /// before the next call.
+    pub fn writable(self: *Log, len: usize) Error![]u8 {
+        std.debug.assert(self.writing and len <= self.buffer.len);
+        if (self.run == null) {
+            const used: usize = @intCast(self.len);
+            if (used + len <= self.buffer.len) {
+                self.len += len;
+                return self.buffer[used..][0..len];
+            }
+            try self.openRun();
+        }
+        const run = &self.run.?;
+        const room = run.writer().writableSlice(len) catch return run.failed();
+        self.len += len;
+        self.scratch.written += len;
+        return room;
+    }
+
+    /// Appends `bytes`, of any length.
+    pub fn append(self: *Log, bytes: []const u8) Error!void {
+        if (bytes.len <= self.buffer.len) return @memcpy(try self.writable(bytes.len), bytes);
+        if (self.run == null) try self.openRun();
+        const run = &self.run.?;
+        run.writer().writeAll(bytes) catch return run.failed();
+        self.len += bytes.len;
+        self.scratch.written += bytes.len;
+    }
+
+    /// Moves the bytes out of the buffer into a new run, which writes through the buffer.
+    fn openRun(self: *Log) Error!void {
+        const used: usize = @intCast(self.len);
+        var run = try RunWriter.open(self.scratch, self.buffer);
+        if (run.file != null) {
+            // The buffered bytes are the file writer's first bytes.
+            run.writer().advance(used);
+        } else {
+            run.writer().writeAll(self.buffer[0..used]) catch return error.OutOfMemory;
+        }
+        self.scratch.written += used;
+        self.run = run;
+    }
+
+    /// Ends writing; reading starts after it.
+    pub fn finish(self: *Log) Error!void {
+        std.debug.assert(self.writing);
+        self.writing = false;
+        if (self.run) |*run| try run.close();
+    }
+
+    /// Reads every byte written into `out`, which holds exactly `len` bytes.
+    pub fn read(self: *const Log, out: []u8) Error!void {
+        std.debug.assert(!self.writing and out.len == self.len);
+        const scratch = self.scratch;
+        const run = self.run orelse return @memcpy(out, self.buffer[0..out.len]);
+        if (scratch.place == .memory) return @memcpy(out, scratch.memory_runs.items[run.id].items);
+        var name: [16]u8 = undefined;
+        const file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, run.id), .{}) catch |err| return scratch.fail(err);
+        defer file.close(scratch.io);
+        const got = file.readPositionalAll(scratch.io, out, 0) catch |err| return scratch.fail(err);
+        if (got != out.len) return scratch.fail(error.EndOfStream);
+    }
+};
+
 /// Reads a spool's records in order.
 pub const SpoolReader = struct {
     allocator: std.mem.Allocator,
@@ -1004,6 +1096,45 @@ test "[property] - [spill]: a spool reads back its records in order, twice and f
         defer past_end.deinit();
         try std.testing.expectEqual(null, try past_end.next());
         try std.testing.expectEqual(buffer_bytes == 64, scratch.written > 0);
+    };
+}
+
+test "[property] - [spill]: a log reads back its bytes whole, written in pieces or past its buffer, on disk and in memory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+
+    var prng = std.Random.DefaultPrng.init(0x1069);
+    const random = prng.random();
+    var bytes: [20000]u8 = undefined;
+    random.bytes(&bytes);
+    // A 64-byte buffer opens a run at once; 1 MiB holds every byte, and writes nothing.
+    for ([_]Place{ .memory, .{ .disk = parent } }) |place| for ([_]usize{ 64, 1 << 20 }) |buffer_bytes| {
+        var scratch = Scratch.init(allocator, io, place);
+        defer scratch.deinit();
+        var log = try Log.init(allocator, &scratch, buffer_bytes);
+        defer log.deinit();
+        // Pieces filled in place, and some appended whole, longer than the small buffer.
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const len = @min(bytes.len - at, random.uintAtMost(usize, 200));
+            if (len <= buffer_bytes and random.boolean()) {
+                @memcpy(try log.writable(len), bytes[at..][0..len]);
+            } else try log.append(bytes[at..][0..len]);
+            at += len;
+        }
+        try log.finish();
+        try std.testing.expectEqual(@as(u64, bytes.len), log.len);
+        var out: [bytes.len]u8 = undefined;
+        for (0..2) |_| {
+            @memset(&out, 0);
+            try log.read(&out);
+            try std.testing.expectEqualSlices(u8, &bytes, &out);
+        }
+        try std.testing.expectEqual(buffer_bytes == 64, scratch.written == bytes.len);
     };
 }
 
