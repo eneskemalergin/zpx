@@ -201,8 +201,18 @@ pub fn parseSignedDaltons(text: []const u8) ParseError!Delta {
 
 /// Writes `value` in daltons with nine decimal places.
 pub fn formatDaltons(value: Mass, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    // At most eleven whole digits (2^64 nDa is about 1.8e10 Da), a point, and nine decimals.
-    var text: [21]u8 = undefined;
+    var text: [MAX_DALTONS_TEXT]u8 = undefined;
+    try writer.writeAll(text[0..renderDaltons(value, &text)]);
+}
+
+/// The longest text of a mass in daltons: eleven whole digits (2^64 nDa is about 1.8e10 Da), a
+/// point, and nine decimals.
+pub const MAX_DALTONS_TEXT = 21;
+
+/// Writes `value` as `formatDaltons` does at the start of `out`, which holds at least
+/// `MAX_DALTONS_TEXT` bytes, and returns its length.
+pub fn renderDaltons(value: Mass, out: []u8) usize {
+    var text: [MAX_DALTONS_TEXT]u8 = undefined;
     var fraction = value % PER_DALTON;
     var at: usize = text.len;
     for (0..4) |_| {
@@ -221,7 +231,9 @@ pub fn formatDaltons(value: Mass, writer: *std.Io.Writer) std.Io.Writer.Error!vo
         whole /= 10;
         if (whole == 0) break;
     }
-    try writer.writeAll(text[at..]);
+    const len = text.len - at;
+    @memcpy(out[0..len], text[at..]);
+    return len;
 }
 
 /// Atomic masses in picodaltons (1e-12 Da), from the 2020 Atomic Mass Evaluation (AME2020: Wang et

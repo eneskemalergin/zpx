@@ -90,7 +90,7 @@ const HELP_TEXT =
     "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side. --decoys none makes no decoys.\n" ++
     "A decoy whose residues equal a target's is kept and flagged as a collision; modifications are not compared. --identity il reads I as L in that comparison, exact compares the residues as written; entries stay distinct by their residues as written either way.\n" ++
     "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped; under --ambiguity reject, the records holding them are left out whole and counted as rejected. A peptide longer than 65,534 residues fails the build; bound --length to avoid one.\n" ++
-    "The proteins and their identifiers are spooled to scratch disk, about 1.1 bytes per residue, and the space is built in slices of peptide mass in about 40 MB of memory whatever the input, more only for a peptide mass that occurs more often than a slice's 16 MiB hold, which takes a slice of its own: Swiss-Prot's single residue K at default lengths, 1.5 million times, about 90 MB. A peptide mass occurring more than 1,572,864 times fails the build. One pass over the proteins serves up to 256 slices: it keeps the first in memory and writes each span occurrence of the others to scratch, 20 bytes and its residues, and each slice is read back in turn; with trypsin, 2 missed cleavages, and lengths 7 to 50, about 8 bytes per residue in all full tryptic and 150 semi-specific, at most 4 GiB per pass. Scratch goes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. The output is the same whatever the slices and passes. One pass over the proteins serves up to 256 slices: it keeps the first in memory and writes each span occurrence of the others to scratch, 20 bytes and its residues, and each slice is read back in turn; with trypsin, 2 missed cleavages, and lengths 7 to 50, about 8 bytes per residue in all full tryptic and 150 semi-specific, at most 4 GiB per pass. Scratch goes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. The output is the same whatever the slices and passes.\n" ++
+    "The proteins and their identifiers are spooled to scratch disk, about 1.1 bytes per residue, and the space is built in slices of peptide mass in about 40 MB of memory whatever the input, more only for a peptide mass that occurs more often than a slice's 16 MiB hold, which takes a slice of its own: Swiss-Prot's single residue K at default lengths, 1.5 million times, about 90 MB. A peptide mass occurring more than 1,572,864 times fails the build. One pass over the proteins serves up to 256 slices: it keeps the first in memory and writes each span occurrence of the others to scratch, 20 bytes and its residues, and each slice is read back in turn; with trypsin, 2 missed cleavages, and lengths 7 to 50, about 8 bytes per residue in all full tryptic and 150 semi-specific, at most 4 GiB per pass. Scratch goes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. The output is the same whatever the slices and passes.\n" ++
     "--in-memory holds the proteins in memory instead (one byte per residue, their identifiers, and 16 bytes per record) and reads them again for each slice, writing nothing to disk; use it only where the scratch disk is slow or small.\n" ++
     "\n" ++
     "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
@@ -188,53 +188,161 @@ fn writeTable(entries: *space.Iterator, writer: *std.Io.Writer) !void {
     var wrote_header = false;
     var spread: space.Spread = undefined;
     var last: ?space.Occurrences = null;
-    // Each row's fields, written straight into the output buffer.
     while (try entries.next()) |entry| {
         if (!wrote_header) {
             try writer.writeAll(TABLE_HEADER);
             wrote_header = true;
         }
-        try writeDecimal(writer, entry.id);
-        try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
-        try built.writePeptidoform(entry, writer);
-        try writer.writeByte('\t');
-        try mass.formatDaltons(entry.mass, writer);
-        try writer.writeByte('\t');
-        if (entry.pair) |pair| try writeDecimal(writer, pair);
-        try writer.writeAll(if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
-
         // A decoy shares its target's occurrences: the spread is reused, not walked again.
         const occurrences = entry.occurrences;
         if (last == null or !last.?.same(occurrences)) {
             spread = occurrences.spread();
             last = occurrences;
         }
-        try writer.writeByte('\t');
-        try writeDecimal(writer, spread.records);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, occurrences.len());
-        try writer.writeByte('\t');
-        var first_source = true;
-        for (std.enums.values(inputs.Role)) |role| {
-            if (!spread.sources.contains(role)) continue;
-            if (!first_source) try writer.writeByte(',');
-            first_source = false;
-            try writer.writeAll(@tagName(role));
+        // A row whose bound fits the buffer is written there in one piece.
+        const bound = ROW_FIELDS_BYTES + built.peptidoformBound(entry) + spread.holder.identifier.len;
+        if (bound <= writer.buffer.len) {
+            writer.advance(renderRow(built, entry, spread, try writer.writableSliceGreedy(bound)));
+        } else {
+            try writeRow(built, entry, spread, writer);
         }
-        const first = spread.first;
-        const holder = spread.holder;
-        try writer.writeByte('\t');
-        try writeDecimal(writer, holder.input);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, holder.ordinal);
-        try writer.writeByte('\t');
-        try writer.writeAll(holder.identifier);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, first.start);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, first.end);
-        try writer.writeByte('\n');
     }
     // The header waits for the first entry so that a build failing early writes nothing.
     if (!wrote_header) try writer.writeAll(TABLE_HEADER);
+}
+
+/// The most bytes of a row besides its peptidoform and identifier: nine numbers of at most
+/// twenty digits, the mass, the role, the collision flag, the source roles, and the separators.
+const ROW_FIELDS_BYTES = 9 * output.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t1".len + "target,contaminant,entrapment,decoy".len + 16;
+
+/// Writes one row of the table at the start of `out`, which holds at least its bound, and
+/// returns its length.
+fn renderRow(built: *const space.Space, entry: space.Entry, spread: space.Spread, out: []u8) usize {
+    var at = putDecimal(out, 0, entry.id);
+    at = put(out, at, if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
+    at += built.renderPeptidoform(entry, out[at..]);
+    out[at] = '\t';
+    at += 1;
+    at += mass.renderDaltons(entry.mass, out[at..]);
+    out[at] = '\t';
+    at += 1;
+    if (entry.pair) |pair| at = putDecimal(out, at, pair);
+    at = put(out, at, if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, spread.records);
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, entry.occurrences.len());
+    out[at] = '\t';
+    at += 1;
+    var first_source = true;
+    for (std.enums.values(inputs.Role)) |role| {
+        if (!spread.sources.contains(role)) continue;
+        if (!first_source) at = put(out, at, ",");
+        first_source = false;
+        at = put(out, at, @tagName(role));
+    }
+    const holder = spread.holder;
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, holder.input);
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, holder.ordinal);
+    out[at] = '\t';
+    at = put(out, at + 1, holder.identifier);
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, spread.first.start);
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, spread.first.end);
+    out[at] = '\n';
+    return at + 1;
+}
+
+/// Writes `bytes` into `out` at `at` and returns the end.
+inline fn put(out: []u8, at: usize, bytes: []const u8) usize {
+    @memcpy(out[at..][0..bytes.len], bytes);
+    return at + bytes.len;
+}
+
+/// Writes `value` in decimal into `out` at `at` and returns the end.
+inline fn putDecimal(out: []u8, at: usize, value: usize) usize {
+    const len = output.decimalLength(value);
+    output.writeDecimal(out[at..][0..len], value);
+    return at + len;
+}
+
+/// Writes one row of the table a field at a time, for a writer whose buffer is shorter than the
+/// row's bound.
+fn writeRow(built: *const space.Space, entry: space.Entry, spread: space.Spread, writer: *std.Io.Writer) !void {
+    try writeDecimal(writer, entry.id);
+    try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
+    try built.writePeptidoform(entry, writer);
+    try writer.writeByte('\t');
+    try mass.formatDaltons(entry.mass, writer);
+    try writer.writeByte('\t');
+    if (entry.pair) |pair| try writeDecimal(writer, pair);
+    try writer.writeAll(if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
+    try writer.writeByte('\t');
+    try writeDecimal(writer, spread.records);
+    try writer.writeByte('\t');
+    try writeDecimal(writer, entry.occurrences.len());
+    try writer.writeByte('\t');
+    var first_source = true;
+    for (std.enums.values(inputs.Role)) |role| {
+        if (!spread.sources.contains(role)) continue;
+        if (!first_source) try writer.writeByte(',');
+        first_source = false;
+        try writer.writeAll(@tagName(role));
+    }
+    const holder = spread.holder;
+    try writer.writeByte('\t');
+    try writeDecimal(writer, holder.input);
+    try writer.writeByte('\t');
+    try writeDecimal(writer, holder.ordinal);
+    try writer.writeByte('\t');
+    try writer.writeAll(holder.identifier);
+    try writer.writeByte('\t');
+    try writeDecimal(writer, spread.first.start);
+    try writer.writeByte('\t');
+    try writeDecimal(writer, spread.first.end);
+    try writer.writeByte('\n');
+}
+
+test "[property] - [space command]: a row renders the same into one slice as a field at a time" {
+    const allocator = std.testing.allocator;
+    const fasta = @import("fasta");
+    var plan: mods.Plan = .{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.setMaxVariable(2);
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var built = try space.Space.init(allocator, .{ .set = .{ .profile = try rules.resolve("trypsin"), .missed = 2 }, .modifications = &plan }, &scratch);
+    defer built.deinit();
+    // Every input role, a peptide shared by two records, and a long identifier.
+    const roles = [_]struct { inputs.Role, []const u8 }{
+        .{ .target, ">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>beta\nAAMKLLCGRPEPTIDEK\n" },
+        .{ .contaminant, ">contaminant_with_a_long_identifier_that_runs_on_and_on_and_on\nMKCLLAGEPK\n" },
+        .{ .entrapment, ">trap\nPEPTIDEKMCMR\n" },
+    };
+    for (roles) |input| {
+        var source = std.Io.Reader.fixed(input[1]);
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, input[0]);
+    }
+    var entries = try built.iterator();
+    defer entries.deinit();
+    var rendered: std.ArrayList(u8) = .empty;
+    defer rendered.deinit(allocator);
+    var rows: usize = 0;
+    while (try entries.next()) |entry| {
+        const spread = entry.occurrences.spread();
+        try rendered.resize(allocator, ROW_FIELDS_BYTES + built.peptidoformBound(entry) + spread.holder.identifier.len);
+        const len = renderRow(&built, entry, spread, rendered.items);
+        var fields: std.Io.Writer.Allocating = .init(allocator);
+        defer fields.deinit();
+        try writeRow(&built, entry, spread, &fields.writer);
+        try std.testing.expectEqualStrings(fields.written(), rendered.items[0..len]);
+        rows += 1;
+    }
+    try std.testing.expect(rows > 20);
 }

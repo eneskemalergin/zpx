@@ -41,7 +41,7 @@ const MODULES = [_]Module{
     .{ .name = "check", .path = "src/check/check.zig", .imports = &.{ "decoy", "fasta", "inputs", "overlap", "spill" } },
     .{ .name = "check_command", .path = "src/check/command.zig", .imports = &.{ "check", "cli", "command", "decoy", "definition", "fasta", "inputs", "overlap", "spill" } },
     .{ .name = "space", .path = "src/space/space.zig", .imports = &.{ "cleavage", "digest", "fasta", "identity", "inputs", "mass", "mods", "output", "residue", "rules", "sort", "spill", "transform" }, .tests = true },
-    .{ .name = "space_command", .path = "src/space/command.zig", .imports = &.{ "cli", "command", "definition", "digest", "identity", "inputs", "mass", "mods", "output", "rules", "space", "spill" } },
+    .{ .name = "space_command", .path = "src/space/command.zig", .imports = &.{ "cli", "command", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "output", "rules", "space", "spill" }, .tests = true },
     .{ .name = "mods_command", .path = "src/mods/command.zig", .imports = &.{ "cli", "command", "mass", "mods" }, .tests = true },
 };
 

@@ -109,7 +109,7 @@ pub inline fn writeRow(
 }
 
 /// The most decimal digits a `usize` can need.
-const MAX_DECIMAL_DIGITS = std.fmt.count("{d}", .{std.math.maxInt(usize)});
+pub const MAX_DECIMAL_DIGITS = std.fmt.count("{d}", .{std.math.maxInt(usize)});
 
 /// Copies `source` into `destination`, which has the same length and does not overlap it.
 /// Uses fixed-width moves that stay inside both slices, the last one overlapping the one before,

@@ -551,6 +551,11 @@ pub const Space = struct {
     /// Every modification sits on a residue anywhere, so a peptide without a residue some
     /// variable one takes has one form.
     anywhere_only: bool,
+    /// The longest term of any modification, for `peptidoformBound`.
+    longest_term: usize,
+    /// The residues a fixed modification on residues anywhere marks, for `renderPeptidoform`.
+    fixed_letters: [26]u8 = undefined,
+    fixed_letter_count: usize = 0,
     /// The store with the scratch place in memory, else slice arenas and spooled proteins.
     layout: Layout,
     scratch: *spill.Scratch,
@@ -625,10 +630,16 @@ pub const Space = struct {
             .single_form = modifications.onlyResidueFixed(),
             .every_form = settings.set.mass == null and !modifications.capped and modifications.formsHaveMass(settings.set.min_len),
             .anywhere_only = modifications.anywhereOnly(),
+            .longest_term = longestTerm(modifications),
             .layout = tuning.layout orelse if (scratch.place == .memory) .store else .arena,
             .tuning = tuning,
             .scratch = scratch,
         };
+        for (modifications.fixed_residue[0], 0..) |fixed, index| {
+            if (fixed == 0) continue;
+            result.fixed_letters[result.fixed_letter_count] = @intCast('A' + index);
+            result.fixed_letter_count += 1;
+        }
         if (result.layout == .arena) {
             result.proteins = try spill.Spool.init(allocator, scratch, SPOOL_BUFFER);
             errdefer result.proteins.?.deinit();
@@ -1102,6 +1113,79 @@ pub const Space = struct {
     /// Writes an entry in ProForma 2.1, every modification inline: `[TERM]-` for the N-terminal
     /// group, `X[TERM]` for a residue, `-[TERM]` for the C-terminal group.
     pub fn writePeptidoform(self: *const Space, entry: Entry, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const bound = self.peptidoformBound(entry);
+        if (bound <= writer.buffer.len) {
+            writer.advance(self.renderPeptidoform(entry, try writer.writableSliceGreedy(bound)));
+            return;
+        }
+        return self.writePeptidoformByMarks(entry, writer);
+    }
+
+    /// The most bytes an entry's peptidoform takes: its residues, and a mark of the longest term
+    /// on each residue and both termini.
+    pub fn peptidoformBound(self: *const Space, entry: Entry) usize {
+        return entry.residues.len + (entry.residues.len + 2) * (self.longest_term + 3);
+    }
+
+    /// Writes an entry's peptidoform as `writePeptidoform` does at the start of `out`, which holds
+    /// at least `peptidoformBound` bytes, and returns its length.
+    pub fn renderPeptidoform(self: *const Space, entry: Entry, out: []u8) usize {
+        const plan_value = self.modifications;
+        const marks = &entry.placement;
+        const residues = entry.residues;
+        var at: usize = 0;
+        var written: usize = 0;
+        var mark: usize = 0;
+        if (mark < marks.len and marks.slots[mark] == 0) {
+            at = renderMark(out, at, residues, &written, 0, self.term(marks.ids[mark]));
+            mark += 1;
+        }
+        // The placement holds every mark but the fixed ones on residues anywhere, found 16
+        // residues at a time; a placement mark on a slot replaces the fixed one there.
+        const fixed_residue = &plan_value.fixed_residue[0];
+        const none = std.math.maxInt(usize);
+        var chunk: usize = 0;
+        while (chunk < residues.len) : (chunk += 16) {
+            var hits = self.fixedHits(residues, chunk);
+            const chunk_last = @min(chunk + 16, residues.len);
+            while (true) {
+                const fixed_slot = if (hits != 0) chunk + @ctz(hits) + 1 else none;
+                const mark_slot: usize = if (mark < marks.len and marks.slots[mark] <= chunk_last) marks.slots[mark] else none;
+                if (fixed_slot == none and mark_slot == none) break;
+                if (mark_slot <= fixed_slot) {
+                    at = renderMark(out, at, residues, &written, mark_slot, self.term(marks.ids[mark]));
+                    mark += 1;
+                    if (mark_slot == fixed_slot) hits &= hits - 1;
+                } else {
+                    const letter = residues[fixed_slot - 1];
+                    at = renderMark(out, at, residues, &written, fixed_slot, plan_value.fixedTerm(fixed_residue[letter - 'A'] - 1));
+                    hits &= hits - 1;
+                }
+            }
+        }
+        if (mark < marks.len) at = renderMark(out, at, residues, &written, residues.len + 1, self.term(marks.ids[mark]));
+        const rest = residues[written..];
+        @memcpy(out[at..][0..rest.len], rest);
+        return at + rest.len;
+    }
+
+    /// The residues from `start`, up to 16 of them, that a fixed modification on residues anywhere
+    /// marks, a bit each from the first.
+    inline fn fixedHits(self: *const Space, residues: []const u8, start: usize) u16 {
+        if (self.fixed_letter_count == 0) return 0;
+        var padded: [16]u8 = @splat(0);
+        const count = @min(16, residues.len - start);
+        @memcpy(padded[0..count], residues[start..][0..count]);
+        const block: @Vector(16, u8) = padded;
+        var hits: u16 = 0;
+        for (self.fixed_letters[0..self.fixed_letter_count]) |letter| {
+            hits |= @bitCast(block == @as(@Vector(16, u8), @splat(letter)));
+        }
+        return hits;
+    }
+
+    /// `writePeptidoform` a mark at a time, for a writer whose buffer is shorter than the bound.
+    fn writePeptidoformByMarks(self: *const Space, entry: Entry, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const plan_value = self.modifications;
         const marks = &entry.placement;
         const residues = entry.residues;
@@ -1138,6 +1222,43 @@ pub const Space = struct {
         };
     }
 };
+
+/// Writes the residues of `peptide` from `written.*` to `slot` and the mark of `term` on that
+/// slot into `out` at `at`, as `mods.writeMark` does, and returns the end.
+inline fn renderMark(out: []u8, at: usize, peptide: []const u8, written: *usize, slot: usize, term: []const u8) usize {
+    var end = at;
+    if (slot == 0) {
+        out[end] = '[';
+        @memcpy(out[end + 1 ..][0..term.len], term);
+        end += 1 + term.len;
+        out[end..][0..2].* = "]-".*;
+        return end + 2;
+    }
+    const last = @min(slot, peptide.len);
+    const run = peptide[written.*..last];
+    @memcpy(out[end..][0..run.len], run);
+    end += run.len;
+    written.* = last;
+    if (slot == peptide.len + 1) {
+        out[end..][0..2].* = "-[".*;
+        end += 2;
+    } else {
+        out[end] = '[';
+        end += 1;
+    }
+    @memcpy(out[end..][0..term.len], term);
+    end += term.len;
+    out[end] = ']';
+    return end + 1;
+}
+
+/// The longest term of a fixed or variable modification of `plan`.
+fn longestTerm(plan: *const mods.Plan) usize {
+    var longest: usize = 0;
+    for (0..plan.fixed_count) |id| longest = @max(longest, plan.fixedTerm(id).len);
+    for (0..plan.variable_count) |id| longest = @max(longest, plan.variableTerm(id).len);
+    return longest;
+}
 
 /// The protein ends some modification depends on, as `Item.ends` bits.
 fn endsUsed(plan: *const mods.Plan) u8 {
@@ -2915,5 +3036,51 @@ test "[failure] - [search space]: a plan and build failing at any allocation fre
     for ([_]Layout{ .store, .arena }) |layout| {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, planCrowded, .{layout});
         try std.testing.checkAllAllocationFailures(std.testing.allocator, planCrowdedMass, .{layout});
+    }
+}
+
+test "[property] - [search space]: a peptidoform renders the same into a slice as a mark at a time" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7e47);
+    const random = prng.random();
+    // Marks of every kind: variable and fixed on residues, on the N-terminal and C-terminal
+    // groups, and on the protein N-terminus.
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try plan.add(.variable, "[Phospho]@S,T,Y");
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.add(.variable, "[Acetyl]@Protein-N-term");
+    try plan.add(.variable, "[Amidated]@C-term");
+    try plan.add(.fixed, "[+0.984]@N-term");
+    try plan.setMaxVariable(3);
+    for (0..6) |_| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        for (0..4) |record| {
+            try text.print(allocator, ">r{d}\n", .{record});
+            for (0..20 + random.uintLessThan(usize, 40)) |_| try text.append(allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
+            try text.append(allocator, '\n');
+        }
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        const settings = Settings{ .set = .{ .profile = try rules.resolve("trypsin"), .specificity = .semi, .missed = 1 }, .modifications = &plan };
+        var built = try Space.init(allocator, settings, &scratch);
+        defer built.deinit();
+        var source = std.Io.Reader.fixed(text.items);
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, .target);
+        var entries = try built.iterator();
+        defer entries.deinit();
+        var rendered: std.ArrayList(u8) = .empty;
+        defer rendered.deinit(allocator);
+        while (try entries.next()) |entry| {
+            try rendered.resize(allocator, built.peptidoformBound(entry));
+            const len = built.renderPeptidoform(entry, rendered.items);
+            var marked: std.Io.Writer.Allocating = .init(allocator);
+            defer marked.deinit();
+            try built.writePeptidoformByMarks(entry, &marked.writer);
+            try std.testing.expectEqualStrings(marked.written(), rendered.items[0..len]);
+        }
     }
 }
