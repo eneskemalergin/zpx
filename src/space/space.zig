@@ -20,6 +20,11 @@
 //! peptide mass, so deduplication, pairing, and collisions stay inside one slice. Entries come out
 //! ordered by peptide mass, then by the canonical key (role, residues, placement).
 //!
+//! One peptide mass, a group, is built in memory up to `GROUP_FORMS` forms. A group with more is
+//! built again on scratch, one distinct peptide at a time: its forms, its decoys' forms, and their
+//! pairs go to spools in output order, sorted there when a peptide's forms pass the buffer, and
+//! come back in batches, so memory does not grow with a peptide's forms either.
+//!
 //! The peptide mass is the residues' masses, fixed modifications on residues anywhere included,
 //! plus water; the entry's mass adds every other modification it carries.
 
@@ -63,6 +68,10 @@ const SLICE_SPOOL_BUFFER = 64 << 10;
 /// The write buffers of the protein and identifier spools, and each spool's read buffer.
 const SPOOL_BUFFER = 128 << 10;
 
+/// Target and decoy-input forms one group of equal peptide masses holds in memory: 16 MiB with
+/// their decoys' forms and sort pairs. A group with more is built again on scratch.
+const GROUP_FORMS = 1 << 17;
+
 /// The set definition of one search space.
 pub const Settings = struct {
     /// The rule and every digestion setting. `set.mass` bounds each entry's mass, null keeping
@@ -91,7 +100,7 @@ pub const Counts = struct {
     largest: u64 = 0,
     /// Passes the build makes over the proteins, and the bytes it writes to scratch: the
     /// spooled proteins and identifiers, and the slice spools of every pass that outgrow their
-    /// write buffers.
+    /// write buffers, planned; then, as the build writes them, the groups built on scratch.
     passes: usize = 0,
     scratch_bytes: u64 = 0,
     /// Distinct target entries, decoy entries, and decoys flagged as collisions.
@@ -292,6 +301,8 @@ const Tuning = struct {
     pass_slices: usize = PASS_SLICES,
     spool_buffer: usize = SLICE_SPOOL_BUFFER,
     divide_bins: usize = DIVIDE_BINS,
+    group_forms: usize = GROUP_FORMS,
+    sort_bytes: usize = spill.BUFFER_BYTES,
     layout: ?Layout = null,
 };
 
@@ -1353,6 +1364,14 @@ pub const Iterator = struct {
     group_id: u64 = 0,
     group_base: u64 = 0,
     next_id: u64 = 0,
+    /// The id of the group's first entry, which forms' pairs count from: `group_id`, except in a
+    /// group built on scratch, whose batches each set `group_id` to their first entry.
+    pair_base: u64 = 0,
+    /// The forms the group being expanded may hold before `formsFull`.
+    form_limit: usize = 0,
+    /// The group being built on scratch and handed out, if any, and one record per run of it.
+    large: ?LargeGroup = null,
+    large_runs: std.ArrayList(LargeRun) = .empty,
 
     pub fn deinit(self: *Iterator) void {
         const allocator = self.space.allocator;
@@ -1375,6 +1394,8 @@ pub const Iterator = struct {
         self.order.deinit(allocator);
         self.pairs.deinit(allocator);
         self.scratch.deinit(allocator);
+        if (self.large) |*large| large.deinit();
+        self.large_runs.deinit(allocator);
     }
 
     /// The next entry, or null after the last. The space's `counts` hold the built totals once
@@ -1404,7 +1425,9 @@ pub const Iterator = struct {
     /// `next` so the per-entry path stays small.
     noinline fn refill(self: *Iterator) !bool {
         while (self.emit_at == self.emission.items.len) {
-            if (self.position < self.items.items.len) {
+            if (self.large != null) {
+                try self.nextBatch();
+            } else if (self.position < self.items.items.len) {
                 try self.buildGroup();
             } else if (self.slice < self.space.slices.items.len) {
                 try self.buildSlice(self.slice);
@@ -1446,7 +1469,7 @@ pub const Iterator = struct {
             .residues = self.residuesOf(run),
             .placement = form.placement,
             .mass = form.mass,
-            .pair = if (form.pair == NO_PARTNER) null else self.group_id + form.pair,
+            .pair = if (form.pair == NO_PAIR) null else self.pair_base + form.pair,
             .collision = run.collision,
             .occurrences = held,
         };
@@ -1698,6 +1721,8 @@ pub const Iterator = struct {
         self.emit_form = 0;
         self.group_id = self.next_id;
         self.group_base = base;
+        self.pair_base = self.next_id;
+        self.form_limit = space.tuning.group_forms;
 
         // Runs and residues grow with the group's distinct peptides, not its occurrences.
         var index = start;
@@ -1725,92 +1750,34 @@ pub const Iterator = struct {
             target_runs += @intFromBool(item.role() == .target);
             index = run_end;
         }
-        // Forms of every peptide; runs come targets first, then decoy inputs.
-        for (0..self.runs.items.len) |run| try self.expand(@intCast(run), base);
+        // Forms of every peptide; runs come targets first, then decoy inputs. A group whose forms
+        // pass `group_forms` starts again on scratch.
+        for (0..self.runs.items.len) |run| self.expand(@intCast(run), base) catch |err| switch (err) {
+            error.GroupPastMemory => return self.buildLarge(base, target_runs),
+            else => |other| return other,
+        };
         try self.countOccurrences();
-
-        if (space.settings.decoys == .@"enzyme-reverse") {
-            // Each target peptide's decoy residues, then the decoy runs in residue order.
-            self.order.clearRetainingCapacity();
-            for (0..target_runs) |target| {
-                const source = self.runs.items[target];
-                if (source.forms_len == 0) continue;
-                const offset = self.scratch.items.len;
-                const out = try self.scratch.addManyAsSlice(allocator, source.residues_len);
-                writeDecoy(space.side, self.scratch.items[source.offset..][0..source.residues_len], out);
-                var generated = source;
-                generated.role = .decoy;
-                generated.offset = @intCast(offset);
-                // From the target's residues: the decoy's were just written byte by byte.
-                generated.prefix = decoyPrefix(space.side, self.scratch.items[source.offset..][0..source.residues_len]);
-                generated.partner = @intCast(target);
-                self.runs.items[target].partner = @intCast(self.runs.items.len);
-                try self.order.append(allocator, @intCast(self.runs.items.len));
-                try self.runs.append(allocator, generated);
-            }
-            sortDecoyRuns(self.order.items, DecoyRunOrder{ .runs = self.runs.items, .scratch = self.scratch.items }, 0);
-        }
+        if (space.settings.decoys == .@"enzyme-reverse") try self.generateDecoyRuns(target_runs);
 
         // Output order and positions: targets, decoy inputs, then generated decoys by residues.
         var position: u32 = 0;
         const item_runs = self.runs.items.len - self.order.items.len;
-        for (0..item_runs) |run| try self.place(@intCast(run), &position);
+        if (self.emission.capacity < self.runs.items.len) try self.emission.ensureTotalCapacity(allocator, self.runs.items.len);
+        for (0..item_runs) |run| self.place(@intCast(run), &position);
         const target_forms = if (target_runs == 0) 0 else blk: {
             var forms: u64 = 0;
             for (self.runs.items[0..target_runs]) |run| forms += run.forms_len;
             break :blk forms;
         };
         if (space.settings.decoys == .@"enzyme-reverse") {
-            for (self.order.items) |run| try self.place(run, &position);
+            for (self.order.items) |run| self.place(run, &position);
             // Mirrored forms, in placement order, and the pairs across.
             for (self.order.items) |run| {
                 const decoy_run = &self.runs.items[run];
                 if (decoy_run.single) continue;
                 const source = self.runs.items[decoy_run.partner];
-                const first = self.forms.items.len;
-                if (space.anywhere_only and !source.wide and source.residues_len < 511) {
-                    // Each target's decoy key straight from the target's marks: sorted as
-                    // (key, target) pairs and decoded, no placement mirrored or moved.
-                    try self.pairs.resize(allocator, source.forms_len);
-                    const pairs = self.pairs.items;
-                    for (pairs, 0..) |*pair, at| {
-                        const target = &self.forms.items[source.forms_start + at];
-                        pair.* = .{ .key = mirroredKey(&target.placement, source.residues_len, space.side), .target = @intCast(at) };
-                    }
-                    if (pairs.len > 1) sort.introsort(KeyPair, pairs, KeyPairOrder{});
-                    decoy_run.forms_start = @intCast(first);
-                    try self.forms.ensureUnusedCapacity(allocator, pairs.len);
-                    for (pairs, 0..) |pair, at| {
-                        const target = &self.forms.items[source.forms_start + pair.target];
-                        target.pair = decoy_run.first + @as(u32, @intCast(at));
-                        self.forms.appendAssumeCapacity(.{
-                            .placement = decodeKey(pair.key),
-                            .key = pair.key,
-                            .mass = target.mass,
-                            .mask = target.mask,
-                            .pair = source.first + pair.target,
-                        });
-                    }
-                    continue;
-                }
-                for (0..source.forms_len) |at| {
-                    const target = self.forms.items[source.forms_start + at];
-                    const mirrored = mirror(target.placement, source.residues_len, space.side);
-                    try self.forms.append(allocator, .{
-                        .placement = mirrored,
-                        .key = placementKey(&mirrored),
-                        .mass = target.mass,
-                        .mask = target.mask,
-                        // The target's position, until the sort settles the decoy's.
-                        .pair = source.first + @as(u32, @intCast(at)),
-                    });
-                }
-                const generated = self.forms.items[first..];
-                if (generated.len > 1) sort.introsort(Form, generated, FormOrder{});
-                for (generated, 0..) |form, at| {
-                    self.forms.items[source.forms_start + (form.pair - source.first)].pair = self.runs.items[run].first + @as(u32, @intCast(at));
-                }
-                self.runs.items[run].forms_start = @intCast(first);
+                decoy_run.forms_start = @intCast(self.forms.items.len);
+                try self.mirrorForms(source, source.first, decoy_run.first);
             }
         }
 
@@ -1819,6 +1786,84 @@ pub const Iterator = struct {
         space.counts.decoys += position - target_forms;
         self.collision_target = 0;
         if (self.runs.items.len > target_runs) self.flagCollisions(target_runs);
+    }
+
+    /// Appends each target run's generated decoy run, its residues reversed into `scratch`, and
+    /// lists them in `order` by their residues.
+    fn generateDecoyRuns(self: *Iterator, target_runs: usize) !void {
+        const space = self.space;
+        const allocator = space.allocator;
+        self.order.clearRetainingCapacity();
+        if (self.order.capacity < target_runs) try self.order.ensureTotalCapacity(allocator, target_runs);
+        if (self.runs.capacity < self.runs.items.len + target_runs) try self.runs.ensureUnusedCapacity(allocator, target_runs);
+        for (0..target_runs) |target| {
+            const source = self.runs.items[target];
+            if (source.forms_len == 0) continue;
+            const offset = self.scratch.items.len;
+            const out = try self.scratch.addManyAsSlice(allocator, source.residues_len);
+            writeDecoy(space.side, self.scratch.items[source.offset..][0..source.residues_len], out);
+            var generated = source;
+            generated.role = .decoy;
+            generated.offset = @intCast(offset);
+            // From the target's residues: the decoy's were just written byte by byte.
+            generated.prefix = decoyPrefix(space.side, self.scratch.items[source.offset..][0..source.residues_len]);
+            generated.partner = @intCast(target);
+            self.runs.items[target].partner = @intCast(self.runs.items.len);
+            self.order.appendAssumeCapacity(@intCast(self.runs.items.len));
+            self.runs.appendAssumeCapacity(generated);
+        }
+        sortDecoyRuns(self.order.items, DecoyRunOrder{ .runs = self.runs.items, .scratch = self.scratch.items }, 0);
+    }
+
+    /// Appends the generated decoy's forms of the target run `source`, whose forms are in
+    /// `forms`, in placement order, and pairs them: a target form's pair is `decoy_first` plus its
+    /// decoy's rank, a decoy form's `target_first` plus its target's.
+    fn mirrorForms(self: *Iterator, source: Run, target_first: u64, decoy_first: u64) !void {
+        const space = self.space;
+        const allocator = space.allocator;
+        const first = self.forms.items.len;
+        if (space.anywhere_only and !source.wide and source.residues_len < 511) {
+            // Each target's decoy key straight from the target's marks: sorted as (key, target)
+            // pairs and decoded, no placement mirrored or moved.
+            try self.pairs.resize(allocator, source.forms_len);
+            const pairs = self.pairs.items;
+            for (pairs, 0..) |*pair, at| {
+                const target = &self.forms.items[source.forms_start + at];
+                pair.* = .{ .key = mirroredKey(&target.placement, source.residues_len, space.side), .target = @intCast(at) };
+            }
+            if (pairs.len > 1) sort.introsort(KeyPair, pairs, KeyPairOrder{});
+            try self.forms.ensureUnusedCapacity(allocator, pairs.len);
+            for (pairs, 0..) |pair, at| {
+                const target = &self.forms.items[source.forms_start + pair.target];
+                target.pair = decoy_first + at;
+                self.forms.appendAssumeCapacity(.{
+                    .placement = decodeKey(pair.key),
+                    .key = pair.key,
+                    .mass = target.mass,
+                    .mask = target.mask,
+                    .pair = target_first + pair.target,
+                });
+            }
+            return;
+        }
+        for (0..source.forms_len) |at| {
+            const target = self.forms.items[source.forms_start + at];
+            const mirrored = mirror(target.placement, source.residues_len, space.side);
+            try self.forms.append(allocator, .{
+                .placement = mirrored,
+                .key = placementKey(&mirrored),
+                .mass = target.mass,
+                .mask = target.mask,
+                // The target's index, until the sort settles the decoy's.
+                .pair = at,
+            });
+        }
+        const generated = self.forms.items[first..];
+        if (generated.len > 1) sort.introsort(Form, generated, FormOrder{});
+        for (generated, 0..) |*form, at| {
+            self.forms.items[source.forms_start + form.pair].pair = decoy_first + at;
+            form.pair += target_first;
+        }
     }
 
     /// Adds the group's span occurrences with a form in the mass bounds, and their forms, to the
@@ -1856,22 +1901,24 @@ pub const Iterator = struct {
         }
     }
 
-    /// Gives a run with entries its group position and its place in the output.
-    fn place(self: *Iterator, run_index: u32, position: *u32) !void {
+    /// Gives a run with entries its group position and its place in the output, which
+    /// `buildGroup` reserved.
+    fn place(self: *Iterator, run_index: u32, position: *u32) void {
         const run = &self.runs.items[run_index];
         if (run.forms_len == 0) return;
         run.first = position.*;
         position.* += run.forms_len;
-        try self.emission.append(self.space.allocator, run_index);
+        self.emission.appendAssumeCapacity(run_index);
     }
 
     /// The variable candidates of `residues` when every modification sits on residues anywhere.
     fn anywhereCandidates(self: *Iterator, residues: []const u8) !void {
         const plan = self.space.modifications;
         self.candidates.clearRetainingCapacity();
+        if (self.candidates.capacity < residues.len) try self.candidates.ensureTotalCapacity(self.space.allocator, residues.len);
         for (residues, 1..) |letter, slot| {
             const candidate = plan.anywhereCandidate(letter - 'A', @intCast(slot));
-            if (candidate.mask != 0) try self.candidates.append(self.space.allocator, candidate);
+            if (candidate.mask != 0) self.candidates.appendAssumeCapacity(candidate);
         }
     }
 
@@ -1879,7 +1926,6 @@ pub const Iterator = struct {
     /// occurrences, equal forms merged, in placement order; or the one plain form.
     fn expand(self: *Iterator, run_index: u32, base: u64) !void {
         const space = self.space;
-        const allocator = space.allocator;
         const run = &self.runs.items[run_index];
         const residues = self.scratch.items[run.offset..][0..run.residues_len];
         if (!space.single_form and space.anywhere_only) {
@@ -1905,7 +1951,7 @@ pub const Iterator = struct {
         const first = self.forms.items.len;
         run.forms_start = @intCast(first);
         try self.expander.prepare(residues);
-        var expansion = Expansion{ .forms = &self.forms, .allocator = allocator, .base = base, .min = space.entry_min, .max = space.entry_max };
+        var expansion = Expansion{ .iterator = self, .base = base, .min = space.entry_min, .max = space.entry_max };
         for (0..4) |ends| {
             if ((run.ends_present >> @intCast(ends)) & 1 == 0) continue;
             try self.expander.select(.{ .start = 0, .end = residues.len, .protein_n = ends & 1 != 0, .protein_c = ends & 2 != 0 });
@@ -1932,6 +1978,187 @@ pub const Iterator = struct {
         }
         self.forms.items.len = first + kept;
         run.forms_len = @intCast(kept);
+    }
+
+    /// Appends a form of the run being expanded, past `form_limit` through `formsFull`.
+    fn pushForm(self: *Iterator, form: Form) !void {
+        if (self.forms.items.len == self.form_limit) try self.formsFull();
+        try self.forms.append(self.space.allocator, form);
+    }
+
+    /// A group in memory past `group_forms` stops, to start again on scratch; a run of a group on
+    /// scratch moves its forms out of the buffer.
+    noinline fn formsFull(self: *Iterator) !void {
+        const large = if (self.large) |*large| large else return error.GroupPastMemory;
+        if (!large.spilled) {
+            large.spilled = true;
+            // The walk over residues anywhere, and the placer over one `ends` value without a
+            // conditional fixed modification, visit the forms in placement order.
+            const run = self.runs.items[large.run];
+            large.ordered = self.space.anywhere_only or (@popCount(run.ends_present) == 1 and self.expander.conditional_count == 0);
+        }
+        try large.moveOut(self, self.forms.items[large.run_start..]);
+        self.forms.items.len = large.run_start;
+    }
+
+    /// Builds the current group again on scratch, its forms having passed `group_forms` in
+    /// memory: run by run into a `LargeGroup`, then its decoy runs, positions, counts, and
+    /// collisions as `buildGroup` makes them.
+    fn buildLarge(self: *Iterator, base: u64, target_runs: usize) !void {
+        const space = self.space;
+        const allocator = space.allocator;
+        // The walk stopped partway: the uses of capped modifications count from zero again.
+        self.used = @splat(0);
+        self.expander.used = @splat(0);
+        self.forms.clearRetainingCapacity();
+        self.large = try LargeGroup.init(allocator, space.scratch, space.tuning, self.named);
+        const item_runs = self.runs.items.len;
+        try self.large_runs.resize(allocator, item_runs);
+        @memset(self.large_runs.items, .{});
+        const generate = space.settings.decoys == .@"enzyme-reverse";
+        for (0..item_runs) |index| try self.expandLarge(@intCast(index), base, generate and index < target_runs);
+        if (generate) try self.generateDecoyRuns(target_runs);
+        for (self.runs.items[item_runs..]) |run| {
+            const source = self.large_runs.items[run.partner];
+            try self.large_runs.append(allocator, .{ .forms = source.forms, .decoy_offset = source.decoy_offset });
+        }
+
+        // Output order and positions: targets, decoy inputs, then generated decoys by residues.
+        var position: u64 = 0;
+        for (self.large_runs.items[0..item_runs]) |*info| {
+            info.first = position;
+            position += info.forms;
+        }
+        var target_forms: u64 = 0;
+        for (self.large_runs.items[0..target_runs]) |info| target_forms += info.forms;
+        for (self.order.items) |run| {
+            self.large_runs.items[run].first = position;
+            position += self.large_runs.items[run].forms;
+        }
+        self.next_id += position;
+        space.counts.targets += target_forms;
+        space.counts.decoys += position - target_forms;
+        self.collision_target = 0;
+        if (self.runs.items.len > target_runs) self.flagCollisions(target_runs);
+
+        const large = &self.large.?;
+        large.real_runs = self.runs.items.len;
+        large.item_runs = item_runs;
+        if (large.emit) try large.startHanding() else self.endLarge();
+    }
+
+    /// Expands run `index` of a group built on scratch into its spools, counts it, and with
+    /// `with_decoy` orders its generated decoy's forms.
+    fn expandLarge(self: *Iterator, index: u32, base: u64, with_decoy: bool) !void {
+        const allocator = self.space.allocator;
+        const large = &self.large.?;
+        const info = &self.large_runs.items[index];
+        info.form_offset = large.forms.len;
+        info.decoy_offset = large.decoys.len;
+        large.run = index;
+        large.run_start = self.forms.items.len;
+        large.spilled = false;
+        large.with_decoy = with_decoy and large.emit;
+        self.form_limit = large.run_start + self.space.tuning.group_forms;
+        try self.expand(index, base);
+        const run = &self.runs.items[index];
+        if (run.single) {
+            run.single = false;
+            try self.forms.append(allocator, .{ .placement = .{}, .key = 0, .mass = base, .mask = run.ends_present });
+        }
+        const buffered = self.forms.items[large.run_start..];
+        if (large.spilled) {
+            try large.moveOut(self, buffered);
+            self.forms.items.len = large.run_start;
+            try large.finishRun(self);
+        } else {
+            // The forms fit: `expand` left them distinct and in placement order.
+            for (buffered) |form| try large.keep(self, form);
+            if (large.with_decoy and buffered.len > 0) {
+                var source = run.*;
+                source.forms_start = @intCast(large.run_start);
+                source.forms_len = @intCast(buffered.len);
+                try self.mirrorForms(source, 0, 0);
+                for (self.forms.items[large.run_start + buffered.len ..]) |decoy| {
+                    var bytes: [8 + FORM_BYTES]u8 = undefined;
+                    std.mem.writeInt(u64, bytes[0..8], decoy.pair, .little);
+                    const form = formBytes(bytes[8..], &decoy.placement, decoy.mass, decoy.mask);
+                    _ = try large.decoys.add(&.{}, &.{bytes[0 .. 8 + form.len]});
+                }
+                for (self.forms.items[large.run_start..][0..buffered.len]) |target| {
+                    var rank: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &rank, target.pair, .little);
+                    _ = try large.ranks.add(&.{}, &.{&rank});
+                }
+            }
+            self.forms.items.len = large.run_start;
+        }
+        run.forms_len = @intFromBool(info.forms > 0);
+        try self.countLarge(index);
+    }
+
+    /// Adds a run of a group built on scratch to the counts, as `countOccurrences` does.
+    fn countLarge(self: *Iterator, index: u32) error{CounterOverflow}!void {
+        const info = self.large_runs.items[index];
+        if (info.forms == 0) return;
+        const run = self.runs.items[index];
+        const counts = &self.space.counts;
+        var everywhere = true;
+        for (info.held, 0..) |held, ends| {
+            if ((run.ends_present >> @intCast(ends)) & 1 != 0 and held != info.forms) everywhere = false;
+        }
+        if (everywhere) {
+            counts.occurrences += run.len;
+            const held = std.math.mul(u64, run.len, info.forms) catch return error.CounterOverflow;
+            counts.peptidoforms = std.math.add(u64, counts.peptidoforms, held) catch return error.CounterOverflow;
+            return;
+        }
+        for (self.items.items[run.start..][0..run.len]) |item| {
+            const held = info.held[item.ends];
+            if (held == 0) continue;
+            counts.occurrences += 1;
+            counts.peptidoforms = std.math.add(u64, counts.peptidoforms, held) catch return error.CounterOverflow;
+        }
+    }
+
+    /// Hands out the next batch of the group built on scratch: up to `group_forms` forms read
+    /// back into `forms`, under runs of their own after the group's; ends the group after its
+    /// last.
+    fn nextBatch(self: *Iterator) !void {
+        const allocator = self.space.allocator;
+        const large = &self.large.?;
+        const limit = self.space.tuning.group_forms;
+        self.runs.items.len = large.real_runs;
+        self.forms.clearRetainingCapacity();
+        self.emission.clearRetainingCapacity();
+        self.emit_at = 0;
+        self.emit_form = 0;
+        self.group_id = self.pair_base + large.position;
+        while (self.forms.items.len < limit) {
+            if (large.left == 0 and !try large.nextRun(self)) break;
+            const real = self.runs.items[large.index];
+            const take: u32 = @intCast(@min(large.left, limit - self.forms.items.len));
+            var batch = real;
+            batch.single = false;
+            batch.forms_start = @intCast(self.forms.items.len);
+            batch.forms_len = take;
+            batch.first = @intCast(self.forms.items.len);
+            try self.forms.ensureUnusedCapacity(allocator, take);
+            for (0..take) |_| self.forms.appendAssumeCapacity(try large.readForm(self, real));
+            try self.emission.append(allocator, @intCast(self.runs.items.len));
+            try self.runs.append(allocator, batch);
+            large.left -= take;
+            large.position += take;
+        }
+        if (self.forms.items.len == 0) self.endLarge();
+    }
+
+    /// Frees the group built on scratch, its scratch counted in `scratch_bytes`.
+    fn endLarge(self: *Iterator) void {
+        const large = &self.large.?;
+        self.space.counts.scratch_bytes += large.scratch.written - large.written_before;
+        large.deinit();
+        self.large = null;
     }
 
     /// Flags every decoy run of the group whose residues equal a target's under the identity
@@ -1968,7 +2195,7 @@ pub const Iterator = struct {
             if (target_run.forms_len == 0) continue;
             if (exact and !std.mem.eql(u8, target_residues, residues)) continue;
             candidate.collision = true;
-            self.space.counts.collisions += candidate.forms_len;
+            self.space.counts.collisions += if (self.large != null) self.large_runs.items[run].forms else candidate.forms_len;
             return;
         }
     }
@@ -2296,11 +2523,281 @@ const Form = struct {
     mass: u64,
     /// The `ends` values of the run's items that hold this form, a bit each.
     mask: u8,
-    /// The group position of a generated decoy's target or a target's decoy.
-    pair: u32 = NO_PARTNER,
+    /// The group position of a generated decoy's target or a target's decoy: 64-bit, since a
+    /// group built on scratch has no bound on its entries.
+    pair: u64 = NO_PAIR,
 };
 
 const NO_PARTNER = std.math.maxInt(u32);
+const NO_PAIR = std.math.maxInt(u64);
+
+/// One run of a group built on scratch: its distinct forms, a generated decoy run its target's,
+/// the group position of its first entry, where its forms start in the form spool and its
+/// generated decoy's in the decoy spool, and how many of its forms hold each `ends` value.
+const LargeRun = struct {
+    forms: u64 = 0,
+    first: u64 = 0,
+    form_offset: u64 = 0,
+    decoy_offset: u64 = 0,
+    held: [4]u64 = @splat(0),
+};
+
+/// A group whose forms passed `group_forms` in memory, built again one run at a time and handed
+/// out in batches of at most `group_forms`. `forms` holds each run's distinct forms in placement
+/// order, run after run in output order; `decoys` each generated decoy's forms in placement
+/// order, with their target form's index; `ranks` each target form's decoy rank, in target
+/// order. A run's forms past the buffer are ordered by `ordering` when they do not come in
+/// placement order, and its decoy's by `mirrored`, then ranked by target index on scratch.
+/// Without output (`Iterator.finish`) nothing but counts is kept.
+const LargeGroup = struct {
+    allocator: std.mem.Allocator,
+    scratch: *spill.Scratch,
+    tuning: Tuning,
+    emit: bool,
+    /// The scratch written before the group, so that `scratch_bytes` counts what it writes.
+    written_before: u64,
+    forms: spill.Spool,
+    decoys: spill.Spool,
+    ranks: spill.Spool,
+    ordering: ?spill.Sorter = null,
+    mirrored: ?spill.Sorter = null,
+    /// The run being expanded, where its forms start in `Iterator.forms`, whether some passed
+    /// the buffer, whether they come in placement order, and whether its decoy is generated.
+    run: u32 = 0,
+    run_start: usize = 0,
+    spilled: bool = false,
+    ordered: bool = true,
+    with_decoy: bool = false,
+    /// Handing out: the runs of the group itself, those before its generated decoy runs, the
+    /// stage, the next run of it to start, the current run, its forms not yet handed out, and
+    /// the group position of the next entry.
+    real_runs: usize = 0,
+    item_runs: usize = 0,
+    decoy_stage: bool = false,
+    next: usize = 0,
+    index: usize = 0,
+    left: u64 = 0,
+    position: u64 = 0,
+    buffers: []u8 = &.{},
+    form_reader: ?spill.SpoolReader = null,
+    rank_reader: ?spill.SpoolReader = null,
+    decoy_reader: ?spill.SpoolReader = null,
+
+    fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch, tuning: Tuning, emit: bool) !LargeGroup {
+        var forms = try spill.Spool.init(allocator, scratch, tuning.spool_buffer);
+        errdefer forms.deinit();
+        var decoys = try spill.Spool.init(allocator, scratch, tuning.spool_buffer);
+        errdefer decoys.deinit();
+        const ranks = try spill.Spool.init(allocator, scratch, tuning.spool_buffer);
+        return .{ .allocator = allocator, .scratch = scratch, .tuning = tuning, .emit = emit, .written_before = scratch.written, .forms = forms, .decoys = decoys, .ranks = ranks };
+    }
+
+    fn deinit(self: *LargeGroup) void {
+        if (self.form_reader) |*reader| reader.deinit();
+        if (self.rank_reader) |*reader| reader.deinit();
+        if (self.decoy_reader) |*reader| reader.deinit();
+        if (self.ordering) |*ordering| ordering.deinit();
+        if (self.mirrored) |*mirrored| mirrored.deinit();
+        self.forms.deinit();
+        self.decoys.deinit();
+        self.ranks.deinit();
+        self.allocator.free(self.buffers);
+    }
+
+    /// A sorter of `tuning.sort_bytes` in `slot`, made on first use.
+    fn sorter(self: *LargeGroup, slot: *?spill.Sorter) *spill.Sorter {
+        if (slot.* == null) {
+            var made = spill.Sorter.init(self.allocator, self.scratch);
+            made.capacity = self.tuning.sort_bytes;
+            slot.* = made;
+        }
+        return &slot.*.?;
+    }
+
+    /// Moves forms of the current run out of `Iterator.forms`: kept in order, or into
+    /// `ordering` to be ordered.
+    fn moveOut(self: *LargeGroup, iterator: *Iterator, forms: []const Form) !void {
+        if (self.ordered) {
+            for (forms) |form| try self.keep(iterator, form);
+            return;
+        }
+        const ordering = self.sorter(&self.ordering);
+        for (forms) |form| {
+            var key: [PLACEMENT_BYTES]u8 = undefined;
+            var value: [9]u8 = undefined;
+            std.mem.writeInt(u64, value[0..8], form.mass, .little);
+            value[8] = form.mask;
+            try ordering.add(&.{placementBytes(&key, &form.placement)}, &.{&value});
+        }
+    }
+
+    /// Keeps the current run's next distinct form, in placement order: counts it, writes it to
+    /// `forms`, and once the run passed the buffer, its decoy form to `mirrored`.
+    fn keep(self: *LargeGroup, iterator: *Iterator, form: Form) !void {
+        const info = &iterator.large_runs.items[self.run];
+        const index = info.forms;
+        info.forms += 1;
+        for (&info.held, 0..) |*held, ends| held.* += (form.mask >> @intCast(ends)) & 1;
+        if (!self.emit) return;
+        var bytes: [FORM_BYTES]u8 = undefined;
+        _ = try self.forms.add(&.{}, &.{formBytes(&bytes, &form.placement, form.mass, form.mask)});
+        if (!(self.spilled and self.with_decoy)) return;
+        const run = iterator.runs.items[self.run];
+        const decoy = mirror(form.placement, run.residues_len, iterator.space.side);
+        var key: [PLACEMENT_BYTES]u8 = undefined;
+        var value: [17]u8 = undefined;
+        std.mem.writeInt(u64, value[0..8], index, .little);
+        std.mem.writeInt(u64, value[8..16], form.mass, .little);
+        value[16] = form.mask;
+        try self.sorter(&self.mirrored).add(&.{placementBytes(&key, &decoy)}, &.{&value});
+    }
+
+    /// Ends the current run once it passed the buffer: its ordered forms kept, equal ones merged,
+    /// then its decoy's forms written in placement order and each target form's rank in target
+    /// order.
+    fn finishRun(self: *LargeGroup, iterator: *Iterator) !void {
+        if (self.ordering) |*ordering| {
+            defer {
+                ordering.deinit();
+                self.ordering = null;
+            }
+            var sorted = try ordering.finish();
+            defer sorted.deinit();
+            var reader = try sorted.reader();
+            defer reader.deinit();
+            var pending: ?Form = null;
+            while (try reader.next()) |record| {
+                const form = Form{ .placement = placementFrom(record.key), .key = 0, .mass = std.mem.readInt(u64, record.value[0..8], .little), .mask = record.value[8] };
+                if (pending) |*kept| {
+                    if (Placement.order(&kept.placement, &form.placement) == .eq) {
+                        kept.mask |= form.mask;
+                        continue;
+                    }
+                    try self.keep(iterator, kept.*);
+                }
+                pending = form;
+            }
+            if (pending) |kept| try self.keep(iterator, kept);
+        }
+        if (self.mirrored) |*mirrored| {
+            defer {
+                mirrored.deinit();
+                self.mirrored = null;
+            }
+            var sorted = try mirrored.finish();
+            defer sorted.deinit();
+            var reader = try sorted.reader();
+            defer reader.deinit();
+            var by_target = spill.Sorter.init(self.allocator, self.scratch);
+            defer by_target.deinit();
+            by_target.capacity = self.tuning.sort_bytes;
+            var rank: u64 = 0;
+            while (try reader.next()) |record| : (rank += 1) {
+                var bytes: [8 + FORM_BYTES]u8 = undefined;
+                @memcpy(bytes[0..8], record.value[0..8]);
+                const placement_value = placementFrom(record.key);
+                const form = formBytes(bytes[8..], &placement_value, std.mem.readInt(u64, record.value[8..16], .little), record.value[16]);
+                _ = try self.decoys.add(&.{}, &.{bytes[0 .. 8 + form.len]});
+                var key: [8]u8 = undefined;
+                std.mem.writeInt(u64, &key, std.mem.readInt(u64, record.value[0..8], .little), .big);
+                var value: [8]u8 = undefined;
+                std.mem.writeInt(u64, &value, rank, .little);
+                try by_target.add(&.{&key}, &.{&value});
+            }
+            var ranked = try by_target.finish();
+            defer ranked.deinit();
+            var ranks = try ranked.reader();
+            defer ranks.deinit();
+            while (try ranks.next()) |record| _ = try self.ranks.add(&.{}, &.{record.value});
+        }
+    }
+
+    /// Ends writing and opens the readers that hand the group out.
+    fn startHanding(self: *LargeGroup) !void {
+        try self.forms.finish();
+        try self.decoys.finish();
+        try self.ranks.finish();
+        self.buffers = try self.allocator.alloc(u8, 3 * self.tuning.spool_buffer);
+        const size = self.tuning.spool_buffer;
+        self.form_reader = try self.forms.reader(0, self.buffers[0..size]);
+        self.rank_reader = try self.ranks.reader(0, self.buffers[size..][0..size]);
+    }
+
+    /// Starts the next run with entries, targets and decoy inputs first, then generated decoys
+    /// in `Iterator.order`; false after the last.
+    fn nextRun(self: *LargeGroup, iterator: *const Iterator) !bool {
+        while (true) {
+            if (!self.decoy_stage and self.next == self.item_runs) {
+                self.decoy_stage = true;
+                self.next = 0;
+            }
+            if (self.decoy_stage and self.next == iterator.order.items.len) return false;
+            self.index = if (self.decoy_stage) iterator.order.items[self.next] else self.next;
+            self.next += 1;
+            const info = iterator.large_runs.items[self.index];
+            if (info.forms == 0) continue;
+            self.left = info.forms;
+            if (self.decoy_stage) {
+                if (self.decoy_reader) |*reader| reader.deinit();
+                self.decoy_reader = null;
+                const size = self.tuning.spool_buffer;
+                self.decoy_reader = try self.decoys.reader(info.decoy_offset, self.buffers[2 * size ..][0..size]);
+            }
+            return true;
+        }
+    }
+
+    /// The current run's next form, its pair a group position.
+    fn readForm(self: *LargeGroup, iterator: *const Iterator, run: Run) !Form {
+        if (self.decoy_stage) {
+            const record = (try self.decoy_reader.?.next()).?;
+            var form = formFrom(record.value[8..]);
+            form.pair = iterator.large_runs.items[run.partner].first + std.mem.readInt(u64, record.value[0..8], .little);
+            return form;
+        }
+        var form = formFrom((try self.form_reader.?.next()).?.value);
+        if (run.partner != NO_PARTNER) {
+            const rank = (try self.rank_reader.?.next()).?;
+            form.pair = iterator.large_runs.items[run.partner].first + std.mem.readInt(u64, rank.value[0..8], .little);
+        }
+        return form;
+    }
+};
+
+/// Bytes a placement's marks take as `placementBytes` writes them, and a form as `formBytes`.
+const PLACEMENT_BYTES = 3 * Placement.capacity;
+const FORM_BYTES = 9 + PLACEMENT_BYTES;
+
+/// A placement's marks as bytes whose order is `Placement.order`: each slot big-endian, then
+/// its id.
+fn placementBytes(out: *[PLACEMENT_BYTES]u8, placement_value: *const Placement) []const u8 {
+    for (placement_value.slots[0..placement_value.len], placement_value.ids[0..placement_value.len], 0..) |slot, id, at| {
+        std.mem.writeInt(u16, out[3 * at ..][0..2], slot, .big);
+        out[3 * at + 2] = id;
+    }
+    return out[0 .. 3 * placement_value.len];
+}
+
+fn placementFrom(bytes: []const u8) Placement {
+    var result: Placement = .{};
+    var at: usize = 0;
+    while (at < bytes.len) : (at += 3) result.push(std.mem.readInt(u16, bytes[at..][0..2], .big), bytes[at + 2]);
+    return result;
+}
+
+/// A form as the spools of a group built on scratch hold it: its mass, little-endian, its
+/// `ends` mask, then its marks as `placementBytes` writes them.
+fn formBytes(out: []u8, placement_value: *const Placement, form_mass: u64, mask: u8) []const u8 {
+    std.mem.writeInt(u64, out[0..8], form_mass, .little);
+    out[8] = mask;
+    const marks = placementBytes(out[9..][0..PLACEMENT_BYTES], placement_value);
+    return out[0 .. 9 + marks.len];
+}
+
+fn formFrom(bytes: []const u8) Form {
+    const placement_value = placementFrom(bytes[9..]);
+    return .{ .placement = placement_value, .key = placementKey(&placement_value), .mass = std.mem.readInt(u64, bytes[0..8], .little), .mask = bytes[8] };
+}
 
 /// How many occurrences ahead the group builder fetches residues.
 const PREFETCH_DISTANCE = 16;
@@ -2323,7 +2820,7 @@ const AnywhereWalk = struct {
         const total = @as(i128, self.base) + delta;
         if (total > 0 and total >= space.entry_min and total <= space.entry_max) {
             self.wide = self.wide or key == WIDE_KEY;
-            try iterator.forms.append(space.allocator, .{ .placement = marks, .key = key, .mass = @intCast(total), .mask = self.mask });
+            try iterator.pushForm(.{ .placement = marks, .key = key, .mass = @intCast(total), .mask = self.mask });
         }
         if (depth == plan.max_variable) return;
         for (iterator.candidates.items[from..], from..) |candidate, index| {
@@ -2398,8 +2895,7 @@ fn mirroredKey(marks: *const Placement, len: u32, side: rules.Direction) u64 {
 
 /// Receives the forms of one peptide from `mods.Placer.forEach`.
 const Expansion = struct {
-    forms: *std.ArrayList(Form),
-    allocator: std.mem.Allocator,
+    iterator: *Iterator,
     base: u64,
     min: u64,
     max: u64,
@@ -2409,7 +2905,7 @@ const Expansion = struct {
         const total = @as(i128, self.base) + delta;
         if (total <= 0 or total < self.min or total > self.max) return;
         const marks = placement(placer, depth);
-        try self.forms.append(self.allocator, .{ .placement = marks, .key = placementKey(&marks), .mass = @intCast(total), .mask = self.mask });
+        try self.iterator.pushForm(.{ .placement = marks, .key = placementKey(&marks), .mass = @intCast(total), .mask = self.mask });
     }
 };
 
@@ -2936,6 +3432,76 @@ test "[property] - [search space]: every slice size, pass size, and layout gives
     }
 }
 
+/// The built totals of `test_inputs` counted by `Iterator.finish`, which hands nothing out.
+fn testCounts(allocator: std.mem.Allocator, settings: Settings, test_inputs: []const TestInput, tuning: Tuning) ![5]u64 {
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var built = try Space.initTuned(allocator, settings, &scratch, tuning);
+    defer built.deinit();
+    for (test_inputs) |input| {
+        var source = std.Io.Reader.fixed(input.text);
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, input.role);
+    }
+    var entries = try built.iterator();
+    defer entries.deinit();
+    try entries.finish();
+    const counts = built.counts;
+    return .{ counts.occurrences, counts.peptidoforms, counts.targets, counts.decoys, counts.collisions };
+}
+
+test "[property] - [search space]: groups past the forms memory holds, built again on scratch, give the same entries and counts" {
+    var prng = std.Random.DefaultPrng.init(0x6a46);
+    const random = prng.random();
+    // Every modification on residues anywhere, one capped, walked in placement order; and
+    // modifications on termini, protein termini, and N-terminal Q, one fixed, which the placer
+    // merges across protein ends.
+    var anywhere = mods.Plan{};
+    try anywhere.add(.variable, "[Oxidation]@M");
+    try anywhere.add(.variable, "[Phospho]@S,T,Y^1");
+    try anywhere.add(.fixed, "[Carbamidomethyl]@C");
+    try anywhere.setMaxVariable(3);
+    var ends = mods.Plan{};
+    try ends.add(.variable, "[Acetyl]@Protein-N-term,K");
+    try ends.add(.variable, "[Gln->pyro-Glu]@N-term:Q");
+    try ends.add(.variable, "[Deamidated]@N,Q^1");
+    try ends.add(.fixed, "[Formyl]@Protein-N-term:M");
+    try ends.add(.fixed, "[Dimethyl]@C-term:R");
+    try ends.setMaxVariable(2);
+    // One, two, or three forms in memory; sorts and spools of a few records.
+    const tunings = [_]Tuning{
+        .{ .group_forms = 1 },
+        .{ .layout = .arena, .group_forms = 2 },
+        .{ .group_forms = 3, .sort_bytes = 128, .spool_buffer = 64 },
+        .{ .layout = .arena, .group_forms = 2, .sort_bytes = 96, .spool_buffer = 64 },
+    };
+    for (0..12) |trial| {
+        var texts: [2]std.ArrayList(u8) = .{ .empty, .empty };
+        defer for (&texts) |*text| text.deinit(std.testing.allocator);
+        for (&texts, 0..) |*text, input| {
+            for (0..3 + random.uintLessThan(usize, 4)) |record| {
+                try text.print(std.testing.allocator, ">i{d}r{d}\n", .{ input, record });
+                for (0..20 + random.uintLessThan(usize, 60)) |_| try text.append(std.testing.allocator, "MSTYKRQNCAGLIE"[random.uintLessThan(usize, 14)]);
+                try text.append(std.testing.allocator, '\n');
+            }
+        }
+        // Every third trial: no generated decoys, and a decoy input instead of a contaminant.
+        const decoy_input = trial % 3 == 2;
+        const test_inputs = [_]TestInput{ .{ .role = .target, .text = texts[0].items }, .{ .role = if (decoy_input) .decoy else .contaminant, .text = texts[1].items } };
+        const settings = Settings{
+            .set = .{ .profile = try rules.resolve("trypsin"), .specificity = if (trial % 2 == 0) .semi else .full, .missed = 2 },
+            .modifications = if (trial % 4 < 2) &anywhere else &ends,
+            .decoys = if (decoy_input) .none else .@"enzyme-reverse",
+        };
+        try expectTuningsAgree(settings, &test_inputs, &tunings);
+        const expected = try testCounts(std.testing.allocator, settings, &test_inputs, .{});
+        for (tunings) |tuning| {
+            try std.testing.expectEqual(expected, try testCounts(std.testing.allocator, settings, &test_inputs, tuning));
+        }
+    }
+}
+
 test "[property] - [search space]: peptides past 70 kDa, in wide bins divided into parts, give the same entries in slices" {
     var prng = std.Random.DefaultPrng.init(0x70da);
     const random = prng.random();
@@ -3086,10 +3652,37 @@ fn planCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
     return error.TestExpectedCrowdedMass;
 }
 
+/// Builds a small space with Oxidation, a capped Phospho, and modifications on protein ends, two
+/// forms to a group in memory, so most groups are built again on scratch, in sorts and spools of
+/// a few records, in `layout`.
+fn buildLargeGroups(allocator: std.mem.Allocator, layout: Layout) !void {
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try plan.add(.variable, "[Phospho]@S,T,Y^1");
+    try plan.add(.variable, "[Acetyl]@Protein-N-term");
+    try plan.add(.fixed, "[Formyl]@Protein-N-term:M");
+    try plan.setMaxVariable(2);
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    const settings = Settings{ .set = .{ .profile = try rules.resolve("trypsin"), .missed = 1 }, .modifications = &plan };
+    var built = try Space.initTuned(allocator, settings, &scratch, .{ .group_forms = 2, .sort_bytes = 96, .spool_buffer = 64, .layout = layout });
+    defer built.deinit();
+    var source = std.Io.Reader.fixed(">a\nMSTYKMSTYRSMK\n>b\nMSTYKSTMKR\n");
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    try built.add(&reader, .target);
+    var entries = try built.iterator();
+    defer entries.deinit();
+    var count: usize = 0;
+    while (try entries.next()) |_| count += 1;
+    try std.testing.expect(count > 20);
+}
+
 test "[failure] - [search space]: a plan and build failing at any allocation free what they made" {
     for ([_]Layout{ .store, .arena }) |layout| {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, planCrowded, .{layout});
         try std.testing.checkAllAllocationFailures(std.testing.allocator, planCrowdedMass, .{layout});
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, buildLargeGroups, .{layout});
     }
 }
 
