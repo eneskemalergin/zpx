@@ -289,12 +289,15 @@ pub const Sorter = struct {
         try self.sortBuffer();
         if (self.write_buffer.len == 0) self.write_buffer = try self.allocator.alloc(u8, WRITE_BYTES);
         var run = try RunWriter.open(self.scratch, self.write_buffer);
-        try self.runs.append(self.allocator, run.id);
-        const entries = self.entries.items;
-        for (entries, 0..) |entry, index| {
-            // Sorted entries point all over the buffer: fetch a later record while writing this one.
-            if (index + PREFETCH_AHEAD < entries.len) @prefetch(&self.bytes.items[entries[index + PREFETCH_AHEAD].start], .{});
-            try run.record(recordOf(self.bytes.items, entry));
+        {
+            errdefer run.abandon();
+            try self.runs.append(self.allocator, run.id);
+            const entries = self.entries.items;
+            for (entries, 0..) |entry, index| {
+                // Sorted entries point all over the buffer: fetch a later record while writing this one.
+                if (index + PREFETCH_AHEAD < entries.len) @prefetch(&self.bytes.items[entries[index + PREFETCH_AHEAD].start], .{});
+                try run.record(recordOf(self.bytes.items, entry));
+            }
         }
         try run.close();
         self.bytes.clearRetainingCapacity();
@@ -330,8 +333,11 @@ pub const Sorter = struct {
                 var reader = try Reader.open(self.allocator, self.scratch, group);
                 defer reader.deinit();
                 var run = try RunWriter.open(self.scratch, self.write_buffer);
-                try next.append(self.allocator, run.id);
-                while (try reader.next()) |record| try run.record(record);
+                {
+                    errdefer run.abandon();
+                    try next.append(self.allocator, run.id);
+                    while (try reader.next()) |record| try run.record(record);
+                }
                 try run.close();
             }
             for (self.runs.items) |id| self.scratch.freeRun(id);
@@ -553,7 +559,10 @@ pub const Spool = struct {
             // The buffered records are the file writer's first bytes.
             run.writer().advance(used);
         } else {
-            run.writer().writeAll(self.buffer[0..used]) catch return error.OutOfMemory;
+            run.writer().writeAll(self.buffer[0..used]) catch {
+                run.abandon();
+                return error.OutOfMemory;
+            };
         }
         self.scratch.written += used;
         self.run = run;
@@ -657,7 +666,10 @@ pub const Log = struct {
             // The buffered bytes are the file writer's first bytes.
             run.writer().advance(used);
         } else {
-            run.writer().writeAll(self.buffer[0..used]) catch return error.OutOfMemory;
+            run.writer().writeAll(self.buffer[0..used]) catch {
+                run.abandon();
+                return error.OutOfMemory;
+            };
         }
         self.scratch.written += used;
         self.run = run;
@@ -853,6 +865,12 @@ const RunWriter = struct {
         return self.scratch.fail(self.file_writer.err orelse error.WriteFailed);
     }
 
+    /// Ends a run left unfinished by a failure: closes its file, or hands what memory holds of it
+    /// back to `Scratch`, which frees it.
+    fn abandon(self: *RunWriter) void {
+        if (self.file) |file| file.close(self.scratch.io) else self.scratch.memory_runs.items[self.id] = self.allocating.toArrayList();
+    }
+
     fn close(self: *RunWriter) Error!void {
         const scratch = self.scratch;
         if (self.file) |file| {
@@ -973,6 +991,40 @@ const Cursor = struct {
 };
 
 // --- Tests ---
+
+/// Sorts records in a sorter of 64 bytes, so that it spills runs and merges them in rounds of
+/// two, then writes them to a spool past its buffer and reads both back, all in memory.
+fn sortInMemory(allocator: std.mem.Allocator) !void {
+    var scratch = Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var sorter = Sorter.init(allocator, &scratch);
+    defer sorter.deinit();
+    sorter.capacity = 64;
+    sorter.merge_width = 2;
+    var spool = try Spool.init(allocator, &scratch, 16);
+    defer spool.deinit();
+    for (0..24) |index| {
+        const key = [_]u8{ @intCast(23 - index), 'k' };
+        try sorter.add(&.{&key}, &.{"value"});
+        _ = try spool.add(&.{&key}, &.{"value"});
+    }
+    try spool.finish();
+    var sorted = try sorter.finish();
+    defer sorted.deinit();
+    var reader = try sorted.reader();
+    defer reader.deinit();
+    var count: usize = 0;
+    while (try reader.next()) |_| count += 1;
+    var buffer: [8]u8 = undefined;
+    var spooled = try spool.reader(0, &buffer);
+    defer spooled.deinit();
+    while (try spooled.next()) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 48), count);
+}
+
+test "[failure] - [spill]: a sort and a spool in memory failing at any allocation free what they made" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sortInMemory, .{});
+}
 
 fn upToZero(key: []const u8) usize {
     return std.mem.indexOfScalar(u8, key, 0) orelse key.len;
