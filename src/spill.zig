@@ -231,9 +231,11 @@ pub const Sorter = struct {
     }
 
     /// A radix sort by the 8-byte prefix, then, within each run of equal prefixes, a sort by the
-    /// whole key and value.
+    /// whole key and value; below `SMALL_SORT` entries, a sort by comparison, in the same order.
     fn sortBuffer(self: *Sorter) Error!void {
         const entries = self.entries.items;
+        // Each radix pass sweeps its 65,536 digit counts however few the entries.
+        if (entries.len < SMALL_SORT) return std.sort.pdq(Entry, entries, self, lessThan);
         if (self.radix_counts.len == 0) self.radix_counts = try self.allocator.alloc(u32, 1 << 16);
         try self.radix_scratch.resize(self.allocator, entries.len);
         sort.radix(Entry, 16, entries, self.radix_scratch.items, self.radix_counts, entryPrefix);
@@ -242,6 +244,8 @@ pub const Sorter = struct {
 
     /// The most key words a tie is sorted by before the whole record decides it.
     const TIE_WORDS = 4;
+    /// Buffers of fewer entries are sorted by comparison, not by radix.
+    const SMALL_SORT = 1024;
 
     /// Sorts each run of entries with equal prefixes, whose first `8 * depth` key bytes are equal:
     /// by the next 8 key bytes, loaded once each into the prefix, then each tie in turn one word
