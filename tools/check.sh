@@ -323,11 +323,16 @@ space_decoys=${BASH_REMATCH[2]}
 [[ $(awk -F '\t' '$2 == "decoy"' "$check_dir/space.tsv" | wc -l) -eq $space_decoys ]]
 "$binary" "${space_args[@]}" --in-memory | cmp -- "$check_dir/space.tsv" -
 
+# One peptide at one exact mass, 1,599,994 times, past what a slice holds: sorted on scratch, it
+# gives its counts, and the rows the proteins held in memory give.
 awk 'BEGIN { printf ">r\n"; for (i = 0; i < 1600000; i++) printf "A"; printf "\n" }' > "$check_dir/poly-a.fa"
-expect_error 1 $'one peptide mass occurs more often than the build holds at once\n  detail: peptide mass 515.270361164 Da occurs 1599994 times; a slice holds 1572864' \
-    space "$check_dir/poly-a.fa" --digest no-cleavage --specificity none --length 7:7 --format plan
-expect_error 1 $'one peptide mass occurs more often than the build holds at once\n  detail: peptide mass 515.270361164 Da occurs 1599994 times; a slice holds 1572864' \
-    space "$check_dir/poly-a.fa" --digest no-cleavage --specificity none --length 7:7 --format plan --in-memory
+poly_args=(space "$check_dir/poly-a.fa" --digest trypsin --specificity none --length 7:7)
+"$binary" "${poly_args[@]}" --format count > "$check_dir/poly-a-count.out"
+printf '%s\n' $'records=1\tresidues=1600000\toccurrences=1599994\tskipped=0\tpeptidoforms=1599994\ttargets=1\tdecoys=1\tcollisions=1' \
+    > "$check_dir/poly-a-count.expected"
+cmp -- "$check_dir/poly-a-count.expected" "$check_dir/poly-a-count.out"
+"$binary" "${poly_args[@]}" > "$check_dir/poly-a.tsv"
+"$binary" "${poly_args[@]}" --in-memory | cmp -- "$check_dir/poly-a.tsv" -
 expect_error 2 'rule has no single cleavage side' space tests/data/digest.fa --digest formic-acid
 expect_error 2 'invalid decoy method' space tests/data/digest.fa --digest trypsin --decoys shuffle
 

@@ -90,7 +90,7 @@ const HELP_TEXT =
     "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side. --decoys none makes no decoys.\n" ++
     "A decoy whose residues equal a target's is kept and flagged as a collision; modifications are not compared. --identity il reads I as L in that comparison, exact compares the residues as written; entries stay distinct by their residues as written either way.\n" ++
     "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped; under --ambiguity reject, the records holding them are left out whole and counted as rejected. A peptide longer than 65,534 residues fails the build; bound --length to avoid one.\n" ++
-    "The proteins and their identifiers are spooled to scratch disk, about 1.1 bytes per residue, and the space is built in slices of peptide mass in about 40 MB of memory whatever the input, more only for a peptide mass that occurs more often than a slice's 16 MiB hold, which takes a slice of its own: Swiss-Prot's single residue K at default lengths, 1.5 million times, about 90 MB. A peptide mass with more than 131,072 modified forms is built again on scratch, one peptide at a time, in about 25 MB more while its entries are written. A peptide mass occurring more than 1,572,864 times fails the build. One pass over the proteins serves up to 128 slices: it keeps the first in memory and writes each span occurrence of the others to scratch, 20 bytes and its residues, and each slice is read back in turn; with trypsin, 2 missed cleavages, and lengths 7 to 50, about 8 bytes per residue in all full tryptic and 150 semi-specific, at most 2 GiB per pass. Scratch goes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. The output is the same whatever the slices and passes.\n" ++
+    "The proteins and their identifiers are spooled to scratch disk, about 1.1 bytes per residue, and the space is built in slices of peptide mass in about 40 MB of memory whatever the input, more only for a peptide mass that occurs more often than a slice's 16 MiB hold, which takes a slice of its own: Swiss-Prot's single residue K at default lengths, 1.5 million times, about 90 MB. A peptide mass occurring more than 1,572,864 times is sorted on scratch in a pass of its own, and one with more than 131,072 modified forms is built again on scratch one peptide at a time; either takes about 25 MB more while its entries are written. One pass over the proteins serves up to 128 slices: it keeps the first in memory and writes each span occurrence of the others to scratch, 20 bytes and its residues, and each slice is read back in turn; with trypsin, 2 missed cleavages, and lengths 7 to 50, about 8 bytes per residue in all full tryptic and 150 semi-specific, at most 2 GiB per pass. Scratch goes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. The output is the same whatever the slices and passes.\n" ++
     "--in-memory holds the proteins in memory instead (one byte per residue, their identifiers, and 16 bytes per record) and reads them again for each slice, writing nothing to disk; use it only where the scratch disk is slow or small.\n" ++
     "\n" ++
     "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
@@ -102,11 +102,8 @@ const HELP_TEXT =
 
 const Format = enum { tsv, count, plan };
 
-/// The peptide mass that did not fit one slice, for the diagnostic.
-var overfull_text: [160]u8 = undefined;
-
-/// Names the scratch directory that failed, the crowded peptide mass, or the record the build
-/// stopped in, in the diagnostic, then returns `err`.
+/// Names the scratch directory that failed, or the record the build stopped in, in the
+/// diagnostic, then returns `err`.
 fn describe(built: *space.Space, scratch: *const spill.Scratch, job_inputs: *const inputs.Inputs, err: anyerror, diagnostic: ?*command.Diagnostic) anyerror {
     if (err == error.ScratchFailed) {
         command.describeScratch(scratch, diagnostic);
@@ -116,13 +113,6 @@ fn describe(built: *space.Space, scratch: *const spill.Scratch, job_inputs: *con
         const stored = built.record(index) catch return err;
         detail.source = job_inputs.items()[stored.input].path;
         detail.record = stored.ordinal;
-    };
-    if (err == error.PeptideMassTooCrowded) if (diagnostic) |detail| {
-        var text = std.Io.Writer.fixed(&overfull_text);
-        text.writeAll("peptide mass ") catch {};
-        mass.formatDaltons(built.overfull.mass, &text) catch {};
-        text.print(" Da occurs {d} times; a slice holds {d}", .{ built.overfull.spans, built.overfull.capacity }) catch {};
-        detail.rule.message = text.buffered();
     };
     return err;
 }

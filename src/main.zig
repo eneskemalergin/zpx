@@ -212,7 +212,6 @@ const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.InvalidIdentity, .usage, "invalid identity policy" },
     .{ error.DecoyInputWithDecoys, .usage, "--decoy-input needs --decoys none" },
     .{ error.IlMassMismatch, .usage, "--identity il needs I and L to carry the same fixed modifications" },
-    .{ error.PeptideMassTooCrowded, .failure, "one peptide mass occurs more often than the build holds at once" },
     .{ error.PeptideTooLong, .failure, "a peptide of the space is longer than 65,534 residues" },
     .{ error.PlanMismatch, .failure, "internal error: the build differs from its plan" },
     .{ error.TaggedInput, .failure, "input record already carries the decoy tag" },

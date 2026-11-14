@@ -89,10 +89,10 @@ fn buildIn(allocator: std.mem.Allocator, settings: space.Settings, inputs: []con
         const occurrences = try allocator.alloc([3]usize, entry.occurrences.len());
         var each = entry.occurrences.iterator();
         for (occurrences) |*slot| {
-            const occurrence = each.next().?;
+            const occurrence = (try each.next()).?;
             slot.* = .{ occurrence.record, occurrence.start, occurrence.end };
         }
-        try std.testing.expectEqual(null, each.next());
+        try std.testing.expectEqual(null, try each.next());
         try rows.append(allocator, .{
             .id = entry.id,
             .role = entry.role,
