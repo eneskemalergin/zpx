@@ -199,7 +199,11 @@ pub const Reader = struct {
 
         if (self.finished) return null;
 
-        while (try self.readLine()) |read| {
+        while (true) {
+            // Inside a record, whole lines of letters take the fast path; whatever it leaves, a
+            // header, a line with any other byte, or a line the buffer cuts, takes the line path.
+            if (self.have_record) try self.letterLines();
+            const read = (try self.readLine()) orelse break;
             const line = if (self.at.line == 1) self.skipByteOrderMark(read) else read;
             if (line.len == 0) continue;
 
@@ -341,10 +345,13 @@ pub const Reader = struct {
     }
 
     fn storeHeader(self: *Reader, destination: *std.ArrayList(u8), split: *HeaderSplit, bytes: []const u8) Error!void {
+        // The copy writes whole chunks, so the header holds a chunk of room past its bytes.
+        const room = std.math.add(usize, bytes.len, SIMD_CHUNK) catch return error.InputTooLarge;
         destination.clearRetainingCapacity();
-        try appendChecked(self.allocator, destination, bytes);
+        try destination.ensureTotalCapacity(self.allocator, room);
+        destination.items.len = bytes.len;
         var invalid_offset: usize = 0;
-        split.* = splitHeader(destination.items, &invalid_offset) catch |err| {
+        split.* = copySplitHeader(destination.allocatedSlice(), bytes, &invalid_offset) catch |err| {
             // The column counts the leading `>`.
             self.at.column = invalid_offset + 2;
             if (err != error.EmptyIdentifier) self.at.byte = bytes[invalid_offset];
@@ -364,6 +371,90 @@ pub const Reader = struct {
             split.* = splitHeaderAsRead(destination.items);
             return;
         };
+    }
+
+    /// Appends the complete sequence lines at the start of the buffered bytes that hold letters
+    /// and newlines alone, uppercased and without their newlines, 32 bytes at a time: a chunk's
+    /// letters are written in runs between newlines, each run as one full-width store. Stops before
+    /// the line that holds a header or any other byte, and at the last newline in the buffer; those
+    /// lines are left to `readLine` and `appendSequenceLine`, which give the same result for
+    /// letters-only lines and handle the rest. Counts the lines and bytes it takes.
+    fn letterLines(self: *Reader) Error!void {
+        if (self.reader.buffer.len == 0) return;
+        const window = self.reader.buffer[self.reader.seek..self.reader.end];
+        if (window.len < 2 * SIMD_CHUNK) return;
+        const start = self.sequence.items.len;
+        // Each run's store writes a whole chunk, so the sequence holds a chunk of room past the end.
+        const room = std.math.add(usize, start, window.len + SIMD_CHUNK) catch return error.InputTooLarge;
+        try self.sequence.ensureTotalCapacity(self.allocator, room);
+        const out_bytes = self.sequence.allocatedSlice();
+        var in: usize = 0;
+        var out = start;
+        // Through the last newline taken: input bytes, output length, and lines.
+        var taken: usize = 0;
+        var taken_out = start;
+        var lines: usize = 0;
+        // A run's load reads a whole chunk from its start, so the loop keeps a chunk of input
+        // past the current one.
+        while (in + 2 * SIMD_CHUNK <= window.len) : (in += SIMD_CHUNK) {
+            const chunk: SimdBytes = window[in..][0..SIMD_CHUNK].*;
+            const upper = (chunk >= @as(SimdBytes, @splat('A'))) & (chunk <= @as(SimdBytes, @splat('Z')));
+            const lower = (chunk >= @as(SimdBytes, @splat('a'))) & (chunk <= @as(SimdBytes, @splat('z')));
+            const letters: u32 = @bitCast(@as(@Vector(SIMD_CHUNK, u1), @bitCast(upper | lower)));
+            const newlines: u32 = @bitCast(@as(@Vector(SIMD_CHUNK, u1), @bitCast(chunk == @as(SimdBytes, @splat('\n')))));
+            const other = ~(letters | newlines);
+            // Bytes before the first other byte; the lines ending in them are whole letter lines.
+            const usable: u32 = if (other == 0) 0xffff_ffff else (@as(u32, 1) << @intCast(@ctz(other))) - 1;
+            const ends = newlines & usable;
+            // Each run is one full-width store loaded straight from the input; bytes past the run
+            // are overwritten by the next store or cut off. A chunk holding lowercase letters is
+            // uppercased first, through a copy on the stack.
+            var keep: u64 = letters & usable;
+            var at = out;
+            if (@reduce(.Or, lower)) {
+                var pair: [2 * SIMD_CHUNK]u8 = undefined;
+                pair[0..SIMD_CHUNK].* = @select(u8, lower, chunk -% @as(SimdBytes, @splat('a' - 'A')), chunk);
+                pair[SIMD_CHUNK..].* = @splat(0);
+                while (keep != 0) {
+                    const run_start = @ctz(keep);
+                    const run_len = @ctz(~(keep >> @intCast(run_start)));
+                    out_bytes[at..][0..SIMD_CHUNK].* = pair[run_start..][0..SIMD_CHUNK].*;
+                    at += run_len;
+                    keep &= ~((@as(u64, 1) << @intCast(run_start + run_len)) - 1);
+                }
+            } else if (keep == 0xffff_ffff) {
+                // A chunk of letters: one store.
+                out_bytes[at..][0..SIMD_CHUNK].* = chunk;
+                at += SIMD_CHUNK;
+            } else if (other == 0 and @popCount(newlines) == 1) {
+                // Letters around one newline: the chunk, then the letters after the newline.
+                const p = @ctz(newlines);
+                out_bytes[at..][0..SIMD_CHUNK].* = chunk;
+                at += p;
+                out_bytes[at..][0..SIMD_CHUNK].* = window[in + p + 1 ..][0..SIMD_CHUNK].*;
+                at += SIMD_CHUNK - 1 - p;
+            } else {
+                while (keep != 0) {
+                    const run_start = @ctz(keep);
+                    const run_len = @ctz(~(keep >> @intCast(run_start)));
+                    out_bytes[at..][0..SIMD_CHUNK].* = window[in + run_start ..][0..SIMD_CHUNK].*;
+                    at += run_len;
+                    keep &= ~((@as(u64, 1) << @intCast(run_start + run_len)) - 1);
+                }
+            }
+            if (ends != 0) {
+                const last = 31 - @clz(ends);
+                taken = in + last + 1;
+                taken_out = out + last - @popCount(newlines & ((@as(u32, 1) << @intCast(last)) - 1));
+                lines += @popCount(ends);
+            }
+            out = at;
+            if (other != 0) break;
+        }
+        self.sequence.items.len = taken_out;
+        self.reader.seek += taken;
+        self.consumed += taken;
+        self.at.line = std.math.add(usize, self.at.line, lines) catch return error.CounterOverflow;
     }
 
     fn appendSequenceLine(self: *Reader, line: []const u8) Error!void {
@@ -532,6 +623,55 @@ fn splitHeader(bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier
     const at = split.identifier_start + (findControlByte(bytes[split.identifier_start..split.description_end]) orelse return split);
     invalid_offset.* = at;
     return if (at < split.identifier_end) error.InvalidIdentifierByte else error.InvalidDescriptionByte;
+}
+
+/// Copies a header (without `>`) to `out`, which holds a chunk of room past its bytes, and splits
+/// it as `splitHeader` does. Headers of a chunk or more are copied and scanned in one pass of
+/// chunks, the last overlapping the one before it: a chunk's blanks at or past the identifier's
+/// start give the identifier's end, and its control bytes the first fault. Leading and trailing
+/// blanks hold no control byte, so a control byte anywhere is one in the identifier or the
+/// description.
+fn copySplitHeader(out: []u8, bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier, InvalidIdentifierByte, InvalidDescriptionByte }!HeaderSplit {
+    if (bytes.len < SIMD_CHUNK) {
+        @memcpy(out[0..bytes.len], bytes);
+        return splitHeader(bytes, invalid_offset);
+    }
+    var begin: usize = 0;
+    while (begin < bytes.len and isBlank(bytes[begin])) : (begin += 1) {}
+    var end = bytes.len;
+    while (end > begin and isBlank(bytes[end - 1])) : (end -= 1) {}
+    var token_end: ?usize = null;
+    var control: ?usize = null;
+    var pos: usize = 0;
+    while (true) {
+        const at = @min(pos, bytes.len - SIMD_CHUNK);
+        const chunk: SimdBytes = bytes[at..][0..SIMD_CHUNK].*;
+        out[at..][0..SIMD_CHUNK].* = chunk;
+        if (token_end == null) {
+            const blanks = (chunk == @as(SimdBytes, @splat(' '))) | (chunk == @as(SimdBytes, @splat('\t')));
+            var mask: u32 = @bitCast(@as(@Vector(SIMD_CHUNK, u1), @bitCast(blanks)));
+            if (begin > at) mask = if (begin - at >= SIMD_CHUNK) 0 else mask & ~((@as(u32, 1) << @intCast(begin - at)) - 1);
+            if (mask != 0) token_end = at + @ctz(mask);
+        }
+        if (control == null) {
+            const controls = ((chunk < @as(SimdBytes, @splat(0x20))) & (chunk != @as(SimdBytes, @splat('\t')))) | (chunk == @as(SimdBytes, @splat(0x7f)));
+            const mask: u32 = @bitCast(@as(@Vector(SIMD_CHUNK, u1), @bitCast(controls)));
+            if (mask != 0) control = at + @ctz(mask);
+        }
+        if (at + SIMD_CHUNK == bytes.len) break;
+        pos = at + SIMD_CHUNK;
+    }
+    invalid_offset.* = begin;
+    if (begin == end) return error.EmptyIdentifier;
+    // Without a blank past the identifier's start, nothing was trimmed and it runs to the end.
+    const identifier_end = token_end orelse end;
+    var description_start = identifier_end;
+    while (description_start < end and isBlank(bytes[description_start])) : (description_start += 1) {}
+    if (control) |offset| {
+        invalid_offset.* = offset;
+        return if (offset < identifier_end) error.InvalidIdentifierByte else error.InvalidDescriptionByte;
+    }
+    return .{ .identifier_start = begin, .identifier_end = identifier_end, .description_start = description_start, .description_end = end };
 }
 
 fn appendChecked(

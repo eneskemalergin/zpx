@@ -289,6 +289,77 @@ test "[property] - [protein reader]: random line layouts read like a direct pars
     }
 }
 
+test "[property] - [protein reader]: buffered reads, which take whole letter lines a chunk at a time, read like unbuffered ones" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x1e77e5);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+
+    for (0..400) |round| {
+        text.clearRetainingCapacity();
+        const crlf = round % 4 == 0;
+        // One round in four is clean apart from case; the rest carry rare faults and blanks.
+        const faults = round % 4 != 1;
+        for (0..1 + random.uintLessThan(usize, 6)) |record| {
+            // Headers of every length around a chunk, with blanks around and inside, and now and
+            // then a control byte.
+            try text.append(allocator, '>');
+            if (faults and random.uintLessThan(usize, 8) == 0) try text.append(allocator, ' ');
+            const header_len = random.uintLessThan(usize, 150);
+            for (0..header_len) |index| {
+                const pick = random.uintLessThan(usize, 40);
+                const byte: u8 = if (index == 0 and pick < 30) 'p' else switch (pick) {
+                    0...2 => ' ',
+                    3 => '\t',
+                    4 => if (faults and random.uintLessThan(usize, 20) == 0) 0x01 else '|',
+                    else => 'a' + random.uintLessThan(u8, 26),
+                };
+                try text.append(allocator, byte);
+            }
+            if (header_len == 0) try text.print(allocator, "r{d}", .{record});
+            try text.appendSlice(allocator, if (crlf) "\r\n" else "\n");
+            // Sequence lines of every length around one and two chunks; most all capitals, some
+            // with lowercase, a few with blanks, a blank line, or an invalid byte.
+            for (0..random.uintLessThan(usize, 12)) |_| {
+                const len = if (random.boolean()) 60 else random.uintLessThan(usize, 130);
+                const lower = random.uintLessThan(usize, 4) == 0;
+                for (0..len) |_| {
+                    const upper = 'A' + random.uintLessThan(u8, 26);
+                    const pick = random.uintLessThan(usize, 400);
+                    const byte: u8 = if (faults and pick == 0) '*' else if (faults and pick == 1) ' ' else if (lower and pick < 80) upper + ('a' - 'A') else upper;
+                    try text.append(allocator, byte);
+                }
+                if (faults and random.uintLessThan(usize, 10) == 0) try text.append(allocator, '\t');
+                try text.appendSlice(allocator, if (crlf) "\r\n" else "\n");
+            }
+        }
+        if (random.boolean()) _ = text.pop();
+
+        for ([_]bool{ false, true }) |lenient| {
+            var unbuffered_log: fasta.IssueLog = .{};
+            var unbuffered_source = std.testing.Reader.init(&.{}, &.{.{ .buffer = text.items }});
+            var unbuffered = try readEverything(allocator, &unbuffered_source.interface, if (lenient) &unbuffered_log else null);
+            defer unbuffered.records.deinit(allocator);
+
+            for ([_]usize{ 64, 97, 128, 1000, 1 << 16 }) |capacity| {
+                const buffer = try allocator.alloc(u8, capacity);
+                defer allocator.free(buffer);
+                var log: fasta.IssueLog = .{};
+                var source = std.testing.Reader.init(buffer, &.{.{ .buffer = text.items }});
+                var buffered = try readEverything(allocator, &source.interface, if (lenient) &log else null);
+                defer buffered.records.deinit(allocator);
+                try std.testing.expectEqualStrings(unbuffered.records.items, buffered.records.items);
+                try std.testing.expectEqual(unbuffered.failure, buffered.failure);
+                try std.testing.expectEqual(unbuffered.line, buffered.line);
+                try std.testing.expectEqual(unbuffered.column, buffered.column);
+                try std.testing.expectEqual(unbuffered_log.total(), log.total());
+                try std.testing.expectEqualSlices(fasta.Issue, unbuffered_log.first[0..unbuffered_log.len], log.first[0..log.len]);
+            }
+        }
+    }
+}
+
 test "[property] - [protein reader]: lenient reading logs every fault where it is and keeps the rest" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x1e9);
@@ -603,6 +674,6 @@ fn readEverything(allocator: std.mem.Allocator, source: *std.Io.Reader, log: ?*f
             else => return err,
         } orelse return outcome;
         for (record.sequence) |byte| try std.testing.expect(byte >= 'A' and byte <= 'Z');
-        try outcome.records.print(allocator, "{d}:{s}{d}:{s}", .{ record.identifier.len, record.identifier, record.sequence.len, record.sequence });
+        try outcome.records.print(allocator, "{d}@{d}:{s}{d}:{s}{d}:{s}", .{ record.number, record.offset, record.identifier, record.description.len, record.description, record.sequence.len, record.sequence });
     }
 }
