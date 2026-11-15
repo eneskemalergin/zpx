@@ -25,6 +25,11 @@ pub const Tag = struct {
 /// The most tags looked for.
 pub const MAX_TAGS = COMMON_TAGS.len + 16;
 
+comptime {
+    // A bit per tag in `Checker.starting` and `Checker.ending`.
+    std.debug.assert(MAX_TAGS <= 64);
+}
+
 /// Letters counted per record: rare residues and ambiguity codes.
 pub const RARE_LETTERS = "BJOUXZ";
 
@@ -48,6 +53,10 @@ pub const Checker = struct {
     tags: [MAX_TAGS]Tag = undefined,
     tag_count: usize = 0,
     tag_records: [MAX_TAGS]usize = @splat(0),
+    /// Per byte, the tags an identifier could carry when it starts with that byte (prefixes) or
+    /// ends with it (suffixes), a bit per tag: only those are compared.
+    starting: [256]u64 = @splat(0),
+    ending: [256]u64 = @splat(0),
     residues: [26]u64 = @splat(0),
     records_with: [RARE_LETTERS.len]u64 = @splat(0),
     role_records: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
@@ -80,6 +89,11 @@ pub const Checker = struct {
         for (self.tags[0..self.tag_count]) |existing| {
             if (existing.position == tag.position and std.mem.eql(u8, existing.text, tag.text)) return;
         }
+        const bit = @as(u64, 1) << @intCast(self.tag_count);
+        switch (tag.position) {
+            .prefix => self.starting[tag.text[0]] |= bit,
+            .suffix => self.ending[tag.text[tag.text.len - 1]] |= bit,
+        }
         self.tags[self.tag_count] = tag;
         self.tag_count += 1;
     }
@@ -107,8 +121,13 @@ pub const Checker = struct {
             for (&self.residues, letters) |*total, count| total.* += count;
             for (RARE_LETTERS, &self.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
 
-            for (self.tags[0..self.tag_count], self.tag_records[0..self.tag_count]) |tag, *records| {
-                records.* += @intFromBool(tag.matches(record.identifier));
+            const identifier = record.identifier;
+            if (identifier.len > 0) {
+                var candidates = self.starting[identifier[0]] | self.ending[identifier[identifier.len - 1]];
+                while (candidates != 0) : (candidates &= candidates - 1) {
+                    const index = @ctz(candidates);
+                    self.tag_records[index] += @intFromBool(self.tags[index].matches(identifier));
+                }
             }
 
             if (self.hashed) |*hashed| try hashed.add(record, sequence) else try self.duplicates.add("", record.identifier, sequence);
