@@ -3962,9 +3962,7 @@ fn samePeptide(store: []const u8, a: *const Item, b: *const Item) bool {
 
 /// Residues with I read as L, then residue bytes: equal peptides, and I/L variants, side by side.
 fn orderPeptides(a: []const u8, b: []const u8) std.math.Order {
-    const folded = identity.orderFolded(a, b);
-    if (folded != .eq) return folded;
-    return identity.orderBytes(a, b);
+    return identity.orderFoldedThenBytes(a, b);
 }
 
 /// Peptide mass, then role, then residues (I read as L, then bytes), then the occurrence's place
@@ -4119,14 +4117,24 @@ fn writeDecoy(side: rules.Direction, residues: []const u8, out: []u8) void {
     const len = residues.len;
     switch (side) {
         .after => {
-            for (residues[0 .. len - 1], 0..) |letter, at| out[len - 2 - at] = letter;
+            reverseInto(out[0 .. len - 1], residues[0 .. len - 1]);
             out[len - 1] = residues[len - 1];
         },
         .before => {
             out[0] = residues[0];
-            for (residues[1..], 1..) |letter, at| out[len - at] = letter;
+            reverseInto(out[1..len], residues[1..]);
         },
     }
+}
+
+/// `out` is `source` backwards, eight bytes at a time: a peptide is short.
+fn reverseInto(out: []u8, source: []const u8) void {
+    const n = source.len;
+    var at: usize = 0;
+    while (at + 8 <= n) : (at += 8) {
+        std.mem.writeInt(u64, out[at..][0..8], @byteSwap(std.mem.readInt(u64, source[n - at - 8 ..][0..8], .little)), .little);
+    }
+    while (at < n) : (at += 1) out[at] = source[n - 1 - at];
 }
 
 // --- Tests ---
