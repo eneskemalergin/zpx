@@ -335,7 +335,7 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !v
     const alphabets = [_][]const u8{ residue.LETTERS, namedLetters(rule, &named) };
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    var entrapper = try decoy.Entrapper.init(allocator, rule, 9, 1, &scratch);
+    var entrapper = try decoy.Entrapper.init(allocator, rule, 9, 1, &scratch, decoy.Entrapper.BLOOM_MAX_BITS);
     defer entrapper.deinit();
     const finder = cleavage.SiteFinder.init(rule);
     var sequences: [80][400]u8 = undefined;
@@ -401,7 +401,7 @@ test "[unit] - [entrapment]: a piece whose every arrangement is a target piece s
     const allocator = std.testing.allocator;
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    var entrapper = try decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4, 1, &scratch);
+    var entrapper = try decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4, 1, &scratch, decoy.Entrapper.BLOOM_MAX_BITS);
     defer entrapper.deinit();
     // All ten arrangements of AAGGG before the K, and all five of AAAAG alone: the longer pieces
     // are joined on sorted keys, the five-letter ones read from a bitmap.
@@ -422,7 +422,7 @@ test "[failure] - [entrapment]: refuses work out of order: the target side after
     const allocator = std.testing.allocator;
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    var entrapper = try decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4, 2, &scratch);
+    var entrapper = try decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4, 2, &scratch, decoy.Entrapper.BLOOM_MAX_BITS);
     defer entrapper.deinit();
     try entrapper.addTargetSide("PEPTIDEKAAAAAK");
     const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEK" };
@@ -437,11 +437,47 @@ test "[failure] - [entrapment]: refuses work out of order: the target side after
     try std.testing.expectError(error.EntrapmentOutOfOrder, entrapper.make(record, 1));
 }
 
+test "[property] - [entrapment]: the Bloom filter's size changes no protein and no count" {
+    const allocator = std.testing.allocator;
+    var generator = random.Generator.init(91);
+    const rule = (try rules.resolve("trypsin-low")).rule;
+    // Short pieces over few letters, so attempts land on target-side pieces; a filter of one
+    // block holds every piece and joins every attempt it does not settle otherwise.
+    var sequences: [60][80]u8 = undefined;
+    var lens: [60]usize = undefined;
+    for (&sequences, &lens) |*protein, *len| {
+        len.* = @intCast(generator.below(protein.len + 1));
+        for (protein[0..len.*]) |*byte| byte.* = "AAGGLIKVV"[@intCast(generator.below(9))];
+    }
+    var made: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    defer for (&made) |*list| list.deinit(allocator);
+    var counts: [2]decoy.EntrapmentCounts = undefined;
+    for ([_]usize{ decoy.Entrapper.BLOOM_MAX_BITS, 512 }, &made, &counts) |bits, *out, *count| {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var entrapper = try decoy.Entrapper.init(allocator, rule, 5, 2, &scratch, bits);
+        defer entrapper.deinit();
+        for (sequences, lens) |protein, len| try entrapper.addTargetSide(protein[0..len]);
+        for (&sequences, lens, 0..) |*protein, len, number| {
+            try entrapper.addTarget(.{ .input = 0, .number = @intCast(number), .identifier = "P", .description = "", .sequence = protein[0..len] });
+        }
+        try entrapper.begin();
+        for (&sequences, lens, 0..) |*protein, len, number| {
+            const record = fasta.Record{ .input = 0, .number = @intCast(number), .identifier = "P", .description = "", .sequence = protein[0..len] };
+            for (1..3) |copy| try out.appendSlice(allocator, try entrapper.make(record, @intCast(copy)));
+        }
+        count.* = entrapper.counts;
+    }
+    try std.testing.expectEqualStrings(made[0].items, made[1].items);
+    try std.testing.expectEqual(counts[0], counts[1]);
+    try std.testing.expect(counts[0].pieces_reshuffled > 0);
+}
+
 test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies differ" {
     const allocator = std.testing.allocator;
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    var entrapper = try decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 3, 2, &scratch);
+    var entrapper = try decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 3, 2, &scratch, decoy.Entrapper.BLOOM_MAX_BITS);
     defer entrapper.deinit();
     // The second target holds PEPTIDEK's I/L twin, so a shuffle landing on either is drawn again;
     // AAAAAK cannot change and stays the target's piece.

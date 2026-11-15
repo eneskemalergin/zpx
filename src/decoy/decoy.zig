@@ -200,8 +200,11 @@ pub const Entrapper = struct {
     /// numbered `n` (base 26).
     fives: []u64,
     /// A blocked Bloom filter of the other target-side pieces, folded: `BLOOM_PROBES` bits a hash
-    /// sets in one 512-bit block per piece. Absent bits prove a piece absent; bytes decide the rest.
+    /// sets in one 512-bit block per piece. Absent bits prove a piece absent; bytes decide the rest,
+    /// so its size changes how many attempts are joined, never the result.
     bloom: []u64,
+    /// The filter's blocks less one; their number is a power of two.
+    bloom_mask: usize,
     /// The target side's pieces that `fives` does not settle, folded; sorted from the first
     /// `addTarget` on, so their last buffer leaves memory before the attempts fill theirs.
     pieces: spill.Sorter,
@@ -246,7 +249,9 @@ pub const Entrapper = struct {
     /// The final attempt of a piece every attempt of which collides.
     const KEPT: u8 = 0xff;
     const FIVES = 26 * 26 * 26 * 26 * 26;
-    const BLOOM_BITS = 1 << 27;
+    /// The filter's bits: at most 16 MiB, at least 64 KiB, two per byte of the target side.
+    pub const BLOOM_MAX_BITS = 1 << 27;
+    const BLOOM_MIN_BITS = 1 << 19;
     const BLOCK_WORDS = 8;
     const BLOOM_PROBES = 6;
     const SPOOL_BUFFER_BYTES = 128 << 10;
@@ -255,11 +260,20 @@ pub const Entrapper = struct {
     /// of its letters when `five`.
     const Pending = struct { k: u32, start: u32, end: u32, hash: u64, five: bool };
 
-    pub fn init(allocator: std.mem.Allocator, rule: rules.Rule, seed: u64, copies: u8, scratch: *spill.Scratch) error{OutOfMemory}!Entrapper {
+    /// The filter's bits for a target side of `bytes` bytes, a power of two: two bits per byte, a
+    /// dozen or more per piece it may hold, within the bounds.
+    pub fn bloomBits(bytes: u64) usize {
+        const wanted = std.math.ceilPowerOfTwo(u64, @max(bytes, 1) *| 2) catch BLOOM_MAX_BITS;
+        return @intCast(std.math.clamp(wanted, BLOOM_MIN_BITS, BLOOM_MAX_BITS));
+    }
+
+    /// `bloom_bits`, a power of two of at least 512, sizes the filter (`bloomBits`).
+    pub fn init(allocator: std.mem.Allocator, rule: rules.Rule, seed: u64, copies: u8, scratch: *spill.Scratch, bloom_bits: usize) error{OutOfMemory}!Entrapper {
+        std.debug.assert(std.math.isPowerOfTwo(bloom_bits) and bloom_bits >= 512);
         const fives = try allocator.alloc(u64, (FIVES + 63) / 64);
         errdefer allocator.free(fives);
         @memset(fives, 0);
-        const bloom = try allocator.alloc(u64, BLOOM_BITS / 64);
+        const bloom = try allocator.alloc(u64, bloom_bits / 64);
         @memset(bloom, 0);
         return .{
             .allocator = allocator,
@@ -270,6 +284,7 @@ pub const Entrapper = struct {
             .copies = copies,
             .fives = fives,
             .bloom = bloom,
+            .bloom_mask = bloom_bits / 512 - 1,
             .pieces = .init(allocator, scratch),
             .candidates = .init(allocator, scratch),
             .finals = .init(allocator, scratch),
@@ -313,7 +328,7 @@ pub const Entrapper = struct {
             const piece = folded[start..end];
             const five = if (piece.len == checked_len) fiveNumber(piece) else null;
             const hash = if (five) |number| number else std.hash.Wyhash.hash(0, piece);
-            if (five) |number| @prefetch(&self.fives[number / 64], .{ .rw = .write }) else @prefetch(&self.bloom[blockOf(hash)], .{ .rw = .write });
+            if (five) |number| @prefetch(&self.fives[number / 64], .{ .rw = .write }) else @prefetch(&self.bloom[self.blockOf(hash)], .{ .rw = .write });
             try self.pending.append(self.allocator, .{ .k = @intCast(k), .start = @intCast(start), .end = @intCast(end), .hash = hash, .five = five != null });
             if (five == null) try self.pieces.add(&.{piece}, &.{});
         }
@@ -355,7 +370,7 @@ pub const Entrapper = struct {
                 const piece = folded[start..end];
                 const five = if (piece.len == checked_len and fiveNumber(sequence[start..end]) != null) fiveNumber(piece) else null;
                 const hash = if (five) |number| number else std.hash.Wyhash.hash(0, piece);
-                if (five) |number| @prefetch(&self.fives[number / 64], .{}) else @prefetch(&self.bloom[blockOf(hash)], .{});
+                if (five) |number| @prefetch(&self.fives[number / 64], .{}) else @prefetch(&self.bloom[self.blockOf(hash)], .{});
                 try self.pending.append(self.allocator, .{ .k = @intCast(k), .start = @intCast(start), .end = @intCast(end), .hash = hash, .five = five != null });
             }
             for (self.pending.items) |found| {
@@ -607,13 +622,13 @@ pub const Entrapper = struct {
     }
 
     /// The first word of the block a piece's hash chooses.
-    fn blockOf(hash: u64) usize {
-        return @as(usize, @intCast(hash >> 40)) % (BLOOM_BITS / 512) * BLOCK_WORDS;
+    fn blockOf(self: *const Entrapper, hash: u64) usize {
+        return (@as(usize, @intCast(hash >> 40)) & self.bloom_mask) * BLOCK_WORDS;
     }
 
     /// Sets the piece's bits in its block: `BLOOM_PROBES` 9-bit fields of a second hash.
     fn bloomAdd(self: *Entrapper, hash: u64) void {
-        const block = self.bloom[blockOf(hash)..][0..BLOCK_WORDS];
+        const block = self.bloom[self.blockOf(hash)..][0..BLOCK_WORDS];
         var spread = hash *% 0x9e3779b97f4a7c15;
         for (0..BLOOM_PROBES) |_| {
             const bit: u9 = @truncate(spread);
@@ -623,7 +638,7 @@ pub const Entrapper = struct {
     }
 
     fn bloomHas(self: *const Entrapper, hash: u64) bool {
-        const block = self.bloom[blockOf(hash)..][0..BLOCK_WORDS];
+        const block = self.bloom[self.blockOf(hash)..][0..BLOCK_WORDS];
         var spread = hash *% 0x9e3779b97f4a7c15;
         for (0..BLOOM_PROBES) |_| {
             const bit: u9 = @truncate(spread);
@@ -633,6 +648,20 @@ pub const Entrapper = struct {
         return true;
     }
 };
+
+/// The bytes of the target-side inputs, which entrapment generation reads by path; an input it
+/// cannot measure counts as the most.
+fn targetSideBytes(io: std.Io, list: *const inputs.Inputs) u64 {
+    var total: u64 = 0;
+    for (list.items()) |input| {
+        if (input.role == .decoy) continue;
+        const file = std.Io.Dir.cwd().openFile(io, input.path, .{}) catch return std.math.maxInt(u64);
+        defer file.close(io);
+        const stat = file.stat(io) catch return std.math.maxInt(u64);
+        total +|= stat.size;
+    }
+    return total;
+}
 
 /// The longest tag.
 pub const MAX_TAG_LEN = 64;
@@ -760,7 +789,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     if (job.options.entrapment_copies > 0) {
         try checkTag(job.options.entrapment_tag);
         const profile = job.options.profile orelse return error.MissingDecoyRule;
-        entrapper = try Entrapper.init(allocator, profile.rule, job.options.seed, job.options.entrapment_copies, job.scratch);
+        entrapper = try Entrapper.init(allocator, profile.rule, job.options.seed, job.options.entrapment_copies, job.scratch, Entrapper.bloomBits(targetSideBytes(io, job.inputs)));
         const generator = &entrapper.?;
         // A first pass takes every target-side piece, which entrapment pieces must not equal; a
         // second, the first attempts of the pieces of the targets that get entrapment.
