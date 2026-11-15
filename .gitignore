@@ -23,7 +23,9 @@ tmp/
 !/tools/unimod/
 /tools/adapters/**/target/
 
-# Benchmark inputs and raw results; each suite's figures and REPORT.md are tracked
+# Benchmark inputs, caches, and raw results; each suite's report and PNG figures are tracked
 bench/shared/data/
+bench/cache/
 bench/*/results/*
 !bench/*/results/figures/
+bench/*/results/figures/*.svg

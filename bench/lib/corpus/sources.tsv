@@ -1,0 +1,6 @@
+id	release	bytes	records	residues	sha256	tiers	url
+human	2026_03	13735313	20652	11456418	9d749eb81cf7085246ce3aad7e8c23b3a9858e631fa1ddbe6cfacb439ce7af4e	-	https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/reference_proteomes/Eukaryota/UP000005640/UP000005640_9606.fasta.gz
+mouse	2026_03	14222792	21860	11801797	cef98689e825925db97eeaf92e0da37d72efb4208e398a67bdb4415e2468f418	-	https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/reference_proteomes/Eukaryota/UP000000589/UP000000589_10090.fasta.gz
+yeast	2026_03	3855160	6066	2938023	8ca7d8ccfd337f039527d136c3d10ec9c81be3aae33578cadef3abf2093792cb	-	https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/reference_proteomes/Eukaryota/UP000002311/UP000002311_559292.fasta.gz
+ecoli	2026_03	1891178	4403	1354442	61f4a9e61b1daca6aa357f473378f57455229c48f7df9dff7f242f726a2e102b	-	https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/reference_proteomes/Bacteria/UP000000625/UP000000625_83333.fasta.gz
+swissprot	2026_03	288201213	575748	209017843	1372f18e218d761027616bf17479bcf450b30314fc0a8095fcb0e97e85d6ecf9	tiny,xsmall,small	https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz
