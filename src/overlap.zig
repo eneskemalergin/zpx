@@ -276,6 +276,21 @@ pub const Duplicates = struct {
         self.records += 1;
     }
 
+    /// Adds record `record`, numbered across every input, to the identifiers when `kinds` has
+    /// `KIND_IDENTIFIER` and to the sequences when it has `KIND_SEQUENCE`: the records a hashed
+    /// first read named as candidates, so that equal keys still sort in input order.
+    pub fn addAt(self: *Duplicates, record: u64, kinds: u8, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
+        if (kinds & KIND_IDENTIFIER != 0) try self.names.add(&.{ prefix, identifier }, &.{});
+        if (kinds & KIND_SEQUENCE != 0) {
+            var number: [8]u8 = undefined;
+            std.mem.writeInt(u64, &number, record, .big);
+            try self.sequences.add(&.{sequence}, &.{ &number, prefix, identifier });
+        }
+    }
+
+    pub const KIND_IDENTIFIER: u8 = 1;
+    pub const KIND_SEQUENCE: u8 = 2;
+
     pub const Result = struct {
         identifiers: u64 = 0,
         sequences: u64 = 0,

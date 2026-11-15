@@ -492,6 +492,244 @@ pub const Reader = struct {
     }
 };
 
+/// Two 64-bit words: a key and its value.
+pub const Pair = struct {
+    key: u64,
+    value: u64,
+};
+
+/// Sorts pairs in fixed memory, for callers whose records are two words: by key, equal keys in
+/// the order added. Pairs fill a chunk of at most `capacity`, grown as pairs arrive, so a few
+/// pairs hold a few bytes; a full chunk is sorted in cache (`sort.radixSpread`) and written out
+/// whole as one run of raw pairs. Reading merges the runs, at most `merge_width` at a time, each
+/// through a read buffer of `PAIR_READ_BYTES`; more runs are first merged in rounds. Pairs that
+/// fit one chunk never leave it, and then no scratch directory is made.
+pub const PairSorter = struct {
+    allocator: std.mem.Allocator,
+    scratch: *Scratch,
+    capacity: usize = PAIR_CHUNK,
+    merge_width: usize = PAIR_FAN_IN,
+    pairs: std.ArrayList(Pair) = .empty,
+    /// The radix sort's second array.
+    spare: std.ArrayList(Pair) = .empty,
+    /// Runs written, in the order of the pairs they hold.
+    runs: std.ArrayList(u32) = .empty,
+    write_buffer: []u8 = &.{},
+
+    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch) PairSorter {
+        return .{ .allocator = allocator, .scratch = scratch };
+    }
+
+    pub fn deinit(self: *PairSorter) void {
+        self.pairs.deinit(self.allocator);
+        self.spare.deinit(self.allocator);
+        for (self.runs.items) |id| self.scratch.freeRun(id);
+        self.runs.deinit(self.allocator);
+        self.allocator.free(self.write_buffer);
+    }
+
+    pub fn add(self: *PairSorter, pair: Pair) Error!void {
+        const pairs = &self.pairs;
+        if (pairs.items.len == self.capacity) try self.spill();
+        // Doubling up to the chunk, never past it.
+        if (pairs.items.len == pairs.capacity) try pairs.ensureTotalCapacityPrecise(self.allocator, @min(self.capacity, @max(64, 2 * pairs.capacity)));
+        pairs.appendAssumeCapacity(pair);
+    }
+
+    fn keyOf(pair: Pair) u64 {
+        return pair.key;
+    }
+
+    fn sortChunk(self: *PairSorter) Error!void {
+        try self.spare.resize(self.allocator, self.pairs.items.len);
+        sort.radixSpread(Pair, self.pairs.items, self.spare.items, keyOf);
+    }
+
+    fn spill(self: *PairSorter) Error!void {
+        try self.sortChunk();
+        if (self.write_buffer.len == 0) self.write_buffer = try self.allocator.alloc(u8, WRITE_BYTES);
+        var run = try RunWriter.open(self.scratch, self.write_buffer);
+        {
+            errdefer run.abandon();
+            try self.runs.append(self.allocator, run.id);
+            run.writer().writeAll(std.mem.sliceAsBytes(self.pairs.items)) catch return run.failed();
+            self.scratch.written += self.pairs.items.len * @sizeOf(Pair);
+        }
+        try run.close();
+        self.pairs.clearRetainingCapacity();
+    }
+
+    /// Ends adding and returns a reader of the pairs in order, which borrows the sorter: read it
+    /// before `deinit`. Merges runs in rounds of `merge_width` until at most that many remain.
+    pub fn finish(self: *PairSorter) Error!PairReader {
+        if (self.runs.items.len == 0) {
+            try self.sortChunk();
+            self.spare.clearAndFree(self.allocator);
+            return .{ .allocator = self.allocator, .scratch = self.scratch, .pairs = self.pairs.items };
+        }
+        if (self.pairs.items.len > 0) try self.spill();
+        self.pairs.clearAndFree(self.allocator);
+        self.spare.clearAndFree(self.allocator);
+        while (self.runs.items.len > self.merge_width) {
+            var next: std.ArrayList(u32) = .empty;
+            errdefer {
+                for (next.items) |id| self.scratch.freeRun(id);
+                next.deinit(self.allocator);
+            }
+            var at: usize = 0;
+            while (at < self.runs.items.len) : (at += self.merge_width) {
+                const group = self.runs.items[at..@min(at + self.merge_width, self.runs.items.len)];
+                var reader = try PairReader.open(self.allocator, self.scratch, group);
+                defer reader.deinit();
+                var run = try RunWriter.open(self.scratch, self.write_buffer);
+                {
+                    errdefer run.abandon();
+                    try next.append(self.allocator, run.id);
+                    while (try reader.next()) |pair| {
+                        run.writer().writeAll(std.mem.asBytes(&pair)) catch return run.failed();
+                        self.scratch.written += @sizeOf(Pair);
+                    }
+                }
+                try run.close();
+            }
+            for (self.runs.items) |id| self.scratch.freeRun(id);
+            self.runs.deinit(self.allocator);
+            self.runs = next;
+        }
+        const reader = try PairReader.open(self.allocator, self.scratch, self.runs.items);
+        return reader;
+    }
+};
+
+/// Reads sorted pairs: a sorted chunk, or a merge of runs. A merge keeps, for each run, a read
+/// buffer and its next pair, and a heap of runs by that pair's key, ties to the earlier run.
+pub const PairReader = struct {
+    allocator: std.mem.Allocator,
+    scratch: *Scratch,
+    /// Without runs: the sorted chunk, borrowed from the sorter, and the next index.
+    pairs: []const Pair = &.{},
+    index: usize = 0,
+    cursors: []PairCursor = &.{},
+    heap: []u32 = &.{},
+    size: usize = 0,
+
+    const PairCursor = struct {
+        file: ?std.Io.File = null,
+        file_reader: std.Io.File.Reader = undefined,
+        fixed: std.Io.Reader = undefined,
+        buffer: []u8 = &.{},
+        pair: Pair = undefined,
+        done: bool = false,
+
+        fn reader(self: *PairCursor) *std.Io.Reader {
+            return if (self.file != null) &self.file_reader.interface else &self.fixed;
+        }
+
+        fn advance(self: *PairCursor, scratch: *Scratch) Error!void {
+            const bytes = self.reader().takeArray(@sizeOf(Pair)) catch |err| switch (err) {
+                error.EndOfStream => {
+                    self.done = true;
+                    return;
+                },
+                error.ReadFailed => return scratch.fail(self.file_reader.err orelse error.ReadFailed),
+            };
+            self.pair = std.mem.bytesToValue(Pair, bytes);
+        }
+    };
+
+    fn open(allocator: std.mem.Allocator, scratch: *Scratch, runs: []const u32) Error!PairReader {
+        var self = PairReader{ .allocator = allocator, .scratch = scratch };
+        errdefer self.deinit();
+        self.cursors = try allocator.alloc(PairCursor, runs.len);
+        for (self.cursors) |*cursor| cursor.* = .{};
+        self.heap = try allocator.alloc(u32, runs.len);
+        for (self.cursors, runs) |*cursor, id| {
+            if (scratch.place == .memory) {
+                cursor.fixed = .fixed(scratch.memory_runs.items[id].items);
+            } else {
+                var name: [16]u8 = undefined;
+                cursor.buffer = try allocator.alloc(u8, PAIR_READ_BYTES);
+                cursor.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, id), .{}) catch |err| return scratch.fail(err);
+                cursor.file_reader = cursor.file.?.readerStreaming(scratch.io, cursor.buffer);
+            }
+            try cursor.advance(scratch);
+        }
+        for (self.cursors, 0..) |*cursor, index| {
+            if (cursor.done) continue;
+            self.heap[self.size] = @intCast(index);
+            self.size += 1;
+            self.siftUp(self.size - 1);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *PairReader) void {
+        for (self.cursors) |*cursor| {
+            if (cursor.file) |file| file.close(self.scratch.io);
+            self.allocator.free(cursor.buffer);
+        }
+        self.allocator.free(self.cursors);
+        self.allocator.free(self.heap);
+        // A sorted chunk is the sorter's own, freed with it.
+    }
+
+    /// The next pair, or null after the last.
+    pub fn next(self: *PairReader) Error!?Pair {
+        if (self.cursors.len == 0) {
+            if (self.index == self.pairs.len) return null;
+            self.index += 1;
+            return self.pairs[self.index - 1];
+        }
+        if (self.size == 0) return null;
+        const top = self.heap[0];
+        const cursor = &self.cursors[top];
+        const pair = cursor.pair;
+        try cursor.advance(self.scratch);
+        if (cursor.done) {
+            self.size -= 1;
+            self.heap[0] = self.heap[self.size];
+        }
+        if (self.size > 0) self.siftDown(0);
+        return pair;
+    }
+
+    fn less(self: *const PairReader, a: u32, b: u32) bool {
+        const first = self.cursors[a].pair.key;
+        const second = self.cursors[b].pair.key;
+        return first < second or (first == second and a < b);
+    }
+
+    fn siftUp(self: *PairReader, start: usize) void {
+        var at = start;
+        while (at > 0) {
+            const parent = (at - 1) / 2;
+            if (!self.less(self.heap[at], self.heap[parent])) break;
+            std.mem.swap(u32, &self.heap[at], &self.heap[parent]);
+            at = parent;
+        }
+    }
+
+    fn siftDown(self: *PairReader, start: usize) void {
+        var at = start;
+        while (true) {
+            var smallest = at;
+            for ([_]usize{ 2 * at + 1, 2 * at + 2 }) |child| {
+                if (child < self.size and self.less(self.heap[child], self.heap[smallest])) smallest = child;
+            }
+            if (smallest == at) return;
+            std.mem.swap(u32, &self.heap[at], &self.heap[smallest]);
+            at = smallest;
+        }
+    }
+};
+
+/// A pair chunk: 65,536 pairs, 1 MiB, with as much again for the radix sort; both stay in the
+/// CPU's L2 and L3 caches while sorted.
+pub const PAIR_CHUNK = 1 << 16;
+/// Pair runs merged at once: 64 read buffers of `PAIR_READ_BYTES`, 1 MiB in all.
+pub const PAIR_FAN_IN = 64;
+const PAIR_READ_BYTES = 16 << 10;
+
 /// Records written once and read back in the order written, any number of times, from the first
 /// record or from the offset `add` returned for one. Records that fit the write buffer stay in it,
 /// and then nothing is written; past that, on disk a spool holds its write buffer alone, and in
@@ -686,6 +924,17 @@ pub const Log = struct {
         if (self.run) |*run| try run.close();
     }
 
+    /// A reader of the bytes written from any offset, through `buffer` when they are on disk.
+    pub fn reader(self: *const Log, buffer: []u8) Error!LogReader {
+        std.debug.assert(!self.writing);
+        const scratch = self.scratch;
+        const run = self.run orelse return .{ .scratch = scratch, .fixed = .fixed(self.buffer[0..@intCast(self.len)]) };
+        if (scratch.place == .memory) return .{ .scratch = scratch, .fixed = .fixed(scratch.memory_runs.items[run.id].items) };
+        var name: [16]u8 = undefined;
+        const file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, run.id), .{}) catch |err| return scratch.fail(err);
+        return .{ .scratch = scratch, .file = file, .file_reader = std.Io.File.reader(file, scratch.io, buffer) };
+    }
+
     /// Reads every byte written into `out`, which holds exactly `len` bytes.
     pub fn read(self: *const Log, out: []u8) Error!void {
         std.debug.assert(!self.writing and out.len == self.len);
@@ -697,6 +946,38 @@ pub const Log = struct {
         defer file.close(scratch.io);
         const got = file.readPositionalAll(scratch.io, out, 0) catch |err| return scratch.fail(err);
         if (got != out.len) return scratch.fail(error.EndOfStream);
+    }
+};
+
+/// Reads a finished log's bytes from any offset: its run file positionally, or its bytes in
+/// memory, through `interface`.
+pub const LogReader = struct {
+    scratch: *Scratch,
+    file: ?std.Io.File = null,
+    file_reader: std.Io.File.Reader = undefined,
+    fixed: std.Io.Reader = undefined,
+
+    pub fn interface(self: *LogReader) *std.Io.Reader {
+        return if (self.file != null) &self.file_reader.interface else &self.fixed;
+    }
+
+    /// Moves the next read to `offset`, at most the log's length.
+    pub fn seekTo(self: *LogReader, offset: u64) Error!void {
+        if (self.file != null) {
+            self.file_reader.seekTo(offset) catch |err| return self.scratch.fail(err);
+            return;
+        }
+        if (offset > self.fixed.end) return self.scratch.fail(error.EndOfStream);
+        self.fixed.seek = @intCast(offset);
+    }
+
+    /// The offset of the next byte read.
+    pub fn logicalPos(self: *const LogReader) u64 {
+        return if (self.file != null) self.file_reader.logicalPos() else self.fixed.seek;
+    }
+
+    pub fn deinit(self: *LogReader) void {
+        if (self.file) |file| file.close(self.scratch.io);
     }
 };
 
@@ -1094,6 +1375,109 @@ test "[property] - [spill]: records come out by key, then value, at every buffer
     }
 }
 
+test "[property] - [spill]: pairs come out by key, equal keys in the order added, at every chunk size and fan-in, on disk and in memory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    const Keys = struct {
+        fn less(_: void, a: Pair, b: Pair) bool {
+            return a.key < b.key;
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x9a12);
+    const random = prng.random();
+    var pairs: [700]Pair = undefined;
+    var expected: [700]Pair = undefined;
+    for (0..24) |round| {
+        const count = random.uintAtMost(usize, pairs.len);
+        // Keys from a few values, so equal keys run across chunks, or spread over every bit.
+        const narrow = round % 2 == 0;
+        for (pairs[0..count], 0..) |*pair, index| pair.* = .{ .key = if (narrow) random.uintLessThan(u64, 5) << 40 else random.int(u64), .value = index };
+        @memcpy(expected[0..count], pairs[0..count]);
+        std.sort.insertion(Pair, expected[0..count], {}, Keys.less);
+        for ([_]Place{ .memory, .{ .disk = parent } }) |place| {
+            for ([_]usize{ 1, 3, 40, PAIR_CHUNK }) |capacity| {
+                for ([_]usize{ 2, 3, PAIR_FAN_IN }) |width| {
+                    var scratch = Scratch.init(allocator, io, place);
+                    defer scratch.deinit();
+                    var sorter = PairSorter.init(allocator, &scratch);
+                    defer sorter.deinit();
+                    sorter.capacity = capacity;
+                    sorter.merge_width = width;
+                    for (pairs[0..count]) |pair| try sorter.add(pair);
+                    var reader = try sorter.finish();
+                    defer reader.deinit();
+                    for (expected[0..count]) |want| try std.testing.expectEqual(want, (try reader.next()).?);
+                    try std.testing.expectEqual(@as(?Pair, null), try reader.next());
+                    try std.testing.expect(sorter.pairs.capacity <= capacity);
+                }
+            }
+        }
+    }
+}
+
+test "[unit] - [spill]: pairs that fit one chunk make no directory, and spilled pairs remove theirs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    {
+        var scratch = Scratch.init(allocator, io, .{ .disk = parent });
+        defer scratch.deinit();
+        var sorter = PairSorter.init(allocator, &scratch);
+        defer sorter.deinit();
+        for (0..1000) |index| try sorter.add(.{ .key = 1000 - index, .value = index });
+        var reader = try sorter.finish();
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(u64, 1), (try reader.next()).?.key);
+        try std.testing.expect(scratch.dir == null);
+    }
+    {
+        var scratch = Scratch.init(allocator, io, .{ .disk = parent });
+        defer scratch.deinit();
+        var sorter = PairSorter.init(allocator, &scratch);
+        defer sorter.deinit();
+        sorter.capacity = 10;
+        for (0..100) |index| try sorter.add(.{ .key = 100 - index, .value = index });
+        var count: usize = 0;
+        {
+            var reader = try sorter.finish();
+            defer reader.deinit();
+            while (try reader.next()) |_| count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 100), count);
+        try std.testing.expect(scratch.dir != null and scratch.written == 100 * @sizeOf(Pair));
+        const name = scratch.name;
+        sorter.deinit();
+        sorter = .init(allocator, &scratch);
+        scratch.deinit();
+        scratch = .init(allocator, io, .memory);
+        try std.testing.expectError(error.FileNotFound, directory.dir.openDir(io, &name, .{}));
+    }
+}
+
+fn pairsInMemory(allocator: std.mem.Allocator) !void {
+    var scratch = Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var sorter = PairSorter.init(allocator, &scratch);
+    defer sorter.deinit();
+    sorter.capacity = 7;
+    sorter.merge_width = 2;
+    for (0..40) |index| try sorter.add(.{ .key = (index * 7919) % 41, .value = index });
+    var reader = try sorter.finish();
+    defer reader.deinit();
+    while (try reader.next()) |_| {}
+}
+
+test "[failure] - [spill]: a pair sort in memory failing at any allocation frees what it made" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, pairsInMemory, .{});
+}
+
 test "[property] - [spill]: a spool reads back its records in order, twice and from any record's offset, on disk and in memory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1192,6 +1576,46 @@ test "[property] - [spill]: a log reads back its bytes whole, written in pieces 
         }
         try std.testing.expectEqual(buffer_bytes == 64, scratch.written == bytes.len);
     };
+}
+
+test "[property] - [spill]: a log's reader reads its bytes from any offset, kept in its buffer or spilled, on disk and in memory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    var prng = std.Random.DefaultPrng.init(0x10c5);
+    const random = prng.random();
+    var bytes: [5000]u8 = undefined;
+    random.bytes(&bytes);
+    for ([_]Place{ .memory, .{ .disk = parent } }) |place| {
+        for ([_]usize{ 64, 8192 }) |buffer_bytes| {
+            var scratch = Scratch.init(allocator, io, place);
+            defer scratch.deinit();
+            var log = try Log.init(allocator, &scratch, buffer_bytes);
+            defer log.deinit();
+            var at: usize = 0;
+            while (at < bytes.len) {
+                const len = @min(bytes.len - at, random.uintAtMost(usize, 40));
+                try log.append(bytes[at..][0..len]);
+                at += len;
+            }
+            try log.finish();
+            var buffer: [128]u8 = undefined;
+            var reader = try log.reader(&buffer);
+            defer reader.deinit();
+            for (0..50) |_| {
+                const offset = random.uintAtMost(usize, bytes.len);
+                try reader.seekTo(offset);
+                try std.testing.expectEqual(@as(u64, offset), reader.logicalPos());
+                const want = @min(bytes.len - offset, 300);
+                var got: [300]u8 = undefined;
+                try reader.interface().readSliceAll(got[0..want]);
+                try std.testing.expectEqualSlices(u8, bytes[offset..][0..want], got[0..want]);
+            }
+        }
+    }
 }
 
 test "[unit] - [spill]: 256 spools written in turn each read back their own records, holding only their write buffers on disk" {

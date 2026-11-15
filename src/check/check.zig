@@ -52,8 +52,11 @@ pub const Checker = struct {
     records_with: [RARE_LETTERS.len]u64 = @splat(0),
     role_records: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
     role_residues: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
-    /// Duplicate identifiers and sequences, spilled to the job's scratch.
+    /// Duplicate identifiers and sequences, counted exactly: from every record when the inputs
+    /// are read once, or from the candidates `hashed` names when they are read twice.
     duplicates: overlap.Duplicates,
+    /// The first read's hashes, when every input can be read twice.
+    hashed: ?Hashed = null,
     analysis: ?*overlap.Analysis,
     /// The declared decoy tag: records whose identifier starts with it are on the decoy side.
     decoy_tag: ?[]const u8,
@@ -83,6 +86,7 @@ pub const Checker = struct {
 
     pub fn deinit(self: *Checker) void {
         self.duplicates.deinit();
+        if (self.hashed) |*hashed| hashed.deinit();
     }
 
     /// Reads one input to the end. `reader` reads leniently into `issues`, so malformed records
@@ -99,8 +103,7 @@ pub const Checker = struct {
             self.role_records.getPtr(counted).* += 1;
             self.role_residues.getPtr(counted).* += sequence.len;
 
-            var letters: [26]u32 = @splat(0);
-            for (sequence) |byte| letters[byte - 'A'] += 1;
+            const letters = census(sequence);
             for (&self.residues, letters) |*total, count| total.* += count;
             for (RARE_LETTERS, &self.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
 
@@ -108,7 +111,7 @@ pub const Checker = struct {
                 records.* += @intFromBool(tag.matches(record.identifier));
             }
 
-            try self.duplicates.add("", record.identifier, sequence);
+            if (self.hashed) |*hashed| try hashed.add(record, sequence) else try self.duplicates.add("", record.identifier, sequence);
             if (self.analysis) |analysis| {
                 const role: inputs.Role = if (inputs.movedByTag(self.decoy_tag, record.identifier)) .decoy else counts.role;
                 try analysis.add(role, "", record.identifier, sequence);
@@ -125,6 +128,228 @@ pub const Checker = struct {
         return report;
     }
 };
+
+/// Each letter's count in `sequence`, whose bytes are uppercase letters. Four tables take
+/// consecutive bytes in turn, so a run of one letter does not make each count wait for the last.
+fn census(sequence: []const u8) [26]u32 {
+    var tables: [4][26]u32 = @splat(@splat(0));
+    var at: usize = 0;
+    while (at + 4 <= sequence.len) : (at += 4) {
+        tables[0][sequence[at] - 'A'] += 1;
+        tables[1][sequence[at + 1] - 'A'] += 1;
+        tables[2][sequence[at + 2] - 'A'] += 1;
+        tables[3][sequence[at + 3] - 'A'] += 1;
+    }
+    for (sequence[at..]) |byte| tables[0][byte - 'A'] += 1;
+    var letters: [26]u32 = undefined;
+    for (&letters, tables[0], tables[1], tables[2], tables[3]) |*total, a, b, c, d| total.* = a + b + c + d;
+    return letters;
+}
+
+/// The first of two reads for duplicates. Each identifier and each sequence becomes one pair: its
+/// key, a 63-bit hash of its bytes under the kind's bit (`key`); its value, the record's place,
+/// the input in the top 16 bits and its header's byte offset in the low 48 (`place`), which grows
+/// in reading order. The pairs sort in fixed memory (`spill.PairSorter`); records whose key no
+/// other record shares cannot repeat one, and those that share one are the candidates a second
+/// read counts exactly, by their bytes, so a hash that collides costs a candidate, never a count.
+pub const Hashed = struct {
+    pairs: spill.PairSorter,
+
+    /// The exact counts' sort buffer on the second read, which holds only candidates.
+    pub const EXACT_BUFFER_BYTES = 2 << 20;
+
+    pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Hashed {
+        return .{ .pairs = .init(allocator, scratch) };
+    }
+
+    pub fn deinit(self: *Hashed) void {
+        self.pairs.deinit();
+    }
+
+    pub fn add(self: *Hashed, record: fasta.Record, sequence: []const u8) (spill.Error || error{InputTooLarge})!void {
+        const at = try place(record.input, record.offset);
+        try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_IDENTIFIER, record.identifier), .value = at });
+        try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_SEQUENCE, sequence), .value = at });
+    }
+
+    /// A record's place: `input` in the top 16 bits, `offset` in the low 48.
+    pub fn place(input: u16, offset: u64) error{InputTooLarge}!u64 {
+        if (offset >> 48 != 0) return error.InputTooLarge;
+        return @as(u64, input) << 48 | offset;
+    }
+
+    /// The kind in the top bit, then the top 63 bits of the bytes' Wyhash digest.
+    pub fn key(kind: u8, bytes: []const u8) u64 {
+        const top: u64 = @intFromBool(kind == overlap.Duplicates.KIND_SEQUENCE);
+        return top << 63 | std.hash.Wyhash.hash(0, bytes) >> 1;
+    }
+
+    /// The kind a key names.
+    pub fn kindOf(of: u64) u8 {
+        return if (of >> 63 == 1) overlap.Duplicates.KIND_SEQUENCE else overlap.Duplicates.KIND_IDENTIFIER;
+    }
+
+    /// Sorts the pairs and adds every member of a group of two or more equal keys to
+    /// `candidates`, keyed by its place, valued by its key.
+    pub fn collect(self: *Hashed, candidates: *spill.PairSorter) spill.Error!void {
+        var reader = try self.pairs.finish();
+        defer reader.deinit();
+        var previous = (try reader.next()) orelse return;
+        var shared = false;
+        while (try reader.next()) |pair| {
+            if (pair.key == previous.key) {
+                if (!shared) try candidates.add(.{ .key = previous.value, .value = previous.key });
+                try candidates.add(.{ .key = pair.value, .value = pair.key });
+                shared = true;
+            } else shared = false;
+            previous = pair;
+        }
+    }
+};
+
+/// One input read positionally: a path, or the copy of standard input on the job's scratch.
+const Source = struct {
+    file: ?std.Io.File = null,
+    file_reader: std.Io.File.Reader = undefined,
+    copy: ?spill.LogReader = null,
+
+    /// Opens input `index`; reads go through `buffer`. Not moved once open: readers point into it.
+    fn open(self: *Source, io: std.Io, job_inputs: *const inputs.Inputs, index: u16, copy: ?*const spill.Log, buffer: []u8, failure: *inputs.Failure) !void {
+        if (std.mem.eql(u8, job_inputs.items()[index].path, "-")) {
+            self.* = .{ .copy = try copy.?.reader(buffer) };
+            return;
+        }
+        const file = std.Io.Dir.cwd().openFile(io, job_inputs.items()[index].path, .{}) catch |err| {
+            failure.* = .{ .input = index, .cause = err };
+            return error.InputOpenFailed;
+        };
+        self.* = .{ .file = file };
+        self.file_reader = std.Io.File.reader(file, io, buffer);
+    }
+
+    fn interface(self: *Source) *std.Io.Reader {
+        if (self.copy) |*copy| return copy.interface();
+        return &self.file_reader.interface;
+    }
+
+    fn seekTo(self: *Source, offset: u64) !void {
+        if (self.copy) |*copy| return copy.seekTo(offset);
+        self.file_reader.seekTo(offset) catch return error.InputChangedDuringCheck;
+    }
+
+    fn logicalPos(self: *const Source) u64 {
+        if (self.copy) |*copy| return copy.logicalPos();
+        return self.file_reader.logicalPos();
+    }
+
+    /// The cause of a failed read, when the read was from a file.
+    fn cause(self: *const Source) ?anyerror {
+        return if (self.file != null) self.file_reader.err else null;
+    }
+
+    fn close(self: *Source, io: std.Io) void {
+        if (self.copy) |*copy| copy.deinit();
+        if (self.file) |file| file.close(io);
+    }
+};
+
+/// Copies standard input, input `index` of the job, to `copy` on the job's scratch, so that it
+/// can be read twice like a path.
+fn copyStandardInput(allocator: std.mem.Allocator, io: std.Io, index: u16, copy: *spill.Log, failure: *inputs.Failure) !void {
+    const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
+    defer allocator.free(buffer);
+    var stdin = std.Io.File.stdin().readerStreaming(io, buffer);
+    copyInput(&stdin.interface, copy) catch |err| {
+        if (err == error.ReadFailed) failure.* = .{ .input = index, .cause = stdin.err };
+        return err;
+    };
+}
+
+/// Copies everything `source` holds to `copy`, then finishes it.
+pub fn copyInput(source: *std.Io.Reader, copy: *spill.Log) (spill.Error || error{ReadFailed})!void {
+    while (true) {
+        const bytes = source.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        try copy.append(bytes);
+        source.toss(bytes.len);
+    }
+    try copy.finish();
+}
+
+/// The second read: the candidates' identifiers and sequences, by their bytes, into `checker`'s
+/// exact counts. Each input is read forward once, positionally, parsing only the candidates:
+/// the reader seeks to each, which within the read buffer moves no bytes, so it reads the parts
+/// of the input that hold candidates. Each candidate's bytes must hash as they did on the first read, at
+/// the offset it had: an input that changed between the reads fails the check.
+pub fn confirmCandidates(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    job_inputs: *const inputs.Inputs,
+    checker: *Checker,
+    candidates: *spill.PairSorter,
+    copy: ?*const spill.Log,
+    failure: *inputs.Failure,
+) !void {
+    var reader = try candidates.finish();
+    defer reader.deinit();
+    var next = try reader.next();
+    if (next == null) return;
+    const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
+    defer allocator.free(buffer);
+    // The second read logs nothing: the first read reported every malformed record.
+    var quiet: fasta.IssueLog = .{};
+    var open_input: ?u16 = null;
+    var source: Source = .{};
+    var records: fasta.Reader = undefined;
+    defer if (open_input != null) {
+        records.deinit();
+        source.close(io);
+    };
+    while (next) |candidate| {
+        const at = candidate.key;
+        const input: u16 = @intCast(at >> 48);
+        const offset = at & ((1 << 48) - 1);
+        if (open_input != input) {
+            if (open_input != null) {
+                records.deinit();
+                source.close(io);
+                open_input = null;
+            }
+            try source.open(io, job_inputs, input, copy, buffer, failure);
+            records = fasta.Reader.init(allocator, source.interface(), input, .{ .lenient = &quiet });
+            open_input = input;
+        }
+        // Take the record the reader holds next when it is the candidate; seek to any other, which
+        // within the read buffer moves no bytes, so the records between are never parsed.
+        if (offset != records.nextOffset()) {
+            try source.seekTo(offset);
+            records.restart(0, offset);
+        }
+        const record = while (true) {
+            const found = (records.next() catch |err| {
+                if (records.failure()) |location| failure.* = .{ .input = input, .line = location.line, .column = location.column, .byte = location.byte, .cause = source.cause() };
+                return err;
+            }) orelse return error.InputChangedDuringCheck;
+            if (found.offset == offset) break found;
+            if (found.offset > offset) return error.InputChangedDuringCheck;
+        };
+        var kinds: u8 = 0;
+        while (next) |same| {
+            if (same.key != at) break;
+            const kind = Hashed.kindOf(same.value);
+            const bytes = if (kind == overlap.Duplicates.KIND_IDENTIFIER) record.identifier else record.sequence;
+            if (Hashed.key(kind, bytes) != same.value) return error.InputChangedDuringCheck;
+            kinds |= kind;
+            next = try reader.next();
+        }
+        try checker.duplicates.addAt(at, kinds, "", record.identifier, record.sequence);
+    }
+}
+
+/// The second read's buffer, and standard input's copy buffer.
+const SECOND_READ_BYTES = 64 << 10;
 
 /// Reads every input to the end, leniently, and writes the `zpx.check-report.v3` document to
 /// `writer`; returns whether no record is malformed. `extra_tags` are prefixes looked for besides
@@ -146,15 +371,39 @@ pub fn run(
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
     var checker = try Checker.init(allocator, extra_tags, decoy_tag, analysis, scratch);
     defer checker.deinit();
+    // Hash on the first read, confirm the candidates on the second. Standard input is copied to
+    // the scratch first, so that it reads twice like a path.
+    checker.hashed = Hashed.init(allocator, scratch);
+    checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;
+    checker.duplicates.sequences.capacity = Hashed.EXACT_BUFFER_BYTES;
+    var copy: ?spill.Log = null;
+    defer if (copy) |*log| log.deinit();
+    for (job_inputs.items(), 0..) |input, index| {
+        if (!std.mem.eql(u8, input.path, "-")) continue;
+        copy = try spill.Log.init(allocator, scratch, SECOND_READ_BYTES);
+        try copyStandardInput(allocator, io, @intCast(index), &copy.?, failure);
+    }
+    const copied: ?*const spill.Log = if (copy) |*log| log else null;
+    const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
+    defer allocator.free(buffer);
     var counts: [inputs.MAX_INPUTS]InputCounts = undefined;
     for (job_inputs.items(), 0..) |input, index| {
         counts[index] = .{ .path = input.path, .role = input.role };
-        var opened = try inputs.open(allocator, io, job_inputs, index, .{ .lenient = &checker.issues }, failure);
-        defer opened.deinit();
-        checker.readInput(&opened.reader, &counts[index]) catch |err| {
-            if (opened.failure(index)) |found| failure.* = found;
+        var source: Source = .{};
+        try source.open(io, job_inputs, @intCast(index), copied, buffer, failure);
+        defer source.close(io);
+        var reader = fasta.Reader.init(allocator, source.interface(), @intCast(index), .{ .lenient = &checker.issues });
+        defer reader.deinit();
+        checker.readInput(&reader, &counts[index]) catch |err| {
+            if (reader.failure()) |location| failure.* = .{ .input = index, .line = location.line, .column = location.column, .byte = location.byte, .cause = source.cause() };
             return err;
         };
+    }
+    {
+        var candidates = spill.PairSorter.init(allocator, scratch);
+        defer candidates.deinit();
+        try checker.hashed.?.collect(&candidates);
+        try confirmCandidates(allocator, io, job_inputs, &checker, &candidates, copied, failure);
     }
     var report = try checker.finish(counts[0..job_inputs.len]);
     defer report.deinit(allocator);

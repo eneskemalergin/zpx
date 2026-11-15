@@ -217,6 +217,7 @@ const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.TaggedInput, .failure, "input record already carries the decoy tag" },
     .{ error.ReportWriteFailed, .failure, "cannot write report" },
     .{ error.InputOpenFailed, .failure, "cannot open FASTA input" },
+    .{ error.InputChangedDuringCheck, .failure, "an input changed between the check's two reads" },
     .{ error.RuleFileOpenFailed, .failure, "cannot open rule file" },
     .{ error.RuleFileReadFailed, .failure, "rule file read failed" },
     .{ error.RuleFileTooLarge, .usage, "rule file is too large" },

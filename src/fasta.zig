@@ -18,6 +18,9 @@ pub const Record = struct {
     identifier: []const u8,
     description: []const u8,
     sequence: []const u8,
+    /// The byte offset of the record's header line in its input, counted from where the reader
+    /// started (`restart` sets it).
+    offset: u64 = 0,
 };
 
 /// How a reader treats a malformed record: strict reading stops at it, lenient reading logs it
@@ -121,6 +124,11 @@ pub const Reader = struct {
     byte_order_mark: bool = false,
     /// The current line, and the column and byte of a fault in it.
     at: Location = .{},
+    /// Bytes read so far, and where the current line, header, and pending header start.
+    consumed: u64 = 0,
+    line_offset: u64 = 0,
+    header_offset: u64 = 0,
+    pending_offset: u64 = 0,
 
     /// Creates a reader of input `input` of a job over a caller-owned stream, which stays
     /// borrowed, as does a lenient mode's log. Buffered and unbuffered streams are accepted; an
@@ -132,6 +140,29 @@ pub const Reader = struct {
             .input = input,
             .mode = mode,
         };
+    }
+
+    /// Starts over at a record's header line, `offset` bytes into the input, numbering that record
+    /// `number`; the caller has moved the stream there. Buffers keep their capacity.
+    pub fn restart(self: *Reader, number: u32, offset: u64) void {
+        self.line.clearRetainingCapacity();
+        self.header.clearRetainingCapacity();
+        self.pending_header.clearRetainingCapacity();
+        self.sequence.clearRetainingCapacity();
+        self.number = number;
+        self.have_record = false;
+        self.returned_record = false;
+        self.has_pending_header = false;
+        self.finished = false;
+        self.failed = null;
+        self.at = .{};
+        self.consumed = offset;
+    }
+
+    /// The byte offset of the next record's header line: the header read ahead when there is
+    /// one, else where reading stopped, at or before the next header.
+    pub fn nextOffset(self: *const Reader) u64 {
+        return if (self.has_pending_header) self.pending_offset else self.consumed;
     }
 
     /// Releases the reader's buffers. It does not close the input.
@@ -158,6 +189,7 @@ pub const Reader = struct {
             if (self.has_pending_header) {
                 std.mem.swap(std.ArrayList(u8), &self.header, &self.pending_header);
                 std.mem.swap(HeaderSplit, &self.header_split, &self.pending_split);
+                self.header_offset = self.pending_offset;
                 self.has_pending_header = false;
                 self.have_record = true;
             } else {
@@ -173,12 +205,14 @@ pub const Reader = struct {
 
             if (line[0] == '>') {
                 if (self.have_record) {
+                    self.pending_offset = self.line_offset;
                     try self.storeHeader(&self.pending_header, &self.pending_split, line[1..]);
                     self.has_pending_header = true;
                     self.returned_record = true;
                     return try self.currentRecord();
                 }
 
+                self.header_offset = self.line_offset;
                 try self.storeHeader(&self.header, &self.header_split, line[1..]);
                 self.have_record = true;
                 continue;
@@ -243,6 +277,7 @@ pub const Reader = struct {
             .identifier = header[split.identifier_start..split.identifier_end],
             .description = header[split.description_start..split.description_end],
             .sequence = self.sequence.items,
+            .offset = self.header_offset,
         };
         self.number += 1;
         return record;
@@ -253,11 +288,13 @@ pub const Reader = struct {
         self.at.column = 1;
         self.at.byte = null;
         self.line.clearRetainingCapacity();
+        self.line_offset = self.consumed;
 
         while (true) {
             if (self.reader.seek < self.reader.end) {
                 const available = self.reader.buffer[self.reader.seek..self.reader.end];
                 if (findNewline(available)) |newline| {
+                    self.consumed += newline + 1;
                     if (self.line.items.len == 0) {
                         const line = stripTrailingCr(available[0..newline]);
                         self.reader.seek += newline + 1;
@@ -269,6 +306,7 @@ pub const Reader = struct {
                 }
 
                 try appendChecked(self.allocator, &self.line, available);
+                self.consumed += available.len;
                 self.reader.seek = self.reader.end;
                 continue;
             }
@@ -283,6 +321,7 @@ pub const Reader = struct {
                     if (self.line.items.len == 0) return null;
                     return stripTrailingCr(self.line.items);
                 }
+                self.consumed += 1;
                 if (byte[0] == '\n') return stripTrailingCr(self.line.items);
                 try appendChecked(self.allocator, &self.line, &byte);
                 continue;

@@ -415,3 +415,148 @@ test "[integration] - [check command]: two target inputs give what their concate
     const whole_roles = std.mem.indexOf(u8, whole.output, "\"roles\"").?;
     try std.testing.expectEqualStrings(whole.output[whole_roles..], split.output[split_roles..]);
 }
+
+/// The `duplicates` counts of a check report.
+fn duplicateCounts(report: []const u8) !struct { identifiers: u64, sequences: u64 } {
+    const Parsed = struct { duplicates: struct { identifiers: u64, sequences: u64 } };
+    const parsed = try std.json.parseFromSlice(Parsed, std.testing.allocator, report, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return .{ .identifiers = parsed.value.duplicates.identifiers, .sequences = parsed.value.duplicates.sequences };
+}
+
+test "[property] - [check]: two reads of path inputs count the duplicates a naive recount finds" {
+    const allocator = std.testing.allocator;
+    var generator = random.Generator.init(11);
+    for (0..12) |_| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var directory = std.testing.tmpDir(.{});
+        defer directory.cleanup();
+        // Records over few letters and names repeat; a padding record between some of them puts
+        // the next candidate past the second read's buffer, so it seeks as well as parses on.
+        const files: usize = @intCast(1 + generator.below(3));
+        var names: std.ArrayList([]const u8) = .empty;
+        var sequences: std.ArrayList([]const u8) = .empty;
+        var args: std.ArrayList([]const u8) = .empty;
+        var padding: usize = 0;
+        for (0..files) |file| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..@as(usize, @intCast(1 + generator.below(40)))) |_| {
+                if (generator.below(6) == 0) {
+                    const filler = try scratch.alloc(u8, 70_000 + padding);
+                    @memset(filler, 'W');
+                    const name = try std.fmt.allocPrint(scratch, "pad{d}", .{padding});
+                    padding += 1;
+                    try text.print(scratch, ">{s}\n{s}\n", .{ name, filler });
+                    try names.append(scratch, name);
+                    try sequences.append(scratch, filler);
+                }
+                const len: usize = @intCast(1 + generator.below(6));
+                const sequence = try scratch.alloc(u8, len);
+                for (sequence) |*byte| byte.* = "AKR"[@intCast(generator.below(3))];
+                const name = try std.fmt.allocPrint(scratch, "p{d}", .{generator.below(30)});
+                try text.print(scratch, ">{s} description\n{s}\n", .{ name, sequence });
+                try names.append(scratch, name);
+                try sequences.append(scratch, sequence);
+            }
+            const file_name = try std.fmt.allocPrint(scratch, "part{d}.fa", .{file});
+            try directory.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = text.items });
+            try args.append(scratch, try directory.dir.realPathFileAlloc(std.testing.io, file_name, scratch));
+        }
+        const buffer = try scratch.alloc(u8, 1 << 16);
+        const result = try runCheck(args.items, buffer);
+        const counts = try duplicateCounts(result.output);
+        try std.testing.expectEqual(@as(u64, naiveDuplicates(names.items)), counts.identifiers);
+        try std.testing.expectEqual(@as(u64, naiveDuplicates(sequences.items)), counts.sequences);
+    }
+}
+
+test "[failure] - [check]: an input changed between the two reads fails the check" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "db.fa", .data = ">a\nMKRA\n>b\nMKRA\n>c\nGGGG\n" });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "db.fa", allocator);
+    defer allocator.free(path);
+    var job_inputs: inputs.Inputs = .{};
+    try job_inputs.add(.{ .path = path, .role = .target });
+
+    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer spill_area.deinit();
+    var checker = try check.Checker.init(allocator, &.{}, null, null, &spill_area);
+    defer checker.deinit();
+    checker.hashed = check.Hashed.init(allocator, &spill_area);
+    var failure: inputs.Failure = .{};
+    {
+        var opened = try inputs.open(allocator, std.testing.io, &job_inputs, 0, .{ .lenient = &checker.issues }, &failure);
+        defer opened.deinit();
+        var counts: check.InputCounts = .{ .path = path, .role = .target };
+        try checker.readInput(&opened.reader, &counts);
+    }
+    // Same lengths and offsets, a different duplicated sequence.
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "db.fa", .data = ">a\nMKRA\n>b\nMKRW\n>c\nGGGG\n" });
+    var candidates = spill.PairSorter.init(allocator, &spill_area);
+    defer candidates.deinit();
+    try checker.hashed.?.collect(&candidates);
+    try std.testing.expectError(error.InputChangedDuringCheck, check.confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, null, &failure));
+}
+
+test "[property] - [check]: standard input's copy reads twice like a path, counting the duplicates a naive recount finds" {
+    const allocator = std.testing.allocator;
+    var generator = random.Generator.init(23);
+    for (0..10) |_| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch_memory = arena.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        var sequences: std.ArrayList([]const u8) = .empty;
+        var text: std.ArrayList(u8) = .empty;
+        for (0..@as(usize, @intCast(1 + generator.below(60)))) |index| {
+            if (generator.below(8) == 0) {
+                const filler = try scratch_memory.alloc(u8, 70_000 + index);
+                @memset(filler, 'W');
+                const name = try std.fmt.allocPrint(scratch_memory, "pad{d}", .{index});
+                try text.print(scratch_memory, ">{s}\n{s}\n", .{ name, filler });
+                try names.append(scratch_memory, name);
+                try sequences.append(scratch_memory, filler);
+            }
+            const sequence = try scratch_memory.alloc(u8, @intCast(1 + generator.below(5)));
+            for (sequence) |*byte| byte.* = "AKR"[@intCast(generator.below(3))];
+            const name = try std.fmt.allocPrint(scratch_memory, "p{d}", .{generator.below(20)});
+            try text.print(scratch_memory, ">{s}\n{s}\n", .{ name, sequence });
+            try names.append(scratch_memory, name);
+            try sequences.append(scratch_memory, sequence);
+        }
+        var job_inputs: inputs.Inputs = .{};
+        try job_inputs.add(.{ .path = "-", .role = .target });
+        var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer spill_area.deinit();
+        var copy = try spill.Log.init(allocator, &spill_area, 4096);
+        defer copy.deinit();
+        var source = std.Io.Reader.fixed(text.items);
+        try check.copyInput(&source, &copy);
+
+        var checker = try check.Checker.init(allocator, &.{}, null, null, &spill_area);
+        defer checker.deinit();
+        checker.hashed = check.Hashed.init(allocator, &spill_area);
+        var buffer: [4096]u8 = undefined;
+        {
+            var log_reader = try copy.reader(&buffer);
+            defer log_reader.deinit();
+            var reader = fasta.Reader.init(allocator, log_reader.interface(), 0, .{ .lenient = &checker.issues });
+            defer reader.deinit();
+            var counts: check.InputCounts = .{ .path = "-", .role = .target };
+            try checker.readInput(&reader, &counts);
+        }
+        var candidates = spill.PairSorter.init(allocator, &spill_area);
+        defer candidates.deinit();
+        try checker.hashed.?.collect(&candidates);
+        var failure: inputs.Failure = .{};
+        try check.confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copy, &failure);
+        var report = try checker.finish(&.{.{ .path = "-", .role = .target }});
+        defer report.deinit(allocator);
+        try std.testing.expectEqual(@as(u64, naiveDuplicates(names.items)), report.duplicates.identifiers);
+        try std.testing.expectEqual(@as(u64, naiveDuplicates(sequences.items)), report.duplicates.sequences);
+    }
+}

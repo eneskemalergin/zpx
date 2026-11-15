@@ -37,6 +37,57 @@ pub fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, sc
     if (from.ptr != items.ptr) @memcpy(items, from);
 }
 
+/// Sorts `items` ascending by `keyOf(item)`, stably, for keys of any spread: insertion below
+/// `SMALL_RADIX` items, else a least-significant-digit radix sort over 11-bit digits that finds
+/// the bits where keys differ first and skips each digit outside them, so it neither counts nor
+/// moves for a digit every key shares. Its 2,048 counts live on the stack and stay in L1, unlike
+/// 16-bit digits' 65,536, whose sweep costs more than a buffer of tens of thousands of items.
+/// `scratch` holds at least `items.len` values and is not read before it is written.
+pub fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: anytype) void {
+    std.debug.assert(scratch.len >= items.len and items.len <= std.math.maxInt(u32));
+    const Key = @typeInfo(@TypeOf(keyOf)).@"fn".return_type.?;
+    if (items.len < 2) return;
+    if (items.len <= SMALL_RADIX) {
+        for (1..items.len) |at| {
+            const item = items[at];
+            var to = at;
+            while (to > 0 and keyOf(items[to - 1]) > keyOf(item)) : (to -= 1) items[to] = items[to - 1];
+            items[to] = item;
+        }
+        return;
+    }
+    const digit_bits = 11;
+    const mask: Key = (1 << digit_bits) - 1;
+    var varying: Key = 0;
+    const first = keyOf(items[0]);
+    for (items) |item| varying |= keyOf(item) ^ first;
+    var from = items;
+    var to = scratch[0..items.len];
+    var shift: std.math.Log2IntCeil(Key) = 0;
+    while (shift < @bitSizeOf(Key)) : (shift += digit_bits) {
+        const s: std.math.Log2Int(Key) = @intCast(shift);
+        if ((varying >> s) & mask == 0) continue;
+        var counts: [1 << digit_bits]u32 = @splat(0);
+        for (from) |item| counts[@intCast((keyOf(item) >> s) & mask)] += 1;
+        var total: u32 = 0;
+        for (&counts) |*count| {
+            const here = count.*;
+            count.* = total;
+            total += here;
+        }
+        for (from) |item| {
+            const at = &counts[@intCast((keyOf(item) >> s) & mask)];
+            to[at.*] = item;
+            at.* += 1;
+        }
+        std.mem.swap([]T, &from, &to);
+    }
+    if (from.ptr != items.ptr) @memcpy(items, from);
+}
+
+/// Below this many items, `radixSpread` inserts.
+pub const SMALL_RADIX = 32;
+
 /// `radix` with its scratch and counts allocated for the one call.
 pub fn radixAlloc(allocator: std.mem.Allocator, comptime T: type, comptime digit_bits: comptime_int, items: []T, comptime keyOf: anytype) error{OutOfMemory}!void {
     const scratch = try allocator.alloc(T, items.len);
@@ -179,6 +230,33 @@ test "[property] - [radix sort]: sorts as a stable comparison sort does" {
             @memcpy(expected[0..len], items[0..len]);
             std.sort.insertion(Pair, expected[0..len], {}, Keys.less);
             radix(Pair, 8, items[0..len], &scratch, &counts, Keys.of);
+            try std.testing.expectEqualSlices(Pair, expected[0..len], items[0..len]);
+        }
+    }
+}
+
+test "[property] - [radix sort]: radixSpread sorts as a stable comparison sort does, for keys of any spread" {
+    const Pair = struct { key: u64, index: u64 };
+    const Keys = struct {
+        fn of(pair: Pair) u64 {
+            return pair.key;
+        }
+        fn less(_: void, a: Pair, b: Pair) bool {
+            return a.key < b.key;
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x2b11);
+    const random = prng.random();
+    var items: [3000]Pair = undefined;
+    var expected: [3000]Pair = undefined;
+    var scratch: [3000]Pair = undefined;
+    // Keys equal in every bit, in low bits only, in high bits only, spread everywhere.
+    for ([_]u64{ 0, 7, 0xffff_0000_0000_0000, std.math.maxInt(u64) }) |spread| {
+        for ([_]usize{ 0, 1, 2, SMALL_RADIX, SMALL_RADIX + 1, 100, 2047, 3000 }) |len| {
+            for (items[0..len], 0..) |*item, index| item.* = .{ .key = random.int(u64) & spread | 0x0101, .index = index };
+            @memcpy(expected[0..len], items[0..len]);
+            std.sort.insertion(Pair, expected[0..len], {}, Keys.less);
+            radixSpread(Pair, items[0..len], &scratch, Keys.of);
             try std.testing.expectEqualSlices(Pair, expected[0..len], items[0..len]);
         }
     }
