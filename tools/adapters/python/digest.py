@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Digests a protein FASTA with Pyteomics or pyOpenMS, one protein at a time.
+"""Digests a protein FASTA with Pyteomics, pyOpenMS, or AlphaBase, one protein at a time.
 
     python -I -B digest.py pyteomics|pyopenms FASTA MISSED MIN MAX full|semi
+    python -I -B digest.py alphabase FASTA MISSED MIN MAX full
 
 Pyteomics cleaves with its Expasy trypsin rule (zpx's `trypsin` profile), pyOpenMS with its
-Trypsin enzyme (zpx's `trypsin-with-x`). Both libraries return each protein's distinct
-peptides, so each row is `identifier<TAB>peptide` for one distinct peptide of a protein, in the
-library's order. Lengths are filtered after semi-specific expansion, as zpx applies them.
+Trypsin enzyme (zpx's `trypsin-with-x`), AlphaBase with its `trypsin_full` rule, which is the
+same expression as zpx's `trypsin`. Each library returns each protein's distinct peptides, so
+each row is `identifier<TAB>peptide` for one distinct peptide of a protein, in the library's
+order. Lengths are filtered after semi-specific expansion, as zpx applies them. AlphaBase's
+`Digest` has no semi-specific mode, and it also adds each protein's peptides that start after
+an initial M (its `cleave_sequence`); zpx writes those only with `--initiator-met`.
 """
 
 import sys
@@ -41,11 +45,26 @@ def pyopenms_rows(path, missed, low, high, semi):
             yield entry.identifier, peptide
 
 
+def alphabase_rows(path, missed, low, high):
+    from alphabase.protein.fasta import Digest, read_fasta_file
+
+    digest = Digest("trypsin_full", missed, low, high)
+    for entry in read_fasta_file(path):
+        for peptide in set(digest.cleave_sequence(entry["sequence"].upper())[0]):
+            yield entry["full_name"], peptide
+
+
 def main():
-    if len(sys.argv) != 7 or sys.argv[1] not in ("pyteomics", "pyopenms") or sys.argv[6] not in ("full", "semi"):
+    engines = ("pyteomics", "pyopenms", "alphabase")
+    if len(sys.argv) != 7 or sys.argv[1] not in engines or sys.argv[6] not in ("full", "semi"):
         sys.exit(__doc__.strip().splitlines()[2].strip())
     engine, path, missed, low, high, specificity = sys.argv[1:]
-    rows = (pyteomics_rows if engine == "pyteomics" else pyopenms_rows)(path, int(missed), int(low), int(high), specificity == "semi")
+    if engine == "alphabase":
+        if specificity == "semi":
+            sys.exit("AlphaBase has no semi-specific digestion")
+        rows = alphabase_rows(path, int(missed), int(low), int(high))
+    else:
+        rows = (pyteomics_rows if engine == "pyteomics" else pyopenms_rows)(path, int(missed), int(low), int(high), specificity == "semi")
     out = sys.stdout
     for identifier, peptide in rows:
         out.write(f"{identifier}\t{peptide}\n")
