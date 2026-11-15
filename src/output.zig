@@ -114,7 +114,7 @@ pub const MAX_DECIMAL_DIGITS = std.fmt.count("{d}", .{std.math.maxInt(usize)});
 /// Copies `source` into `destination`, which has the same length and does not overlap it.
 /// Uses fixed-width moves that stay inside both slices, the last one overlapping the one before,
 /// so a short field costs a few loads and stores instead of a library call.
-inline fn copyShort(destination: []u8, source: []const u8) void {
+pub inline fn copyShort(destination: []u8, source: []const u8) void {
     std.debug.assert(destination.len == source.len);
     const len = source.len;
     const to = destination.ptr;
