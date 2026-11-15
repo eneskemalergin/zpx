@@ -224,13 +224,7 @@ fn renderRow(built: *const space.Space, entry: space.Entry, spread: space.Spread
     at = putDecimal(out, at + 1, entry.occurrences.len());
     out[at] = '\t';
     at += 1;
-    var first_source = true;
-    for (std.enums.values(inputs.Role)) |role| {
-        if (!spread.sources.contains(role)) continue;
-        if (!first_source) at = put(out, at, ",");
-        first_source = false;
-        at = put(out, at, @tagName(role));
-    }
+    at = put(out, at, SOURCE_TEXT[spread.sources.bits.mask]);
     const holder = spread.holder;
     out[at] = '\t';
     at = putDecimal(out, at + 1, holder.input);
@@ -246,9 +240,28 @@ fn renderRow(built: *const space.Space, entry: space.Entry, spread: space.Spread
     return at + 1;
 }
 
-/// Writes `bytes` into `out` at `at` and returns the end.
+/// The source roles field of each set of roles, by the set's bits: the roles' names in their
+/// order, joined by commas.
+const SOURCE_TEXT = blk: {
+    const roles = std.enums.values(inputs.Role);
+    var texts: [1 << roles.len][]const u8 = undefined;
+    for (&texts, 0..) |*text, mask| {
+        var joined: []const u8 = "";
+        for (roles) |role| {
+            var set: std.EnumSet(inputs.Role) = .{};
+            set.bits.mask = mask;
+            if (!set.contains(role)) continue;
+            joined = if (joined.len == 0) @tagName(role) else joined ++ "," ++ @tagName(role);
+        }
+        text.* = joined;
+    }
+    break :blk texts;
+};
+
+/// Writes `bytes` into `out` at `at` and returns the end; a field is short, so it is copied in a
+/// few moves rather than a library call.
 inline fn put(out: []u8, at: usize, bytes: []const u8) usize {
-    @memcpy(out[at..][0..bytes.len], bytes);
+    output.copyShort(out[at..][0..bytes.len], bytes);
     return at + bytes.len;
 }
 
@@ -275,13 +288,7 @@ fn writeRow(built: *const space.Space, entry: space.Entry, spread: space.Spread,
     try writer.writeByte('\t');
     try writeDecimal(writer, entry.occurrences.len());
     try writer.writeByte('\t');
-    var first_source = true;
-    for (std.enums.values(inputs.Role)) |role| {
-        if (!spread.sources.contains(role)) continue;
-        if (!first_source) try writer.writeByte(',');
-        first_source = false;
-        try writer.writeAll(@tagName(role));
-    }
+    try writer.writeAll(SOURCE_TEXT[spread.sources.bits.mask]);
     const holder = spread.holder;
     try writer.writeByte('\t');
     try writeDecimal(writer, holder.input);

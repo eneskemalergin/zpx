@@ -106,6 +106,33 @@ pub fn orderFolded(a: []const u8, b: []const u8) std.math.Order {
     return std.math.order(a.len, b.len);
 }
 
+/// `orderFolded`, and between strings equal under it, `orderBytes`: equal peptides and their I/L
+/// variants side by side. One pass, eight residues at a time: equal words need no folding, and
+/// the first difference that folding removes decides between variants.
+pub fn orderFoldedThenBytes(a: []const u8, b: []const u8) std.math.Order {
+    const n = @min(a.len, b.len);
+    var variant: std.math.Order = .eq;
+    var at: usize = 0;
+    while (at + 8 <= n) : (at += 8) {
+        const x = std.mem.readInt(u64, a[at..][0..8], .big);
+        const y = std.mem.readInt(u64, b[at..][0..8], .big);
+        if (x == y) continue;
+        const fx = residue.foldWord(x);
+        const fy = residue.foldWord(y);
+        if (fx != fy) return std.math.order(fx, fy);
+        if (variant == .eq) variant = std.math.order(x, y);
+    }
+    while (at < n) : (at += 1) {
+        if (a[at] == b[at]) continue;
+        const fx = residue.foldLetter(a[at]);
+        const fy = residue.foldLetter(b[at]);
+        if (fx != fy) return std.math.order(fx, fy);
+        if (variant == .eq) variant = std.math.order(a[at], b[at]);
+    }
+    if (a.len != b.len) return std.math.order(a.len, b.len);
+    return variant;
+}
+
 /// Byte order of two strings, eight bytes at a time.
 pub fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
     const n = @min(a.len, b.len);
@@ -178,5 +205,24 @@ test "[unit] - [identity]: folded order reads I as L, by words and by bytes alik
         const want = std.mem.order(u8, fa[0..case[0].len], fb[0..case[1].len]);
         try std.testing.expectEqual(want, orderFolded(case[0], case[1]));
         try std.testing.expectEqual(want.invert(), orderFolded(case[1], case[0]));
+    }
+}
+
+test "[property] - [identity]: the one-pass order is the folded order, then the byte order" {
+    var prng = std.Random.DefaultPrng.init(0x11b7);
+    const random = prng.random();
+    var a: [24]u8 = undefined;
+    var b: [24]u8 = undefined;
+    for (0..20_000) |_| {
+        const a_len = random.uintAtMost(usize, a.len);
+        const b_len = random.uintAtMost(usize, b.len);
+        // Few letters, I and L among them, and b mostly a copy of a, so prefixes and variants meet.
+        for (a[0..a_len]) |*letter| letter.* = "ILKA"[random.uintLessThan(usize, 4)];
+        for (b[0..b_len], 0..) |*letter, at| {
+            letter.* = if (at < a_len and random.uintLessThan(u8, 8) != 0) a[at] else "ILKA"[random.uintLessThan(usize, 4)];
+        }
+        const folded = orderFolded(a[0..a_len], b[0..b_len]);
+        const expected = if (folded != .eq) folded else orderBytes(a[0..a_len], b[0..b_len]);
+        try std.testing.expectEqual(expected, orderFoldedThenBytes(a[0..a_len], b[0..b_len]));
     }
 }
