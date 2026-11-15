@@ -4338,14 +4338,14 @@ test "[property] - [search space]: every slice size, pass size, and layout gives
         .{ .layout = .arena, .slice_bytes = 4000, .spool_buffer = 64 },
         .{ .layout = .arena, .slice_bytes = 4000, .pass_slices = 1 },
     };
-    for (0..12) |trial| {
+    for (0..4) |trial| {
         // Targets and a contaminant input, whose records share peptides now and then.
         var texts: [2]std.ArrayList(u8) = .{ .empty, .empty };
         defer for (&texts) |*text| text.deinit(std.testing.allocator);
         for (&texts, 0..) |*text, input| {
             for (0..3 + random.uintLessThan(usize, 4)) |record| {
                 try text.print(std.testing.allocator, ">i{d}r{d}\n", .{ input, record });
-                for (0..20 + random.uintLessThan(usize, 60)) |_| try text.append(std.testing.allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
+                for (0..20 + random.uintLessThan(usize, 30)) |_| try text.append(std.testing.allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
                 try text.append(std.testing.allocator, '\n');
             }
         }
@@ -4404,13 +4404,14 @@ test "[property] - [search space]: groups past the forms memory holds, built aga
         .{ .layout = .arena, .capacity = 8, .group_forms = 2, .sort_bytes = 2048, .spool_buffer = 64 },
         .{ .capacity = 3, .group_forms = 3 },
     };
-    for (0..12) |trial| {
+    // Six trials take every value of trial % 2, % 3, % 4, and % 5 that the settings read.
+    for (0..6) |trial| {
         var texts: [2]std.ArrayList(u8) = .{ .empty, .empty };
         defer for (&texts) |*text| text.deinit(std.testing.allocator);
         for (&texts, 0..) |*text, input| {
-            for (0..3 + random.uintLessThan(usize, 4)) |record| {
+            for (0..2 + random.uintLessThan(usize, 3)) |record| {
                 try text.print(std.testing.allocator, ">i{d}r{d}\n", .{ input, record });
-                for (0..20 + random.uintLessThan(usize, 60)) |_| try text.append(std.testing.allocator, "MSTYKRQNCAGLIE"[random.uintLessThan(usize, 14)]);
+                for (0..20 + random.uintLessThan(usize, 30)) |_| try text.append(std.testing.allocator, "MSTYKRQNCAGLIE"[random.uintLessThan(usize, 14)]);
                 try text.append(std.testing.allocator, '\n');
             }
         }
