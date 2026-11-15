@@ -32,7 +32,7 @@ const MODULES = [_]Module{
     .{ .name = "identity", .path = "src/identity.zig", .imports = &.{"residue"}, .tests = true },
     .{ .name = "random", .path = "src/random.zig", .tests = true },
     .{ .name = "transform", .path = "src/transform.zig", .imports = &.{ "random", "residue", "rules" }, .tests = true },
-    .{ .name = "overlap", .path = "src/overlap.zig", .imports = &.{ "digest", "identity", "inputs", "mass", "spill" } },
+    .{ .name = "overlap", .path = "src/overlap.zig", .imports = &.{ "digest", "identity", "inputs", "mass", "residue", "spill" } },
     .{ .name = "decoy", .path = "src/decoy/decoy.zig", .imports = &.{ "cleavage", "fasta", "inputs", "overlap", "random", "residue", "rules", "spill", "transform" } },
     .{ .name = "command", .path = "src/command.zig", .imports = &.{ "cleavage", "cli", "definition", "digest", "document", "inputs", "mass", "mods", "rules", "spill" } },
     .{ .name = "digest_command", .path = "src/digest/command.zig", .imports = &.{ "cli", "command", "definition", "digest", "mods", "rules" } },

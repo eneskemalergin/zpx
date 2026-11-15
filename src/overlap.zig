@@ -1,7 +1,6 @@
 //! What the decoy and check reports compare across a whole job: the peptides of each role, every
-//! record digested under a set definition and its peptide occurrences sorted on the scratch place
-//! by the keys of `identity`, and the records whose identifier or sequence repeats an earlier
-//! one's.
+//! record digested under a set definition and its distinct peptides grouped exactly in a
+//! `spill.Tally`, and the records whose identifier or sequence repeats an earlier one's.
 
 const std = @import("std");
 
@@ -9,27 +8,32 @@ const digest = @import("digest");
 const identity = @import("identity");
 const inputs = @import("inputs");
 const mass = @import("mass");
+const residue = @import("residue");
 const spill = @import("spill");
 
 /// Takes every record a job reads or writes and compares their peptides under one set definition:
-/// `add` each record, then `finish` once. Every peptide occurrence is sorted on the scratch place,
-/// in memory set by constants, and one pass over the sorted occurrences counts the section;
-/// duplicates spill there too.
+/// `add` each record, then `finish` once. Equal peptides are grouped exactly in a `spill.Tally`
+/// keyed by their residues and hashed on them under I = L, so the peptides of one group under
+/// I = L come out together; memory is set by constants, and what outgrows it goes to the scratch
+/// place. Duplicates are tallied there too.
 pub const Analysis = struct {
     allocator: std.mem.Allocator,
     spans: digest.Spans,
-    /// Every peptide occurrence: keyed by the peptide's key (`identity.writeKey`), valued by its
-    /// role and its record's number, big-endian, so the occurrences of one peptide in one role
-    /// come together, in record order.
-    occurrences: spill.Sorter,
+    /// Every distinct peptide, with the roles of the records holding it.
+    peptides: spill.Tally(PeptideState, peptideHash),
+    /// Spans before deduplication, per role.
+    occurrences: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
     /// Records added so far: the next record's number.
     records: u64 = 0,
     /// With the `duplicates` section: duplicate identifiers and sequences.
-    duplicates: ?Duplicates = null,
+    duplicates: ?Repeats = null,
 
     /// What an analysis counts besides the peptides: `decoy` needs `duplicates`; `check` counts
     /// them on its own.
     pub const Sections = struct { duplicates: bool = false };
+
+    /// The peptide table's memory.
+    pub const PEPTIDE_TABLE_BYTES = 16 << 20;
 
     /// Spills to `scratch`. `residue_masses` holds the definition's fixed modifications on
     /// residues anywhere (`mods.Plan.residues`), for its mass window.
@@ -39,14 +43,14 @@ pub const Analysis = struct {
         return .{
             .allocator = allocator,
             .spans = try digest.Spans.init(allocator, span_set, .bounding),
-            .occurrences = .init(allocator, scratch),
-            .duplicates = if (sections.duplicates) Duplicates.init(allocator, scratch) else null,
+            .peptides = .init(allocator, scratch, PEPTIDE_TABLE_BYTES),
+            .duplicates = if (sections.duplicates) Repeats.init(allocator, scratch) else null,
         };
     }
 
     pub fn deinit(self: *Analysis) void {
         self.spans.deinit();
-        self.occurrences.deinit();
+        self.peptides.deinit();
         if (self.duplicates) |*duplicates| duplicates.deinit();
     }
 
@@ -55,59 +59,128 @@ pub const Analysis = struct {
     /// decoy group: generated ones, decoy inputs, and tagged records passed through.
     pub fn add(self: *Analysis, role: inputs.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
         if (self.duplicates) |*duplicates| try duplicates.add(prefix, identifier, sequence);
-        var value: [VALUE_LEN]u8 = undefined;
-        value[0] = @intFromEnum(role);
-        std.mem.writeInt(u40, value[1..VALUE_LEN], @intCast(self.records), .big);
+        const record = self.records;
+        if (record >= 1 << 40) return error.InputTooLarge;
         self.records += 1;
         // A record the set rejects has no peptides; it still counts for duplicates.
         if (self.spans.set.rejects(sequence)) return;
         try self.spans.prepare(sequence);
+        const state = PeptideState.init(role, record);
+        const count = self.occurrences.getPtr(role);
         var cursor = try self.spans.cursor();
         while (cursor.next()) |window| {
             const peptide = sequence[window.start..window.end];
-            const room = try self.occurrences.reserve(identity.keyBytes(peptide.len) + VALUE_LEN);
-            const key_len = identity.writeKey(room, peptide).len;
-            room[key_len..][0..VALUE_LEN].* = value;
-            try self.occurrences.commit(key_len, VALUE_LEN);
+            count.* += 1;
+            try self.peptides.add(peptide, state);
         }
     }
 
-    /// Counts the section in one pass over the sorted occurrences: each peptide, exactly, within
-    /// each group of peptides equal under I = L.
+    /// Counts the section, a partition of distinct peptides at a time: each peptide, exactly,
+    /// within each group of peptides equal under I = L.
     pub fn finish(self: *Analysis) !Peptides {
-        const allocator = self.allocator;
-        var sorted = try self.occurrences.finish();
-        defer sorted.deinit();
-        var reader = try sorted.reader();
-        defer reader.deinit();
-        var counter: Counter = .{ .allocator = allocator };
+        var counter: Counter = .{ .allocator = self.allocator, .occurrences = self.occurrences };
         defer counter.deinit();
-        while (try reader.next()) |record| try counter.add(record);
-        try counter.endGroup();
+        try self.peptides.finish(&counter, Counter.visit);
         return counter.result();
     }
 
     /// The duplicates section; needs the `duplicates` section.
     pub fn duplicateCounts(self: *Analysis) !DuplicateCounts {
-        var result = try self.duplicates.?.finish(0);
-        defer result.deinit(self.allocator);
-        return .{ .identifiers = result.identifiers, .sequences = result.sequences };
+        return self.duplicates.?.finish();
     }
 };
 
-/// An occurrence's value: its role, then its record's number in 40 bits.
-const VALUE_LEN = 6;
+/// The hash of a peptide's residues under I = L: equal for every peptide of one group.
+fn peptideHash(peptide: []const u8) u64 {
+    var folded: [FOLD_CHUNK]u8 = undefined;
+    if (peptide.len <= FOLD_CHUNK) return std.hash.Wyhash.hash(0, fold(&folded, peptide));
+    var hasher = std.hash.Wyhash.init(0);
+    var at: usize = 0;
+    while (at < peptide.len) : (at += FOLD_CHUNK) hasher.update(fold(&folded, peptide[at..@min(at + FOLD_CHUNK, peptide.len)]));
+    return hasher.final();
+}
+
+const FOLD_CHUNK = 64;
+
+/// `letters` with I read as L, in `out`, eight at a time.
+fn fold(out: *[FOLD_CHUNK]u8, letters: []const u8) []const u8 {
+    var at: usize = 0;
+    while (at + 8 <= letters.len) : (at += 8) {
+        std.mem.writeInt(u64, out[at..][0..8], residue.foldWord(std.mem.readInt(u64, letters[at..][0..8], .little)), .little);
+    }
+    for (letters[at..], out[at..letters.len]) |letter, *into| into.* = residue.foldLetter(letter);
+    return out[0..letters.len];
+}
+
+/// A distinct peptide's roles: the roles of the records holding it, per role the last such
+/// record, and the roles in which two or more records hold it. Merging a later state in input
+/// order is exact: a role present on both sides is shared when either side was, or else when
+/// their records differ, since a side that is not shared holds one record.
+const PeptideState = struct {
+    roles: u8 = 0,
+    shared: u8 = 0,
+    /// Each role's record in 5 bytes, little-endian; a role absent leaves its bytes unused.
+    records: [4][5]u8 = undefined,
+
+    fn init(role: inputs.Role, record: u64) PeptideState {
+        var state: PeptideState = .{ .roles = @as(u8, 1) << @intFromEnum(role) };
+        std.mem.writeInt(u40, &state.records[@intFromEnum(role)], @intCast(record), .little);
+        return state;
+    }
+
+    pub fn merge(self: *PeptideState, later: PeptideState) void {
+        var differ: u8 = 0;
+        inline for (0..4) |role| {
+            const bit: u8 = 1 << role;
+            if (later.roles & bit != 0) {
+                if (self.roles & bit != 0 and !std.mem.eql(u8, &self.records[role], &later.records[role])) differ |= bit;
+                self.records[role] = later.records[role];
+            }
+        }
+        self.shared |= later.shared | differ;
+        self.roles |= later.roles;
+    }
+
+    /// The roles, the shared roles, then each present role's record in 5 bytes, little-endian.
+    pub fn encodedLen(self: PeptideState) usize {
+        return 2 + 5 * @as(usize, @popCount(self.roles));
+    }
+
+    pub fn encode(self: PeptideState, out: []u8) void {
+        out[0] = self.roles;
+        out[1] = self.shared;
+        var at: usize = 2;
+        inline for (0..4) |role| {
+            if (self.roles & (1 << role) != 0) {
+                out[at..][0..5].* = self.records[role];
+                at += 5;
+            }
+        }
+    }
+
+    pub fn decode(bytes: []const u8) PeptideState {
+        var state: PeptideState = .{ .roles = bytes[0], .shared = bytes[1] };
+        var at: usize = 2;
+        inline for (0..4) |role| {
+            if (state.roles & (1 << role) != 0) {
+                state.records[role] = bytes[at..][0..5].*;
+                at += 5;
+            }
+        }
+        return state;
+    }
+};
 
 const TARGET_SIDE: u8 = 1 << @intFromEnum(inputs.Role.target) | 1 << @intFromEnum(inputs.Role.contaminant) | 1 << @intFromEnum(inputs.Role.entrapment);
 const KNOWN: u8 = 1 << @intFromEnum(inputs.Role.target) | 1 << @intFromEnum(inputs.Role.contaminant);
 const DECOY: u8 = 1 << @intFromEnum(inputs.Role.decoy);
 const ENTRAPMENT: u8 = 1 << @intFromEnum(inputs.Role.entrapment);
 
-/// Counts sorted occurrences: a peptide ends where its key changes, and a group of peptides equal
-/// under I = L where the key's compared bytes under I = L change.
+/// Counts distinct peptides as the tally hands them out, the peptides of one hash at a time: the
+/// peptides of one group under I = L share their hash.
 const Counter = struct {
     allocator: std.mem.Allocator,
-    occurrences: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
+    occurrences: std.enums.EnumArray(inputs.Role, usize),
     distinct: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
     shared: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
     lengths: [2]std.ArrayList(usize) = .{ .empty, .empty },
@@ -118,88 +191,100 @@ const Counter = struct {
     entrapment_known: usize = 0,
     entrapment_all: usize = 0,
     entrapment_shared: usize = 0,
-    /// The current peptide's key and the length of its compared bytes under I = L, its roles, and
-    /// per role how many of its records were seen (counted up to two) and the last of them.
-    key: std.ArrayList(u8) = .empty,
-    il_len: usize = 0,
-    started: bool = false,
-    roles: u8 = 0,
-    records: [4]u8 = @splat(0),
-    last_record: [4][VALUE_LEN - 1]u8 = undefined,
-    /// The roles of the current group under I = L.
-    group_roles: u8 = 0,
+    /// The peptides of one hash, in byte order, when there are several.
+    sorted: std.ArrayList(Entry) = .empty,
+    /// The roles of each group under I = L handed out in parts, by its residues under I = L.
+    parts: std.StringHashMapUnmanaged(u8) = .empty,
+
+    const Entry = spill.Tally(PeptideState, peptideHash).Entry;
 
     fn deinit(self: *Counter) void {
         for (&self.lengths) |*list| list.deinit(self.allocator);
-        self.key.deinit(self.allocator);
+        self.sorted.deinit(self.allocator);
+        var keys = self.parts.keyIterator();
+        while (keys.next()) |key| self.allocator.free(key.*);
+        self.parts.deinit(self.allocator);
     }
 
-    fn add(self: *Counter, record: spill.Record) !void {
-        const same_peptide = self.started and std.mem.eql(u8, record.key, self.key.items);
-        if (!same_peptide) {
-            // Residues hold no zero byte, so a key with its zero where the current one has it, and
-            // the same bytes before, has the same residues under I = L.
-            const il_len = self.il_len;
-            const same_group = self.started and record.key.len >= il_len and record.key[il_len - 1] == 0 and std.mem.eql(u8, record.key[0..il_len], self.key.items[0..il_len]);
-            if (self.started) {
-                try self.endPeptide();
-                if (!same_group) self.endIlGroup();
+    fn visit(self: *Counter, peptides: []const Entry, keys: []const u8, whole: bool) spill.Error!void {
+        if (!whole) return self.visitPart(peptides, keys);
+        if (peptides.len == 1) {
+            try self.countPeptide(peptides[0].state, peptides[0].key_len);
+            self.endIlGroup(peptides[0].state.roles);
+            return;
+        }
+        // Peptides of one hash in order under I = L: those of one group come together.
+        self.sorted.clearRetainingCapacity();
+        try self.sorted.appendSlice(self.allocator, peptides);
+        std.sort.insertion(Entry, self.sorted.items, keys, foldedLess);
+        var group_roles: u8 = 0;
+        var group: []const u8 = &.{};
+        for (self.sorted.items) |entry| {
+            const peptide = entry.key(keys);
+            if (group.len > 0 and identity.orderFolded(peptide, group) != .eq) {
+                self.endIlGroup(group_roles);
+                group_roles = 0;
             }
-            if (!same_group) self.il_len = identity.comparedLen(record.key, .il);
-            self.started = true;
-            try self.key.resize(self.allocator, record.key.len);
-            copy(self.key.items, record.key);
+            group = peptide;
+            try self.countPeptide(entry.state, peptide.len);
+            group_roles |= entry.state.roles;
         }
-        const role = record.value[0];
-        self.occurrences.values[role] += 1;
-        const bit = @as(u8, 1) << @intCast(role);
-        const number = record.value[1..VALUE_LEN];
-        if (self.roles & bit == 0) {
-            self.roles |= bit;
-            self.records[role] = 1;
-            self.last_record[role] = number.*;
-        } else if (self.records[role] == 1 and !std.mem.eql(u8, &self.last_record[role], number)) {
-            self.records[role] = 2;
+        self.endIlGroup(group_roles);
+    }
+
+    /// Counts peptides of a group under I = L larger than the tally's table, which it hands out
+    /// a part at a time: each peptide is counted, and its roles join its group's, which `result`
+    /// counts once every part is in.
+    fn visitPart(self: *Counter, peptides: []const Entry, keys: []const u8) spill.Error!void {
+        for (peptides) |entry| {
+            const peptide = entry.key(keys);
+            try self.countPeptide(entry.state, peptide.len);
+            var folded: std.ArrayList(u8) = .empty;
+            defer folded.deinit(self.allocator);
+            try folded.resize(self.allocator, peptide.len);
+            for (folded.items, peptide) |*into, letter| into.* = residue.foldLetter(letter);
+            const found = try self.parts.getOrPut(self.allocator, folded.items);
+            if (!found.found_existing) {
+                found.key_ptr.* = try folded.toOwnedSlice(self.allocator);
+                found.value_ptr.* = 0;
+            }
+            found.value_ptr.* |= entry.state.roles;
         }
     }
 
-    /// Counts the current peptide.
-    fn endPeptide(self: *Counter) !void {
-        const len = self.il_len - 1;
-        for (0..4) |role| {
-            if (self.roles & (@as(u8, 1) << @intCast(role)) == 0) continue;
-            self.distinct.values[role] += 1;
-            self.shared.values[role] += @intFromBool(self.records[role] >= 2);
+    fn foldedLess(keys: []const u8, a: Entry, b: Entry) bool {
+        return identity.orderFolded(a.key(keys), b.key(keys)) == .lt;
+    }
+
+    /// Counts one distinct peptide of `len` residues.
+    fn countPeptide(self: *Counter, state: PeptideState, len: usize) !void {
+        inline for (0..4) |role| {
+            const bit: u8 = 1 << role;
+            if (state.roles & bit != 0) {
+                self.distinct.values[role] += 1;
+                self.shared.values[role] += @intFromBool(state.shared & bit != 0);
+            }
         }
-        const target_side = self.roles & TARGET_SIDE != 0;
-        const decoy = self.roles & DECOY != 0;
+        const target_side = state.roles & TARGET_SIDE != 0;
+        const decoy = state.roles & DECOY != 0;
         if (target_side) try countLength(self.allocator, &self.lengths[0], len);
         if (decoy) try countLength(self.allocator, &self.lengths[1], len);
         self.target_side += @intFromBool(target_side);
         self.decoys += @intFromBool(decoy);
         self.collisions_exact += @intFromBool(target_side and decoy);
-        self.group_roles |= self.roles;
-        self.roles = 0;
     }
 
-    /// Counts the current group of peptides equal under I = L.
-    fn endIlGroup(self: *Counter) void {
-        const roles = self.group_roles;
+    /// Counts a group of peptides equal under I = L, by the roles of its peptides.
+    fn endIlGroup(self: *Counter, roles: u8) void {
         self.collisions_il += @intFromBool(roles & TARGET_SIDE != 0 and roles & DECOY != 0);
         self.entrapment_known += @intFromBool(roles & KNOWN != 0);
         self.entrapment_all += @intFromBool(roles & ENTRAPMENT != 0);
         self.entrapment_shared += @intFromBool(roles & ENTRAPMENT != 0 and roles & KNOWN != 0);
-        self.group_roles = 0;
     }
 
-    /// Counts the last peptide and group.
-    fn endGroup(self: *Counter) !void {
-        if (!self.started) return;
-        try self.endPeptide();
-        self.endIlGroup();
-    }
-
-    fn result(self: *const Counter) Peptides {
+    fn result(self: *Counter) Peptides {
+        var groups = self.parts.valueIterator();
+        while (groups.next()) |roles| self.endIlGroup(roles.*);
         var unique = self.distinct;
         for (&unique.values, self.shared.values) |*out, both| out.* -= both;
         var found: Peptides = .{
@@ -222,17 +307,91 @@ const Counter = struct {
     }
 };
 
-/// Copies a key into `dest`, which has its length, eight bytes at a time, the last word
-/// overlapping the one before: a key is too short to repay a call to `memcpy`.
-fn copy(dest: []u8, source: []const u8) void {
-    if (source.len < 8) {
-        for (dest, source) |*into, byte| into.* = byte;
-        return;
+/// Records whose identifier, or whose sequence, equals an earlier record's, counted for the decoy
+/// report: each identifier (prefix and identifier) and each sequence is tallied with its count,
+/// exactly, in memory set by constants, past which they go to the scratch place; duplicates are
+/// the records beyond the first of each.
+pub const Repeats = struct {
+    names: spill.Tally(Count, wholeHash),
+    sequences: spill.Tally(Count, wholeHash),
+    name: std.ArrayList(u8) = .empty,
+    allocator: std.mem.Allocator,
+
+    /// Each table's memory.
+    pub const TABLE_BYTES = 2 << 20;
+
+    pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Repeats {
+        return .{ .allocator = allocator, .names = .init(allocator, scratch, TABLE_BYTES), .sequences = .init(allocator, scratch, TABLE_BYTES) };
     }
-    var at: usize = 0;
-    while (at + 8 <= source.len) : (at += 8) dest[at..][0..8].* = source[at..][0..8].*;
-    if (at < source.len) dest[source.len - 8 ..][0..8].* = source[source.len - 8 ..][0..8].*;
+
+    pub fn deinit(self: *Repeats) void {
+        self.names.deinit();
+        self.sequences.deinit();
+        self.name.deinit(self.allocator);
+    }
+
+    /// Adds one record, whose identifier is `prefix` followed by `identifier`.
+    pub fn add(self: *Repeats, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
+        self.name.clearRetainingCapacity();
+        try self.name.appendSlice(self.allocator, prefix);
+        try self.name.appendSlice(self.allocator, identifier);
+        try self.names.add(self.name.items, .{ .records = 1 });
+        try self.sequences.add(sequence, .{ .records = 1 });
+    }
+
+    pub fn finish(self: *Repeats) spill.Error!DuplicateCounts {
+        var names: u64 = 0;
+        try self.names.finish(&names, countRepeats);
+        var sequences: u64 = 0;
+        try self.sequences.finish(&sequences, countRepeats);
+        return .{ .identifiers = @intCast(names), .sequences = @intCast(sequences) };
+    }
+
+    fn countRepeats(total: *u64, entries: []const spill.Tally(Count, wholeHash).Entry, _: []const u8, _: bool) spill.Error!void {
+        for (entries) |entry| total.* += entry.state.records - 1;
+    }
+};
+
+fn wholeHash(key: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, key);
 }
+
+/// How many records hold a key: merged by sum, encoded as a LEB128 varint.
+const Count = struct {
+    records: u64,
+
+    pub fn merge(self: *Count, later: Count) void {
+        self.records += later.records;
+    }
+
+    pub fn encodedLen(self: Count) usize {
+        var len: usize = 1;
+        var rest = self.records >> 7;
+        while (rest != 0) : (rest >>= 7) len += 1;
+        return len;
+    }
+
+    pub fn encode(self: Count, out: []u8) void {
+        var rest = self.records;
+        var at: usize = 0;
+        while (rest >= 0x80) : (rest >>= 7) {
+            out[at] = @as(u8, @truncate(rest)) | 0x80;
+            at += 1;
+        }
+        out[at] = @intCast(rest);
+    }
+
+    pub fn decode(bytes: []const u8) Count {
+        var value: u64 = 0;
+        var shift: u6 = 0;
+        for (bytes) |byte| {
+            value |= @as(u64, byte & 0x7f) << shift;
+            if (byte & 0x80 == 0) break;
+            shift += 7;
+        }
+        return .{ .records = value };
+    }
+};
 
 fn countLength(allocator: std.mem.Allocator, counts: *std.ArrayList(usize), len: usize) !void {
     if (len >= counts.items.len) try counts.appendNTimes(allocator, 0, len + 1 - counts.items.len);

@@ -652,11 +652,19 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
     const allocator = std.testing.allocator;
     var generator = random.Generator.init(31);
     const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .missed = 1, .min_len = 2, .max_len = 12 };
-    for (0..25) |_| {
+    var spilled: usize = 0;
+    for (0..25) |round| {
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
         var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .duplicates = true });
         defer analysis.deinit();
+        // Every other round, tables of a few dozen entries, so that peptides, identifiers, and
+        // sequences go to partitions and are split again.
+        if (round % 2 == 1) {
+            analysis.peptides.budget = 24 << 10;
+            analysis.duplicates.?.names.budget = 24 << 10;
+            analysis.duplicates.?.sequences.budget = 24 << 10;
+        }
         var naive: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
         var naive_il: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
         // Per role, the peptides seen in one record so far, and those seen in a second.
@@ -673,7 +681,8 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         var name_count: usize = 0;
         var spans = try digest.Spans.init(allocator, set, .all);
         defer spans.deinit();
-        for (0..@as(usize, @intCast(generator.below(30)))) |_| {
+        const records: usize = @intCast(if (round % 2 == 1) 150 + generator.below(50) else generator.below(30));
+        for (0..records) |_| {
             var sequence: [40]u8 = undefined;
             const len: usize = @intCast(generator.below(sequence.len));
             // Few letters, so groups share peptides, I/L pairs, and whole sequences; X has no mass.
@@ -705,6 +714,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         }
         const found = try analysis.finish();
         const duplicates = try analysis.duplicateCounts();
+        spilled += @intFromBool(analysis.peptides.top != null);
 
         var target_side: NaiveSet = .{};
         defer target_side.deinit(allocator);
@@ -766,6 +776,40 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         try std.testing.expectEqual(name_count - names.items.items.len, duplicates.identifiers);
         try std.testing.expectEqual(name_count - sequences.items.items.len, duplicates.sequences);
     }
+    try std.testing.expect(spilled > 0);
+}
+
+test "[edge] - [decoy overlap]: a group under I = L larger than the peptide table counts as with room for it" {
+    const allocator = std.testing.allocator;
+    // Proteins of I and L alone, read without cleavage: every span of one length is the same
+    // peptide under I = L, so each length's group holds hundreds of distinct peptides, far more
+    // than a table of a few dozen entries; decoys and a contaminant join the groups.
+    const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .specificity = .none, .min_len = 6, .max_len = 14 };
+    var generator = random.Generator.init(77);
+    var sequences: [6][120]u8 = undefined;
+    for (&sequences) |*sequence| {
+        for (sequence) |*byte| byte.* = "IL"[@intCast(generator.below(2))];
+    }
+    var results: [2]overlap.Peptides = undefined;
+    for (&results, [_]usize{ overlap.Analysis.PEPTIDE_TABLE_BYTES, 24 << 10 }) |*result, budget| {
+        var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer spill_area.deinit();
+        var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{});
+        defer analysis.deinit();
+        analysis.peptides.budget = budget;
+        for (sequences, 0..) |sequence, index| {
+            const role: inputs.Role = switch (index % 3) {
+                0 => .target,
+                1 => .decoy,
+                else => .contaminant,
+            };
+            try analysis.add(role, "", "p", &sequence);
+        }
+        result.* = try analysis.finish();
+        if (budget != overlap.Analysis.PEPTIDE_TABLE_BYTES) try std.testing.expect(analysis.peptides.splits > 0);
+    }
+    try std.testing.expectEqualDeep(results[0], results[1]);
+    try std.testing.expect(results[0].collisions_il > 0);
 }
 
 // --- Job ---
