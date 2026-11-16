@@ -20,10 +20,7 @@ word subject "writes each protein's peptides as rows"
 word profile_flag "--digest "
 word compared_lead "Trypsin is not one rule: tools differ on cleaving before proline, after a terminal residue, and at ambiguity codes. zpx names each variant as a definition, and each tool is compared with the one that reproduces it."
 word right_lead "Each tool's peptides, protein by protein, compared with zpx's under the matching definition before any of it is timed."
-word screening_note "RPG, AlphaBase and Crux are screened but left out of the rest of this page: on this input each takes more than twice the time and memory of Pyteomics and pyOpenMS, the slowest tools kept."
-describe human "Human reference proteome, one protein per gene (UniProt UP000005640)"
-describe mouse "Mouse reference proteome, every ambiguity code (UniProt UP000000589)"
-describe swissprot "All of UniProtKB/Swiss-Prot, release 2026_03"
+word screening_note "RPG and AlphaBase are screened but left out of the rest of this page: in the screening table their time and memory pass those of Pyteomics and pyOpenMS, the slowest tools kept. Crux lists a database's distinct peptides rather than each protein's occurrences, a different job; the space suite screens its search-space builder."
 group "Reference proteomes" human,mouse
 group "Swiss-Prot" swissprot
 
@@ -37,8 +34,6 @@ lane pyopenms equal "$py pyopenms {in} {missed} 7 50 {spec}"
 lane alphabase equal "$py alphabase {in} {missed} 7 50 full"
 lane rpg descriptive "{bin} -i {in} -e Trypsin -t {missed} -f tsv -n -o {run}.tsv" \
     outputs=.tsv note="writes every peptide length with its mass and pI; lengths are filtered after"
-lane crux equal "{bin} generate-peptides --enzyme trypsin --digestion {crux_spec} --missed-cleavages {missed} --min-length 7 --max-length 50 --min-mass 0 --max-mass 1000000000 --decoy-format none --clip-nterm-methionine F --overwrite T --output-dir {run}.d {in}" \
-    outdir=.d outputs=.d/generate-peptides.target.txt,.d/generate-peptides.log.txt,.d/generate-peptides.params.txt
 
 # Every candidate on one small input: the evidence for which tools the rest
 # of the suite keeps.
@@ -112,17 +107,38 @@ profile sage-digest trypsin-no-proline
 profile pyopenms trypsin-with-x
 input real human whole
 
-# Crux writes a database's distinct peptides rather than each protein's, so
-# it is screened on its own family, on the screening input.
-family screen-peptides "Screening: distinct tryptic peptides of 10 MiB of Swiss-Prot"
-work list "write the database's distinct peptides as rows"
-lanes zpx,crux
-param profile trypsin-low
-param spec full
-param crux_spec full-digest
-param missed 2
-runs 1
-input real swissprot xsmall
+# Peptidoforms: each tool writes every form of every peptide occurrence, with
+# Carbamidomethyl fixed on C and Oxidation variable on M, at most 2 per form,
+# and its mass. The peptides are Pyteomics' Expasy trypsin for both Python
+# tools (zpx's trypsin); the forms and masses are each library's own.
+forms="{tools}/venv/bin/python -I -B -W ignore {tools}/adapters/python/forms.py"
+causes mass-constants
+forms_mass="weighs residues and modifications with its own constants, within 1 ppm of zpx's exact masses"
+family forms "Peptidoforms of each peptide occurrence of the human proteome"
+look table "Peptidoforms" forms "Every form of every tryptic peptide occurrence of the human proteome, 2 missed cleavages, length 7 to 50, Carbamidomethyl fixed on C and Oxidation variable on M, at most 2 per form, each written with its mass."
+work list "write every peptidoform with its mass as rows"
+lanes zpx,pyopenms
+runs 3
+memory 2G
+param profile trypsin
+command zpx "{bin} digest {in} --digest {profile} --missed 2 --length 7:50 --fixed [Carbamidomethyl]@C --variable [Oxidation]@M --max-variable 2 --format forms"
+command pyopenms "$forms pyopenms {in} 2 7 50 2"
+differ pyopenms mass-constants "$forms_mass"
+input real human whole
+
+# Pyteomics enumerates forms as text, about a hundredfold zpx's time on this
+# input: checked on every version, never timed.
+family forms-pyteomics "Peptidoforms of each peptide occurrence of 1 MiB of Swiss-Prot"
+look table "Peptidoforms, Pyteomics" forms "The same forms from 1 MiB of Swiss-Prot, checked against Pyteomics' isoforms; not timed."
+work list "write every peptidoform with its mass as rows"
+timing off
+lanes zpx,pyteomics
+memory 2G
+param profile trypsin
+command zpx "{bin} digest {in} --digest {profile} --missed 2 --length 7:50 --fixed [Carbamidomethyl]@C --variable [Oxidation]@M --max-variable 2 --format forms"
+command pyteomics "$forms pyteomics {in} 2 7 50 2"
+differ pyteomics mass-constants "$forms_mass"
+input real swissprot tiny
 
 edges full
 
@@ -131,14 +147,31 @@ edges full
 # the database's distinct peptides.
 facts() {
     case "$FAMILY:$LANE" in
-        *peptides:zpx) awk -F'\t' 'NR > 1 { print $6 }' ;;
-        *peptides:crux) cat >/dev/null; cut -f1 "$RUN.d/generate-peptides.target.txt" ;;
+        forms*:zpx) awk -F'\t' 'NR > 1 { printf "%s\t%s\t%s\t%s\t%.3f\n", $2, $3, $4, $6, $7 }' ;;
+        forms*:*) awk -F'\t' '{ printf "%s\t%s\t%s\t%s\t%.3f\n", $1, $2, $3, $4, $5 }' ;;
         *:zpx) awk -F'\t' 'NR > 1 { print $2 "\t" $6 }' ;;
         *:sage-digest) awk -F'\t' 'NR > 1 { print $1 "\t" $3 }' ;;
         *:openms-digestor) cat >/dev/null; awk '/^>/ { id = substr($1, 2); next } { print id "\t" $0 }' "$RUN.fasta" ;;
         *:rpg) cat >/dev/null; awk -F'\t' 'NR > 1 && length($NF) >= 7 && length($NF) <= 50 { split($1, h, " "); print h[1] "\t" $NF }' "$RUN.tsv" ;;
         *) cat ;;
     esac
+}
+
+# The cause of each differing row: in the peptidoform families, a form both
+# sides write whose masses differ by at most 1 ppm beyond rounding is
+# mass-constants; elsewhere, and for every other row, the shared causes.
+classify() {
+    if [[ "$FAMILY" != forms* ]]; then classify_pairs "$CASE_PATH"; return; fi
+    awk -F'\t' '
+        { key = $2 SUBSEP $3 SUBSEP $4 SUBSEP $5; mass[$1, key] = $6; keys[key] }
+        END {
+            for (k in keys) {
+                z = mass["zpx", k]; l = mass["lane", k]; d = z - l; if (d < 0) d = -d
+                if (z != "" && l != "" && d <= z * 1e-6 + 0.0011) count["mass-constants"] += 2
+                else count["unexplained"] += (z != "") + (l != "")
+            }
+            for (c in count) printf "%s\t%d\n", c, count[c]
+        }'
 }
 
 bench_main "$@"
