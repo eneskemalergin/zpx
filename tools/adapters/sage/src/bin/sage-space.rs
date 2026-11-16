@@ -34,7 +34,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "peptides={}\ttargets={}\tdecoys={}", peptides.len(), targets, peptides.len() - targets)?;
     } else {
         for p in &peptides {
-            let names: Vec<&str> = p.proteins.iter().map(|n| n.as_str()).collect();
+            let names: Vec<&str> = p.proteins.iter().map(|n| n.as_ref()).collect();
             writeln!(out, "{}\t{}\t{}\t{}\t{}", p.label(), p, p.monoisotopic, p.proteins.len(), names.join(";"))?;
         }
     }

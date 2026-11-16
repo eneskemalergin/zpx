@@ -7,8 +7,8 @@ tools_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$tools_dir/versions.sh"
 
 usage() {
-    printf '%s\n' 'Usage: tools/install.sh [all|python|sage|openms]' \
-        '       tools/install.sh --check [all|python|sage|openms]' \
+    printf '%s\n' 'Usage: tools/install.sh [all|python|sage|openms|crux|seqkit|decoypyrat]' \
+        '       tools/install.sh --check [all|python|sage|openms|crux|seqkit|decoypyrat]' \
         'Builds local peers; --check runs version and digestion checks without installing.'
 }
 
@@ -22,8 +22,8 @@ if [[ ${1:-} == --help ]]; then usage; exit 0; fi
 if [[ ${1:-} == --check ]]; then check_only=true; shift; fi
 peer=${1:-all}
 [[ $# -le 1 ]] || { usage >&2; exit 2; }
-case $peer in all|python|sage|openms) ;; *) usage >&2; exit 2 ;; esac
-jobs=${TOOL_JOBS:-8}
+case $peer in all|python|sage|openms|crux|seqkit|decoypyrat) ;; *) usage >&2; exit 2 ;; esac
+jobs=${TOOL_JOBS:-4}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail 'TOOL_JOBS must be a positive integer'
 
 check_dir=$(mktemp -d "${TMPDIR:-/var/tmp}/zpx-peers.XXXXXX")
@@ -31,13 +31,11 @@ check_dir=$(mktemp -d "${TMPDIR:-/var/tmp}/zpx-peers.XXXXXX")
 trap 'rm -f -- "$check_dir"/* && rmdir -- "$check_dir"' EXIT
 printf '>one\nAKAKR\n>rev_two\nAK\n' > "$check_dir/input.fa"
 
+# A source archive is pinned by its SHA-256 like any other download, then unpacked once.
 source_tree() {
-    local name=$1 url=$2
-    local archive=$tools_dir/build/downloads/$name.tar.gz
-    if [[ ! -s $archive ]]; then
-        curl --fail --location --retry 2 "$url" --output "$archive.part"
-        mv -- "$archive.part" "$archive"
-    fi
+    local name=$1 url=$2 sha=$3
+    local archive=$tools_dir/build/downloads/$name/$name.tar.gz
+    fetch_pinned "$url" "$sha" "${archive%/*}" "${archive##*/}"
     if [[ ! -d $tools_dir/src/$name ]]; then
         # Unpacked beside its destination and moved there whole; a failed unpack stays for the
         # user to inspect and remove.
@@ -47,6 +45,20 @@ source_tree() {
         tar -xzf "$archive" -C "$unpack" --strip-components=1
         mv -- "$unpack" "$tools_dir/src/$name"
     fi
+}
+
+# A download goes into its own directory, which must not exist yet; a file already there is kept
+# only while its SHA-256 matches the pin.
+fetch_pinned() {
+    local url=$1 sha=$2 dir=$3 file=$4
+    if [[ ! -s $dir/$file ]]; then
+        [[ ! -e $dir ]] || fail "$dir exists without $file; remove it and run again"
+        mkdir -p -- "$dir"
+        curl --fail --location --retry 2 "$url" --output "$dir/$file.part"
+        mv -- "$dir/$file.part" "$dir/$file"
+    fi
+    printf '%s  %s\n' "$sha" "$dir/$file" | sha256sum --check --status ||
+        fail "SHA-256 does not match the pin: $dir/$file"
 }
 
 publish() {
@@ -64,6 +76,7 @@ from pathlib import Path
 import sys
 from pyteomics import parser
 import pyopenms
+from alphabase.protein.fasta import Digest
 
 for requirement in Path(sys.argv[1]).read_text().splitlines():
     name, expected = requirement.split("==")
@@ -81,6 +94,7 @@ for name, expected in (("Trypsin", ["AKPAK", "X", "R"]),
     peptides = []
     digest.digest(pyopenms.AASequence.fromString("AKPAKXR"), peptides, 1, 100)
     assert [p.toUnmodifiedString() for p in peptides] == expected, name
+assert Digest("trypsin_full", 0, 1, 100).cleave_sequence("AKPAKR")[0] == ["AKPAK", "R"]
 print("Python peers: pinned versions and digestion checks passed")
 PY
 }
@@ -129,7 +143,7 @@ check_openms() {
     local bin=$1
     local digestor=$bin/Digestor
     # OpenMS reads its shared data from the source tree, not from a path beside the binary.
-    export OPENMS_DATA_PATH=$tools_dir/src/openms-3.5.0/share/OpenMS
+    export OPENMS_DATA_PATH=$tools_dir/src/$OPENMS_DIR/share/OpenMS
     OPENMS_HOME_PATH=$check_dir "$digestor" --help > "$check_dir/openms-help" 2>&1
     [[ $(awk '$1 == "Version:" { print $2; exit }' "$check_dir/openms-help") == "$OPENMS_VERSION" ]] ||
         fail 'unexpected OpenMS version'
@@ -166,18 +180,19 @@ install_python() {
     fi
     uv --no-cache pip sync --link-mode=copy --python "$tools_dir/venv/bin/python" "$tools_dir/requirements.txt"
     check_python
+    check_rpg "$tools_dir/venv/bin/rpg"
+    publish "$tools_dir/venv/bin/rpg" rpg
 }
 
 install_sage() {
-    source_tree sage-0.14.7 "$SAGE_SOURCE"
-    local manifest=$tools_dir/src/sage-0.14.7/Cargo.toml
+    source_tree "$SAGE_DIR" "$SAGE_SOURCE" "$SAGE_SHA256"
+    local manifest=$tools_dir/src/$SAGE_DIR/Cargo.toml
     export CARGO_HOME=$tools_dir/build/cargo
-    cargo update --manifest-path "$manifest" -p time --precise "$SAGE_TIME_VERSION"
     cargo build --locked --release --manifest-path "$manifest" \
-        --target-dir "$tools_dir/build/sage-0.14.7" -p sage-cli -j "$jobs"
+        --target-dir "$tools_dir/build/$SAGE_DIR" -p sage-cli -j "$jobs"
     cargo build --locked --release --manifest-path "$tools_dir/adapters/sage/Cargo.toml" \
         --target-dir "$tools_dir/build/sage-adapter" -j "$jobs"
-    local sage=$tools_dir/build/sage-0.14.7/release/sage
+    local sage=$tools_dir/build/$SAGE_DIR/release/sage
     local adapter=$tools_dir/build/sage-adapter/release/sage-digest
     local space=$tools_dir/build/sage-adapter/release/sage-space
     strip "$sage"
@@ -190,7 +205,7 @@ install_sage() {
 
 install_openms() {
     command -v patchelf >/dev/null || fail 'native OpenMS install needs patchelf'
-    source_tree openms-3.5.0 "$OPENMS_SOURCE"
+    source_tree "$OPENMS_DIR" "$OPENMS_SOURCE" "$OPENMS_SHA256"
     local prefix=${OPENMS_PREFIX:-$tools_dir/build/openms-deps/usr}
     if [[ -z ${OPENMS_PREFIX:-} ]]; then
         [[ $(rpm -E '%fedora') == 44 && $(uname -m) == x86_64 ]] ||
@@ -213,12 +228,13 @@ install_openms() {
             rpm2cpio "$rpm_dir/$package.rpm" | (cd "$tools_dir/build/openms-deps" && cpio -idmu --quiet)
         done
     fi
-    local build=$tools_dir/build/openms-3.5.0
-    cmake -S "$tools_dir/src/openms-3.5.0" -B "$build" -G Ninja \
+    local build=$tools_dir/build/$OPENMS_DIR
+    cmake -S "$tools_dir/src/$OPENMS_DIR" -B "$build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$prefix" \
         -DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags \
-        -DBOOST_USE_STATIC=OFF -DWITH_GUI=OFF -DENABLE_DOCS=OFF \
+        -DBOOST_USE_STATIC=OFF -DARROW_USE_STATIC=OFF -DWITH_GUI=OFF -DENABLE_DOCS=OFF \
         -DENABLE_TDL=OFF -DENABLE_UPDATE_CHECK=OFF -DHAS_XSERVER=OFF \
+        -DWITH_OPENTIMS=OFF -DWITH_THERMO_RAW=OFF \
         -DGIT_TRACKING=OFF -DOPENMS_GIT_SHORT_REFSPEC="$OPENMS_TAG" \
         -DOPENMS_GIT_SHORT_SHA1="${OPENMS_COMMIT:0:7}"
     cmake --build "$build" --target "${openms_tools[@]}" --parallel "$jobs"
@@ -233,6 +249,120 @@ install_openms() {
     for tool in "${openms_tools[@]}"; do publish "$build/bin/$tool" "$tool"; done
 }
 
+check_rpg() {
+    local rpg=$1
+    "$rpg" -s AKPAKR -e Trypsin -t 0 -f tsv -n -o "$check_dir/rpg.tsv" > /dev/null 2>&1 ||
+        fail 'RPG digestion check failed'
+    [[ $(awk -F'\t' 'NR > 1 { print $8 }' "$check_dir/rpg.tsv" | paste -sd' ') == 'AKPAK R' ]] ||
+        fail 'unexpected RPG digestion'
+    printf '%s\n' 'RPG: digestion check passed'
+}
+
+check_crux() {
+    local crux=$1
+    [[ $("$crux" version 2>/dev/null | awk '$1 == "Crux" && $2 == "version" { print $3; exit }') == "$CRUX_VERSION"-* ]] ||
+        fail 'unexpected Crux version'
+    printf '>one\nMAKAGDLLA\n' > "$check_dir/crux-input.fa"
+    "$crux" generate-peptides --enzyme trypsin --digestion full-digest --missed-cleavages 0 \
+        --min-length 1 --max-length 50 --min-mass 0 --max-mass 100000 --decoy-format peptide-reverse \
+        --keep-terminal-aminos C --overwrite T --output-dir "$check_dir" "$check_dir/crux-input.fa" \
+        > "$check_dir/crux.log" 2>&1 || { cat "$check_dir/crux.log" >&2; fail 'Crux generate-peptides check failed'; }
+    cut -f1 "$check_dir/generate-peptides.target.txt" | LC_ALL=C sort > "$check_dir/crux-targets.out"
+    printf 'AGDLLA\nMAK\n' > "$check_dir/crux-targets.expected"
+    cmp -- "$check_dir/crux-targets.expected" "$check_dir/crux-targets.out"
+    cut -f1 "$check_dir/generate-peptides.decoy.txt" | LC_ALL=C sort > "$check_dir/crux-decoys.out"
+    printf 'AMK\nLLDGAA\n' > "$check_dir/crux-decoys.expected"
+    cmp -- "$check_dir/crux-decoys.expected" "$check_dir/crux-decoys.out"
+    printf '%s\n' 'Crux: version, digestion, and peptide-reverse decoy checks passed'
+}
+
+check_seqkit() {
+    local seqkit=$1
+    [[ $("$seqkit" version) == "seqkit v$SEQKIT_VERSION" ]] || fail 'unexpected seqkit version'
+    [[ $("$seqkit" stats -T "$check_dir/input.fa" | awk -F'\t' 'NR == 2 { print $4 "\t" $5 }') == $'2\t7' ]] ||
+        fail 'unexpected seqkit stats'
+    printf '>a\nAK\n>b\nAK\n' > "$check_dir/seqkit-dup.fa"
+    [[ $("$seqkit" rmdup -s "$check_dir/seqkit-dup.fa" 2> /dev/null | grep -c '^>') == 1 ]] ||
+        fail 'unexpected seqkit rmdup'
+    printf '%s\n' 'seqkit: version, stats, and duplicate-sequence checks passed'
+}
+
+check_decoypyrat() {
+    local wrapper=$1
+    "$wrapper" -h > /dev/null || fail 'DecoyPyrat does not run'
+    printf '>one\nMAKAGDLLA\n' > "$check_dir/decoypyrat-input.fa"
+    "$wrapper" "$check_dir/decoypyrat-input.fa" -x -i -l 1 -t "$check_dir/decoypyrat.tmp" \
+        -o "$check_dir/decoypyrat.fa" > "$check_dir/decoypyrat.log" 2>&1 || {
+            cat "$check_dir/decoypyrat.log" >&2
+            fail 'DecoyPyrat check failed'
+        }
+    printf '>XXX_1\nALLDGKAAM\n' > "$check_dir/decoypyrat.expected"
+    cmp -- "$check_dir/decoypyrat.expected" "$check_dir/decoypyrat.fa"
+    printf '%s\n' 'DecoyPyrat: help and reverse-switch fixture checks passed'
+}
+
+install_crux() {
+    local archive_dir=$tools_dir/build/downloads/crux-$CRUX_VERSION file=${CRUX_URL##*/}
+    fetch_pinned "$CRUX_URL" "$CRUX_SHA256" "$archive_dir" "$file"
+    local dest=$tools_dir/build/crux-$CRUX_VERSION
+    local crux=$dest/crux-$CRUX_VERSION.Linux.x86_64/bin/crux
+    if [[ ! -x $crux ]]; then
+        # Unpacked beside its destination and moved there whole; a failed unpack stays for the
+        # user to inspect and remove.
+        local unpack=$dest.part
+        [[ ! -e $dest ]] || fail "$dest exists without a Crux binary; remove it and run again"
+        [[ ! -e $unpack ]] || fail "an earlier unpack failed; remove $unpack and run again"
+        mkdir "$unpack"
+        unzip -q "$archive_dir/$file" -d "$unpack"
+        mv -- "$unpack" "$dest"
+    fi
+    check_crux "$crux"
+    publish "$crux" crux
+}
+
+install_seqkit() {
+    local archive_dir=$tools_dir/build/downloads/seqkit-$SEQKIT_VERSION file=${SEQKIT_URL##*/}
+    fetch_pinned "$SEQKIT_URL" "$SEQKIT_SHA256" "$archive_dir" "$file"
+    local dest=$tools_dir/build/seqkit-$SEQKIT_VERSION
+    if [[ ! -x $dest/seqkit ]]; then
+        [[ ! -e $dest ]] || fail "$dest exists without seqkit; remove it and run again"
+        mkdir "$dest"
+        tar -xzf "$archive_dir/$file" -C "$dest" seqkit
+    fi
+    check_seqkit "$dest/seqkit"
+    publish "$dest/seqkit" seqkit
+}
+
+install_decoypyrat() {
+    local archive_dir=$tools_dir/build/downloads/decoypyrat-$DECOYPYRAT_VERSION
+    local file=DecoyPYrat-${DECOYPYRAT_COMMIT:0:8}.tar.gz
+    fetch_pinned "$DECOYPYRAT_URL" "$DECOYPYRAT_SHA256" "$archive_dir" "$file"
+    local src=$tools_dir/src/decoypyrat-$DECOYPYRAT_VERSION
+    if [[ ! -d $src ]]; then
+        local unpack=$src.part
+        [[ ! -e $unpack ]] || fail "an earlier unpack failed; remove $unpack and run again"
+        mkdir "$unpack"
+        tar -xzf "$archive_dir/$file" -C "$unpack" --strip-components=1
+        mv -- "$unpack" "$src"
+    fi
+    grep -qx "version = '$DECOYPYRAT_VERSION'" "$src/setup.py" || fail 'unexpected DecoyPyrat source'
+    # DecoyPyrat's script has no interpreter line and imports nothing beyond the standard library,
+    # so the wrapper runs it with the tools Python in isolated mode. It finds the tree from its own
+    # location, which is reached through the link in tools/bin.
+    local dest=$tools_dir/build/decoypyrat-$DECOYPYRAT_VERSION
+    mkdir -p "$dest"
+    {
+        printf '%s\n' '#!/usr/bin/env bash' \
+            'here=$(CDPATH= cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")" && pwd -P)'
+        printf 'exec "$here/../../venv/bin/python" -I -B "$here/../../src/decoypyrat-%s/decoypyrat/decoyPYrat.py" "$@"\n' \
+            "$DECOYPYRAT_VERSION"
+    } > "$dest/decoypyrat.part"
+    chmod +x -- "$dest/decoypyrat.part"
+    mv -f -- "$dest/decoypyrat.part" "$dest/decoypyrat"
+    check_decoypyrat "$dest/decoypyrat"
+    publish "$dest/decoypyrat" decoypyrat
+}
+
 if ! $check_only; then
     mkdir -p "$tools_dir/bin" "$tools_dir/src" "$tools_dir/build/downloads"
     exec 9> "$tools_dir/build/install.lock"
@@ -240,13 +370,16 @@ if ! $check_only; then
 fi
 
 peers=("$peer")
-if [[ $peer == all ]]; then peers=(python sage openms); fi
+if [[ $peer == all ]]; then peers=(python sage openms crux seqkit decoypyrat); fi
 for peer in "${peers[@]}"; do
     if $check_only; then
         case $peer in
-            python) check_python ;;
+            python) check_python; check_rpg "$tools_dir/bin/rpg" ;;
             sage) check_sage "$tools_dir/bin/sage" "$tools_dir/bin/sage-digest" "$tools_dir/bin/sage-space" ;;
             openms) check_openms "$tools_dir/bin" ;;
+            crux) check_crux "$tools_dir/bin/crux" ;;
+            seqkit) check_seqkit "$tools_dir/bin/seqkit" ;;
+            decoypyrat) check_decoypyrat "$tools_dir/bin/decoypyrat" ;;
         esac
     else
         "install_$peer"

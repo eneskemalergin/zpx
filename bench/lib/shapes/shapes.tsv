@@ -1,0 +1,12 @@
+id	engine	length	tiers	options	description
+uniform	random	400	tiny,xsmall	-	Proteins of 400 residues
+titin	random	34350	tiny,xsmall	-	Proteins of 34,350 residues, the length of titin
+short	random	30	tiny,xsmall	-	Proteins of 30 residues
+repeats	repeats	400	tiny,xsmall	-	Low-complexity proteins of poly-K, KR repeats, and poly-Q runs
+ambiguous	random	400	tiny,xsmall	ambiguous=0.01	Proteins with B, J, X, Z, U, and O at 1 percent each
+duplicates	random	400	tiny,xsmall	dupseq=0.3,dupid=0.05	30 percent repeated sequences, 5 percent repeated identifiers
+decoy-mixed	random	400	tiny,xsmall	decoys=rev_	Every second record the reversed previous one, tagged rev_
+crlf	derive	-	whole	source=human,form=crlf	Human with CRLF line ends
+lowercase	derive	-	whole	source=human,form=lowercase	Human with lowercase residues
+unwrapped	derive	-	whole	source=human,form=unwrapped	Human with each sequence on one line
+human-decoys	derive	-	whole	source=human,form=decoys	Human with each protein followed by its reverse, tagged rev_

@@ -23,10 +23,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(_) => return Err("expected semi as the optional seventh argument".into()),
     };
     let (cleave, restrict) = match args[1].as_str() {
-        "sage:trypsin" => ("KR", Some('P')),
-        "sage:trypsin_p" => ("KR", None),
-        "sage:lysc" => ("K", Some('P')),
-        "sage:lysc_p" => ("K", None),
+        "sage:trypsin" => ("KR", "P"),
+        "sage:trypsin_p" => ("KR", ""),
+        "sage:lysc" => ("K", "P"),
+        "sage:lysc_p" => ("K", ""),
         _ => return Err("unknown Sage profile".into()),
     };
     let missed: u8 = args[2].parse()?;
@@ -44,7 +44,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         missed_cleavages: missed,
         min_len,
         max_len,
-        enyzme: Enzyme::new(cleave, restrict, true, semi),
+        enzyme: Enzyme::new(cleave, restrict, true, semi),
     };
     let rows = args[5] == "tsv";
     let mut out = BufWriter::new(io::stdout().lock());

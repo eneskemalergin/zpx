@@ -21,18 +21,18 @@ tools/install.sh all
 tools/install.sh --check all
 ```
 
-Use `python`, `sage`, or `openms` instead of `all` to select one installation. Both scripts resolve the repository from their own location. `install.sh --check` verifies existing installations using version checks and small digestion fixtures; it does not download or rebuild them.
+Use `python`, `sage`, `openms`, `crux`, `seqkit`, or `decoypyrat` instead of `all` to select one installation. Both scripts resolve the repository from their own location. `install.sh --check` verifies existing installations using version checks and small digestion fixtures; it does not download or rebuild them.
 
-- [requirements.txt](requirements.txt) pins Pyteomics, pyOpenMS, and their Python dependencies.
-- [versions.sh](versions.sh) pins Sage and native OpenMS source revisions, expected executable versions, and native dependency packages.
+- [requirements.txt](requirements.txt) pins Pyteomics, pyOpenMS, AlphaBase (with its `numba` extra), RPG, matplotlib, and their Python dependencies.
+- [versions.sh](versions.sh) pins the Sage and OpenMS source revisions, the Crux and seqkit release archives, and the DecoyPyrat source, each with its SHA-256, plus expected executable versions and OpenMS's native dependency packages.
 - [adapters/sage/](adapters/sage/) contains two callers of `sage-core` and their Cargo lockfile: `sage-digest`, Sage's digest alone, and `sage-space`, Sage's peptide database build without its fragment index.
-- [adapters/python/](adapters/python/) holds the Python lanes: `digest.py`, `decoy.py`, `check.py`, and `forms.py`, each running one job with Pyteomics or pyOpenMS.
+- [adapters/python/](adapters/python/) holds the Python lanes: `digest.py`, `decoy.py`, `check.py`, and `forms.py`, each running one job with Pyteomics, pyOpenMS, or (for `digest.py`) AlphaBase.
 
-The installed executables are linked from `tools/bin/`: `sage`, `sage-digest`, `sage-space`, and OpenMS's `Digestor`, `DecoyDatabase`, and `FileInfo`.
+The installed executables are linked from `tools/bin/`: `sage`, `sage-digest`, `sage-space`, OpenMS's `Digestor`, `DecoyDatabase`, and `FileInfo`, `crux`, `seqkit`, `decoypyrat` (a wrapper that runs its script with the tools Python), and `rpg`.
 
 Python installation needs `uv` and an interpreter with compatible wheels. Sage installation needs Rust/Cargo and `strip`. Native OpenMS installation needs CMake, Ninja, a C++ toolchain, and `patchelf`, which gives the built executable a path relative to its own location. The installer also uses `curl`, `tar`, and `flock`.
 
-The default OpenMS dependency recipe requires Fedora 44 x86_64, with `dnf`, `rpmkeys`, `rpm2cpio`, and `cpio`. It verifies downloaded RPM signatures and unpacks dependencies locally. Set `OPENMS_PREFIX` to an existing development-dependency prefix to use another setup. The recipe does not install system packages.
+The default OpenMS dependency recipe requires Fedora 44 x86_64, with `dnf`, `rpmkeys`, `rpm2cpio`, and `cpio`. It verifies downloaded RPM signatures and unpacks dependencies locally. OpenMS 3.6 also needs Apache Arrow and Parquet 23 or newer, linked shared; the build turns off its Bruker and Thermo raw-file readers, which would fetch more code at configure time, and still fetches three pinned header-only libraries (pylmcf, wnet, wnetalign) while it configures. Set `OPENMS_PREFIX` to an existing development-dependency prefix to use another setup. The recipe does not install system packages.
 
 `TOOL_JOBS` sets parallel build jobs (default 8). `PYTHON` selects the interpreter used to create the Python environment. Installation does not activate an environment or change shell startup files.
 
@@ -40,9 +40,9 @@ Each installation must pass its checks before executable links are created. The 
 
 ### What the checks establish
 
-The Python check verifies pinned distribution versions and small Pyteomics and pyOpenMS digestion examples. The Sage check verifies its version, the digest adapter's four profiles, per-protein duplicate handling, decoy-tagged input records, and output, and the database build's counts on a small protein. The native OpenMS check verifies the version token, Trypsin/P peptide multiplicities, a peptide-level reversed decoy, and a FASTA statistics report.
+The Python check verifies pinned distribution versions and small Pyteomics, pyOpenMS, and AlphaBase digestion examples, and the RPG check one RPG digestion. The Sage check verifies its version, the digest adapter's four profiles, per-protein duplicate handling, decoy-tagged input records, and output, and the database build's counts on a small protein. The native OpenMS check verifies the version token, Trypsin/P peptide multiplicities, a peptide-level reversed decoy, and a FASTA statistics report. The Crux check verifies its version, a digestion, and peptide-reversed decoys; the seqkit check its version, statistics, and duplicate removal; the DecoyPyrat check one reversed and switched protein.
 
-These checks do not compare complete datasets with `zpx`. The installer reuses cached archives and source directories without authenticating their contents against the pinned revisions. OpenMS's revision string is supplied by the build recipe. Version strings and passing fixtures do not prove that cached source or an executable matches an upstream commit.
+These checks do not compare complete datasets with `zpx`. Every downloaded archive is checked against its pinned SHA-256 before use; a source directory already unpacked is reused as it is. OpenMS's revision string is supplied by the build recipe. Version strings and passing fixtures do not prove that cached source or an executable matches an upstream commit.
 
 ## Run the Sage adapter
 
