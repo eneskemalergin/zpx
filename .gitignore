@@ -2,6 +2,8 @@
 .zig*
 zig*
 
+__pycache__/
+
 # Development related folder
 experiments/
 data/

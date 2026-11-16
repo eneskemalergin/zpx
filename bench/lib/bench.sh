@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Benchmark core, sourced by bench/SUITE/run.sh. A suite declares its job,
-# lanes, families, and inputs, and defines its facts in facts.sh; this file
+# lanes, families, and inputs, and defines its facts function; this file
 # checks every lane's output against the truth, times the lanes that passed in
 # zebrac batches through zexec, keeps and reuses every result, and writes the
 # report tables that report.sh and plot.py turn into the suite's README.
@@ -22,10 +22,17 @@ ZPX_DEFAULT="$REPO/zig-out/bin/zpx"
 ZPX="${ZPX:-$ZPX_DEFAULT}"
 BENCH_CPU="${BENCH_CPU:-4}"
 BENCH_MEM="${BENCH_MEM:-4G}"
-BENCH_JOBS="${BENCH_JOBS:-4}"
+# Checks and edge runs are not measurements, so they run in parallel: up to
+# BENCH_CHECK_CORES threads at once (a check is two, the lane and zpx beside
+# it; an edge run is one), admitted while the memory caps of the running jobs
+# fit BENCH_LIMIT_MEM. A check caps its lane at BENCH_CHECK_MEM (or the
+# family's `memory`) and zpx at 256M; an edge run caps its lane at 512M.
+BENCH_CHECK_CORES="${BENCH_CHECK_CORES:-16}"
+BENCH_CHECK_MEM="${BENCH_CHECK_MEM:-1G}"
+CHECK_ZPX_MEM=256M EDGE_MEM=512M
 BENCH_MAX_CORES="${BENCH_MAX_CORES:-8}"
-# BENCH_RUNS=N gives every batch N measured runs whatever its time: a smoke
-# run, which the report names as such. Unset, the count follows the time.
+# BENCH_RUNS=N gives every batch N measured runs: a smoke run, which the
+# report names as such. Unset, a batch takes 5 or its family's `runs N`.
 # The most cores and memory that any batch, check pool, or memory cap may take.
 # A run that needs more raises these for that run alone.
 BENCH_LIMIT_CORES="${BENCH_LIMIT_CORES:-8}"
@@ -58,28 +65,71 @@ die() {
     log "$STAGE" STOP "$*"
     exit 1
 }
+duration() { if (($1 >= 60)); then printf '%d min %d s' $(($1 / 60)) $(($1 % 60)); else printf '%d s' "$1"; fi; }
+
+# A run's own log file in results/logs/, with results/latest.log pointing at
+# it, and its line in results/runs.tsv: start, end, mode, revision, batches
+# timed and reused, highest load, outcome, and log. All of the run's stderr
+# (log lines, build output, tool failures) goes through one awk that shows it
+# and appends it, without color, to the log file; the exit trap writes the
+# run's line and waits for that awk, also when a run stops.
+LOG_FILE="" LOG_PID="" RUN_MODE="" RUN_T0=0 RUN_STARTED="" RUN_REV=""
+run_start() { # mode
+    local load
+    RUN_MODE="$1" RUN_T0=$SECONDS
+    mkdir -p -- "$RESULTS/logs"
+    local stem n=1
+    printf -v stem '%s/logs/%(%Y%m%d-%H%M%S)T-%s' "$RESULTS" -1 "$1"
+    LOG_FILE="$stem.log"
+    while [[ -e "$LOG_FILE" ]]; do n=$((n + 1)) LOG_FILE="$stem-$n.log"; done
+    ln -sfn -- "logs/${LOG_FILE##*/}" "$RESULTS/latest.log"
+    exec 2> >(awk -v file="$LOG_FILE" '{ print > "/dev/stderr"; line = $0; gsub(/\033\[[0-9;]*m/, "", line); print line >> file; fflush() }')
+    LOG_PID=$!
+    printf -v RUN_STARTED '%(%Y-%m-%d %H:%M:%S)T' -1
+    RUN_REV="$(git -C "$REPO" rev-parse --short HEAD)"
+    [[ -z "$(git -C "$REPO" status --porcelain -- src build.zig build.zig.zon bench tools | awk 'NR == 1')" ]] || RUN_REV+="+modified"
+    read -r load _ </proc/loadavg
+    trap 'run_end $?' EXIT
+    log run START "$SUITE $1 at $RUN_REV, load $load; log ${LOG_FILE#"$REPO"/}"
+    clear_stale_scratch
+}
+run_end() { # exit status
+    local outcome=ok end batches=""
+    ((${1:-0} == 0)) || outcome=stopped
+    printf -v end '%(%Y-%m-%d %H:%M:%S)T' -1
+    ((N_TIMED + N_CACHED == 0)) || batches=", $N_TIMED batches timed and $N_CACHED reused"
+    log run END "$RUN_MODE $outcome after $(duration $((SECONDS - RUN_T0)))$batches"
+    [[ -f "$RESULTS/runs.tsv" ]] || printf 'start\tend\tmode\trevision\ttimed\treused\tload_max\toutcome\tlog\n' >"$RESULTS/runs.tsv"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$RUN_STARTED" "$end" "$RUN_MODE" "$RUN_REV" "$N_TIMED" "$N_CACHED" \
+        "${LOAD_MAX:--}" "$outcome" "${LOG_FILE##*/}" >>"$RESULTS/runs.tsv"
+    exec 2>&-
+    wait "$LOG_PID" 2>/dev/null || true
+}
 
 # --- registry -----------------------------------------------------------------
 # Every tool a suite can use, one line each: id, path, the files or
 # directories whose contents are part of the tool (adapters, pins), family,
-# label, light and dark color, and marker shape. This order is the order of
+# label, light and dark color, and marker shape. Color follows the
+# implementation language: Zig orange for zpx, rust reds for Rust, pinks for
+# C++, blues for Python, Go's cyan; tools of one language step lighter or
+# darker and differ by shape. This order is the order of
 # every table and legend unless a suite declares its own. BENCH_REGISTRY=FILE
 # reads the same columns from FILE instead.
 REGISTRY="$(cat <<'TOOLS'
 id	path	deps	family	label	light	dark	shape
 zpx	zig-out/bin/zpx	-	zpx	zpx	#f7a41d	#f7a41d	circle
-sage-digest	tools/bin/sage-digest	-	sage	Sage	#a71b15	#d64d40	square
-sage-space	tools/bin/sage-space	-	sage	Sage	#a71b15	#d64d40	square
-openms-digestor	tools/bin/Digestor	-	openms	OpenMS Digestor	#0d4bb9	#3d7aed	diamond
-openms-decoydatabase	tools/bin/DecoyDatabase	-	openms	OpenMS DecoyDatabase	#0d4bb9	#3d7aed	triangle
-openms-fileinfo	tools/bin/FileInfo	-	openms	OpenMS FileInfo	#0d4bb9	#3d7aed	triangle-down
-pyteomics	tools/venv/bin/python	tools/requirements.txt,tools/adapters/python	pyteomics	Pyteomics	#468b5d	#75ba8a	plus
-pyopenms	tools/venv/bin/python	tools/requirements.txt,tools/adapters/python	pyopenms	pyOpenMS	#3d9eca	#73d2ff	star
-crux	tools/bin/crux	-	crux	Crux	#a16695	#c688b9	cross
-rpg	tools/bin/rpg	tools/requirements.txt	rpg	RPG	#6f6f6f	#b8b8b8	diamond
-alphabase	tools/venv/bin/python	tools/requirements.txt,tools/adapters/python	alphabase	AlphaBase	#8a3150	#ca6b88	triangle
-decoypyrat	tools/bin/decoypyrat	tools/src/decoypyrat-1.0.1	decoypyrat	DecoyPyrat	#6f6f6f	#b8b8b8	circle
-seqkit	tools/bin/seqkit	-	seqkit	seqkit	#6f6f6f	#b8b8b8	square
+sage-digest	tools/bin/sage-digest	-	sage	Sage	#b7410e	#e0703a	square
+sage-space	tools/bin/sage-space	-	sage	Sage	#b7410e	#e0703a	square
+openms-digestor	tools/bin/Digestor	-	openms	OpenMS Digestor	#a61e4d	#f478a2	diamond
+openms-decoydatabase	tools/bin/DecoyDatabase	-	openms	OpenMS DecoyDatabase	#a61e4d	#f478a2	triangle
+openms-fileinfo	tools/bin/FileInfo	-	openms	OpenMS FileInfo	#a61e4d	#f478a2	triangle-down
+pyteomics	tools/venv/bin/python	tools/requirements.txt,tools/adapters/python	pyteomics	Pyteomics	#3572a5	#6ea8e8	plus
+pyopenms	tools/venv/bin/python	tools/requirements.txt,tools/adapters/python	pyopenms	pyOpenMS	#173e6e	#b3d1f5	star
+crux	tools/bin/crux	-	crux	Crux	#d6336c	#f9a3c0	cross
+rpg	tools/bin/rpg	tools/requirements.txt	rpg	RPG	#24496f	#8eb3dd	diamond
+alphabase	tools/venv/bin/python	tools/requirements.txt,tools/adapters/python	alphabase	AlphaBase	#5b8fd0	#3d7cc9	triangle
+decoypyrat	tools/bin/decoypyrat	tools/src/decoypyrat-1.0.1	decoypyrat	DecoyPyrat	#3572a5	#6ea8e8	circle
+seqkit	tools/bin/seqkit	-	seqkit	seqkit	#007d9c	#00add8	square
 TOOLS
 )"
 declare -A REG_PATH=() REG_DEPS=() REG_FAMILY=() REG_LABEL=() REG_LIGHT=() REG_DARK=() REG_SHAPE=() REG_ORDER=()
@@ -107,7 +157,7 @@ declare -A LANE_CLASS=() LANE_TMPL=() LANE_NOTE=() LANE_HEADLINE=() LANE_OUTS=()
 declare -A DESCRIBE=() GROUP_OF=()
 GROUP_LIST=()
 declare -A FAM_TITLE=() FAM_WORK=() FAM_WORK_TEXT=() FAM_LANES=() FAM_INPUTS=() FAM_PARAMS=() FAM_VARY=()
-declare -A FAM_MEM=() FAM_TIMING=() FAM_TMPL=() FAM_CMP=() FAM_PROFILE=() FAM_DIFFER=() DIFFER_TEXT=()
+declare -A FAM_MEM=() FAM_RUNS=() FAM_TIMING=() FAM_LOOK=() FAM_HEADING=() FAM_SHORT=() FAM_LEAD=() FAM_TMPL=() FAM_CMP=() FAM_PROFILE=() FAM_DIFFER=() DIFFER_TEXT=()
 
 job() { JOB="$1"; }
 truth() { TRUTH="$1"; }
@@ -156,6 +206,8 @@ family() {
     FAMILIES+=("$name") CUR_FAMILY="$name"
     FAM_TITLE[$name]="${2:-}" FAM_WORK[$name]="" FAM_WORK_TEXT[$name]="" FAM_LANES[$name]="" FAM_INPUTS[$name]=""
     FAM_PARAMS[$name]="" FAM_VARY[$name]="" FAM_TIMING[$name]=on
+    if [[ "$name" == screen* ]]; then FAM_LOOK[$name]=screen; else FAM_LOOK[$name]=main; fi
+    FAM_HEADING[$name]="${2:-}" FAM_SHORT[$name]="$name" FAM_LEAD[$name]=""
 }
 # The declarations below belong to the family declared last.
 in_family() {
@@ -194,6 +246,23 @@ differ() {
 }
 # timing off: the family is checked and reported, never timed.
 timing() { in_family timing || return 0; FAM_TIMING[$CUR_FAMILY]="$1"; }
+# look KIND "HEADING" SHORT "LEAD": how the README shows the family. KIND is
+# main (zpx's own time and memory, the others as multiples), param (a figure
+# over the varied parameter), scaling (a sweep of input sizes), or table (the
+# multiples alone). HEADING names its section (the title by default), SHORT
+# its rows in shared tables and figures (the family's name by default), LEAD
+# the line under the heading. A family without a look is main. A family named screen*
+# is the screening of every candidate and takes no look.
+look() {
+    in_family look || return 0
+    FAM_LOOK[$CUR_FAMILY]="$1"
+    [[ -z "${2:-}" ]] || FAM_HEADING[$CUR_FAMILY]="$2"
+    [[ -z "${3:-}" ]] || FAM_SHORT[$CUR_FAMILY]="$3"
+    FAM_LEAD[$CUR_FAMILY]="${4:-}"
+}
+# runs N: every batch of the family takes N measured runs instead of 5 (a
+# screening family takes 1, a family of long runs 3).
+runs() { in_family runs || return 0; FAM_RUNS[$CUR_FAMILY]="$1"; }
 # word KEY "TEXT": a phrase the report takes from the suite.
 declare -A WORD=()
 word() { WORD[$1]="$2"; }
@@ -331,7 +400,8 @@ validate() {
     local -A seen=()
     [[ -n "$JOB" ]] || errs+=("job is not declared")
     [[ -n "$TRUTH" ]] || errs+=("truth is not declared")
-    [[ "$BENCH_JOBS" =~ ^[1-9][0-9]*$ ]] || errs+=("BENCH_JOBS must be a positive count")
+    [[ "$BENCH_CHECK_CORES" =~ ^[1-9][0-9]*$ ]] || errs+=("BENCH_CHECK_CORES must be a positive count")
+    check_size BENCH_CHECK_MEM "$BENCH_CHECK_MEM"
     [[ "$BENCH_CPU" =~ ^[0-9]+$ ]] || errs+=("BENCH_CPU must be a CPU number")
     if [[ "$BENCH_MAX_CORES" =~ ^[1-9][0-9]*$ && "$BENCH_LIMIT_CORES" =~ ^[1-9][0-9]*$ ]]; then
         ((BENCH_MAX_CORES <= BENCH_LIMIT_CORES)) || errs+=("BENCH_MAX_CORES $BENCH_MAX_CORES is above BENCH_LIMIT_CORES ($BENCH_LIMIT_CORES)")
@@ -364,11 +434,20 @@ validate() {
         [[ -z "${seen[$fam]:-}" ]] || errs+=("family $fam is declared twice")
         seen[$fam]=1
         [[ -n "${FAM_TITLE[$fam]}" ]] || errs+=("family $fam has no title")
+        case "${FAM_LOOK[$fam]}" in
+            screen) [[ "$fam" == screen* ]] || errs+=("family $fam: look screen belongs to a family named screen*") ;;
+            main | param | scaling | table)
+                [[ "$fam" != screen* ]] || errs+=("family $fam: a screening family takes no look")
+                [[ "${FAM_LOOK[$fam]}" != param || -n "${FAM_VARY[$fam]}" ]] || errs+=("family $fam: look param needs a vary")
+                ;;
+            *) errs+=("family $fam: look must be main, param, scaling, or table") ;;
+        esac
         [[ -n "${FAM_WORK[$fam]}" && "$WORKS" == *" ${FAM_WORK[$fam]} "* ]] || errs+=("family $fam: work must be one of${WORKS% }")
         [[ -n "${FAM_WORK_TEXT[$fam]}" ]] || errs+=("family $fam: work needs its text")
         [[ -n "${FAM_LANES[$fam]}" ]] || errs+=("family $fam declares no lanes")
         [[ -n "${FAM_INPUTS[$fam]}" ]] || errs+=("family $fam declares no inputs")
         [[ "${FAM_TIMING[$fam]}" =~ ^(on|off)$ ]] || errs+=("family $fam: timing must be off")
+        [[ -z "${FAM_RUNS[$fam]:-}" || "${FAM_RUNS[$fam]}" =~ ^[0-9]*[13579]$ ]] || errs+=("family $fam: runs must be an odd count")
         [[ ! -v "FAM_MEM[$fam]" ]] || check_size "family $fam: memory" "${FAM_MEM[$fam]}"
         known=" bin in run tools profile ${FAM_VARY[$fam]%% *} "
         for kv in ${FAM_PARAMS[$fam]}; do known+="${kv%%=*} "; done
@@ -457,7 +536,7 @@ run_init() {
             [[ -e "$REPO/$dep" ]] || issue lane "$name: $dep is missing"
         done
     done
-    missing="$(cases | cut -f3 | sort -u | while read -r p; do [[ -f "$p" ]] || printf '%s\n' "${p#"$REPO"/}"; done | head -3)"
+    missing="$(cases | cut -f3 | sort -u | while read -r p; do [[ -f "$p" ]] || printf '%s\n' "${p#"$REPO"/}"; done | awk 'NR <= 3')"
     [[ -z "$missing" ]] || issue stop "declared input missing: ${missing//$'\n'/, }"
     read -r load _ </proc/loadavg
     awk -v l="$load" -v c="$BENCH_LIMIT_CORES" 'BEGIN { exit !(l > c) }' && issue note "load average $load is above the $BENCH_LIMIT_CORES-core budget"
@@ -516,16 +595,32 @@ in_scope() { # quota memory command...
     systemd-run --user --scope -q -p "CPUQuota=$quota" -p "MemoryMax=$memory" -p MemorySwapMax=0 -- "$@"
 }
 
-# Parallel checks share the memory budget: each runs under BENCH_MEM, so at
-# most BENCH_LIMIT_MEM / BENCH_MEM of them run at once.
-check_jobs() {
-    local by_mem=$(($(to_bytes "$BENCH_LIMIT_MEM") / $(to_bytes "$BENCH_MEM")))
-    ((by_mem >= 1)) || by_mem=1
-    printf '%s\n' $((BENCH_JOBS < by_mem ? BENCH_JOBS : by_mem))
+# The pool of parallel check and edge jobs: a job starts once its threads and
+# memory cap fit beside the running ones (BENCH_CHECK_CORES, BENCH_LIMIT_MEM).
+declare -A POOL_CORES=() POOL_BYTES=()
+POOL_USED_CORES=0 POOL_USED_BYTES=0
+pool_reap() {
+    local done=""
+    wait -n -p done "${!POOL_CORES[@]}" || true
+    [[ -n "$done" && -v "POOL_CORES[$done]" ]] || return 0
+    POOL_USED_CORES=$((POOL_USED_CORES - POOL_CORES[$done])) POOL_USED_BYTES=$((POOL_USED_BYTES - POOL_BYTES[$done]))
+    unset "POOL_CORES[$done]" "POOL_BYTES[$done]"
 }
+pool_admit() { # cores bytes: waits until a job of that size fits
+    local limit
+    limit="$(to_bytes "$BENCH_LIMIT_MEM")"
+    while ((${#POOL_CORES[@]} > 0 && (POOL_USED_CORES + $1 > BENCH_CHECK_CORES || POOL_USED_BYTES + $2 > limit))); do pool_reap; done
+}
+pool_add() { # pid cores bytes
+    POOL_CORES[$1]="$2" POOL_BYTES[$1]="$3"
+    POOL_USED_CORES=$((POOL_USED_CORES + $2)) POOL_USED_BYTES=$((POOL_USED_BYTES + $3))
+}
+pool_drain() { while ((${#POOL_CORES[@]} > 0)); do pool_reap; done; }
 
 # A scratch directory under /var/tmp, removed by clear_scratch.
-scratch_dir() { mktemp -d "/var/tmp/zpx-bench-$1.XXXXXX"; }
+# Named after the run's process, so a later run can tell a stopped run's
+# directories from a live one's.
+scratch_dir() { mktemp -d "/var/tmp/zpx-run-$$-$1.XXXXXX"; }
 # Removes the files a run left in its scratch directory and in the named
 # subdirectories, then the directories. A subdirectory nobody named stays,
 # with a note, instead of being removed blind.
@@ -539,6 +634,22 @@ clear_scratch() { # dir [subdirectory...]
     done
     rm -f -- "$dir"/* "$dir"/.[!.]* 2>/dev/null || true
     rmdir -- "$dir" 2>/dev/null || log "$STAGE" WARN "kept unexpected outputs in $dir"
+}
+# The scratch directories of runs that stopped before clearing them: each
+# job directory one level down, then the run's directory, file by file.
+clear_stale_scratch() {
+    local d pid sub n=0 name
+    local -a outs=()
+    for name in "${!LANE_OUTDIR[@]}"; do outs+=("run${LANE_OUTDIR[$name]}"); done
+    for d in /var/tmp/zpx-run-*; do
+        [[ -d "$d" ]] || continue
+        pid="${d#/var/tmp/zpx-run-}" pid="${pid%%-*}"
+        [[ ! -d "/proc/$pid" ]] || continue
+        for sub in "$d"/*/; do [[ ! -d "$sub" ]] || clear_scratch "${sub%/}" "${outs[@]}"; done
+        clear_scratch "$d" "${outs[@]}"
+        n=$((n + 1))
+    done
+    ((n == 0)) || log run NOTE "cleared the scratch of $n stopped runs' directories"
 }
 
 # --- checks -------------------------------------------------------------------
@@ -566,8 +677,31 @@ expand() { # template lane input params profile run
 }
 # The code that decides a verdict: these functions and the suite's facts, so
 # a changed fact or checker checks again and a changed report does not.
-CHECK_FUNCS="expand lane_profile lane_rows truth_file classify_pairs check_one edge_verdict"
-check_code_id() { { declare -f $CHECK_FUNCS; cat "$SUITE_DIR/facts.sh" 2>/dev/null; } | cksum | cut -d' ' -f1; }
+# The code that decides a verdict: these entry points and every function they
+# call, found by name in their bodies (comments are not part of declare -f).
+# Log, scratch, cache, and report code is skipped, so editing it keeps every
+# cached check.
+CHECK_ROOTS="check_one edge_one edge_verdict facts truth_rows classify"
+# Declarations are skipped too: their names are ordinary words (lane, input,
+# work) that check code uses, and what they declare reaches a verdict through
+# the lane identities and parameters instead.
+VERDICT_SKIP=" log note die duration scratch_dir clear_scratch job truth describe group order lane family in_family work lanes command compare param vary memory input profile differ timing runs look word edges "
+verdict_code() { # root function names...
+    local -A defined=() seen=()
+    local queue=() f w
+    for f in $(compgen -A function); do defined[$f]=1; done
+    for f; do [[ -z "${defined[$f]:-}" ]] || queue+=("$f"); done
+    while ((${#queue[@]} > 0)); do
+        f="${queue[0]}" queue=("${queue[@]:1}")
+        [[ -z "${seen[$f]:-}" ]] || continue
+        seen[$f]=1
+        for w in $(declare -f "$f" | tr -c 'A-Za-z0-9_\n' ' '); do
+            [[ -n "${defined[$w]:-}" && -z "${seen[$w]:-}" && "$VERDICT_SKIP" != *" $w "* ]] && queue+=("$w")
+        done
+    done
+    for f in $(printf '%s\n' "${!seen[@]}" | sort); do declare -f "$f"; done
+}
+check_code_id() { verdict_code $CHECK_ROOTS | cksum | cut -d' ' -f1; }
 # The profile that makes zpx's rule the lane's, or the family's own.
 lane_profile() { # family lane
     local p="${FAM_PROFILE[$1|$2]:-}" kv
@@ -581,7 +715,7 @@ check_key() { # family case path params lane
     profile="$(lane_profile "$1" "$5")"
     if declare -F truth_rows >/dev/null; then truth=rows; else truth="$(lane_id zpx "$1")#$(cmp_tmpl zpx "$1" | cksum | cut -d' ' -f1)"; fi
     printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$5" "$(lane_id "$5" "$1")#$(cmp_tmpl "$5" "$1" | cksum | cut -d' ' -f1)" \
-        "$(TZ=UTC stat -L -c '%s:%y:%i' -- "$3")" "$4" "$profile" "$truth" "$CHECK_CODE" "$1"
+        "$(TZ=UTC stat -L -c '%s:%y:%i' -- "$3")" "$4" "$profile" "$truth" "$CHECK_CODE" "-"
 }
 
 # Runs one lane's compare command on one case into canonical, sorted rows.
@@ -593,9 +727,11 @@ lane_rows() { # family case path params lane profile work out
     read -ra argv <<<"$cmd"
     t0="$(date +%s%N)"
     set +e
-    (cd "$work" && in_scope 100% "${FAM_MEM[$fam]:-$BENCH_MEM}" timeout "$BENCH_CHECK_TIMEOUT" "${argv[@]}" 2>"$work/err.$name") |
+    local cap="${FAM_MEM[$fam]:-$BENCH_CHECK_MEM}"
+    [[ "$name" != zpx ]] || cap="$CHECK_ZPX_MEM"
+    (cd "$work" && in_scope 100% "$cap" timeout "$BENCH_CHECK_TIMEOUT" "${argv[@]}" 2>"$work/err.$name") |
         LANE="$name" FAMILY="$fam" CASE="$case" PARAMS="$params" RUN="$work/run" facts |
-        LC_ALL=C sort -u -S 512M -T "$work" >"$out"
+        LC_ALL=C sort -u --parallel=1 -S 200M -T "$work" >"$out"
     rc="${PIPESTATUS[0]}"
     set -e
     printf '%s %s\n' "$rc" "$((($(date +%s%N) - t0) / 1000000000))"
@@ -603,16 +739,17 @@ lane_rows() { # family case path params lane profile work out
 # The truth rows of one case for one profile, made once per run and shared by
 # every lane that compares against them.
 truth_file() { # family case path params profile -> path
-    local fam="$1" case="$2" path="$3" params="$4" profile="$5" f rc
+    local fam="$1" case="$2" path="$3" params="$4" profile="$5" f part rc
     f="$RUN_WORK/truth.$(printf '%s|%s|%s|%s' "$fam" "$case" "$params" "$profile" | cksum | cut -d' ' -f1)"
+    part="$f.part.$BASHPID"
     if [[ ! -f "$f" ]]; then
         if declare -F truth_rows >/dev/null; then
-            FAMILY="$fam" CASE="$case" CASE_PATH="$path" PARAMS="$params" truth_rows | LC_ALL=C sort -u -S 512M -T "$RUN_WORK" >"$f.part"
+            FAMILY="$fam" CASE="$case" CASE_PATH="$path" PARAMS="$params" truth_rows | LC_ALL=C sort -u --parallel=1 -S 200M -T "$RUN_WORK" >"$part"
         else
-            read -r rc _ < <(lane_rows "$fam" "$case" "$path" "$params" zpx "$profile" "$RUN_WORK" "$f.part")
+            read -r rc _ < <(lane_rows "$fam" "$case" "$path" "$params" zpx "$profile" "$RUN_WORK" "$part")
             ((rc == 0)) || die "zpx failed on $fam $case with profile $profile: $(head -c 300 "$RUN_WORK/err.zpx")"
         fi
-        mv -- "$f.part" "$f"
+        mv -- "$part" "$f"
     fi
     printf '%s\n' "$f"
 }
@@ -651,21 +788,111 @@ classify_pairs() { # fasta
         }' - "$1" | sort
 }
 
+# Compares two streams of `protein TAB peptide` rows (or bare peptides, one
+# block) whose proteins come in the input's order: the truth on fd 3 (ARGV 2),
+# the lane on stdin. Each protein's rows are compared as sets as both streams
+# reach it, so nothing is sorted or kept beyond one protein. Prints `zpx TAB
+# ROW` and `lane TAB ROW` for rows only on one side, and writes the distinct
+# row counts of each side to COUNTS. Exits 3 when a stream leaves input order
+# or names a protein the input lacks: the caller then compares sorted files.
+stream_diff() { # fasta truth counts
+    gawk -F'\t' -v fasta="$1" -v truth="$2" -v counts="$3" '
+        function key(line,   i) { i = index(line, "\t"); return i ? substr(line, 1, i - 1) : "" }
+        function next_line(s,   r, line) {
+            r = (s == "T") ? (getline line < truth) : (getline line < "/dev/stdin")
+            if (r <= 0) { delete pend[s]; return 0 }
+            pend[s] = line; return 1
+        }
+        # The next protein of stream S into SET; 0 at the end of the stream.
+        function block(s, set,   id, o) {
+            delete set
+            if (!(s in pend)) return 0
+            id = key(pend[s]); bid[s] = id
+            if (id != "" && !(id in ord)) exit 3
+            o = (id == "") ? 0 : ord[id]
+            if (o <= last[s]) exit 3
+            last[s] = o
+            do { if (!(pend[s] in set)) { set[pend[s]] = 1; n[s]++ } } while (next_line(s) && key(pend[s]) == id)
+            return 1
+        }
+        function rank(s) { return bid[s] == "" ? 0 : ord[bid[s]] }
+        BEGIN {
+            while ((getline line < fasta) > 0) if (substr(line, 1, 1) == ">") { id = substr(line, 2); sub(/[ \t].*/, "", id); if (!(id in ord)) ord[id] = ++no }
+            last["T"] = last["L"] = -1
+            next_line("T"); next_line("L")
+            ht = block("T", ts); hl = block("L", ls)
+            while (ht || hl) {
+                if (ht && hl && bid["T"] == bid["L"]) {
+                    for (r in ts) if (!(r in ls)) print "zpx\t" r
+                    for (r in ls) if (!(r in ts)) print "lane\t" r
+                    ht = block("T", ts); hl = block("L", ls)
+                } else if (hl && (!ht || rank("L") < rank("T"))) {
+                    for (r in ls) print "lane\t" r
+                    hl = block("L", ls)
+                } else {
+                    for (r in ts) print "zpx\t" r
+                    ht = block("T", ts)
+                }
+            }
+            printf "%d %d\n", n["T"], n["L"] > counts
+        }'
+}
+# The lane and zpx under the lane's profile, run side by side and compared by
+# stream_diff into WORK/diff. Sets SC_RC (the lane's exit), SC_SECS, SC_TN, and
+# SC_LN; fails when the streams need the sorted comparison instead.
+stream_check() { # family case path params lane profile work
+    local fam="$1" case="$2" path="$3" params="$4" name="$5" profile="$6" work="$7" zcmd lcmd t0 drc zpid zrc
+    local -a zargv largv
+    zcmd="$(expand "$(cmp_tmpl zpx "$fam")" zpx "$path" "$params" "$profile" "$work/zrun")"
+    lcmd="$(expand "$(cmp_tmpl "$name" "$fam")" "$name" "$path" "$params" "$profile" "$work/run")"
+    read -ra zargv <<<"$zcmd"
+    read -ra largv <<<"$lcmd"
+    t0="$(date +%s%N)"
+    set +e
+    exec 3< <(
+        (cd "$work" && in_scope 100% "$CHECK_ZPX_MEM" timeout "$BENCH_CHECK_TIMEOUT" "${zargv[@]}" 2>"$work/err.zpx") |
+            LANE=zpx FAMILY="$fam" CASE="$case" PARAMS="$params" RUN="$work/zrun" facts
+        printf '%s\n' "${PIPESTATUS[0]}" >"$work/zrc"
+    )
+    zpid=$!
+    (cd "$work" && in_scope 100% "${FAM_MEM[$fam]:-$BENCH_CHECK_MEM}" timeout "$BENCH_CHECK_TIMEOUT" "${largv[@]}" 2>"$work/err.$name") |
+        LANE="$name" FAMILY="$fam" CASE="$case" PARAMS="$params" RUN="$work/run" facts |
+        stream_diff "$path" /dev/fd/3 "$work/counts" >"$work/diff"
+    SC_RC="${PIPESTATUS[0]}" drc="${PIPESTATUS[2]}"
+    exec 3<&-
+    wait "$zpid"
+    set -e
+    SC_SECS="$((($(date +%s%N) - t0) / 1000000000))"
+    zrc="$(cat "$work/zrc" 2>/dev/null)"
+    rm -f -- "$work/zrc"
+    [[ "$drc" != 3 ]] || { rm -f -- "$work/diff" "$work/counts"; return 1; }
+    ((zrc == 0)) || die "zpx failed on $fam $case with profile $profile: $(head -c 300 "$work/err.zpx")"
+    ((drc == 0)) || die "the comparison of $name on $fam $case failed (exit $drc)"
+    read -r SC_TN SC_LN <"$work/counts"
+    rm -f -- "$work/counts"
+}
+
 # One check job: one lane on one case. Prints one checks.tsv row.
 check_one() { # key family case path params lane
     local key="$1" fam="$2" case="$3" path="$4" params="$5" name="$6" profile truth work rc secs out_rows truth_rows_n diff causes note=-
     profile="$(lane_profile "$fam" "$name")"
-    truth="$(truth_file "$fam" "$case" "$path" "$params" "$profile")"
     work="$(scratch_dir check)"
-    read -r rc secs < <(lane_rows "$fam" "$case" "$path" "$params" "$name" "$profile" "$work" "$work/rows")
-    truth_rows_n="$(wc -l <"$truth")" out_rows="$(wc -l <"$work/rows")"
+    if ! declare -F truth_rows >/dev/null && stream_check "$fam" "$case" "$path" "$params" "$name" "$profile" "$work"; then
+        rc="$SC_RC" secs="$SC_SECS" truth_rows_n="$SC_TN" out_rows="$SC_LN"
+    else
+        declare -F truth_rows >/dev/null || log check NOTE "$fam $case $name: rows out of input order, compared sorted"
+        truth="$(truth_file "$fam" "$case" "$path" "$params" "$profile")"
+        read -r rc secs < <(lane_rows "$fam" "$case" "$path" "$params" "$name" "$profile" "$work" "$work/rows")
+        truth_rows_n="$(wc -l <"$truth")" out_rows="$(wc -l <"$work/rows")"
+        ((rc != 0)) || LC_ALL=C comm -3 "$truth" "$work/rows" | awk -F'\t' 'BEGIN { OFS = "\t" } /^\t/ { $1 = "lane"; print; next } { print "zpx", $0 }' >"$work/diff"
+        rm -f -- "$work/rows"
+    fi
     if ((rc != 0)); then
-        if ((rc == 137)); then note="killed at its memory cap (${FAM_MEM[$fam]:-$BENCH_MEM})"
+        if ((rc == 137)); then note="killed at its memory cap (${FAM_MEM[$fam]:-$BENCH_CHECK_MEM})"
         elif ((rc == 124)); then note="stopped after ${BENCH_CHECK_TIMEOUT} s"
-        else note="exit $rc: $(tr '\t\n' '  ' <"$work/err.$name" | head -c 200)"; fi
+        else note="exit $rc: $(head -c 200 -- "$work/err.$name" | tr '\t\n' '  ')"; fi
         printf '%s\t%s\t%s\t%s\terror\t%s\t%s\t-\t-\t%s\t%s\n' "$key" "$fam" "$case" "$name" "$truth_rows_n" "$out_rows" "$secs" "$note"
     else
-        LC_ALL=C comm -3 "$truth" "$work/rows" | awk -F'\t' 'BEGIN { OFS = "\t" } /^\t/ { $1 = "lane"; print; next } { print "zpx", $0 }' >"$work/diff"
         diff="$(wc -l <"$work/diff")"
         causes=-
         if ((diff > 0)); then
@@ -693,17 +920,22 @@ check_status() { # family lane outcome causes
 }
 
 declare -A CHECK_ROW=()
+# checks.tsv, then checks.tsv.new: the rows of a run that stopped before
+# saving, each appended as its check ended, so a stopped run loses nothing.
 load_checks() {
-    local key rest
-    [[ -f "$CHECKS_FILE" ]] || return 0
-    while IFS=$'\t' read -r key rest; do
-        [[ "$key" != key ]] || continue
-        CHECK_ROW[$key]="$key"$'\t'"$rest"
-    done <"$CHECKS_FILE"
+    local key rest f
+    for f in "$CHECKS_FILE" "$CHECKS_FILE.new"; do
+        [[ -f "$f" ]] || continue
+        while IFS=$'\t' read -r key rest; do
+            [[ "$key" != key ]] || continue
+            CHECK_ROW[$key]="$key"$'\t'"$rest"
+        done <"$f"
+    done
 }
 save_checks() {
     { printf '%s\n' "$CHECKS_HEAD"; printf '%s\n' "${CHECK_ROW[@]}" | LC_ALL=C sort -t $'\t' -k2,2 -k3,3 -k4,4 -k1,1; } >"$CHECKS_FILE.part"
     mv -- "$CHECKS_FILE.part" "$CHECKS_FILE"
+    rm -f -- "$CHECKS_FILE.new"
 }
 # Every (case, lane) pair to check, with its key: lanes of each case's family,
 # and zpx too when the suite's truth is not zpx.
@@ -719,7 +951,8 @@ check_plan() {
 
 run_checks() {
     STAGE=check
-    local plan todo=() line key jobs running=0 n=0 out fails=0 status row
+    local plan todo=() line key n=0 out fails=0 status row profile t0 bytes
+    local -a todo_truth
     CHECK_CODE="$(check_code_id)"
     mkdir -p -- "$RESULTS"
     load_checks
@@ -733,20 +966,33 @@ run_checks() {
         RUN_WORK="$(scratch_dir run)"
         out="$RUN_WORK/rows"
         mkdir -p -- "$out"
-        jobs="$(check_jobs)"
-        # Truth files first, one at a time, so parallel lanes share them.
-        for line in "${todo[@]}"; do
+        # A suite's own truth files first, one at a time, so parallel lanes
+        # share them; zpx's own output streams beside each lane instead.
+        local -A made=()
+        todo_truth=()
+        if declare -F truth_rows >/dev/null; then todo_truth=("${todo[@]}"); fi
+        for line in "${todo_truth[@]}"; do
             IFS=$'\t' read -r _ fam case path params name <<<"$line"
-            truth_file "$fam" "$case" "$path" "$params" "$(lane_profile "$fam" "$name")" >/dev/null
+            profile="$(lane_profile "$fam" "$name")"
+            [[ ! -v "made[$fam|$case|$profile]" ]] || continue
+            made[$fam|$case|$profile]=1 t0=$SECONDS
+            truth_file "$fam" "$case" "$path" "$params" "$profile" >/dev/null
+            log check TRUTH "$fam $case --digest $profile in $(duration $((SECONDS - t0)))"
         done
         for line in "${todo[@]}"; do
             IFS=$'\t' read -r key fam case path params name <<<"$line"
             n=$((n + 1))
-            check_one "$key" "$fam" "$case" "$path" "$params" "$name" >"$out/$n" &
-            running=$((running + 1))
-            if ((running >= jobs)); then wait -n || true; running=$((running - 1)); fi
+            bytes=$(($(to_bytes "${FAM_MEM[$fam]:-$BENCH_CHECK_MEM}") + $(to_bytes "$CHECK_ZPX_MEM")))
+            pool_admit 2 "$bytes"
+            {
+                t0=$SECONDS
+                check_one "$key" "$fam" "$case" "$path" "$params" "$name" >"$out/$n"
+                [[ ! -s "$out/$n" ]] || cat -- "$out/$n" >>"$CHECKS_FILE.new"
+                log check RAN "$n of ${#todo[@]}: $fam $case $name in $(duration $((SECONDS - t0)))"
+            } &
+            pool_add $! 2 "$bytes"
         done
-        wait || true
+        pool_drain
         # A new row replaces the one its family, case, and lane had before.
         local -A fresh=()
         for ((i = 1; i <= n; i++)); do
@@ -905,7 +1151,7 @@ edge_verdict() { # lane kind expected rc
 run_edges() {
     [[ -n "$EDGE_FAMILY" ]] || return 0
     STAGE=edges
-    local fam="$EDGE_FAMILY" params="" kv name edge kind expected label file key rc cell work total=0 ran=0 fails=0 verdict jobs running=0 n=0 i
+    local fam="$EDGE_FAMILY" params="" kv name edge kind expected label file key rc cell work total=0 ran=0 fails=0 verdict n=0 i
     local -a todo=()
     local -A have=()
     make_edges
@@ -927,14 +1173,13 @@ run_edges() {
     done <<<"$EDGE_ROWS"
     if ((${#todo[@]})); then
         work="$(scratch_dir edges)"
-        jobs="$(check_jobs)"
         for i in "${todo[@]}"; do
             n=$((n + 1))
+            pool_admit 1 "$(to_bytes "$EDGE_MEM")"
             edge_one "$i" "$fam" "$params" "$work" "$n" >"$work/row.$n" &
-            running=$((running + 1))
-            if ((running >= jobs)); then wait -n || true; running=$((running - 1)); fi
+            pool_add $! 1 "$(to_bytes "$EDGE_MEM")"
         done
-        wait || true
+        pool_drain
         for ((i = 1; i <= n; i++)); do
             row="$(cat "$work/row.$i")"
             [[ -n "$row" ]] || die "edge job $i wrote no row"
@@ -971,7 +1216,7 @@ edge_one() { # key-edge-lane fam params work n
     cmd="$(expand "$(cmp_tmpl "$name" "$fam")" "$name" "$DATA/edges/$edge.fasta" "$params" "$(lane_profile "$fam" "$name")" "$dir/run")"
     read -ra argv <<<"$cmd"
     set +e
-    (cd "$dir" && in_scope 100% "${FAM_MEM[$fam]:-$BENCH_MEM}" timeout 120 "${argv[@]}" >/dev/null 2>&1)
+    (cd "$dir" && in_scope 100% "$EDGE_MEM" timeout 120 "${argv[@]}" >/dev/null 2>&1)
     rc=$?
     set -e
     if ((rc == 0)); then cell=accept; elif ((rc == 137)); then cell="killed at cap"; elif ((rc > 128)); then cell="crash (signal $((rc - 128)))"; else cell=reject; fi
@@ -984,10 +1229,9 @@ edge_one() { # key-edge-lane fam params work n
 # results/batches/ and reused while its identity holds.
 ZEXEC="$CACHE/zexec"
 BATCHES="$RESULTS/batches"
-PROBES_FILE="$RESULTS/probes.tsv"
 WARMUPS=1
-# Measured runs by the time one run of the slowest lane in the batch takes:
-# odd counts, since zebrac's median of an even count is the upper middle run.
+# Measured runs for ab by the time one run of zpx takes: odd counts, since
+# zebrac's median of an even count is the upper middle run.
 runs_for() { # microseconds -> runs
     if [[ -n "${BENCH_RUNS:-}" ]]; then echo "$BENCH_RUNS"; return; fi
     if (($1 < 100000)); then echo 31; elif (($1 < 1000000)); then echo 21; elif (($1 < 10000000)); then echo 11; elif (($1 < 60000000)); then echo 5; else echo 3; fi
@@ -1026,49 +1270,18 @@ timed_spec() { # family lane input params dir out cpus
     printf '%s -- %s\n' "$spec" "$cmd"
 }
 
-# One run of a lane's timed command, for its sample-count class; kept per lane
-# and input identity in probes.tsv.
-declare -A PROBE=()
-load_probes() {
-    local key us
-    [[ -f "$PROBES_FILE" ]] || return 0
-    while IFS=$'\t' read -r key us; do PROBE[$key]="$us"; done <"$PROBES_FILE"
-}
-probe() { # family lane path params -> microseconds, or nothing when the run failed
-    local fam="$1" name="$2" key work cmd line
-    key="$name|$(lane_id "$name" "$fam")|$(TZ=UTC stat -L -c '%s:%y:%i' -- "$3")|$4"
-    [[ -v "PROBE[$key]" || "$TIME_MODE" == run ]] || return 0
-    if [[ ! -v "PROBE[$key]" ]]; then
-        work="$(scratch_dir probe)"
-        cmd="$(timed_spec "$fam" "$name" "$3" "$4" "$work" "$work" "$(cpu_set "$(lane_cores "$name")")")"
-        local -a argv
-        read -ra argv <<<"$cmd"
-        if (cd "$work" && in_scope "$(($(lane_cores "$name") * 100))%" "${FAM_MEM[$fam]:-$BENCH_MEM}" "${argv[@]}" >/dev/null 2>&1); then
-            read -r _ _ _ _ _ line <"$work/$name.tsv"
-            PROBE[$key]="$line"
-            printf '%s\t%s\n' "$key" "$line" >>"$PROBES_FILE"
-        else
-            PROBE[$key]=-
-        fi
-        clear_scratch "$work" ${LANE_OUTDIR[$name]:-}
-    fi
-    [[ "${PROBE[$key]}" == - ]] || printf '%s\n' "${PROBE[$key]}"
-}
+# Measured runs per release batch: 5, or the family's `runs N`; BENCH_RUNS
+# overrides both. A fixed count keeps a batch's identity independent of how
+# long anything took, so identical cases share one batch.
+DEFAULT_RUNS=5
 
 # The batch of one case into CASE_RUNS and CASE_LANES: zpx and every lane that
-# passed its check there, at the sample count of the slowest one, so every
-# ratio comes from one batch. In reuse mode no lane is run to probe it.
+# passed its check there, so every ratio comes from one batch.
 CASE_RUNS="" CASE_LANES=""
 case_batch() { # family case path params
-    local fam="$1" case="$2" path="$3" params="$4" name us runs first
-    first="$(cases | awk -F'\t' -v f="$fam" '$1 == f { print $2; exit }')"
-    us="$(probe "$fam" zpx "$path" "$params")"
-    if [[ -z "$us" ]]; then
-        [[ "$TIME_MODE" != run ]] || die "zpx's timed command fails on $fam $case"
-        CASE_RUNS=0 CASE_LANES=zpx
-        return
-    fi
-    CASE_RUNS="$(runs_for "$us")" CASE_LANES=zpx
+    local fam="$1" case="$2" path="$3" params="$4" name first
+    first="$(cases | awk -F'\t' -v f="$fam" '$1 == f && !n++ { print $2 }')"
+    CASE_LANES=zpx
     for name in ${FAM_LANES[$fam]}; do
         [[ "$name" != zpx ]] || continue
         [[ "${LANE_HEADLINE[$name]}" == 0 || "$case" == "$first" ]] || continue
@@ -1076,15 +1289,9 @@ case_batch() { # family case path params
             log time SKIP "$fam $case $name: its check did not pass"
             continue
         fi
-        us="$(probe "$fam" "$name" "$path" "$params")"
-        if [[ -z "$us" ]]; then
-            [[ "$TIME_MODE" != run ]] || log time SKIP "$fam $case $name: its timed command failed"
-            continue
-        fi
-        runs="$(runs_for "$us")"
-        ((runs >= CASE_RUNS)) || CASE_RUNS="$runs"
         CASE_LANES+=" $name"
     done
+    CASE_RUNS="${BENCH_RUNS:-${FAM_RUNS[$fam]:-$DEFAULT_RUNS}}"
 }
 batch_meta() { # family case path params runs lanes cpus memory
     local name
@@ -1092,8 +1299,22 @@ batch_meta() { # family case path params runs lanes cpus memory
         "$1" "$2" "$(TZ=UTC stat -L -c '%s:%y:%i' -- "$3")" "$4" "$5" "$WARMUPS" "$7" "$8" "$(binid "$ZEXEC")" "$(zebrac --version)"
     for name in $6; do printf 'lane\t%s\t%s\n' "$name" "$(lane_id "$name" "$1")"; done
 }
+# A batch is identified by what it ran, not by the family that asked for it:
+# its meta without the family and case lines. Two families with the same
+# input, parameters, run count, and lanes share one batch.
+batch_id() { tail -n +3 <<<"$1" | cksum | cut -d' ' -f1; } # meta
 batch_dir() { # family case meta
-    printf '%s/%s.%s.%s\n' "$BATCHES" "$1" "$(tr -c 'A-Za-z0-9_.=-' '_' <<<"$2" | sed 's/_$//')" "$(cksum <<<"$3" | cut -d' ' -f1)"
+    printf '%s/%s.%s.%s\n' "$BATCHES" "$1" "$(tr -c 'A-Za-z0-9_.=-' '_' <<<"$2" | sed 's/_$//')" "$(batch_id "$3")"
+}
+# A timed batch of any family whose identity is META's, or nothing.
+same_batch() { # meta
+    local id d
+    id="$(batch_id "$1")"
+    for d in "$BATCHES"/*."$id"; do
+        [[ -f "$d/summary.tsv" && "$(tail -n +3 "$d/meta.tsv" 2>/dev/null)" == "$(tail -n +3 <<<"$1")" ]] || continue
+        printf '%s\n' "$d"
+        return
+    done
 }
 
 # Times one batch, or reuses it, and leaves summary.tsv in its directory,
@@ -1105,10 +1326,12 @@ run_batch() { # family case path params runs lanes
     cpus="$(cpu_set "$cores")" mem="${FAM_MEM[$fam]:-$BENCH_MEM}"
     meta="$(batch_meta "$fam" "$case" "$path" "$params" "$runs" "$lanes" "$cpus" "$mem")"
     dir="$(batch_dir "$fam" "$case" "$meta")"
-    if [[ -f "$dir/summary.tsv" && "$(cat "$dir/meta.tsv" 2>/dev/null)" == "$meta" ]]; then
-        log time CACHE "$fam $case: $lanes"
+    local same
+    same="$(same_batch "$meta")"
+    if [[ -n "$same" ]]; then
+        if [[ "$same" == "$dir" ]]; then log time CACHE "$fam $case: $lanes"; else log time CACHE "$fam $case: $lanes, the batch ${same##*/}"; fi
         N_CACHED=$((N_CACHED + 1))
-        BATCH_DIR="$dir"
+        BATCH_DIR="$same"
         return
     fi
     BATCH_DIR=""
@@ -1173,7 +1396,6 @@ run_timing() {
     local fam case path params runs lanes line
     ensure_zexec
     mkdir -p -- "$BATCHES"
-    load_probes
     local -a all
     mapfile -t all < <(cases)
     for line in "${all[@]}"; do
@@ -1196,13 +1418,13 @@ REPORT_TABLES="$RESULTS/report"
 tool_version() { # lane
     local family="${REG_FAMILY[$1]}" var line
     if [[ "$1" == zpx ]]; then
-        line="$("$ZPX" --version 2>/dev/null | head -1 | awk '{ print $NF }')" || line=""
+        line="$("$ZPX" --version 2>/dev/null | awk 'NR == 1 { print $NF }')" || line=""
         printf '%s\n' "${line:--}"
         return
     fi
     var="$(tr 'a-z-' 'A-Z_' <<<"$family")_VERSION"
-    line="$(sed -n "s/^$var=//p" "$REPO/tools/versions.sh" 2>/dev/null | head -1)"
-    if [[ -z "$line" ]]; then line="$(sed -n "s/^$family==//Ip" "$REPO/tools/requirements.txt" 2>/dev/null | head -1)"; fi
+    line="$(sed -n "/^$var=/{s///p;q}" "$REPO/tools/versions.sh" 2>/dev/null)"
+    if [[ -z "$line" ]]; then line="$(sed -n "/^$family==/I{s/^$family==//Ip;q}" "$REPO/tools/requirements.txt" 2>/dev/null)"; fi
     printf '%s\n' "${line:--}"
 }
 # One table file, written whole or not at all.
@@ -1213,7 +1435,7 @@ table() { # name; rows on stdin
 
 write_tables() {
     STAGE=report
-    local name fam case dir key row status outcome zr lr diff causes note c rest edge kind expected label rc cell order=0 cores
+    local name fam case dir key row status outcome zr lr diff causes note c rest edge kind expected label rc cell order=0 cores command vary
     mkdir -p -- "$REPORT_TABLES"
     {
         printf 'key\tvalue\n'
@@ -1232,23 +1454,26 @@ write_tables() {
         if [[ -n "${BENCH_RUNS:-}" ]]; then
             printf 'runs_rule\t%s\n' "A smoke run: every batch took $BENCH_RUNS measured runs (BENCH_RUNS), whatever its time; not a result."
         else
-            printf 'runs_rule\t%s\n' "Every lane of a case runs in one zebrac batch, in rotating order, with one warmup; the batch takes 31, 21, 11, 5, or 3 measured runs as its slowest lane's run takes under 0.1 s, 1 s, 10 s, 60 s, or longer."
+            printf 'runs_rule\t%s\n' "Every lane of a case runs in one zebrac batch, in rotating order, after one warmup, for $DEFAULT_RUNS measured runs, or fewer where a family of long runs declares it; the Runs column gives each batch's count."
         fi
     } | table meta.tsv
     { printf 'key\tvalue\n'; for key in "${!WORD[@]}"; do printf '%s\t%s\n' "$key" "${WORD[$key]}"; done | sort; } | table words.tsv
     {
-        printf 'lane\tlabel\ttool_family\tclass\tlight\tdark\tshape\tversion\tnote\torder\tcores\tof\n'
+        printf 'lane\tlabel\ttool_family\tclass\tlight\tdark\tshape\tversion\tnote\torder\tcores\tof\tcommand\n'
         for name in "${LANES[@]}"; do
             order=$((order + 1))
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "${REG_LABEL[$name]}" "${REG_FAMILY[$name]}" "${LANE_CLASS[$name]}" \
+            command="${LANE_TMPL[$name]//\{bin\}/${REG_PATH[$name]}}" command="${command//\{tools\}/tools}"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "${REG_LABEL[$name]}" "${REG_FAMILY[$name]}" "${LANE_CLASS[$name]}" \
                 "${REG_LIGHT[$name]}" "${REG_DARK[$name]}" "${REG_SHAPE[$name]}" "$(tool_version "$name")" "${LANE_NOTE[$name]:--}" "$order" \
-                "$(lane_cores "$name")" "${LANE_OF[$name]:--}"
+                "$(lane_cores "$name")" "${LANE_OF[$name]:--}" "${command//"$REPO"\//}"
         done
     } | table lanes.tsv
     {
-        printf 'family\ttitle\twork\twork_text\ttiming\n'
+        printf 'family\ttitle\twork\twork_text\ttiming\tlook\theading\tshort\tlead\tvary\n'
         for fam in "${FAMILIES[@]}"; do
-            printf '%s\t%s\t%s\t%s\t%s\n' "$fam" "${FAM_TITLE[$fam]}" "${FAM_WORK[$fam]}" "${FAM_WORK_TEXT[$fam]}" "${FAM_TIMING[$fam]}"
+            vary="${FAM_VARY[$fam]%% *}"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$fam" "${FAM_TITLE[$fam]}" "${FAM_WORK[$fam]}" "${FAM_WORK_TEXT[$fam]}" "${FAM_TIMING[$fam]}" \
+                "${FAM_LOOK[$fam]}" "${FAM_HEADING[$fam]:--}" "${FAM_SHORT[$fam]:--}" "${FAM_LEAD[$fam]:--}" "${vary:--}"
         done
     } | table families.tsv
     {
@@ -1270,15 +1495,15 @@ write_tables() {
     mapfile -t plan < <(check_plan)
     if ((${#plan[@]})); then
         {
-            printf 'family\tcase\tlane\tstatus\tzpx_rows\tlane_rows\tdiffering\tnote\n'
+            printf 'family\tcase\tlane\tprofile\tstatus\tzpx_rows\tlane_rows\tdiffering\tnote\n'
             for row in "${plan[@]}"; do
                 key="${row%%$'\t'*}"
-                IFS=$'\t' read -r _ fam case name <<<"$row"
+                IFS=$'\t' read -r _ fam case _ _ name <<<"$row"
                 if [[ -v "CHECK_ROW[$key]" ]]; then
                     IFS=$'\t' read -r _ _ _ _ outcome zr lr diff causes _ note <<<"${CHECK_ROW[$key]}"
-                    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$fam" "$case" "$name" "$(check_status "$fam" "$name" "$outcome" "$causes")" "$zr" "$lr" "$diff" "$note"
+                    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$fam" "$case" "$name" "$(lane_profile "$fam" "$name")" "$(check_status "$fam" "$name" "$outcome" "$causes")" "$zr" "$lr" "$diff" "$note"
                 else
-                    printf '%s\t%s\t%s\tskip\t-\t-\t-\tnot checked yet\n' "$fam" "$case" "$name"
+                    printf '%s\t%s\t%s\t%s\tskip\t-\t-\t-\tnot checked yet\n' "$fam" "$case" "$name" "$(lane_profile "$fam" "$name")"
                 fi
             done
         } | table checks.tsv
@@ -1287,7 +1512,8 @@ write_tables() {
             for row in "${plan[@]}"; do
                 key="${row%%$'\t'*}"
                 [[ -v "CHECK_ROW[$key]" ]] || continue
-                IFS=$'\t' read -r _ fam case name _ _ _ _ causes _ <<<"${CHECK_ROW[$key]}"
+                IFS=$'\t' read -r _ fam _ _ _ name <<<"$row"
+                IFS=$'\t' read -r _ _ _ _ _ _ _ _ causes _ <<<"${CHECK_ROW[$key]}"
                 [[ "$causes" != - ]] || continue
                 for c in ${causes//,/ }; do printf '%s\t%s\t%s\t%s\n' "$fam" "$name" "${c%%:*}" "${c##*:}"; done
             done | awk -F'\t' '{ k = $1 "\t" $2 "\t" $3; n[k] += $4 } END { for (k in n) print k "\t" n[k] }' | sort |
@@ -1468,7 +1694,6 @@ run_ab() { # rev-a [rev-b]
 
 # The suite's fact functions: facts, and optionally truth_rows and classify.
 # shellcheck disable=SC1091
-[[ ! -f "$SUITE_DIR/facts.sh" ]] || source "$SUITE_DIR/facts.sh"
 
 # --- modes --------------------------------------------------------------------
 usage() {
@@ -1518,6 +1743,7 @@ bench_main() {
             declare -F facts >/dev/null || die "the suite defines no facts function"
             run_init
             ((STOPS == 0)) || exit 2
+            run_start check
             take_lock shared
             ensure_zpx
             run_checks
@@ -1527,6 +1753,7 @@ bench_main() {
             declare -F facts >/dev/null || die "the suite defines no facts function"
             run_init
             ((STOPS == 0)) || exit 2
+            run_start release
             take_lock exclusive
             note_load
             ensure_zpx
@@ -1542,9 +1769,9 @@ bench_main() {
             [[ -n "${2:-}" ]] || die "usage: run.sh ab REV [REV2]"
             run_init
             ((STOPS == 0)) || exit 2
+            run_start ab
             take_lock exclusive
-            load_probes
-            CHECK_CODE="$(check_code_id)"
+                    CHECK_CODE="$(check_code_id)"
             run_ab "$2" "${3:-}"
             ;;
         report)

@@ -11,6 +11,15 @@ fail() {
     printf 'fail: %s\n' "$*" >&2
     exit 1
 }
+# Removes the run logs a suite's runs wrote under RESULTS.
+clear_logs() { # results-dir...
+    local d f
+    for d; do
+        for f in "$d"/logs/*.log; do [[ ! -f "$f" ]] || rm -f -- "$f"; done
+        rm -f -- "$d/latest.log" "$d/runs.tsv"
+        [[ ! -d "$d/logs" ]] || rmdir -- "$d/logs"
+    done
+}
 
 declarations() (
 work="$(mktemp -d /var/tmp/zpx-bench-core.XXXXXX)"
@@ -56,6 +65,7 @@ param missed 2
 input real human whole,tiny
 input real mouse whole
 $1
+facts() { cat; }
 if [[ "\${1:-}" == __probe ]]; then shift; "\$@"; exit; fi
 bench_main "\$@"
 EOF
@@ -198,16 +208,17 @@ bash "$work/suite/run.sh" __probe make_edges
 
 checks() (
 work="$(mktemp -d /var/tmp/zpx-bench-checktest.XXXXXX)"
-before="$(ls -d /var/tmp/zpx-bench-check.* /var/tmp/zpx-bench-run.* 2>/dev/null || true)"
+before="$(ls -d /var/tmp/zpx-run-* 2>/dev/null || true)"
 cleanup() {
     local name
-    rm -f -- "$work"/suite/results/{checks.tsv,edges.tsv} "$work"/suite/{run.sh,facts.sh} "$work"/edge/results/{checks.tsv,edges.tsv} "$work"/edge/{run.sh,facts.sh} \
+    rm -f -- "$work"/suite/results/{checks.tsv,edges.tsv} "$work"/suite/run.sh "$work"/edge/results/{checks.tsv,edges.tsv} "$work"/edge/run.sh \
         "$work"/bin/{fake-zpx,peer-met,peer-junk,peer-crash,peer-fat,peer-lax} "$work"/{tools.tsv,out,err} \
         "$work"/data/real/human/{whole.fasta,manifest.tsv}
     if [[ -d "$work/data/edges" ]]; then
         for name in "$work"/data/edges/*.fasta; do rm -f -- "$name"; done
         rm -f -- "$work/data/edges/edges.key"
     fi
+    clear_logs "$work"/suite/results "$work"/edge/results
     rmdir -- "$work"/suite/results "$work"/suite "$work"/edge/results "$work"/edge "$work"/bin "$work"/data/real/human "$work"/data/real \
         "$work"/data/edges "$work"/data "$work" 2>/dev/null || true
 }
@@ -265,10 +276,10 @@ memory 64M
 profile peer-pro trypsin-p
 differ peer-met initiator-met "writes the first peptide without its initiator methionine"
 input real human whole
+facts() { cat; }
 if [[ "\${1:-}" == __probe ]]; then shift; "\$@"; exit; fi
 bench_main "\$@"
 EOF
-printf 'facts() { cat; }\n' >"$work/suite/facts.sh"
 
 if ZPX="$work/bin/fake-zpx" bash "$work/suite/run.sh" check >"$work/out" 2>"$work/err"; then :; fi
 row() { awk -F'\t' -v l="$1" '$4 == l' "$work/suite/results/checks.tsv"; }
@@ -284,13 +295,20 @@ grep -q 'DONE\|FAIL  3 of 6 checks pass' "$work/err" || fail "summary line: $(ta
 ZPX="$work/bin/fake-zpx" bash "$work/suite/run.sh" __probe check_status full peer-pro ran proline-rule:3 | grep -qx fail || fail 'an undeclared cause passed'
 
 # A second check runs nothing; a changed command checks that lane again; a
-# changed fact checks every lane again.
+# function no verdict reaches keeps every check; a changed fact checks every
+# lane again.
 ZPX="$work/bin/fake-zpx" bash "$work/suite/run.sh" check >/dev/null 2>"$work/err" || true
 grep -q '6 checks, 6 cached, 0 to run' "$work/err" || fail "the cache was not used: $(grep 'checks,' "$work/err")"
 sed -i 's|^lane peer-junk equal "{bin} {in}"|lane peer-junk equal "{bin}  {in}"|' "$work/suite/run.sh"
 ZPX="$work/bin/fake-zpx" bash "$work/suite/run.sh" check >/dev/null 2>"$work/err" || true
 grep -q '6 checks, 5 cached, 1 to run' "$work/err" || fail "a changed command: $(grep 'checks,' "$work/err")"
-printf 'facts() { cat; }\n# changed\n' >"$work/suite/facts.sh"
+sed -i 's/^job .*/&\nword extra "a phrase"/' "$work/suite/run.sh"
+ZPX="$work/bin/fake-zpx" bash "$work/suite/run.sh" check >/dev/null 2>"$work/err" || true
+grep -q '6 checks, 6 cached, 0 to run' "$work/err" || fail "a new declaration: $(grep 'checks,' "$work/err")"
+printf 'unrelated() { echo report; }\n' >>"$work/suite/run.sh"
+ZPX="$work/bin/fake-zpx" bash "$work/suite/run.sh" check >/dev/null 2>"$work/err" || true
+grep -q '6 checks, 6 cached, 0 to run' "$work/err" || fail "a function no verdict reaches: $(grep 'checks,' "$work/err")"
+sed -i 's/^facts() { cat; }$/facts() { cat -; }/' "$work/suite/run.sh"
 ZPX="$work/bin/fake-zpx" bash "$work/suite/run.sh" check >/dev/null 2>"$work/err" || true
 grep -q '6 checks, 0 cached, 6 to run' "$work/err" || fail "a changed fact: $(grep 'checks,' "$work/err")"
 [[ "$(awk 'END { print NR }' "$work/suite/results/checks.tsv")" == 7 ]] || fail 'checks.tsv holds more than one row per family, case, and lane'
@@ -311,10 +329,10 @@ work count "count the peptides"
 lanes zpx,peer-lax
 input real human whole
 edges full
+facts() { cat; }
 if [[ "\${1:-}" == __probe ]]; then shift; "\$@"; exit; fi
 bench_main "\$@"
 EOF
-    printf 'facts() { cat; }\n' >"$work/edge/facts.sh"
     ZPX="$repo/zig-out/bin/zpx" bash "$work/edge/run.sh" check >"$work/out" 2>"$work/err" || true
     grep -q "zpx off its contract on 0" "$work/err" || fail "zpx on the edge inputs: $(grep -E 'edges' "$work/err" | tail -3)"
     rows="$(ZPX="$repo/zig-out/bin/zpx" bash "$work/edge/run.sh" __probe eval 'printf "%s\n" "$EDGE_ROWS"' | wc -l)"
@@ -332,13 +350,30 @@ else
     printf 'skip: zig-out/bin/zpx is not built; edge inputs not checked\n' >&2
 fi
 
-after="$(ls -d /var/tmp/zpx-bench-check.* /var/tmp/zpx-bench-run.* 2>/dev/null || true)"
+# A run clears the scratch a stopped run left: its job directories, then its own.
+stale="$(mktemp -d /var/tmp/zpx-run-999999999-check.XXXXXX)"
+mkdir -- "$stale/1"
+: >"$stale/diff"
+: >"$stale/1/err.peer-same"
+ZPX="$work/bin/fake-zpx" bash "$work/suite/run.sh" check >/dev/null 2>"$work/err" || true
+[[ ! -e "$stale" ]] || fail "a stopped run's scratch was left: $(ls -R "$stale")"
+grep -q "cleared the scratch of 1 stopped runs' directories" "$work/err" || fail 'the stale scratch was not named in the log'
+
+# Every run writes its own log, latest.log points at the newest, and runs.tsv
+# holds one line per run with its outcome.
+log="$work/suite/results/latest.log"
+[[ -L "$log" && -f "$log" ]] || fail "check wrote no latest.log"
+grep -q ' run     START ' "$log" && grep -q ' run     END   check ok after ' "$log" || fail "the run log lacks its START or END line"
+[[ "$(tail -n +2 "$work/suite/results/runs.tsv" | wc -l)" == "$(ls "$work"/suite/results/logs/*.log | wc -l)" ]] || fail "runs.tsv and the logs disagree"
+awk -F'\t' 'NR > 1 && $8 != "ok" && $8 != "stopped" { exit 1 }' "$work/suite/results/runs.tsv" || fail "runs.tsv has an unknown outcome"
+
+after="$(ls -d /var/tmp/zpx-run-* 2>/dev/null || true)"
 [[ "$before" == "$after" ]] || fail "scratch left behind: $after"
 )
 
 timing() (
 work="$(mktemp -d /var/tmp/zpx-bench-timetest.XXXXXX)"
-before="$(ls -d /var/tmp/zpx-bench-out.* /var/tmp/zpx-bench-probe.* /var/tmp/zpx-bench-check.* /var/tmp/zpx-bench-run.* 2>/dev/null || true)"
+before="$(ls -d /var/tmp/zpx-run-* 2>/dev/null || true)"
 cleanup() {
     local d f
     for d in "$work"/suite/results/batches/*/; do
@@ -347,8 +382,9 @@ cleanup() {
         rmdir -- "$d"
     done
     for f in meta words lanes families cases summary checks causes threads edges; do rm -f -- "$work/suite/results/report/$f.tsv"; done
-    rm -f -- "$work"/suite/results/{checks.tsv,probes.tsv,picks.tsv} "$work"/suite/{run.sh,facts.sh} "$work"/bin/{fake-zpx,peer-slow,peer-junk,peer-out} \
+    rm -f -- "$work"/suite/results/{checks.tsv,probes.tsv,picks.tsv} "$work"/suite/run.sh "$work"/bin/{fake-zpx,peer-slow,peer-junk,peer-out} \
         "$work"/{tools.tsv,out,err} "$work"/data/real/human/{whole.fasta,manifest.tsv}
+    clear_logs "$work"/suite/results
     rmdir -- "$work"/suite/results/report "$work"/suite/results/batches "$work"/suite/results "$work"/suite "$work"/bin \
         "$work"/data/real/human "$work"/data/real "$work"/data "$work" 2>/dev/null || true
 }
@@ -390,10 +426,10 @@ family rows "Rows"
 work list "list one row per record"
 lanes zpx,peer-same,peer-slow,peer-junk,peer-out
 input real human whole
+facts() { cat; }
 if [[ "\${1:-}" == __probe ]]; then shift; "\$@"; exit; fi
 bench_main "\$@"
 EOF
-printf 'facts() { cat; }\n' >"$work/suite/facts.sh"
 
 bash "$work/suite/run.sh" release >"$work/out" 2>"$work/err" || fail "release failed: $(tail -5 "$work/err")"
 batch="$(ls -d "$work"/suite/results/batches/*/)"
@@ -425,14 +461,21 @@ grep -q '0 batches timed, 1 reused' "$work/err" || fail "reuse: $(grep 'batches 
 bash "$work/suite/run.sh" report >/dev/null 2>"$work/err" || fail "report failed: $(tail -3 "$work/err")"
 if grep -q 'RUN ' "$work/err"; then fail 'report ran something'; fi
 cmp -s "$work/out" "$r/summary.tsv" || fail 'the report summary differs from the release one'
+# A family with the same input, parameters, run count, and lanes shares the
+# batch instead of timing it again.
+sed -i 's/^input real human whole$/&\nfamily again "Rows again"\nwork list "list one row per record"\nlanes zpx,peer-same,peer-slow,peer-junk,peer-out\ninput real human whole/' "$work/suite/run.sh"
+bash "$work/suite/run.sh" release >/dev/null 2>"$work/err" || fail "release with a second family failed: $(tail -3 "$work/err")"
+grep -q '0 batches timed, 2 reused' "$work/err" || fail "a shared batch: $(grep 'batches timed' "$work/err")"
+grep -q 'CACHE again human:whole: .*, the batch rows\.human_whole\.' "$work/err" || fail 'the second family did not name the shared batch'
+[[ "$(ls -d "$work"/suite/results/batches/*/ | wc -l)" == 1 ]] || fail 'the second family made a batch of its own'
 
-after="$(ls -d /var/tmp/zpx-bench-out.* /var/tmp/zpx-bench-probe.* /var/tmp/zpx-bench-check.* /var/tmp/zpx-bench-run.* 2>/dev/null || true)"
+after="$(ls -d /var/tmp/zpx-run-* 2>/dev/null || true)"
 [[ "$before" == "$after" ]] || fail "scratch left behind: $after"
 )
 
 quick_checks() (
 work="$(mktemp -d /var/tmp/zpx-bench-quicktest.XXXXXX)"
-before="$(ls -d /var/tmp/zpx-bench-out.* /var/tmp/zpx-bench-ab.* /var/tmp/zpx-bench-probe.* /var/tmp/zpx-bench-check.* /var/tmp/zpx-bench-run.* 2>/dev/null || true)"
+before="$(ls -d /var/tmp/zpx-run-* 2>/dev/null || true)"
 cleanup() {
     local d f
     for d in "$work"/suite/results/batches/*/ "$work"/suite/results/ab/*/*/ "$work"/suite/results/peer/*/; do
@@ -442,8 +485,9 @@ cleanup() {
     done
     rmdir -- "$work"/suite/results/ab/* 2>/dev/null || true
     for f in meta words lanes families cases summary checks causes threads; do rm -f -- "$work/suite/results/report/$f.tsv"; done
-    rm -f -- "$work"/suite/results/{checks.tsv,probes.tsv,picks.tsv,ab.txt,peer.txt} "$work"/suite/{run.sh,facts.sh} \
+    rm -f -- "$work"/suite/results/{checks.tsv,probes.tsv,picks.tsv,ab.txt,peer.txt} "$work"/suite/run.sh \
         "$work"/bin/{fake-zpx,build-same,build-slow,build-other} "$work"/{tools.tsv,out,err} "$work"/data/real/human/{whole.fasta,manifest.tsv}
+    clear_logs "$work"/suite/results
     rmdir -- "$work"/suite/results/report "$work"/suite/results/batches "$work"/suite/results/ab "$work"/suite/results/peer \
         "$work"/suite/results "$work"/suite "$work"/bin "$work"/data/real/human "$work"/data/real "$work"/data "$work" 2>/dev/null || true
 }
@@ -480,10 +524,10 @@ lanes zpx,peer-same
 input real human whole
 # A build of a commit is a fake build named by the commit.
 build_rev() { printf '%s/bin/build-%s\n' "$work" "\$1"; }
+facts() { cat; }
 if [[ "\${1:-}" == __probe ]]; then shift; "\$@"; exit; fi
 bench_main "\$@"
 EOF
-printf 'facts() { cat; }\n' >"$work/suite/facts.sh"
 
 bash "$work/suite/run.sh" release >/dev/null 2>"$work/err" || fail "release: $(tail -3 "$work/err")"
 [[ "$(tail -n +2 "$work/suite/results/picks.tsv" | cut -f1-3)" == $'rows\thuman:whole\tpeer-same' ]] || fail "picks: $(cat "$work/suite/results/picks.tsv")"
@@ -496,7 +540,7 @@ ZPX="$work/bin/build-other" bash "$work/suite/run.sh" ab same >"$work/out" 2>"$w
 grep -q 'A and B write different rows; not timed' "$work/err" || fail "ab on builds with other rows: $(tail -3 "$work/err")"
 
 
-after="$(ls -d /var/tmp/zpx-bench-out.* /var/tmp/zpx-bench-ab.* /var/tmp/zpx-bench-probe.* /var/tmp/zpx-bench-check.* /var/tmp/zpx-bench-run.* 2>/dev/null || true)"
+after="$(ls -d /var/tmp/zpx-run-* 2>/dev/null || true)"
 [[ "$before" == "$after" ]] || fail "scratch left behind: $after"
 )
 
