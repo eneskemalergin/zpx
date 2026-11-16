@@ -10,7 +10,8 @@
 #
 # engine=derive rewrites the FASTA it reads: form=crlf ends every line with
 # CR LF, form=lowercase lowercases sequence lines, form=unwrapped puts each
-# sequence on one line.
+# sequence on one line, form=decoys follows each record with its sequence
+# reversed on one line, its identifier prefixed with rev_.
 #
 # The truth file holds key TAB value lines: records, residues,
 # distinct_sequences, distinct_identifiers, tagged, and letter_A to letter_Z,
@@ -19,6 +20,7 @@
 
 BEGIN {
     letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if (form == "decoys") o["decoys"] = "rev_"
     if (engine != "derive") generate()
 }
 
@@ -93,13 +95,19 @@ END {
     report()
 }
 
-function flush_record() {
+function flush_record(rev, i) {
     if (header == "") return
     if (form == "unwrapped") {
         print pending > out
         pending = ""
     }
     count(id, seq)
+    if (form == "decoys") {
+        rev = ""
+        for (i = length(seq); i >= 1; i--) rev = rev substr(seq, i, 1)
+        printf ">rev_%s\n%s\n", substr(header, 2), rev > out
+        count("rev_" id, rev)
+    }
 }
 function rnd() {
     x = (x * 48271) % 2147483647

@@ -3,7 +3,7 @@
 # Digestion
 > <sub>`zpx digest` against 4 other tools that digest protein FASTA, kept from 7 candidates after a screening run. A tool is timed only where its output passes the check: each protein's distinct peptides, the same as zpx's under the zpx definition that matches the tool's rule. Time and memory come from the same run, on one CPU.</sub>
 
-- `zpx`: *0.0.1-dev, source at d6b9bd0*
+- `zpx`: *0.0.1-dev, source at 3451d86*
 - `machine`: *AMD Ryzen 9 3950X 16-Core Processor, Linux 7.3.3-200.fc44.x86_64; one CPU per run*
 - `runner`: *zebrac 0.6.2 with zexec*
 - `data`:
@@ -12,16 +12,17 @@
     - `mouse`: *Mouse reference proteome, every ambiguity code (UniProt UP000000589); 21,860 proteins, 14 MiB*
   - **Swiss-Prot**
     - `swissprot`: *All of UniProtKB/Swiss-Prot, release 2026_03; nested tiers of 1 MiB, 10 MiB, 100 MiB and 275 MiB, 575,748 proteins in all*
-- `date`: *2026-11-15*
+- `date`: *2026-11-16*
 
 ## Findings
 
 - **Right answers:** every compared tool writes the peptides zpx writes under the matching settings, on all 39 checks ([Right answers](#right-answers)).
-- **Speed:** zpx digests the human proteome in 83.3 ms and the mouse proteome in 84.1 ms, writing every peptide. The fastest other tool, Sage, takes 6.9x as long ([Speed and memory](#speed-and-memory)).
-- **Memory:** zpx peaks at 1.3 MiB; the other tools peak at 27x to 105x as much.
-- **Missed cleavages:** from 0 to 3, zpx's time grows 2.4x with the peptides it writes and its memory stays at 1.3 MiB ([Missed cleavages](#missed-cleavages)).
+- **Speed:** zpx digests the human proteome in 87.7 ms and the mouse proteome in 105 ms, writing every peptide. The fastest other tool, Sage, takes 6.2x as long ([Speed and memory](#speed-and-memory)).
+- **Memory:** zpx peaks at 1.2 MiB; the other tools peak at 27x to 106x as much.
+- **Missed cleavages:** from 0 to 3, zpx's time grows 2.4x with the peptides it writes and its memory stays at 1.2 MiB ([Missed cleavages](#missed-cleavages)).
 - **Database size:** from 1 MiB to 275 MiB of Swiss-Prot, zpx peaks at 1.3 MiB at every size; Sage grows from 4.7 MiB to 619 MiB ([Database size](#database-size)).
-- **Malformed input:** zpx is right on 32 of 32 edge inputs. Other tools accept malformed inputs and exit 0: Pyteomics 11, Sage 8, pyOpenMS 4, OpenMS Digestor 4. Sage crashes on 4.
+- **Semi-specific digestion:** zpx takes 871 ms and 1.2 MiB on the Human proteome; the fastest other tool, Sage, takes 11x as long ([Semi-specific digestion](#semi-specific-digestion)).
+- **Malformed input:** zpx is right on 33 of 33 edge inputs. Other tools accept malformed inputs and exit 0: Pyteomics 11, Sage 8, pyOpenMS 4, OpenMS Digestor 4. Sage crashes on 4.
 - **Where zpx is not fastest or smallest:** nowhere. On every timed input, every other tool takes longer and peaks higher.
 
 ## Screening
@@ -35,14 +36,14 @@
 
 | Tool | Time | Memory | Kept |
 | --- | ---: | ---: | --- |
-| zpx | 58.6 ms | 1.3 MiB | yes |
-| Sage | 6.8x | 20x | yes |
+| zpx | 58.0 ms | 1.2 MiB | yes |
+| Sage | 7.2x | 20x | yes |
 | OpenMS Digestor | 31x | 30x | yes |
 | pyOpenMS | 35x | 90x | yes |
-| Pyteomics | 50x | 99x | yes |
-| AlphaBase | 105x | 247x | **no** |
-| Crux | 238x | 321x | **no** |
-| RPG | 1,539x | 936x | **no** |
+| Pyteomics | 62x | 99x | yes |
+| AlphaBase | 112x | 248x | **no** |
+| Crux | 243x | 308x | **no** |
+| RPG | 1,646x | 939x | **no** |
 
 zpx's row is its own time and peak memory; every other row is a multiple of it, from the same batch. Every candidate's peptides were checked against zpx's on this input first, and all 7 match.
 
@@ -54,12 +55,12 @@ zpx's row is its own time and peak memory; every other row is a multiple of it, 
 
 - `zpx 0.0.1-dev` **(subject)**; *writes each protein's peptides as rows*
 - `Sage 0.15.0-beta.2` **(same output)**; *compared with `zpx --digest trypsin-no-proline`*
-- `OpenMS Digestor 3.6.0` **(converted)**; *compared with `zpx --digest trypsin-with-x`*; *writes its peptides to a FASTA file rather than rows; no semi-specific mode*
+- `OpenMS Digestor 3.6.0` **(descriptive)**; *compared with `zpx --digest trypsin-with-x`*; *writes its peptides to a FASTA file rather than rows; no semi-specific mode*
 - `Pyteomics 5.0.2` **(same output)**; *compared with `zpx --digest trypsin`*
 - `pyOpenMS 3.6.0` **(same output)**; *compared with `zpx --digest trypsin-with-x`*
 
 > [!IMPORTANT]
-> A *converted* tool writes another format, such as FASTA, that is turned into the same rows before comparing. Its time includes writing that format, which is its own way of doing the job.
+> A *descriptive* tool does the job its own way, as its note says: it writes another format that is turned into the same rows, or it does less of the work. Its time is shown, with hollow marks in the figures, and never ranked.
 
 ## Right answers
 > <sub>Each tool's peptides, protein by protein, compared with zpx's under the matching definition before any of it is timed. The edge inputs are small files where FASTA readers disagree: each cell is what the tool did, its tint whether that was right.</sub>
@@ -77,11 +78,11 @@ Every compared tool wrote zpx's peptides on all 39 checks, up to 49,768,286 rows
 
 | Tool | Right | Refused valid | Passed malformed | Crashed | Tool's choice |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| zpx | 32 | 0 | 0 | 0 | 0 |
-| Sage | 16 | 0 | 8 | 4 | 4 |
-| OpenMS Digestor | 19 | 5 | 4 | 0 | 4 |
-| Pyteomics | 17 | 0 | 11 | 0 | 4 |
-| pyOpenMS | 20 | 4 | 4 | 0 | 4 |
+| zpx | 33 | 0 | 0 | 0 | 0 |
+| Sage | 16 | 0 | 8 | 4 | 5 |
+| OpenMS Digestor | 19 | 5 | 4 | 0 | 5 |
+| Pyteomics | 17 | 0 | 11 | 0 | 5 |
+| pyOpenMS | 20 | 4 | 4 | 0 | 5 |
 
 > [!NOTE]
 > A cell is `accept` or `reject` (the exit status), `wrong: accept` (a malformed input passed with exit 0), or `crash (signal N)`. The last rows have no single right answer: FASTA leaves them to the tool, and zpx's choice is shown beside the others'.
@@ -131,7 +132,7 @@ Each tool is compared with zpx under the settings that match its own, so the row
 </details>
 
 ## Speed and memory
-> <sub>Tryptic peptides of each protein, 2 missed cleavages, length 7 to 50, on the reference proteomes, every peptide written to a file. Every tool runs on one CPU with the input in the page cache. The overview pools every timed input on this page.</sub>
+> <sub>Tryptic peptides of each protein, 2 missed cleavages, length 7 to 50, on the reference proteomes, every peptide written to a file. Every tool runs on one CPU with the input in the page cache. The overview pools every timed input of this job; the sections after it that do other work have their own tables.</sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="results/figures/overview-dark.png">
@@ -139,15 +140,15 @@ Each tool is compared with zpx under the settings that match its own, so the row
   <img src="results/figures/overview-light.png" alt="Time and memory relative to zpx" width="100%">
 </picture>
 
-zpx itself takes 83.3 ms and 1.3 MiB on human, 84.1 ms and 1.3 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 81.6 ms on human, 82.8 ms on mouse; wall time also holds starting the process and writing the output.
+zpx itself takes 87.7 ms and 1.2 MiB on human, 105 ms and 1.2 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 86.0 ms on human, 103.0 ms on mouse; wall time also holds starting the process and writing the output.
 
 | Tool | Human time | Human memory | Mouse time | Mouse memory |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 83.3 ms | 1.3 MiB | 84.1 ms | 1.3 MiB |
-| Sage | 6.8x | 26x | 6.9x | 27x |
-| OpenMS Digestor | 31x | 30x | 31x | 30x |
-| Pyteomics | 45x | 105x | 45x | 106x |
-| pyOpenMS | 35x | 90x | 34x | 91x |
+| zpx | 87.7 ms | 1.2 MiB | 105 ms | 1.2 MiB |
+| Sage | 6.5x | 27x | 6x | 27x |
+| OpenMS Digestor | 32x | 31x | 27x | 30x |
+| Pyteomics | 43x | 105x | 39x | 106x |
+| pyOpenMS | 34x | 91x | 30x | 91x |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="results/figures/ratios-dark.png">
@@ -159,16 +160,16 @@ zpx itself takes 83.3 ms and 1.3 MiB on human, 84.1 ms and 1.3 MiB on mouse; the
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 83.3 ms | 83.3 ms to 85.9 ms | 1x | 1.3 MiB | 1x | 5 |
-| Sage | Human proteome | 569 ms | 568 ms to 573 ms | 6.8x | 33.2 MiB | 26x | 5 |
-| OpenMS Digestor | Human proteome | 2.62 s | 2.59 s to 2.70 s | 31x | 38.1 MiB | 30x | 5 |
-| Pyteomics | Human proteome | 3.73 s | 3.72 s to 3.83 s | 45x | 132 MiB | 105x | 5 |
-| pyOpenMS | Human proteome | 2.89 s | 2.85 s to 2.91 s | 35x | 113 MiB | 90x | 5 |
-| zpx | Mouse proteome | 84.1 ms | 84.0 ms to 86.8 ms | 1x | 1.3 MiB | 1x | 5 |
-| Sage | Mouse proteome | 579 ms | 576 ms to 584 ms | 6.9x | 34.2 MiB | 27x | 5 |
-| OpenMS Digestor | Mouse proteome | 2.58 s | 2.58 s to 2.62 s | 31x | 38.0 MiB | 30x | 5 |
-| Pyteomics | Mouse proteome | 3.76 s | 3.72 s to 3.81 s | 45x | 133 MiB | 106x | 5 |
-| pyOpenMS | Mouse proteome | 2.86 s | 2.83 s to 2.90 s | 34x | 113 MiB | 91x | 5 |
+| zpx | Human proteome | 87.7 ms | 82.2 ms to 90.8 ms | 1x | 1.2 MiB | 1x | 5 |
+| Sage | Human proteome | 568 ms | 566 ms to 697 ms | 6.5x | 33.2 MiB | 27x | 5 |
+| OpenMS Digestor | Human proteome | 2.78 s | 2.74 s to 3.21 s | 32x | 38.1 MiB | 31x | 5 |
+| Pyteomics | Human proteome | 3.79 s | 3.74 s to 4.15 s | 43x | 131 MiB | 105x | 5 |
+| pyOpenMS | Human proteome | 2.99 s | 2.90 s to 3.28 s | 34x | 113 MiB | 91x | 5 |
+| zpx | Mouse proteome | 105 ms | 82.9 ms to 130 ms | 1x | 1.2 MiB | 1x | 5 |
+| Sage | Mouse proteome | 630 ms | 592 ms to 698 ms | 6x | 34.2 MiB | 27x | 5 |
+| OpenMS Digestor | Mouse proteome | 2.85 s | 2.61 s to 3.44 s | 27x | 38.1 MiB | 30x | 5 |
+| Pyteomics | Mouse proteome | 4.08 s | 3.88 s to 4.58 s | 39x | 132 MiB | 106x | 5 |
+| pyOpenMS | Mouse proteome | 3.18 s | 2.99 s to 3.47 s | 30x | 113 MiB | 91x | 5 |
 
 </details>
 
@@ -185,36 +186,36 @@ zpx writes 556,098 peptides at 0 missed cleavages and 3,442,377 at 3, 6.2x as ma
 
 | Tool | Time, fewest | Time, most | Growth | Memory, fewest | Memory, most | Growth |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | 43.6 ms | 104 ms | 2.4x | 1.3 MiB | 1.3 MiB | 1x |
-| Sage | 160 ms | 755 ms | 4.7x | 33.2 MiB | 33.2 MiB | 1x |
-| OpenMS Digestor | 1.23 s | 3.21 s | 2.6x | 37.8 MiB | 38.1 MiB | 1x |
-| Pyteomics | 2.36 s | 4.31 s | 1.8x | 117 MiB | 139 MiB | 1.2x |
-| pyOpenMS | 1.47 s | 3.51 s | 2.4x | 113 MiB | 115 MiB | 1x |
+| zpx | 42.4 ms | 103 ms | 2.4x | 1.2 MiB | 1.2 MiB | 1x |
+| Sage | 161 ms | 762 ms | 4.7x | 33.3 MiB | 33.1 MiB | 1x |
+| OpenMS Digestor | 1.31 s | 3.62 s | 2.8x | 37.9 MiB | 37.9 MiB | 1x |
+| Pyteomics | 2.37 s | 4.47 s | 1.9x | 117 MiB | 139 MiB | 1.2x |
+| pyOpenMS | 1.49 s | 4.02 s | 2.7x | 113 MiB | 115 MiB | 1x |
 
 <details><summary>Every timed tool and value</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome, 0 missed | 43.6 ms | 43.1 ms to 44.1 ms | 1x | 1.3 MiB | 1x | 5 |
-| Sage | Human proteome, 0 missed | 160 ms | 158 ms to 164 ms | 3.7x | 33.2 MiB | 26x | 5 |
-| OpenMS Digestor | Human proteome, 0 missed | 1.23 s | 1.22 s to 1.29 s | 28x | 37.8 MiB | 30x | 5 |
-| Pyteomics | Human proteome, 0 missed | 2.36 s | 2.30 s to 2.38 s | 54x | 117 MiB | 93x | 5 |
-| pyOpenMS | Human proteome, 0 missed | 1.47 s | 1.46 s to 1.48 s | 34x | 113 MiB | 90x | 5 |
-| zpx | Human proteome, 1 missed | 60.5 ms | 60.5 ms to 60.8 ms | 1x | 1.3 MiB | 1x | 5 |
-| Sage | Human proteome, 1 missed | 371 ms | 370 ms to 375 ms | 6.1x | 33.2 MiB | 27x | 5 |
-| OpenMS Digestor | Human proteome, 1 missed | 1.84 s | 1.84 s to 1.84 s | 30x | 38.1 MiB | 30x | 5 |
-| Pyteomics | Human proteome, 1 missed | 2.98 s | 2.97 s to 3.02 s | 49x | 124 MiB | 99x | 5 |
-| pyOpenMS | Human proteome, 1 missed | 2.07 s | 2.06 s to 2.08 s | 34x | 114 MiB | 91x | 5 |
-| zpx | Human proteome, 2 missed | 83.3 ms | 83.3 ms to 85.9 ms | 1x | 1.3 MiB | 1x | 5 |
-| Sage | Human proteome, 2 missed | 569 ms | 568 ms to 573 ms | 6.8x | 33.2 MiB | 26x | 5 |
-| OpenMS Digestor | Human proteome, 2 missed | 2.62 s | 2.59 s to 2.70 s | 31x | 38.1 MiB | 30x | 5 |
-| Pyteomics | Human proteome, 2 missed | 3.73 s | 3.72 s to 3.83 s | 45x | 132 MiB | 105x | 5 |
-| pyOpenMS | Human proteome, 2 missed | 2.89 s | 2.85 s to 2.91 s | 35x | 113 MiB | 90x | 5 |
-| zpx | Human proteome, 3 missed | 104 ms | 104 ms to 107 ms | 1x | 1.3 MiB | 1x | 5 |
-| Sage | Human proteome, 3 missed | 755 ms | 752 ms to 758 ms | 7.2x | 33.2 MiB | 27x | 5 |
-| OpenMS Digestor | Human proteome, 3 missed | 3.21 s | 3.21 s to 3.23 s | 31x | 38.1 MiB | 30x | 5 |
-| Pyteomics | Human proteome, 3 missed | 4.31 s | 4.31 s to 4.36 s | 41x | 139 MiB | 111x | 5 |
-| pyOpenMS | Human proteome, 3 missed | 3.51 s | 3.50 s to 3.52 s | 34x | 115 MiB | 92x | 5 |
+| zpx | Human proteome, 0 missed | 42.4 ms | 42.2 ms to 42.7 ms | 1x | 1.2 MiB | 1x | 5 |
+| Sage | Human proteome, 0 missed | 161 ms | 159 ms to 171 ms | 3.8x | 33.3 MiB | 27x | 5 |
+| OpenMS Digestor | Human proteome, 0 missed | 1.31 s | 1.25 s to 1.52 s | 31x | 37.9 MiB | 30x | 5 |
+| Pyteomics | Human proteome, 0 missed | 2.37 s | 2.35 s to 2.74 s | 56x | 117 MiB | 93x | 5 |
+| pyOpenMS | Human proteome, 0 missed | 1.49 s | 1.48 s to 1.58 s | 35x | 113 MiB | 90x | 5 |
+| zpx | Human proteome, 1 missed | 64.5 ms | 64.0 ms to 88.4 ms | 1x | 1.2 MiB | 1x | 5 |
+| Sage | Human proteome, 1 missed | 381 ms | 372 ms to 407 ms | 5.9x | 33.2 MiB | 27x | 5 |
+| OpenMS Digestor | Human proteome, 1 missed | 1.87 s | 1.87 s to 2.31 s | 29x | 38.2 MiB | 31x | 5 |
+| Pyteomics | Human proteome, 1 missed | 3.42 s | 3.33 s to 3.69 s | 53x | 124 MiB | 99x | 5 |
+| pyOpenMS | Human proteome, 1 missed | 2.27 s | 2.26 s to 2.88 s | 35x | 114 MiB | 91x | 5 |
+| zpx | Human proteome, 2 missed | 87.7 ms | 82.2 ms to 90.8 ms | 1x | 1.2 MiB | 1x | 5 |
+| Sage | Human proteome, 2 missed | 568 ms | 566 ms to 697 ms | 6.5x | 33.2 MiB | 27x | 5 |
+| OpenMS Digestor | Human proteome, 2 missed | 2.78 s | 2.74 s to 3.21 s | 32x | 38.1 MiB | 31x | 5 |
+| Pyteomics | Human proteome, 2 missed | 3.79 s | 3.74 s to 4.15 s | 43x | 131 MiB | 105x | 5 |
+| pyOpenMS | Human proteome, 2 missed | 2.99 s | 2.90 s to 3.28 s | 34x | 113 MiB | 91x | 5 |
+| zpx | Human proteome, 3 missed | 103 ms | 102 ms to 107 ms | 1x | 1.2 MiB | 1x | 5 |
+| Sage | Human proteome, 3 missed | 762 ms | 755 ms to 815 ms | 7.4x | 33.1 MiB | 27x | 5 |
+| OpenMS Digestor | Human proteome, 3 missed | 3.62 s | 3.43 s to 3.66 s | 35x | 37.9 MiB | 30x | 5 |
+| Pyteomics | Human proteome, 3 missed | 4.47 s | 4.38 s to 4.71 s | 43x | 139 MiB | 112x | 5 |
+| pyOpenMS | Human proteome, 3 missed | 4.02 s | 3.82 s to 4.37 s | 39x | 115 MiB | 92x | 5 |
 
 </details>
 
@@ -229,9 +230,9 @@ zpx writes 556,098 peptides at 0 missed cleavages and 3,442,377 at 3, 6.2x as ma
 
 | Tool | Throughput, smallest | Throughput, largest | Memory, smallest | Memory, largest |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 141 MiB/s | 189 MiB/s | 1.3 MiB | 1.3 MiB |
-| Sage | 25 MiB/s | 26 MiB/s | 4.7 MiB | 619 MiB |
-| OpenMS Digestor | 5 MiB/s | 6 MiB/s | 38.1 MiB | 38.3 MiB |
+| zpx | 144 MiB/s | 190 MiB/s | 1.3 MiB | 1.3 MiB |
+| Sage | 25 MiB/s | 27 MiB/s | 4.7 MiB | 619 MiB |
+| OpenMS Digestor | 5 MiB/s | 6 MiB/s | 37.9 MiB | 38.2 MiB |
 
 > [!NOTE]
 > Only the fastest tools are swept through every size. Pyteomics and pyOpenMS would spend most of the run on the largest tier, so they are timed on the other inputs only.
@@ -240,18 +241,18 @@ zpx writes 556,098 peptides at 0 missed cleavages and 3,442,377 at 3, 6.2x as ma
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Swiss-Prot, 1 MiB | 7.1 ms | 6.9 ms to 7.2 ms | 1x | 1.3 MiB | 1x | 3 |
-| Sage | Swiss-Prot, 1 MiB | 40.7 ms | 40.1 ms to 41.0 ms | 5.7x | 4.7 MiB | 3.7x | 3 |
-| OpenMS Digestor | Swiss-Prot, 1 MiB | 205 ms | 203 ms to 205 ms | 29x | 38.1 MiB | 30x | 3 |
-| zpx | Swiss-Prot, 10 MiB | 58.7 ms | 58.3 ms to 58.9 ms | 1x | 1.3 MiB | 1x | 3 |
-| Sage | Swiss-Prot, 10 MiB | 397 ms | 394 ms to 399 ms | 6.8x | 24.7 MiB | 20x | 3 |
-| OpenMS Digestor | Swiss-Prot, 10 MiB | 1.74 s | 1.72 s to 1.75 s | 30x | 37.9 MiB | 30x | 3 |
-| zpx | Swiss-Prot, 100 MiB | 573 ms | 572 ms to 574 ms | 1x | 1.3 MiB | 1x | 3 |
-| Sage | Swiss-Prot, 100 MiB | 3.87 s | 3.86 s to 3.89 s | 6.8x | 227 MiB | 181x | 3 |
-| OpenMS Digestor | Swiss-Prot, 100 MiB | 17.00 s | 16.98 s to 17.00 s | 30x | 38.1 MiB | 30x | 3 |
-| zpx | Swiss-Prot, all | 1.46 s | 1.45 s to 1.46 s | 1x | 1.3 MiB | 1x | 3 |
-| Sage | Swiss-Prot, all | 10.41 s | 10.28 s to 10.44 s | 7.2x | 619 MiB | 494x | 3 |
-| OpenMS Digestor | Swiss-Prot, all | 46.66 s | 46.65 s to 47.04 s | 32x | 38.3 MiB | 31x | 3 |
+| zpx | Swiss-Prot, 1 MiB | 6.9 ms | 6.8 ms to 7.0 ms | 1x | 1.3 MiB | 1x | 3 |
+| Sage | Swiss-Prot, 1 MiB | 40.2 ms | 40.1 ms to 40.4 ms | 5.8x | 4.7 MiB | 3.6x | 3 |
+| OpenMS Digestor | Swiss-Prot, 1 MiB | 204 ms | 204 ms to 206 ms | 29x | 37.9 MiB | 29x | 3 |
+| zpx | Swiss-Prot, 10 MiB | 57.2 ms | 57.1 ms to 61.6 ms | 1x | 1.3 MiB | 1x | 3 |
+| Sage | Swiss-Prot, 10 MiB | 409 ms | 390 ms to 415 ms | 7.2x | 24.7 MiB | 19x | 3 |
+| OpenMS Digestor | Swiss-Prot, 10 MiB | 1.76 s | 1.73 s to 1.80 s | 31x | 38.0 MiB | 29x | 3 |
+| zpx | Swiss-Prot, 100 MiB | 560 ms | 559 ms to 562 ms | 1x | 1.3 MiB | 1x | 3 |
+| Sage | Swiss-Prot, 100 MiB | 3.88 s | 3.86 s to 3.88 s | 6.9x | 227 MiB | 173x | 3 |
+| OpenMS Digestor | Swiss-Prot, 100 MiB | 17.07 s | 16.93 s to 17.09 s | 30x | 38.0 MiB | 29x | 3 |
+| zpx | Swiss-Prot, all | 1.44 s | 1.43 s to 1.45 s | 1x | 1.3 MiB | 1x | 3 |
+| Sage | Swiss-Prot, all | 10.28 s | 10.27 s to 10.29 s | 7.1x | 619 MiB | 473x | 3 |
+| OpenMS Digestor | Swiss-Prot, all | 46.89 s | 45.97 s to 47.21 s | 32x | 38.2 MiB | 29x | 3 |
 
 </details>
 
@@ -262,19 +263,19 @@ zpx writes 44,646,963 peptides here, 17x as many as the tryptic run of the same 
 
 | Tool | Human time | Human memory |
 | --- | ---: | ---: |
-| zpx | 875 ms | 1.3 MiB |
+| zpx | 871 ms | 1.2 MiB |
 | Sage | 11x | 54x |
-| Pyteomics | 48x | 390x |
-| pyOpenMS | 41x | 147x |
+| Pyteomics | 47x | 391x |
+| pyOpenMS | 41x | 148x |
 
 <details><summary>Every timed tool</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 875 ms | 869 ms to 883 ms | 1x | 1.3 MiB | 1x | 3 |
-| Sage | Human proteome | 9.86 s | 9.78 s to 10.26 s | 11x | 68.0 MiB | 54x | 3 |
-| Pyteomics | Human proteome | 41.80 s | 40.76 s to 43.92 s | 48x | 489 MiB | 390x | 3 |
-| pyOpenMS | Human proteome | 35.48 s | 34.67 s to 35.74 s | 41x | 184 MiB | 147x | 3 |
+| zpx | Human proteome | 871 ms | 867 ms to 872 ms | 1x | 1.2 MiB | 1x | 3 |
+| Sage | Human proteome | 9.69 s | 9.67 s to 9.80 s | 11x | 68.1 MiB | 54x | 3 |
+| Pyteomics | Human proteome | 41.32 s | 41.05 s to 41.50 s | 47x | 489 MiB | 391x | 3 |
+| pyOpenMS | Human proteome | 35.66 s | 33.94 s to 36.35 s | 41x | 184 MiB | 148x | 3 |
 
 </details>
 
@@ -294,12 +295,12 @@ Every tool runs through `zexec` inside one zebrac batch per case, in rotating or
 
 <details><summary>Identity</summary>
 
-- `zpx`: *0.0.1-dev, source at d6b9bd0*
+- `zpx`: *0.0.1-dev, source at 3451d86*
 - `zig`: *0.16.0*
 - `zebrac`: *0.6.2*
 - `cpu`: *AMD Ryzen 9 3950X 16-Core Processor*
 - `kernel`: *Linux 7.3.3-200.fc44.x86_64*
-- `load at batch start`: *6.59 to 6.59*
+- `load at batch start`: *1.48 to 17.43*
 - `Sage`: *0.15.0-beta.2*
 - `OpenMS Digestor`: *3.6.0*
 - `Pyteomics`: *5.0.2*
@@ -342,10 +343,10 @@ Every tool runs through `zexec` inside one zebrac batch per case, in rotating or
 
 | Tool | Instructions per residue | Instructions per cycle | Cache misses per MiB | Branch misses per MiB |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 81.9 | 3.25 | 2,639 | 203,144 |
-| Sage | 380.4 | 2.22 | 49,738 | 1,788,090 |
-| OpenMS Digestor | 1445.3 | 1.99 | 462,737 | 632,498 |
-| Pyteomics | 2692.0 | 2.35 | 7,620,457 | 4,120,346 |
-| pyOpenMS | 1906.5 | 2.17 | 5,655,031 | 3,075,474 |
+| zpx | 80.5 | 2.80 | 4,336 | 199,034 |
+| Sage | 380.4 | 2.13 | 78,240 | 1,790,594 |
+| OpenMS Digestor | 1445.3 | 1.86 | 758,434 | 653,222 |
+| Pyteomics | 2690.2 | 2.23 | 8,191,706 | 4,112,050 |
+| pyOpenMS | 1907.2 | 2.01 | 6,130,982 | 3,103,212 |
 
 </details>

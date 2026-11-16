@@ -461,6 +461,11 @@ grep -q '0 batches timed, 1 reused' "$work/err" || fail "reuse: $(grep 'batches 
 bash "$work/suite/run.sh" report >/dev/null 2>"$work/err" || fail "report failed: $(tail -3 "$work/err")"
 if grep -q 'RUN ' "$work/err"; then fail 'report ran something'; fi
 cmp -s "$work/out" "$r/summary.tsv" || fail 'the report summary differs from the release one'
+# A report refuses to publish checks it does not have under the current code.
+sed -i 's/^facts() { cat; }$/facts() { cat -; }/' "$work/suite/run.sh"
+if bash "$work/suite/run.sh" report >/dev/null 2>"$work/err"; then fail 'a report ran without current checks'; fi
+grep -q 'checks are not cached under the current check code; run check first' "$work/err" || fail "report refusal: $(tail -1 "$work/err")"
+sed -i 's/^facts() { cat -; }$/facts() { cat; }/' "$work/suite/run.sh"
 # A family with the same input, parameters, run count, and lanes shares the
 # batch instead of timing it again.
 sed -i 's/^input real human whole$/&\nfamily again "Rows again"\nwork list "list one row per record"\nlanes zpx,peer-same,peer-slow,peer-junk,peer-out\ninput real human whole/' "$work/suite/run.sh"

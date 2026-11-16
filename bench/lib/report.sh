@@ -31,12 +31,13 @@ function commas(n,   s, r) { s = sprintf("%d", n); r = ""; while (length(s) > 3)
 function size(bytes) { return sprintf("%.0f MiB", bytes / 1048576) }
 function source_name(s) { return s == "swissprot" ? "Swiss-Prot" : toupper(substr(s, 1, 1)) substr(s, 2) }
 function tier_size(t) { return t == "tiny" ? "1 MiB" : t == "xsmall" ? "10 MiB" : t == "small" ? "100 MiB" : "all" }
-function pretty(c,   p, n, s, kv) { n = split(c, p, ":"); s = (p[1] == "swissprot") ? "Swiss-Prot, " tier_size(p[2]) : source_name(p[1]) " proteome"
+function pretty(c,   p, n, s, kv, name) { n = split(c, p, ":"); name = p[1]; gsub(/-/, " ", name)
+    s = (p[1] == "swissprot") ? "Swiss-Prot, " tier_size(p[2]) : (p[1] ~ /^(human|mouse|yeast|ecoli)$/) ? source_name(p[1]) " proteome" : source_name(name) (p[2] == "whole" ? "" : ", " tier_size(p[2]))
     if (n > 2) { split(p[3], kv, "="); s = s ", " kv[2] " " kv[1] } return s }
 function param_of(c,   p, kv) { split(c, p, ":"); split(p[3], kv, "="); return kv[2] + 0 }
 function mib(kib) { if (kib >= 102400) return commas(kib / 1024 + 0.5) " MiB"; return sprintf("%.1f MiB", kib / 1024) }
 function screen(f) { return f ~ /^screen/ }
-FNR == 1 { pass++; head_of($0); next }
+FNR == 1 { pass++; head_of($0); split($0, COLNAME, "\t"); next }
 '
 q() { # PROGRAM FILE..., with -v NAME=VALUE pairs anywhere
     local opts=() args=()
@@ -86,11 +87,13 @@ compared_lanes() {
     q 'pass == 1 { if (!screen(v("family"))) on[v("lane")] = 1; next } v("lane") in on { print v("lane") }' "$R/checks.tsv" "$R/lanes.tsv"
 }
 
-# Ratio rows: family case lane time-ratio memory-ratio, from one batch each.
+# Ratio rows: family case lane time-ratio memory-ratio, from one batch each,
+# for the ranked tools: a descriptive tool is shown, never ranked.
 ratios() {
-    q 'pass == 1 { if (v("lane") == "zpx") { zt[v("family"), v("case")] = v("wall_ns"); zm[v("family"), v("case")] = v("rss_kib") }; next }
-       v("lane") != "zpx" { k = v("family") SUBSEP v("case"); if (k in zt) print v("family"), v("case"), v("lane"), v("wall_ns") / zt[k], v("rss_kib") / zm[k] }' \
-        "$R/summary.tsv" "$R/summary.tsv"
+    q 'pass == 1 { if (v("class") == "descriptive") skip[v("lane")]; next }
+       pass == 2 { if (v("lane") == "zpx") { zt[v("family"), v("case")] = v("wall_ns"); zm[v("family"), v("case")] = v("rss_kib") }; next }
+       v("lane") != "zpx" && !(v("lane") in skip) { k = v("family") SUBSEP v("case"); if (k in zt) print v("family"), v("case"), v("lane"), v("wall_ns") / zt[k], v("rss_kib") / zm[k] }' \
+        "$R/lanes.tsv" "$R/summary.tsv" "$R/summary.tsv"
 }
 
 head_section() {
@@ -98,10 +101,11 @@ head_section() {
     others="$(compared_lanes | grep -vxc zpx || true)"
     candidates="$(cut -f1 "$R/lanes.tsv" | tail -n +2 | grep -vxc zpx || true)"
     printf '<!-- markdownlint-disable MD013 MD033 MD041 -->\n\n# %s\n' "$(meta title)"
-    lead "\`zpx $(word noun)\` against $others other tools that $(word peers), kept from $candidates candidates after a screening run. A tool is timed only where its output passes the check: $(meta truth). Time and memory come from the same run, on one CPU."
+    lead "\`zpx $(word noun)\` against other tools that $(word peers): $others of $candidates candidates, kept after a screening run. A tool is timed only where its output passes the check: $(meta truth). Time and memory come from the same run, on one CPU."
     printf -- '- `zpx`: *%s, source at %s%s*\n' "$(meta zpx_version)" "$(meta zpx_revision)" "$([[ "$(meta zpx_modified)" == yes ]] && printf ' with uncommitted changes')"
     printf -- '- `machine`: *%s, Linux %s; one CPU per run*\n' "$(meta cpu_model)" "$(meta kernel)"
     printf -- '- `runner`: *zebrac %s with zexec*\n' "$(meta zebrac_version)"
+    printf -- '- `level`: *%s*\n' "$([[ "$(meta level)" == heavy ]] && echo "heavy: every family, the large inputs included" || echo "routine: the families run on every version; the large inputs run with BENCH_LEVEL=heavy")"
     printf -- '- `data`:\n'
     q 'pass == 1 && screen(v("family")) { next } pass == 2 && !screen(v("family")) { next }
        { g = v("group"); s = v("source"); if (!(g in seen)) { seen[g]; groups[++ng] = g }
@@ -128,17 +132,20 @@ findings() {
     local mains f
     mains="$(families_of main | paste -sd' ' -)"
     if [[ -n "$mains" ]]; then
-        ratios | awk -F'\t' -v m=" $mains " 'index(m, " " $1 " ") { t[$3] += log($4); r[$3] += log($5); n[$3]++ }
-            END { for (l in t) printf "%s\t%f\t%f\n", l, exp(t[l] / n[l]), exp(r[l] / n[l]) }' | sort -t $'\t' -k2,2g >"$R/.main.tmp"
-        local fast fast_t lo hi first="${mains%% *}"
-        IFS=$'\t' read -r fast fast_t _ <"$R/.main.tmp"
-        read -r lo hi < <(awk -F'\t' 'NR == 1 { lo = $3 } { if ($3 > hi) hi = $3; if ($3 < lo) lo = $3 } END { print lo, hi }' "$R/.main.tmp")
-        q -v f="$first" -v fast="$(label "$fast")" -v ft="$fast_t" -v lo="$lo" -v hi="$hi" -v verb="$(word verb)" -v whole="$(word whole)" -v many="$(wc -w <<<"$mains")" \
-            -v anchor="$(anchor "$(fam "$first" heading)")" -v heading="$(fam "$first" heading)" \
+        # The fastest other tool on the first main family, by its geometric
+        # mean over that family's inputs; memory multiples over every main family.
+        local first="${mains%% *}" fast fast_t closest lo hi
+        read -r fast fast_t < <(ratios | awk -F'\t' -v m="$first" '$1 == m { t[$3] += log($4); n[$3]++ }
+            END { for (l in t) printf "%s\t%f\n", l, exp(t[l] / n[l]) }' | sort -t $'\t' -k2,2g | head -1)
+        read -r closest lo hi < <(ratios | awk -F'\t' -v m=" $mains " 'index(m, " " $1 " ") { if (!c || $4 < c) c = $4; if (!lo || $5 < lo) lo = $5; if ($5 > hi) hi = $5 }
+            END { print c, lo, hi }')
+        q -v f="$first" -v fast="$(label "$fast")" -v ft="$fast_t" -v closest="$closest" -v lo="$lo" -v hi="$hi" -v verb="$(word verb)" -v whole="$(word whole)" \
+            -v many="$(wc -w <<<"$mains")" -v method="$(word method)" -v anchor="$(anchor "$(fam "$first" heading)")" -v heading="$(fam "$first" heading)" \
             'v("family") == f && v("lane") == "zpx" { c = v("case"); sub(/:.*/, "", c); w[++n] = "the " c " proteome in " secs(v("wall_ns")); r = v("rss_kib") }
-             END { printf "- **Speed:** zpx %s %s, %s. The fastest other tool, %s, takes %s as long%s ([%s](#%s)).\n", verb, w[1] (n > 1 ? " and " w[2] : ""), whole, fast, times(ft), (many > 1 ? " (geometric mean over the " many " methods)" : ""), heading, anchor
+             END { printf "- **Speed:** zpx %s %s, %s. The fastest other tool, %s, takes %s as long ([%s](#%s))", verb, w[1] (n > 1 ? " and " w[2] : ""), whole, fast, times(ft), heading, anchor
+                   if (many > 1) printf "; over every %s, the closest any other tool comes is %s", method, times(closest)
+                   print "."
                    printf "- **Memory:** zpx peaks at %s; the other tools peak at %s to %s as much.\n", mib(r), times(lo), times(hi) }' "$R/summary.tsv"
-        rm -f -- "$R/.main.tmp"
     fi
     for f in $(families_of param); do
         q -v f="$f" -v heading="$(fam "$f" heading)" -v anchor="$(anchor "$(fam "$f" heading)")" -v output="$(word output)" \
@@ -158,6 +165,21 @@ findings() {
                  for (l in lo) if (l != "zpx" && rh[l] > 2 * rl[l]) printf "; %s grows from %s to %s", l, mib(rl[l]), mib(rh[l])
                  printf " ([%s](#%s)).\n", heading, anchor }' "$R/cases.tsv" "$R/summary.tsv" | sed_labels
     done
+    for f in $(families_of table); do
+        ratios | q -v f="$f" -v heading="$(fam "$f" heading)" -v anchor="$(anchor "$(fam "$f" heading)")" \
+           'pass == 1 { lab[v("lane")] = v("label"); next }
+            pass == 2 { if (v("family") == f && v("lane") == "zpx" && !n++) { c = v("case"); t = v("wall_ns"); r = v("rss_kib") }
+                        if (v("family") == f && v("lane") != "zpx") { dl[v("lane"), v("case")] = v("wall_ns") } next }
+            FNR == 1 && pass == 3 { next }
+            { split($0, x, "\t") } x[1] == f && x[2] == c && (best == "" || x[4] < bt) { best = x[3]; bt = x[4] }
+            END { if (!n) exit
+                  for (k in dl) { split(k, kk, SUBSEP); if (kk[2] == c && d == "") { d = kk[1]; dt = dl[k] } }
+                  printf "- **%s:** zpx takes %s and %s on the %s", heading, secs(t), mib(r), pretty(c)
+                  if (best != "") printf "; the fastest other tool, %s, takes %s as long", lab[best], times(bt)
+                  else if (d != "") printf "; %s, descriptive, takes %s as long", lab[d], times(dt / t)
+                  else printf "; no other tool does this job"
+                  printf " ([%s](#%s)).\n", heading, anchor }' "$R/lanes.tsv" "$R/summary.tsv" <(printf 'family\tcase\tlane\ttime\tmemory\n'; cat)
+    done
     if has edges; then
         q 'pass == 1 { lab[v("lane")] = v("label"); next }
            v("lane") == "zpx" { zn++; if (v("verdict") == "right") zr++; next }
@@ -170,7 +192,10 @@ findings() {
     fi
     if has summary; then
         local below
-        below="$(ratios | awk -F'\t' '$1 !~ /^screen/ && ($4 < 1 || $5 < 1) { printf "%s on %s %s; ", $3, $1, $2 }')"
+        below="$(ratios | q 'pass == 1 { lab[v("lane")] = v("label"); next } pass == 2 { head[v("family")] = v("heading"); next }
+            FNR == 1 && pass == 3 { next }
+            { split($0, r, "\t") } !screen(r[1]) && (r[4] < 1 || r[5] < 1) { printf "%s on %s (%s), %s the time and %s the memory; ", lab[r[3]], pretty(r[2]), head[r[1]], times(r[4]), times(r[5]) }' \
+            "$R/lanes.tsv" "$R/families.tsv" <(printf 'family\tcase\tlane\ttime\tmemory\n'; cat))"
         if [[ -z "$below" ]]; then
             printf -- '- **Where zpx is not fastest or smallest:** nowhere. On every timed input, every other tool takes longer and peaks higher.\n'
         else
@@ -185,7 +210,7 @@ screening() {
     local tier
     tier="$(q '$1 == "screen" && !n++ { print v("tier") }' "$R/cases.tsv")"
     printf '## Screening\n'
-    lead "Every candidate on one small input before the comparison proper: $(q '$1 == "screen" && !n++ { print tier_size(v("tier")) " of " source_name(v("source")) }' "$R/cases.tsv"). The rest of the page keeps the tools close enough to be worth timing on large inputs."
+    lead "Every candidate on one small input before the comparison proper: $(q '$1 == "screen" && !n++ { print tier_size(v("tier")) " of " source_name(v("source")) }' "$R/cases.tsv"). The rest of the page keeps the tools close enough to be worth timing on large inputs. Screening is timed again only when a candidate changes, so zpx's row may come from an earlier zpx build than the rest of the page."
     figure screening "Each candidate's time and memory as multiples of zpx's"
     printf '| Tool | Time | Memory | Kept |\n| --- | ---: | ---: | --- |\n'
     q -v tier="$tier" 'pass == 1 { if (v("tier") == tier && screen(v("family"))) keep[v("family"), v("case")] = 1; next }
@@ -199,8 +224,8 @@ screening() {
         "$R/cases.tsv" "$R/lanes.tsv" "$R/checks.tsv" "$R/summary.tsv"
     printf '\nzpx'"'"'s row is its own time and peak memory; every other row is a multiple of it, from the same batch. '
     q 'screen(v("family")) { n++; if (v("status") == "pass") p++ }
-       END { if (p == n) printf "Every candidate'"'"'s peptides were checked against zpx'"'"'s on this input first, and all %d match.\n\n", n
-             else printf "%d of %d candidates'"'"' peptides match zpx'"'"'s on this input.\n\n", p, n }' "$R/checks.tsv"
+       END { if (p == n) printf "Every candidate'"'"'s %s were checked against zpx'"'"'s on this input first, and all %d match.\n\n", output, n
+             else printf "%d of %d candidates'"'"' %s match zpx'"'"'s on this input.\n\n", p, n, output }' -v output="$(word output)" "$R/checks.tsv"
     local note
     note="$(word screening_note)"
     [[ -z "$note" ]] || callout NOTE "$note"
@@ -212,11 +237,11 @@ compared() {
     printf -- '- `zpx %s` **(subject)**; *%s*\n' "$(meta zpx_version)" "$(word subject)"
     q -v flag="$(word profile_flag)" 'pass == 1 { l = v("lane"); p = v("profile"); if (!screen(v("family")) && !((l, p) in seen)) { seen[l, p]; x = "zpx " flag p; prof[l] = (l in prof) ? prof[l] "`, `" x : x } next }
        v("lane") != "zpx" && (v("lane") in prof) { printf "- `%s %s` **(%s)**; *compared with `%s`*%s\n", v("label"), v("version"),
-           (v("class") == "descriptive" ? "converted" : "same output"), prof[v("lane")], (v("note") == "-" ? "" : "; *" v("note") "*") }' \
+           (v("class") == "descriptive" ? "descriptive" : "same output"), prof[v("lane")], (v("note") == "-" ? "" : "; *" v("note") "*") }' \
         "$R/checks.tsv" "$R/lanes.tsv"
     printf '\n'
     q 'pass == 1 { if (!screen(v("family"))) on[v("lane")] = 1; next } v("lane") in on && v("class") == "descriptive" { found = 1 } END { exit !found }' "$R/checks.tsv" "$R/lanes.tsv" &&
-        callout IMPORTANT "A *converted* tool writes another format, such as FASTA, that is turned into the same rows before comparing. Its time includes writing that format, which is its own way of doing the job."
+        callout IMPORTANT "A *descriptive* tool does the job its own way, as its note says: it writes another format that is turned into the same rows, or it does less of the work. Its time is shown, with hollow marks in the figures, and never ranked."
     return 0
 }
 
@@ -231,15 +256,16 @@ right_answers() {
     q 'pass == 1 { lab[v("lane")] = v("label"); next } v("status") != "pass" { if (!h++) print "| Tool | Input | Rows that differ | Note |\n| --- | --- | ---: | --- |"
          printf "| %s | %s | %s | %s |\n", lab[v("lane")], pretty(v("case")), commas(v("differing")), v("note") } END { if (h) print "" }' "$R/lanes.tsv" "$R/checks.tsv"
     if has causes; then
-        q 'pass == 1 { lab[v("lane")] = v("label"); next } pass == 2 { if (!screen(v("family"))) on[v("lane")] = 1; next } !(v("lane") in on) { next } { if (!h++) print "Rows that differ by a declared cause, which the check accepts:\n\n| Tool | Cause | Rows |\n| --- | --- | ---: |"
-             printf "| %s | `%s` | %s |\n", lab[v("lane")], v("cause"), commas(v("rows")) } END { if (h) print "" }' "$R/lanes.tsv" "$R/checks.tsv" "$R/causes.tsv"
+        q 'pass == 1 { lab[v("lane")] = v("label"); next } pass == 2 { head[v("family")] = v("heading"); next } screen(v("family")) { next }
+             { if (!h++) print "Rows that differ by a declared cause, which the check accepts, summed over each section'"'"'s inputs:\n\n| Tool | Section | Cause | Rows |\n| --- | --- | --- | ---: |"
+               printf "| %s | %s | `%s` | %s |\n", lab[v("lane")], head[v("family")], v("cause"), commas(v("rows")) } END { if (h) print "" }' "$R/lanes.tsv" "$R/families.tsv" "$R/causes.tsv"
     fi
     if has edges; then
         local caution
         caution="$(q 'function list(set,   i, n, k, out) { for (i = 1; i <= nl; i++) if (order[i] in set) k[++n] = lab[order[i]]
                 for (i = 1; i <= n; i++) out = out (i > 1 ? (i == n ? " and " : ", ") : "") k[i]; return out }
             pass == 1 { lab[v("lane")] = v("label"); order[++nl] = v("lane"); next } v("verdict") == "wrong" { w[v("lane")] = 1; nw++ } v("verdict") == "crash" { c[v("lane")] = 1; nc++ }
-            END { if (nw) printf "On the edge inputs below, %s accept malformed FASTA and exit 0, so a pipeline cannot tell its output came from a broken file.", list(w)
+            END { if (nw) printf "On the edge inputs below, %s accept%s malformed FASTA and exit%s 0, so a pipeline cannot tell its output came from a broken file.", list(w), (length(w) == 1 ? "s" : ""), (length(w) == 1 ? "s" : "")
                   if (nc) printf " %s crash%s on some inputs.", list(c), (length(c) == 1 ? "es" : "") }' "$R/lanes.tsv" "$R/edges.tsv")"
         [[ -z "$caution" ]] || callout CAUTION "$caution"
         figure edges "What each tool does on small edge-case inputs"
@@ -291,8 +317,8 @@ speed() {
     [[ -n "$mains" ]] || return 0
     n="$(wc -l <<<"$mains")"
     printf '## Speed and memory\n'
-    if ((n == 1)); then lead "$(fam "$mains" lead) Every tool runs on one CPU with the input in the page cache. The overview pools every timed input on this page."
-    else lead "Every tool runs on one CPU with the input in the page cache. The overview pools every timed input on this page; each section below is one $(word method)."; fi
+    if ((n == 1)); then lead "$(fam "$mains" lead) Every tool runs on one CPU with the input in the page cache. The overview pools every timed input of this job; the sections after it that do other work have their own tables."
+    else lead "Every tool runs on one CPU with the input in the page cache. The overview pools every timed input of this job; each section below is one $(word method), and the sections after them that do other work have their own tables."; fi
     figure overview "Time and memory relative to zpx"
     for f in $mains; do
         if ((n > 1)); then printf '### %s\n' "$(fam "$f" heading)"; lead "$(fam "$f" lead)"; fi
@@ -315,7 +341,8 @@ param_section() { # family
     figure "$f" "Time and memory by $(fam "$f" heading | tr 'A-Z' 'a-z')"
     q -v f="$f" -v output="$(word output)" -v name="$(fam "$f" heading | tr 'A-Z' 'a-z')" 'v("family") == f && v("lane") != "zpx" { k = param_of(v("case")); r[k] = v("zpx_rows") + 0 }
        END { lo = 1e9; for (k in r) { if (k + 0 < lo) lo = k + 0; if (k + 0 > hi) hi = k + 0 }
-             printf "zpx writes %s %s at %d %s and %s at %d, %s as many. Each tool'"'"'s time and memory at both ends:\n\n", commas(r[lo]), output, lo, name, commas(r[hi]), hi, times(r[hi] / r[lo]) }' "$R/checks.tsv"
+             if (r[lo] > 0) printf "zpx writes %s %s at %d %s and %s at %d, %s as many. ", commas(r[lo]), output, lo, name, commas(r[hi]), hi, times(r[hi] / r[lo])
+             print "Each tool'"'"'s time and memory at both ends:\n" }' "$R/checks.tsv"
     printf '| Tool | Time, fewest | Time, most | Growth | Memory, fewest | Memory, most | Growth |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n'
     q -v f="$f" 'pass == 1 { lab[v("lane")] = v("label"); order[++nl] = v("lane"); next }
        v("family") != f { next }
@@ -344,9 +371,13 @@ scaling_section() { # family
              printf "| %s | %.0f MiB/s | %.0f MiB/s | %s | %s |\n", lab[l], s0[l], s1[l], mib(m0[l]), mib(m1[l]) } }' \
         "$R/lanes.tsv" "$R/cases.tsv" "$R/summary.tsv"
     printf '\n'
-    unswept="$(q -v f="$f" 'pass == 1 { if (v("family") == f) on[v("lane")] = 1; next } pass == 2 { if (!screen(v("family"))) cmp[v("lane")] = 1; next }
-        (v("lane") in cmp) && !(v("lane") in on) { s = s sep v("label"); sep = " and " } END { print s }' "$R/summary.tsv" "$R/checks.tsv" "$R/lanes.tsv")"
-    [[ -z "$unswept" ]] || callout NOTE "Only the fastest tools are swept through every size. $unswept would spend most of the run on the largest tier, so they are timed on the other inputs only."
+    # Tools of the same method (a main family with the same short name) that
+    # the sweep leaves out.
+    unswept="$(q -v f="$f" 'pass == 1 { if (v("family") == f) short = v("short"); else if (v("look") == "main") main[v("family")] = v("short"); next }
+        pass == 2 { if (v("family") == f) on[v("lane")] = 1; else if (main[v("family")] == short) same[v("lane")] = 1; next }
+        (v("lane") in same) && !(v("lane") in on) { s = s sep v("label"); sep = " and "; n++ } END { if (n) print s (n == 1 ? " would spend most of the run on the largest tier, so it is" : " would spend most of the run on the largest tier, so they are") }' \
+        "$R/families.tsv" "$R/summary.tsv" "$R/lanes.tsv")"
+    [[ -z "$unswept" ]] || callout NOTE "Only the fastest tools are swept through every size. $unswept timed on the other inputs only."
     printf '<details><summary>Every timed tool and size</summary>\n\n'
     timed_table "$f"
     printf '</details>\n\n'
@@ -358,17 +389,52 @@ table_section() { # family
     main="$(families_of main | head -1)"
     printf '## %s\n' "$(fam "$f" heading)"
     lead "$(fam "$f" lead)"
-    q -v f="$f" -v main="$main" -v output="$(word output)" -v short="$(fam "$main" short)" \
-       'v("family") == f && !b++ { rows = v("zpx_rows"); prof = v("profile"); src = v("case"); sub(/:.*/, "", src) }
-        { all[v("family"), v("case"), v("profile")] = v("zpx_rows") }
-        END { printf "zpx writes %s %s here", commas(rows), output
-              for (k in all) { split(k, p, SUBSEP); if (p[1] == main && p[2] ~ ("^" src ":") && p[3] == prof) { printf ", %s as many as the %s run of the same input under the same settings", times(rows / all[k]), short; break } }
-              printf ". " }' "$R/checks.tsv"
+    # How much zpx writes, beside the main run of the same input, only where the
+    # family writes what the main families write; another job's rows are facts.
+    if [[ "$(fam "$f" work_text)" == "$(fam "$main" work_text)" ]]; then
+        q -v f="$f" -v main="$main" -v output="$(word output)" -v short="$(fam "$main" short)" \
+           'v("family") == f && !b++ { rows = v("zpx_rows"); prof = v("profile"); src = v("case"); sub(/:.*/, "", src) }
+            { all[v("family"), v("case"), v("profile")] = v("zpx_rows") }
+            END { printf "zpx writes %s %s here", commas(rows), output
+                  for (k in all) { split(k, p, SUBSEP); if (p[1] == main && p[2] ~ ("^" src ":") && p[3] == prof && all[k] > 0) { printf ", %s as many as the %s run of the same input under the same settings", times(rows / all[k]), short; break } }
+                  printf ". " }' "$R/checks.tsv"
+    fi
     printf 'The table gives zpx'"'"'s own time and memory and every other tool as a multiple.\n\n'
     multiples_table "$f"
     printf '<details><summary>Every timed tool</summary>\n\n'
     timed_table "$f"
     printf '</details>\n\n'
+}
+
+# A suite's own tables (results/report/extra-NAME.tsv): a section each, with
+# the suite's heading, lead, and column names (words extra_NAME_heading,
+# extra_NAME_lead, extra_NAME_columns), its figure when one was drawn, and the
+# rows with lanes and methods by their labels and shares as percents.
+extra_sections() {
+    local t name heading
+    for t in "$R"/extra-*.tsv; do
+        [[ -f "$t" ]] || continue
+        name="${t##*/extra-}" name="${name%.tsv}"
+        heading="$(word "extra_${name}_heading")"
+        printf '## %s\n' "${heading:-$name}"
+        [[ -z "$(word "extra_${name}_lead")" ]] || lead "$(word "extra_${name}_lead")"
+        [[ ! -f "$F/extra-$name-light.png" ]] || figure "extra-$name" "${heading:-$name}"
+        q -v cols="$(word "extra_${name}_columns")" \
+           'pass == 1 { lab[v("lane")] = v("label"); next }
+            pass == 2 { meth[v("family")] = v("heading"); next }
+            FNR == 1 { next }
+            { if (!h++) { n = split(cols, c, "|"); if (n != NF) { n = NF; for (i = 1; i <= NF; i++) { c[i] = COLNAME[i]; gsub(/_/, " ", c[i]); c[i] = toupper(substr(c[i], 1, 1)) substr(c[i], 2) } }
+                          printf "|"; for (i = 1; i <= n; i++) printf " %s |", c[i]; print ""
+                          printf "|"; for (i = 1; i <= n; i++) printf " %s |", (COLNAME[i] ~ /^(lane|method|input)$/ ? "---" : "---:"); print "" }
+              printf "|"
+              for (i = 1; i <= NF; i++) {
+                  x = $i
+                  if (COLNAME[i] == "lane") x = lab[x]; else if (COLNAME[i] == "method") x = meth[x]; else if (COLNAME[i] == "input") x = pretty(x)
+                  else if (COLNAME[i] ~ /_share$/) x = sprintf("%.2f%%", 100 * x); else if (COLNAME[i] ~ /_ratio$/) x = sprintf("%.3f", x); else x = commas(x)
+                  printf " %s |", x }
+              print "" }
+            END { print "" }' "$R/lanes.tsv" "$R/families.tsv" "$t" | awk 'NR == 1 && !/./ { next } { print }'
+    done
 }
 
 # The families after the speed section, in declaration order, by their look.
@@ -433,6 +499,7 @@ check_names
     right_answers
     speed
     other_sections
+    extra_sections
     limits
     reproduce
 } >"$OUT.part"

@@ -67,11 +67,19 @@ class Suite:
         self.edges = table(report, "edges.tsv")
         self.meta = {r["key"]: r["value"] for r in table(report, "meta.tsv")}
         self.families = {r["family"]: r for r in table(report, "families.tsv")}
+        self.quality = table(report, "extra-quality.tsv")
 
     def looks(self, *kinds):
         """The families of these looks that have timings, in declaration order."""
         timed = {fam for fam, _, _ in self.summary}
         return [f for f, r in self.families.items() if r.get("look") in kinds and f in timed]
+
+    def own_job(self, *kinds):
+        """The families of these looks doing the main families' work: the suite's own job. A family of
+        another work, and every table family, is a separate job with its own section and table."""
+        mains = self.looks("main")
+        work = self.families[mains[0]]["work"] if mains else None
+        return [f for f in self.looks(*kinds) if self.families[f]["work"] == work]
 
     def label(self, lane):
         return self.lanes[lane]["label"]
@@ -288,9 +296,10 @@ def t95(df):
 def overview(suite, th):
     """Time ratio against memory ratio to zpx, every timed input of the comparison: a faint mark per input,
     a large mark at each tool's geometric mean, whiskers for the 95% interval of that mean, and an ellipse
-    holding about half the inputs. Equal-cost curves are C = (time ratio + memory ratio) / 2."""
+    holding about half the inputs, over the families of the suite's own job. Equal-cost curves are
+    C = (time ratio + memory ratio) / 2."""
     points = {}
-    pooled = suite.looks("main", "param", "scaling", "table")
+    pooled = suite.own_job("main", "param", "scaling")
     for f in pooled:
         for c in suite.cases_of(f):
             for lane in suite.lanes_of(f, c):
@@ -380,7 +389,7 @@ def overview(suite, th):
 def ratios(suite, th):
     """One row per input, the time and memory multiples of every tool, so no input hides behind a mean."""
     rows = []
-    for fam in suite.looks("main", "param", "table"):
+    for fam in suite.own_job("main", "param"):
         kind = suite.families[fam]["short"]
         for c in suite.cases_of(fam):
             case = suite.cases[(fam, c)]
@@ -583,12 +592,44 @@ def mix(color, page, weight):
     return "#" + "".join(f"{round(a * weight + b * (1 - weight)):02x}" for a, b in zip(c, p))
 
 
+def quality(suite, th):
+    """Decoy quality: per method, each tool's share of decoy peptides that are also target peptides, and its
+    distinct decoys over distinct targets."""
+    rows = suite.quality
+    if not rows:
+        return None
+    t = th.t
+    methods = list(dict.fromkeys(r["method"] for r in rows))
+    lanes = [lane for lane in suite.order if any(r["lane"] == lane for r in rows)]
+    height = 0.55 * len(methods) + 2.2
+    fig, axes = plt.subplots(1, 2, figsize=(WIDTH, height), sharey=True)
+    fig.subplots_adjust(left=0.2, right=0.97, top=1 - 1.25 / height, bottom=1.0 / height, wspace=0.12)
+    for ax, key, title, form in ((axes[0], "shared_share", "decoy peptides also target peptides (%)", lambda v: 100 * v),
+                                 (axes[1], "unique_ratio", "distinct decoy over distinct target peptides", lambda v: v)):
+        th.axes(ax)
+        # Tools side by side within a method's row, so equal values stay visible.
+        for r in rows:
+            offset = (lanes.index(r["lane"]) - (len(lanes) - 1) / 2) * 0.13
+            th.mark(ax, form(float(r[key])), methods.index(r["method"]) + offset, r["lane"], size=8)
+        ax.set_title(title, fontsize=LABEL, color=t["ink2"], loc="left")
+        ax.grid(False, axis="y")
+    axes[1].axvline(1, color=t["muted"], linestyle="--", linewidth=0.9)
+    axes[0].set_yticks(range(len(methods)))
+    axes[0].set_yticklabels([suite.families.get(m, {}).get("heading", m) for m in methods], fontsize=LABEL, color=t["ink"])
+    axes[0].set_ylim(len(methods) - 0.5, -0.5)
+    th.head(fig, "What each decoy method leaves behind",
+            "Human proteome; every database digested under one definition (tryptic, 2 missed cleavages, length 7 to "
+            "50). Left: lower is better; right: 1 means a distinct decoy peptide for each distinct target peptide.")
+    th.legend(fig, lanes)
+    return fig
+
+
 def figures(suite):
     """Every figure of the suite: the shared ones, then one per param and scaling family, named after it."""
     return ([("screening", screening), ("overview", overview), ("ratios", ratios)]
             + [(fam, param_figure(fam)) for fam in suite.looks("param")]
             + [(fam, scaling_figure(fam)) for fam in suite.looks("scaling")]
-            + [("edges", edges)])
+            + [("extra-quality", quality), ("edges", edges)])
 
 
 def main(argv):

@@ -9,3 +9,4 @@ decoy-mixed	random	400	tiny,xsmall	decoys=rev_	Every second record the reversed 
 crlf	derive	-	whole	source=human,form=crlf	Human with CRLF line ends
 lowercase	derive	-	whole	source=human,form=lowercase	Human with lowercase residues
 unwrapped	derive	-	whole	source=human,form=unwrapped	Human with each sequence on one line
+human-decoys	derive	-	whole	source=human,form=decoys	Human with each protein followed by its reverse, tagged rev_

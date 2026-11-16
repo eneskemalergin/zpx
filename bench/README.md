@@ -6,10 +6,10 @@ Each suite here runs one zpx job beside the tools that do the same job in other 
 
 ## Suites
 
-- [digest](digest/REPORT.md): `zpx digest` against Sage, OpenMS Digestor, Pyteomics, and pyOpenMS. Agreement: each protein's distinct peptides.
+- [digest](digest/README.md): `zpx digest` against Sage, OpenMS Digestor, Pyteomics, and pyOpenMS. Agreement: each protein's distinct peptides.
 - [forms](forms/REPORT.md): `zpx digest` with modifications against Pyteomics and pyOpenMS. Agreement: peptide and peptidoform counts.
-- [decoy](decoy/REPORT.md): `zpx decoy` against OpenMS DecoyDatabase, Pyteomics, and pyOpenMS. Agreement: every target and every decoy.
-- [check](check/REPORT.md): `zpx check` against OpenMS FileInfo and a Pyteomics recount. Agreement: records, residues, letter counts, duplicates.
+- [decoy](decoy/README.md): `zpx decoy` against OpenMS DecoyDatabase, Pyteomics, and pyOpenMS. Agreement: every target and every decoy.
+- [check](check/README.md): `zpx check` against OpenMS FileInfo and a Pyteomics recount. Agreement: records, residues, letter counts, duplicates.
 - [space](space/REPORT.md): `zpx space` against Sage's peptide database build. Agreement: every target, its proteins and mass, and every decoy.
 
 ## Summary
@@ -19,17 +19,17 @@ zpx against the fastest other tool of each workload, from each suite's latest fu
 <!-- summary -->
 | Suite                      | Workload                            | zpx (s) | zpx (MiB) | Fastest other tool   | Tool (s) | Tool (MiB) | Time × | RSS × |
 | :------------------------- | :---------------------------------- | ------: | --------: | :------------------- | -------: | ---------: | -----: | ----: |
-| [digest](digest/REPORT.md) | Tryptic peptides, human             |   0.082 |       1.1 | Sage                 |    0.563 |       33.6 |  6.85× | 31.9× |
-| [digest](digest/REPORT.md) | Semi-tryptic peptides, human        |   0.879 |       1.1 | Sage                 |     9.80 |       72.0 |  11.2× | 68.5× |
-| [digest](digest/REPORT.md) | Tryptic peptides, Swiss-Prot        |    1.47 |       1.1 | Sage                 |    10.36 |        633 |  7.05× |  602× |
+| [digest](digest/README.md) | Tryptic peptides, human             |   0.082 |       1.1 | Sage                 |    0.563 |       33.6 |  6.85× | 31.9× |
+| [digest](digest/README.md) | Semi-tryptic peptides, human        |   0.879 |       1.1 | Sage                 |     9.80 |       72.0 |  11.2× | 68.5× |
+| [digest](digest/README.md) | Tryptic peptides, Swiss-Prot        |    1.47 |       1.1 | Sage                 |    10.36 |        633 |  7.05× |  602× |
 | [forms](forms/REPORT.md)   | Peptidoforms, human                 |   0.470 |       1.8 | pyOpenMS             |    10.67 |        128 |  22.7× | 70.9× |
-| [decoy](decoy/REPORT.md)   | Reversed decoys, human              |   0.011 |       1.4 | OpenMS DecoyDatabase |    0.347 |       46.9 |  32.8× | 34.5× |
-| [decoy](decoy/REPORT.md)   | Peptide-reversed decoys, human      |   0.023 |       1.4 | pyOpenMS             |     1.79 |        123 |  77.3× | 90.2× |
-| [decoy](decoy/REPORT.md)   | Shuffled decoys, human              |   0.036 |       1.4 | Pyteomics            |     3.02 |       73.5 |  83.9× | 54.0× |
-| [decoy](decoy/REPORT.md)   | Peptide-reversed decoys, Swiss-Prot |   0.434 |       1.4 | OpenMS DecoyDatabase |    48.14 |        386 |   111× |  284× |
-| [check](check/REPORT.md)   | Database check, human               |   0.030 |      14.1 | OpenMS FileInfo      |    0.333 |       49.5 |  11.1× | 3.51× |
-| [check](check/REPORT.md)   | Database check, mouse               |   0.039 |      14.8 | OpenMS FileInfo      |    0.436 |       50.8 |  11.1× | 3.44× |
-| [check](check/REPORT.md)   | Database check, Swiss-Prot          |   0.845 |       249 | OpenMS FileInfo      |     6.05 |        468 |  7.16× | 1.88× |
+| [decoy](decoy/README.md)   | Reversed decoys, human              |   0.011 |       1.4 | OpenMS DecoyDatabase |    0.347 |       46.9 |  32.8× | 34.5× |
+| [decoy](decoy/README.md)   | Peptide-reversed decoys, human      |   0.023 |       1.4 | pyOpenMS             |     1.79 |        123 |  77.3× | 90.2× |
+| [decoy](decoy/README.md)   | Shuffled decoys, human              |   0.036 |       1.4 | Pyteomics            |     3.02 |       73.5 |  83.9× | 54.0× |
+| [decoy](decoy/README.md)   | Peptide-reversed decoys, Swiss-Prot |   0.434 |       1.4 | OpenMS DecoyDatabase |    48.14 |        386 |   111× |  284× |
+| [check](check/README.md)   | Database check, human               |   0.030 |      14.1 | OpenMS FileInfo      |    0.333 |       49.5 |  11.1× | 3.51× |
+| [check](check/README.md)   | Database check, mouse               |   0.039 |      14.8 | OpenMS FileInfo      |    0.436 |       50.8 |  11.1× | 3.44× |
+| [check](check/README.md)   | Database check, Swiss-Prot          |   0.845 |       249 | OpenMS FileInfo      |     6.05 |        468 |  7.16× | 1.88× |
 | [space](space/REPORT.md)   | Search space, human                 |    2.49 |      37.5 | Sage                 |    23.90 |      2,140 |  9.61× | 57.0× |
 <!-- /summary -->
 
