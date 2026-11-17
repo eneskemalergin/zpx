@@ -10,7 +10,6 @@ data/
 !tests/data/
 !tests/data/**
 plan/
-wiki/
 ref/
 tmp/
 
