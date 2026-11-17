@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const digest = @import("digest");
+const Definition = @import("definition").Definition;
 const mass = @import("mass");
 const mods = @import("mods");
 const residue = @import("residue");
@@ -35,7 +35,7 @@ pub fn writeCatalog(writer: *std.Io.Writer) std.Io.Writer.Error!void {
 /// Writes one rule as `key: value` lines: its name, its summary when it is a catalog profile, the
 /// compiled rule, and one block per source it was checked against. With `settings`, the digestion
 /// settings of a definition follow, every default written out.
-pub fn writeExplanation(writer: *std.Io.Writer, profile: rules.Profile, settings: ?digest.Options) std.Io.Writer.Error!void {
+pub fn writeExplanation(writer: *std.Io.Writer, profile: rules.Profile, settings: ?*const Definition) std.Io.Writer.Error!void {
     try writer.print("profile: {s}\n", .{profile.canonical_id});
     if (profile.summary()) |summary| try writer.print("summary: {s}\n", .{summary});
     try writer.writeAll("rule:\n");
@@ -51,12 +51,11 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: rules.Profile, settings
         try writer.print("    expression: {s}\n", .{evidence.expression});
         try writer.print("    note: {s}\n", .{evidence.note});
     }
-    if (settings) |options| try writeSettings(writer, options);
+    if (settings) |set| try writeSettings(writer, set);
 }
 
-/// Writes the digestion settings a definition sets, every default made explicit.
-fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
-    const set = options.set;
+/// Writes the digestion settings of a definition, every default made explicit.
+fn writeSettings(writer: *std.Io.Writer, set: *const Definition) !void {
     try writer.writeAll("settings:\n");
     try writer.print("  specificity: {s}\n", .{@tagName(set.specificity)});
     if (set.specificity == .none) {
@@ -64,10 +63,10 @@ fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
     } else {
         try writer.print("  missed: {d}\n", .{set.missed});
     }
-    if (set.max_len == std.math.maxInt(usize)) {
-        try writer.print("  length: {d}:\n", .{set.min_len});
+    if (set.length.max == std.math.maxInt(usize)) {
+        try writer.print("  length: {d}:\n", .{set.length.min});
     } else {
-        try writer.print("  length: {d}:{d}\n", .{ set.min_len, set.max_len });
+        try writer.print("  length: {d}:{d}\n", .{ set.length.min, set.length.max });
     }
     try writer.print("  initiator_met: {}\n", .{set.initiator_met});
     try writer.print("  ambiguity: {s}\n", .{@tagName(set.ambiguity)});
@@ -78,7 +77,7 @@ fn writeSettings(writer: *std.Io.Writer, options: digest.Options) !void {
         if (window.max != std.math.maxInt(mass.Mass)) try mass.formatDaltons(window.max, writer);
         try writer.writeAll("\n");
     }
-    const plan = options.modifications orelse return;
+    const plan = &set.modifications;
     var texts: [2 * mods.MAX_DECLARATIONS][]const u8 = undefined;
     for (plan.declarationTexts(.fixed, &texts)) |text| try writer.print("  fixed: {s}\n", .{text});
     for (plan.declarationTexts(.variable, &texts)) |text| try writer.print("  variable: {s}\n", .{text});

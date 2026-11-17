@@ -45,17 +45,15 @@ pub fn main(init: std.process.Init) !void {
     var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
 
-    _ = try zpx.digest.runReader(init.gpa, &input.reader, .{
-        .set = .{ .profile = try zpx.rules.resolve(args[2]) },
-        .format = .count,
-    }, &stdout.interface);
+    const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
+    _ = try zpx.digest.runReader(init.gpa, &input.reader, &set, .count, &stdout.interface);
     try stdout.interface.flush();
 }
 ```
 
 - `zpx.rules.resolve` turns a profile name into a rule.
 - `zpx.inputs.openPath` opens a file as a FASTA reader; `.strict` stops at the first malformed record.
-- `.set` holds the rule and every digestion setting, with the same defaults as the command line.
+- `zpx.definition.init` makes the set definition from its fields: the rule and every setting, with the same defaults as the command line. It is the one validator, so a definition a job receives is always valid; a refused field is named in the second argument when one is given.
 
 ## Build a search space
 
@@ -64,7 +62,8 @@ The engine's use: add inputs, then read entries in order of mass.
 ```zig
 var scratch = zpx.spill.Scratch.init(init.gpa, init.io, .{ .disk = "/var/tmp" });
 defer scratch.deinit();
-var space = try zpx.space.Space.init(init.gpa, .{ .set = .{ .profile = try zpx.rules.resolve("trypsin") } }, &scratch);
+const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve("trypsin") }, null);
+var space = try zpx.space.Space.init(init.gpa, &set, &scratch);
 defer space.deinit();
 
 var input = try zpx.inputs.openPath(init.gpa, init.io, path, 0, .strict);
@@ -92,7 +91,8 @@ An entry is a value, not text:
 | `occurrences` | the proteins and positions that hold it                    |
 
 - `space.add` takes a reader and its role: `.target`, `.contaminant`, `.entrapment`, or `.decoy`.
-- `space.plan()` returns the counts before anything is built.
+- `space.plan()` returns the counts before anything is built, and `entries.finish()` the counts of the build: targets, decoys, and collisions.
+- The definition may state the decoys and the identity policy (`.decoys`, `.identity`); where it states none, the space makes enzyme-reverse decoys and reads I as L.
 - `zpx.mass.formatDaltons` writes an integer mass as daltons with nine decimals.
 
 Both programs are in the repository's `examples/` directory, and `zig build test` builds and runs them.
@@ -110,7 +110,8 @@ Both programs are in the repository's `examples/` directory, and `zig build test
   - `cleavage`: cleavage sites, and the spans of a protein under a digest's limits.
   - `digest`: the digest job.
   - `compare`: the bonds where two rules differ.
-  - `definition`: definition files.
+  - `rules_job`: the catalog listing and the explanation of one rule.
+  - `definition`: the set definition, its validator, and definition files.
 - **Modifications and masses**
   - `mass`: exact masses as integers of nanodaltons, formulas, and their text.
   - `mods`: modifications, placement, peptidoforms, and the Unimod table.

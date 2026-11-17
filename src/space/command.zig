@@ -6,11 +6,9 @@ const std = @import("std");
 const cli = @import("cli");
 const command = @import("command");
 const definition = @import("definition");
-const digest = @import("digest");
 const identity = @import("identity");
 const inputs = @import("inputs");
 const mass = @import("mass");
-const mods = @import("mods");
 const output = @import("output");
 const rules = @import("rules");
 const space = @import("space");
@@ -28,27 +26,26 @@ pub fn run(
     if (diagnostic) |detail| detail.* = .{};
     if (try args.help(writer, HELP_TEXT)) return;
 
-    var owned_rule: ?rules.OwnedRule = null;
-    defer if (owned_rule) |*rule| rule.deinit();
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
-    var plan: mods.Plan = .{};
     var request: Request = .{};
-    var set = command.SetOptions{ .plan = &plan };
+    var set = command.SetOptions{};
     while (args.next()) |arg| {
         if (!try request.take(arg, args)) try set.take(arg, args, diagnostic);
     }
-    const parsed = try set.finish(allocator, io, &owned_rule, &owned_definition, .set, diagnostic);
+    _ = try set.finish(allocator, io, &owned_definition, .set, diagnostic);
 
     if (request.targets == 0) return error.MissingInput;
     if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
-    var settings = space.Settings{ .set = parsed.options.set, .modifications = parsed.options.modifications };
-    if (request.decoys) |decoys| settings.decoys = decoys;
-    if (request.identity) |policy| settings.identity = policy;
+    // The space's decoys and identity policy, where the definition states none: the options,
+    // else the space's defaults. The definition records what the space uses.
+    const parsed = &owned_definition.?;
+    try parsed.fill(if (request.decoys) |method| .{ .method = method } else space.DEFAULT_DECOYS, request.identity orelse space.DEFAULT_IDENTITY);
+
     var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, request.in_memory));
     defer scratch.deinit();
-    var built = try space.Space.init(allocator, settings, &scratch);
+    var built = try space.Space.init(allocator, parsed, &scratch);
     defer built.deinit();
     for (request.inputs.items(), 0..) |input, index| {
         var opened = try command.openInput(allocator, io, input.path, @intCast(index), diagnostic);
@@ -62,13 +59,13 @@ pub fn run(
     const format = request.format orelse .tsv;
     if (format == .plan) {
         const planned = built.plan() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
-        return writeCounts(writer, planned, parsed.options.set);
+        return writeCounts(writer, planned, parsed);
     }
     var entries = built.iterator() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
     defer entries.deinit();
     if (format == .count) {
         const totals = entries.finish() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
-        return writeCounts(writer, totals, parsed.options.set);
+        return writeCounts(writer, totals, parsed);
     }
     writeTable(&entries, writer) catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
 }
@@ -120,7 +117,7 @@ fn describe(built: *space.Space, scratch: *const spill.Scratch, job_inputs: *con
 /// The options only `zpx space` takes; every other argument goes to the shared set options.
 const Request = struct {
     inputs: inputs.Inputs = .{},
-    decoys: ?space.Decoys = null,
+    decoys: ?definition.Decoys.Method = null,
     identity: ?identity.Policy = null,
     format: ?Format = null,
     targets: usize = 0,
@@ -131,7 +128,7 @@ const Request = struct {
         if (try command.takeRoleInput(&self.inputs, arg, args)) return true;
         if (std.mem.eql(u8, arg, "--decoys")) {
             if (self.decoys != null) return error.RepeatedOption;
-            self.decoys = std.meta.stringToEnum(space.Decoys, try args.requireValue()) orelse return error.InvalidMethod;
+            self.decoys = std.meta.stringToEnum(definition.Decoys.Method, try args.requireValue()) orelse return error.InvalidMethod;
         } else if (std.mem.eql(u8, arg, "--identity")) {
             if (self.identity != null) return error.RepeatedOption;
             self.identity = std.meta.stringToEnum(identity.Policy, try args.requireValue()) orelse return error.InvalidIdentity;
@@ -151,7 +148,7 @@ const Request = struct {
 };
 
 /// Writes a plan's counts as one line, or a build's, which adds its targets, decoys, and collisions.
-fn writeCounts(writer: *std.Io.Writer, counts: anytype, set: digest.SpanSet) !void {
+fn writeCounts(writer: *std.Io.Writer, counts: anytype, set: *const definition.Definition) !void {
     try writer.print("records={d}\tresidues={d}\toccurrences={d}\tskipped={d}\tpeptidoforms={d}", .{
         counts.records, counts.residues, counts.occurrences, counts.skipped, counts.peptidoforms,
     });
@@ -307,13 +304,15 @@ fn writeRow(built: *const space.Space, entry: space.Entry, spread: space.Spread,
 test "[property] - [space command]: a row renders the same into one slice as a field at a time" {
     const allocator = std.testing.allocator;
     const fasta = @import("fasta");
-    var plan: mods.Plan = .{};
-    try plan.add(.variable, "[Oxidation]@M");
-    try plan.add(.fixed, "[Carbamidomethyl]@C");
-    try plan.setMaxVariable(2);
+    const set = try definition.init(.{
+        .rule = try rules.resolve("trypsin"),
+        .missed = 2,
+        .modifications = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" } },
+        .max_variable = 2,
+    }, null);
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    var built = try space.Space.init(allocator, .{ .set = .{ .profile = try rules.resolve("trypsin"), .missed = 2 }, .modifications = &plan }, &scratch);
+    var built = try space.Space.init(allocator, &set, &scratch);
     defer built.deinit();
     // Every input role, a peptide shared by two records, and a long identifier.
     const roles = [_]struct { inputs.Role, []const u8 }{

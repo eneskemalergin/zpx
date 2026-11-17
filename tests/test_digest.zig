@@ -254,15 +254,7 @@ test "[integration] - [digest]: emits ordered coordinates and borrowed peptides"
 
     var output_buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
-    const stats = try digest.runReader(std.testing.allocator, &fasta_reader, .{
-        .set = .{
-            .profile = try rules.resolve("trypsin-no-proline"),
-            .missed = 1,
-            .min_len = 1,
-            .max_len = 5,
-        },
-        .format = .tsv,
-    }, &writer);
+    const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .missed = 1, .length = .{ .min = 1, .max = 5 } }, null)), .tsv, &writer);
 
     try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 5, .sites = 2, .occurrences = 5 }, stats);
     try std.testing.expectEqualStrings(
@@ -277,22 +269,17 @@ test "[integration] - [digest]: emits ordered coordinates and borrowed peptides"
 }
 
 test "[failure] - [digest]: span output refuses modifications it cannot write, and applies fixed ones" {
-    var variable = mods.Plan{};
-    try variable.add(.variable, "[Oxidation]@M");
-    try variable.setMaxVariable(1);
-    var fixed = mods.Plan{};
-    try fixed.add(.fixed, "[Carbamidomethyl]@C");
-    const set = digest.SpanSet{ .profile = try rules.resolve("trypsin"), .max_len = 10 };
+    const variable = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
+    const fixed = [_]definition.Declaration{.{ .kind = .fixed, .text = "[Carbamidomethyl]@C" }};
     // ACK weighs 320.15 Da, and 377.17 Da with carbamidomethyl on C.
-    var heavy = set;
-    heavy.mass = .{ .min = 350 * mass.PER_DALTON };
-    const cases = [_]struct { plan: *const mods.Plan, set: digest.SpanSet, format: digest.Format, result: anyerror!usize }{
-        .{ .plan = &variable, .set = heavy, .format = .tsv, .result = error.ModificationsNeedForms },
-        .{ .plan = &variable, .set = heavy, .format = .fasta, .result = error.ModificationsNeedForms },
-        .{ .plan = &fixed, .set = set, .format = .tsv, .result = error.FixedModsWithoutMass },
-        // The window's residue table comes from the plan, so ACK passes only as modified.
-        .{ .plan = &fixed, .set = heavy, .format = .tsv, .result = 1 },
-        .{ .plan = &fixed, .set = heavy, .format = .count, .result = 1 },
+    const heavy = mass.Window{ .min = 350 * mass.PER_DALTON };
+    const cases = [_]struct { modifications: []const definition.Declaration, max_variable: ?usize = null, mass: ?mass.Window, format: digest.Format, result: anyerror!usize }{
+        .{ .modifications = &variable, .max_variable = 1, .mass = heavy, .format = .tsv, .result = error.ModificationsNeedForms },
+        .{ .modifications = &variable, .max_variable = 1, .mass = heavy, .format = .fasta, .result = error.ModificationsNeedForms },
+        .{ .modifications = &fixed, .mass = null, .format = .tsv, .result = error.FixedModsWithoutMass },
+        // The window's residue table comes from the modifications, so ACK passes only as modified.
+        .{ .modifications = &fixed, .mass = heavy, .format = .tsv, .result = 1 },
+        .{ .modifications = &fixed, .mass = heavy, .format = .count, .result = 1 },
     };
     for (cases) |case| {
         var source = std.Io.Reader.fixed(">protein\nACK\n");
@@ -300,7 +287,14 @@ test "[failure] - [digest]: span output refuses modifications it cannot write, a
         defer reader.deinit();
         var buffer: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        const found = digest.runReader(std.testing.allocator, &reader, .{ .set = case.set, .modifications = case.plan, .format = case.format }, &writer);
+        const set = try definition.init(.{
+            .rule = try rules.resolve("trypsin"),
+            .length = .{ .max = 10 },
+            .mass = case.mass,
+            .modifications = case.modifications,
+            .max_variable = case.max_variable,
+        }, null);
+        const found = digest.runReader(std.testing.allocator, &reader, &set, case.format, &writer);
         if (case.result) |occurrences| {
             try std.testing.expectEqual(occurrences, (try found).occurrences);
         } else |err| try std.testing.expectError(err, found);
@@ -314,15 +308,7 @@ test "[integration] - [digest]: count mode matches occurrence totals without row
 
     var output_buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
-    const stats = try digest.runReader(std.testing.allocator, &fasta_reader, .{
-        .set = .{
-            .profile = try rules.resolve("trypsin-no-proline"),
-            .missed = 1,
-            .min_len = 2,
-            .max_len = 4,
-        },
-        .format = .count,
-    }, &writer);
+    const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .missed = 1, .length = .{ .min = 2, .max = 4 } }, null)), .count, &writer);
 
     try std.testing.expectEqual(digest.Counts{ .records = 2, .residues = 5, .sites = 2, .occurrences = 3 }, stats);
     try std.testing.expectEqualStrings(
@@ -338,12 +324,7 @@ test "[integration] - [no-cleavage]: emits records without allocating site scrat
         defer reader.deinit();
         var buffer: [128]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        const counts = try digest.runReader(std.testing.failing_allocator, &reader, .{
-            .set = .{
-                .profile = try rules.resolve("no-cleavage"),
-            },
-            .format = format,
-        }, &writer);
+        const counts = try digest.runReader(std.testing.failing_allocator, &reader, &(try definition.init(.{ .rule = try rules.resolve("no-cleavage") }, null)), format, &writer);
         try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 4, .occurrences = 1 }, counts);
         const expected = switch (format) {
             .forms => unreachable,
@@ -561,46 +542,46 @@ test "[unit] - [definition file]: applies every field and the documented default
         \\{"schema":"zpx.definition.v1","rule":"trypsin"}
     , null);
     defer minimal.deinit();
-    try std.testing.expectEqualStrings("trypsin", minimal.set.profile.canonical_id);
-    try std.testing.expectEqual(cleavage.Specificity.full, minimal.set.specificity);
-    try std.testing.expectEqual(@as(usize, 0), minimal.set.missed);
-    try std.testing.expectEqual(@as(usize, 1), minimal.set.min_len);
-    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), minimal.set.max_len);
-    try std.testing.expect(!minimal.set.initiator_met);
-    try std.testing.expectEqual(digest.Ambiguity.skip, minimal.set.ambiguity);
+    try std.testing.expectEqualStrings("trypsin", minimal.rule.canonical_id);
+    try std.testing.expectEqual(cleavage.Specificity.full, minimal.specificity);
+    try std.testing.expectEqual(@as(usize, 0), minimal.missed);
+    try std.testing.expectEqual(@as(usize, 1), minimal.length.min);
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), minimal.length.max);
+    try std.testing.expect(!minimal.initiator_met);
+    try std.testing.expectEqual(definition.Ambiguity.skip, minimal.ambiguity);
     try std.testing.expect(minimal.owned_rule == null);
 
     var complete = try definition.parse(std.testing.allocator, @embedFile("data/digest-definition.json"), null);
     defer complete.deinit();
-    try std.testing.expectEqualStrings("trypsin", complete.set.profile.canonical_id);
-    try std.testing.expectEqual(cleavage.Specificity.semi, complete.set.specificity);
-    try std.testing.expectEqual(@as(usize, 2), complete.set.missed);
-    try std.testing.expectEqual(@as(usize, 7), complete.set.min_len);
-    try std.testing.expectEqual(@as(usize, 50), complete.set.max_len);
-    try std.testing.expect(complete.set.initiator_met);
+    try std.testing.expectEqualStrings("trypsin", complete.rule.canonical_id);
+    try std.testing.expectEqual(cleavage.Specificity.semi, complete.specificity);
+    try std.testing.expectEqual(@as(usize, 2), complete.missed);
+    try std.testing.expectEqual(@as(usize, 7), complete.length.min);
+    try std.testing.expectEqual(@as(usize, 50), complete.length.max);
+    try std.testing.expect(complete.initiator_met);
 
     var inline_rule = try definition.parse(std.testing.allocator,
         \\{"schema":"zpx.definition.v1","specificity":"none","length":{"min":3,"max":null},
         \\ "rule":{"schema":"zpx.rule.v1","name":"inline-k","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}}
     , null);
     defer inline_rule.deinit();
-    try std.testing.expectEqualStrings("inline-k", inline_rule.set.profile.canonical_id);
-    try std.testing.expectEqual(cleavage.Specificity.none, inline_rule.set.specificity);
-    try std.testing.expectEqual(@as(usize, 3), inline_rule.set.min_len);
-    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), inline_rule.set.max_len);
-    try std.testing.expect(inline_rule.set.mass == null);
+    try std.testing.expectEqualStrings("inline-k", inline_rule.rule.canonical_id);
+    try std.testing.expectEqual(cleavage.Specificity.none, inline_rule.specificity);
+    try std.testing.expectEqual(@as(usize, 3), inline_rule.length.min);
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), inline_rule.length.max);
+    try std.testing.expect(inline_rule.mass == null);
 
     var rejecting = try definition.parse(std.testing.allocator,
         \\{"schema":"zpx.definition.v2","rule":"trypsin","ambiguity":"reject"}
     , null);
     defer rejecting.deinit();
-    try std.testing.expectEqual(digest.Ambiguity.reject, rejecting.set.ambiguity);
+    try std.testing.expectEqual(definition.Ambiguity.reject, rejecting.ambiguity);
 
     var masses = try definition.parse(std.testing.allocator,
         \\{"schema":"zpx.definition.v1","rule":"trypsin","mass":{"min":500,"max":4999.999999999},"fixed_mods":{"C":57.021464,"ST":-0.5}}
     , null);
     defer masses.deinit();
-    const window = masses.set.mass orelse return error.MissingMass;
+    const window = masses.mass orelse return error.MissingMass;
     try std.testing.expectEqual(@as(mass.Mass, 500_000_000_000), window.min);
     try std.testing.expectEqual(@as(mass.Mass, 4_999_999_999_999), window.max);
     // Fixed modifications live in the plan; each job applies them to its window.
@@ -615,7 +596,7 @@ test "[unit] - [definition file]: applies every field and the documented default
         \\{"schema":"zpx.definition.v1","rule":"trypsin","mass":{"max":null}}
     , null);
     defer open.deinit();
-    try std.testing.expectEqual(mass.Window{}, open.set.mass.?);
+    try std.testing.expectEqual(mass.Window{}, open.mass.?);
 }
 
 test "[failure] - [definition file]: reports the field path of each invalid document" {
@@ -681,6 +662,221 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
     try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, "{\n  \"schema\": ,", &syntax));
     try std.testing.expectEqual(@as(u64, 2), syntax.line);
     try std.testing.expect(syntax.cause != null);
+}
+
+test "[failure] - [definition]: the validator names the field of every refused setting" {
+    const trypsin = try rules.resolve("trypsin");
+    const oxidation = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
+    const cases = [_]struct { fields: definition.Fields, err: definition.Error, parent: ?[]const u8 = null, key: []const u8, declaration: ?[]const u8 = null }{
+        .{ .fields = .{ .rule = trypsin, .length = .{ .min = 0 } }, .err = error.InvalidLength, .parent = "length", .key = "min" },
+        .{ .fields = .{ .rule = trypsin, .length = .{ .min = 5, .max = 4 } }, .err = error.InvalidLength, .parent = "length", .key = "max" },
+        .{ .fields = .{ .rule = trypsin, .specificity = .none, .missed = 0 }, .err = error.MissedWithNonSpecific, .key = "missed" },
+        .{ .fields = .{ .rule = trypsin, .mass = .{ .min = 2, .max = 1 } }, .err = error.InvalidMass, .parent = "mass", .key = "max" },
+        .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[Oxidation]" }} }, .err = error.InvalidModification, .key = "fixed", .declaration = "[Oxidation]" },
+        .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .variable, .text = "[NoSuchName]@K" }}, .max_variable = 1 }, .err = error.UnknownModification, .key = "variable", .declaration = "[NoSuchName]@K" },
+        .{ .fields = .{ .rule = trypsin, .modifications = &oxidation }, .err = error.VariableWithoutLimit, .key = "max_variable" },
+        .{ .fields = .{ .rule = trypsin, .max_variable = 1 }, .err = error.LimitWithoutVariable, .key = "max_variable" },
+        .{ .fields = .{ .rule = trypsin, .modifications = &oxidation, .max_variable = 6 }, .err = error.InvalidVariableLimit, .key = "max_variable" },
+        .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[-60]@G" }} }, .err = error.ResidueWithoutMass, .key = "fixed", .declaration = "[-60]@G" },
+        .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[Carbamidomethyl]@W" }}, .strict_sites = true }, .err = error.OutsideUnimodSites, .key = "strict_sites", .declaration = "[Carbamidomethyl]@W" },
+        // Generated decoys need a rule that cuts on one side; formic acid cuts on both sides of D.
+        .{ .fields = .{ .rule = try rules.resolve("formic-acid"), .decoys = .{} }, .err = error.RuleWithoutCleavageSide, .parent = "decoys", .key = "method" },
+        // I = L needs I and L to weigh the same; a fixed modification on I alone separates them.
+        .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[+1]@I" }}, .identity = .il }, .err = error.IlMassMismatch, .key = "identity" },
+    };
+    for (cases) |case| {
+        var fault: definition.Fault = .{};
+        try std.testing.expectError(case.err, definition.init(case.fields, &fault));
+        try std.testing.expectEqualStrings(case.key, fault.key);
+        if (case.parent) |parent| try std.testing.expectEqualStrings(parent, fault.parent.?) else try std.testing.expect(fault.parent == null);
+        if (case.declaration) |text| try std.testing.expectEqualStrings(text, fault.declaration.?) else try std.testing.expect(fault.declaration == null);
+        try std.testing.expect(fault.message.len > 0);
+        try std.testing.expectError(case.err, definition.init(case.fields, null));
+    }
+    // What the two cross-field checks refuse is accepted as soon as the definition states otherwise.
+    _ = try definition.init(.{ .rule = try rules.resolve("formic-acid"), .decoys = .{ .method = .none } }, null);
+    _ = try definition.init(.{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[+1]@I" }}, .identity = .exact }, null);
+    const stated = try definition.init(.{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[+1]@I,L" }}, .decoys = .{}, .identity = .il }, null);
+    try std.testing.expectEqual(stated.residues().of('I'), stated.residues().of('L'));
+    try std.testing.expectEqual(mass.Residues.standard().of('I') + mass.PER_DALTON, stated.residues().of('I'));
+}
+
+test "[unit] - [definition]: a job's defaults fill only what the definition leaves unstated" {
+    const trypsin = try rules.resolve("trypsin");
+    var open = try definition.init(.{ .rule = trypsin }, null);
+    try std.testing.expect(open.decoys == null and open.identity == null);
+    try open.fill(.{}, .il);
+    try std.testing.expectEqual(definition.Decoys.Method.@"enzyme-reverse", open.decoys.?.method);
+    try std.testing.expectEqual(@as(?@TypeOf(open.identity.?), .il), open.identity);
+    var stated = try definition.init(.{ .rule = trypsin, .decoys = .{ .method = .none }, .identity = .exact }, null);
+    try stated.fill(.{}, .il);
+    try std.testing.expectEqual(definition.Decoys.Method.none, stated.decoys.?.method);
+    try std.testing.expectEqual(@as(?@TypeOf(stated.identity.?), .exact), stated.identity);
+    // A default the set does not admit is refused, and nothing changes.
+    var unsided = try definition.init(.{ .rule = try rules.resolve("formic-acid") }, null);
+    try std.testing.expectError(error.RuleWithoutCleavageSide, unsided.fill(.{}, .exact));
+    try std.testing.expect(unsided.decoys == null and unsided.identity == null);
+}
+
+/// Declarations a random definition draws from: four that go together, then ones the validator
+/// refuses, the first of them by repeating one of the four.
+const DECLARATION_POOL = [_]definition.Declaration{
+    .{ .kind = .variable, .text = "[Oxidation]@M" },
+    .{ .kind = .variable, .text = "[Phospho]@S,T,Y^1" },
+    .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" },
+    .{ .kind = .fixed, .text = "[Acetyl]@Protein-N-term" },
+    .{ .kind = .variable, .text = "[Oxidation]@M" },
+    .{ .kind = .fixed, .text = "[Formyl]@K^1" },
+    .{ .kind = .variable, .text = "[NoSuchName]@K" },
+    .{ .kind = .fixed, .text = "[Oxidation]" },
+    .{ .kind = .fixed, .text = "[-60]@G" },
+    .{ .kind = .fixed, .text = "[Carbamidomethyl]@W" },
+    .{ .kind = .fixed, .text = "[+1]@C" },
+};
+
+test "[property] - [definition]: options, a file, and fields give the same definition or the same refusal" {
+    var prng = std.Random.DefaultPrng.init(0xdef1);
+    const random = prng.random();
+    var refused: usize = 0;
+    var accepted: usize = 0;
+    for (0..3000) |_| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+
+        // Each setting is usually one the validator accepts and now and then one it refuses, so
+        // both outcomes are common and a refusal usually has one cause.
+        const rarely = struct {
+            fn draw(r: std.Random) bool {
+                return r.uintLessThan(u8, 10) == 0;
+            }
+        }.draw;
+        var declarations: std.ArrayList(definition.Declaration) = .empty;
+        var has_variable = false;
+        for (DECLARATION_POOL[0..4]) |declaration| {
+            if (random.uintLessThan(u8, 3) != 0) continue;
+            try declarations.append(allocator, declaration);
+            has_variable = has_variable or declaration.kind == .variable;
+        }
+        if (rarely(random)) {
+            const refused_one = DECLARATION_POOL[4 + random.uintLessThan(usize, DECLARATION_POOL.len - 4)];
+            try declarations.append(allocator, refused_one);
+            has_variable = has_variable or refused_one.kind == .variable;
+        }
+        const specificity = random.enumValue(cleavage.Specificity);
+        const min_len: usize = if (rarely(random)) 0 else 1 + random.uintLessThan(usize, 3);
+        var fields = definition.Fields{
+            .rule = try rules.resolve("trypsin"),
+            .specificity = specificity,
+            .missed = if ((specificity == .none) == rarely(random)) random.uintLessThan(usize, 4) else null,
+            .length = .{ .min = min_len, .max = if (random.boolean()) std.math.maxInt(usize) else if (rarely(random)) 1 else @max(min_len, 1) + random.uintLessThan(usize, 5) },
+            .initiator_met = random.boolean(),
+            .ambiguity = random.enumValue(definition.Ambiguity),
+            .modifications = declarations.items,
+            .max_variable = if (has_variable != rarely(random)) random.uintLessThan(usize, if (rarely(random)) 7 else 6) else null,
+            .strict_sites = random.uintLessThan(u8, 4) == 0,
+        };
+        if (random.boolean()) {
+            const low = random.uintLessThan(u64, 4) * 500 * mass.PER_DALTON;
+            fields.mass = .{ .min = low, .max = if (random.boolean()) std.math.maxInt(mass.Mass) else if (rarely(random)) 250 * mass.PER_DALTON else low + random.uintLessThan(u64, 4) * 500 * mass.PER_DALTON };
+        }
+
+        // The same values as command-line options and as a definition file.
+        var args: std.ArrayList([]const u8) = .empty;
+        var json: std.Io.Writer.Allocating = .init(allocator);
+        const file = &json.writer;
+        try args.appendSlice(allocator, &.{ "--digest", "trypsin", "--specificity", @tagName(fields.specificity), "--ambiguity", @tagName(fields.ambiguity) });
+        try file.print("{{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",\"specificity\":\"{s}\",\"ambiguity\":\"{s}\",\"initiator_met\":{}", .{ @tagName(fields.specificity), @tagName(fields.ambiguity), fields.initiator_met });
+        if (fields.initiator_met) try args.append(allocator, "--initiator-met");
+        if (fields.missed) |missed| {
+            try args.appendSlice(allocator, &.{ "--missed", try std.fmt.allocPrint(allocator, "{d}", .{missed}) });
+            try file.print(",\"missed\":{d}", .{missed});
+        }
+        const unbounded = fields.length.max == std.math.maxInt(usize);
+        try args.appendSlice(allocator, &.{ "--length", if (unbounded) try std.fmt.allocPrint(allocator, "{d}:", .{fields.length.min}) else try std.fmt.allocPrint(allocator, "{d}:{d}", .{ fields.length.min, fields.length.max }) });
+        try file.print(",\"length\":{{\"min\":{d}", .{fields.length.min});
+        if (!unbounded) try file.print(",\"max\":{d}", .{fields.length.max});
+        try file.writeAll("}");
+        if (fields.mass) |window| {
+            const open = window.max == std.math.maxInt(mass.Mass);
+            try args.appendSlice(allocator, &.{ "--mass", if (open) try std.fmt.allocPrint(allocator, "{d}:", .{window.min / mass.PER_DALTON}) else try std.fmt.allocPrint(allocator, "{d}:{d}", .{ window.min / mass.PER_DALTON, window.max / mass.PER_DALTON }) });
+            try file.print(",\"mass\":{{\"min\":{d}", .{window.min / mass.PER_DALTON});
+            if (!open) try file.print(",\"max\":{d}", .{window.max / mass.PER_DALTON});
+            try file.writeAll("}");
+        }
+        // A file lists the fixed modifications before the variable ones, so the fields do too.
+        var ordered: std.ArrayList(definition.Declaration) = .empty;
+        for ([_]mods.Kind{ .fixed, .variable }) |kind| {
+            try file.print(",\"{s}\":[", .{@tagName(kind)});
+            var listed: usize = 0;
+            for (declarations.items) |declaration| {
+                if (declaration.kind != kind) continue;
+                try ordered.append(allocator, declaration);
+                try args.appendSlice(allocator, &.{ if (kind == .fixed) "--fixed" else "--variable", declaration.text });
+                try file.print("{s}\"{s}\"", .{ if (listed > 0) "," else "", declaration.text });
+                listed += 1;
+            }
+            try file.writeAll("]");
+        }
+        fields.modifications = ordered.items;
+        if (fields.max_variable) |limit| {
+            try args.appendSlice(allocator, &.{ "--max-variable", try std.fmt.allocPrint(allocator, "{d}", .{limit}) });
+            try file.print(",\"max_variable\":{d}", .{limit});
+        }
+        if (fields.strict_sites) try args.append(allocator, "--strict-sites");
+        try file.print(",\"strict_sites\":{}}}", .{fields.strict_sites});
+
+        var fault: definition.Fault = .{};
+        const expected = definition.init(fields, &fault);
+        // A failing trial is named by its file.
+        errdefer std.debug.print("definition: {s}\n", .{json.written()});
+
+        var cursor = cli.Args.init(args.items);
+        var options = command.SetOptions{};
+        while (cursor.next()) |arg| try options.take(arg, &cursor, null);
+        var from_options: ?definition.Definition = null;
+        const request = options.finish(allocator, std.testing.io, &from_options, .set, null);
+
+        var diagnostic: DocumentDiagnostic = .{};
+        const from_file = definition.parse(allocator, json.written(), &diagnostic);
+
+        if (expected) |made| {
+            accepted += 1;
+            const optioned = (try request).definition;
+            const parsed = try from_file;
+            inline for (.{ optioned, &parsed }) |other| {
+                try std.testing.expectEqual(made.specificity, other.specificity);
+                try std.testing.expectEqual(made.missed, other.missed);
+                try std.testing.expectEqual(made.length, other.length);
+                try std.testing.expectEqual(made.initiator_met, other.initiator_met);
+                try std.testing.expectEqual(made.ambiguity, other.ambiguity);
+                try std.testing.expectEqual(made.mass, other.mass);
+                try std.testing.expectEqual(made.residue_masses, other.residue_masses);
+                try std.testing.expectEqual(made.modifications.max_variable, other.modifications.max_variable);
+                try std.testing.expectEqual(made.modifications.strict_sites, other.modifications.strict_sites);
+                var texts: [2][2 * mods.MAX_DECLARATIONS][]const u8 = undefined;
+                for ([_]mods.Kind{ .fixed, .variable }) |kind| {
+                    const mine = made.modifications.declarationTexts(kind, &texts[0]);
+                    const theirs = other.modifications.declarationTexts(kind, &texts[1]);
+                    try std.testing.expectEqual(mine.len, theirs.len);
+                    for (mine, theirs) |a, b| try std.testing.expectEqualStrings(a, b);
+                }
+            }
+        } else |err| {
+            refused += 1;
+            try std.testing.expectError(err, request);
+            try std.testing.expectError(error.InvalidDefinitionFile, from_file);
+            var path_buffer: [64]u8 = undefined;
+            const path = if (fault.parent) |parent| try std.fmt.bufPrint(&path_buffer, "{s}.{s}", .{ parent, fault.key }) else fault.key;
+            try std.testing.expectEqualStrings(path, diagnostic.field().?);
+            try std.testing.expectEqualStrings(fault.message, diagnostic.message.?);
+        }
+    }
+    // Both outcomes are common.
+    std.testing.expect(refused > 500 and accepted > 500) catch |err| {
+        std.debug.print("refused {d}, accepted {d}\n", .{ refused, accepted });
+        return err;
+    };
 }
 
 test "[integration] - [digest]: a definition file reproduces the rows of the equivalent options" {
@@ -780,12 +976,7 @@ test "[integration] - [digest]: preserves duplicate records and normalizes seque
 
     var output_buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
-    const stats = try digest.runReader(std.testing.allocator, &fasta_reader, .{
-        .set = .{
-            .profile = try rules.resolve("lys-c"),
-        },
-        .format = .tsv,
-    }, &writer);
+    const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("lys-c") }, null)), .tsv, &writer);
 
     try std.testing.expectEqual(digest.Counts{ .records = 4, .residues = 19, .sites = 4, .occurrences = 7 }, stats);
     try std.testing.expectEqualStrings(
@@ -808,15 +999,7 @@ test "[integration] - [digest]: emits one FASTA record per accepted occurrence" 
 
     var output_buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
-    const stats = try digest.runReader(std.testing.allocator, &fasta_reader, .{
-        .set = .{
-            .profile = try rules.resolve("trypsin-no-proline"),
-            .missed = 1,
-            .min_len = 1,
-            .max_len = 5,
-        },
-        .format = .fasta,
-    }, &writer);
+    const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .missed = 1, .length = .{ .min = 1, .max = 5 } }, null)), .fasta, &writer);
 
     try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 5, .sites = 2, .occurrences = 5 }, stats);
     try std.testing.expectEqualStrings(
@@ -843,12 +1026,7 @@ test "[integration] - [digest]: propagates failures in headers, rows, and count 
 
         var output_buffer: [80]u8 = undefined;
         var writer = std.Io.Writer.fixed(output_buffer[0..case.capacity]);
-        try std.testing.expectError(error.WriteFailed, digest.runReader(std.testing.allocator, &fasta_reader, .{
-            .set = .{
-                .profile = try rules.resolve("trypsin-no-proline"),
-            },
-            .format = case.format,
-        }, &writer));
+        try std.testing.expectError(error.WriteFailed, digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline") }, null)), case.format, &writer));
         const expected = switch (case.format) {
             .forms => unreachable,
             .count => "records=1\tresidues=5\tsites=2\toccurrences=3\n",
@@ -871,15 +1049,7 @@ fn runDigestWithAllocator(allocator: std.mem.Allocator, format: digest.Format) !
 
     var output_buffer: [32768]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
-    _ = try digest.runReader(allocator, &fasta_reader, .{
-        .set = .{
-            .profile = try rules.resolve("trypsin-no-proline"),
-            .missed = 1,
-            .min_len = 1,
-            .max_len = 8,
-        },
-        .format = format,
-    }, &writer);
+    _ = try digest.runReader(allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .missed = 1, .length = .{ .min = 1, .max = 8 } }, null)), format, &writer);
 }
 
 test "[integration] - [digest]: releases reader and growing scratch on allocation failure" {
@@ -979,12 +1149,7 @@ test "[integration] - [digest]: propagates a read failure after a complete recor
 
         var output_buffer: [128]u8 = undefined;
         var writer = std.Io.Writer.fixed(&output_buffer);
-        try std.testing.expectError(error.ReadFailed, digest.runReader(std.testing.allocator, &fasta_reader, .{
-            .set = .{
-                .profile = try rules.resolve("trypsin-no-proline"),
-            },
-            .format = format,
-        }, &writer));
+        try std.testing.expectError(error.ReadFailed, digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline") }, null)), format, &writer));
         const expected = switch (format) {
             .forms => unreachable,
             .count => "",
@@ -1017,12 +1182,7 @@ test "[integration] - [digest]: rejects malformed later records without a succes
 
                 var output_buffer: [128]u8 = undefined;
                 var writer = std.Io.Writer.fixed(&output_buffer);
-                try std.testing.expectError(case.err, digest.runReader(std.testing.allocator, &fasta_reader, .{
-                    .set = .{
-                        .profile = try rules.resolve("trypsin-no-proline"),
-                    },
-                    .format = format,
-                }, &writer));
+                try std.testing.expectError(case.err, digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline") }, null)), format, &writer));
                 const expected = if (separator.len == 0 and !case.valid_header) "" else switch (format) {
                     .forms => unreachable,
                     .count => "",
@@ -1048,13 +1208,7 @@ test "[integration] - [digest]: empty or filtered records emit no TSV header" {
             defer fasta_reader.deinit();
             var output_buffer: [128]u8 = undefined;
             var writer = std.Io.Writer.fixed(&output_buffer);
-            const counts = try digest.runReader(std.testing.allocator, &fasta_reader, .{
-                .set = .{
-                    .profile = try rules.resolve("trypsin-no-proline"),
-                    .min_len = 3,
-                },
-                .format = format,
-            }, &writer);
+            const counts = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .length = .{ .min = 3 } }, null)), format, &writer);
             try std.testing.expectEqual(digest.Counts{ .records = case.records, .residues = case.residues }, counts);
             var expected_buffer: [128]u8 = undefined;
             const expected = switch (format) {
@@ -1162,12 +1316,7 @@ test "[integration] - [digest profiles]: preserves canonical profile differences
 
         var output_buffer: [128]u8 = undefined;
         var writer = std.Io.Writer.fixed(&output_buffer);
-        const stats = try digest.runReader(std.testing.allocator, &fasta_reader, .{
-            .set = .{
-                .profile = try rules.resolve(case.name),
-            },
-            .format = .count,
-        }, &writer);
+        const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve(case.name) }, null)), .count, &writer);
 
         try std.testing.expectEqual(
             digest.Counts{ .records = 3, .residues = 23, .sites = case.sites, .occurrences = case.peptides },
@@ -1964,15 +2113,7 @@ test "[integration] - [unspecific-cleavage]: retains the command missed-cleavage
         defer reader.deinit();
         var buffer: [128]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        const counts = try digest.runReader(std.testing.allocator, &reader, .{
-            .set = .{
-                .profile = try rules.resolve("unspecific-cleavage"),
-                .missed = case.missed,
-                .min_len = 2,
-                .max_len = 3,
-            },
-            .format = .count,
-        }, &writer);
+        const counts = try digest.runReader(std.testing.allocator, &reader, &(try definition.init(.{ .rule = try rules.resolve("unspecific-cleavage"), .missed = case.missed, .length = .{ .min = 2, .max = 3 } }, null)), .count, &writer);
         try std.testing.expectEqual(digest.Counts{
             .records = 1,
             .residues = 4,
@@ -2151,14 +2292,15 @@ test "[property] - [span API]: prepare, sites, count, and cursor match the refer
                 for ([_]bool{ false, true }) |initiator_met| {
                     for ([_]usize{ 0, 1, 2 }) |missed| {
                         for ([_][2]usize{ .{ 1, std.math.maxInt(usize) }, .{ 1, 1 }, .{ 2, 3 }, .{ 3, 6 } }) |window| {
-                            var spans = try digest.Spans.init(std.testing.allocator, .{
-                                .profile = profile,
+                            // Non-specific spans take no missed cleavages.
+                            const set = try definition.init(.{
+                                .rule = profile,
                                 .specificity = specificity,
-                                .missed = missed,
-                                .min_len = window[0],
-                                .max_len = window[1],
+                                .missed = if (specificity == .none) null else missed,
+                                .length = .{ .min = window[0], .max = window[1] },
                                 .initiator_met = initiator_met,
-                            }, .all);
+                            }, null);
+                            var spans = digest.Spans.init(std.testing.allocator, &set, .all);
                             defer spans.deinit();
                             try spans.prepare(sequence[0..length]);
                             try std.testing.expectEqualSlices(usize, expected_sites[0..site_count], spans.sites());
@@ -2178,12 +2320,9 @@ test "[property] - [span API]: prepare, sites, count, and cursor match the refer
     }
 }
 
-test "[failure] - [span API]: rejects invalid lengths and reuses one buffer across proteins" {
-    const profile = try rules.resolve("trypsin");
-    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 0 }, .all));
-    try std.testing.expectError(error.InvalidLength, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .min_len = 5, .max_len = 4 }, .all));
-
-    var spans = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .missed = 1 }, .all);
+test "[unit] - [span API]: one engine reuses one buffer across proteins" {
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1 }, null);
+    var spans = digest.Spans.init(std.testing.allocator, &set, .all);
     defer spans.deinit();
     try spans.prepare("AAKAAKAAR");
     try std.testing.expectEqualSlices(usize, &.{ 3, 6 }, spans.sites());
@@ -2259,16 +2398,17 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             count += 1;
         }
 
-        var spans = try digest.Spans.init(std.testing.allocator, .{
-            .profile = profile,
+        // The residue table is the test's own, to cover tables no modifications give.
+        var set = try definition.init(.{
+            .rule = profile,
             .specificity = specificity,
-            .missed = missed,
-            .min_len = min_len,
-            .max_len = max_len,
+            .missed = if (specificity == .none) null else missed,
+            .length = .{ .min = min_len, .max = max_len },
             .initiator_met = initiator_met,
             .mass = window,
-            .residues = residues,
-        }, .all);
+        }, null);
+        set.residue_masses = residues;
+        var spans = digest.Spans.init(std.testing.allocator, &set, .all);
         defer spans.deinit();
         try spans.prepare(sequence[0..length]);
         try std.testing.expectEqual(skipped, try spans.skipped());
@@ -2286,15 +2426,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
 
         // Without sites, a non-specific set gives the same spans and counts, no missed cleavages.
         if (specificity == .none) {
-            var siteless = try digest.Spans.init(std.testing.allocator, .{
-                .profile = profile,
-                .specificity = .none,
-                .min_len = min_len,
-                .max_len = max_len,
-                .initiator_met = initiator_met,
-                .mass = window,
-                .residues = residues,
-            }, .bounding);
+            var siteless = digest.Spans.init(std.testing.allocator, &set, .bounding);
             defer siteless.deinit();
             try siteless.prepare(sequence[0..length]);
             try std.testing.expectEqual(skipped, try siteless.skipped());
@@ -2333,22 +2465,23 @@ fn summedMass(residues: mass.Residues, peptide: []const u8) ?mass.Mass {
     return sum;
 }
 
-test "[failure] - [mass window]: rejects inverted windows and proteins too heavy to sum exactly" {
+test "[failure] - [mass window]: refuses proteins too heavy to sum exactly, and holds nothing below water" {
     const profile = try rules.resolve("trypsin");
-    try std.testing.expectError(error.InvalidMass, digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .min = 2, .max = 1 } }, .all));
-    // A protein heavier than 2^64 nDa, from a residue near the limit.
-    var heavy = mass.Residues.standard();
-    heavy.masses['G' - 'A'] = std.math.maxInt(mass.Mass) / 2;
-    var too_heavy = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{}, .residues = heavy }, .all);
+    // A protein heavier than 2^64 nDa, from a residue near the limit, which no modification gives.
+    var heavy = try definition.init(.{ .rule = profile, .mass = .{} }, null);
+    heavy.residue_masses.masses['G' - 'A'] = std.math.maxInt(mass.Mass) / 2;
+    var too_heavy = digest.Spans.init(std.testing.allocator, &heavy, .all);
     defer too_heavy.deinit();
     try too_heavy.prepare("GK");
     try std.testing.expectError(error.InputTooLarge, too_heavy.prepare("GGK"));
     // No upper bound, and a window below water that holds nothing.
-    var open = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{} }, .all);
+    const unbounded = try definition.init(.{ .rule = profile, .mass = .{} }, null);
+    var open = digest.Spans.init(std.testing.allocator, &unbounded, .all);
     defer open.deinit();
     try open.prepare("PEPTIDEKXAK");
     try std.testing.expectEqual(@as(usize, 1), try open.count());
-    var empty = try digest.Spans.init(std.testing.allocator, .{ .profile = profile, .mass = .{ .max = mass.WATER - 1 } }, .all);
+    const below_water = try definition.init(.{ .rule = profile, .mass = .{ .max = mass.WATER - 1 } }, null);
+    var empty = digest.Spans.init(std.testing.allocator, &below_water, .all);
     defer empty.deinit();
     try empty.prepare("PEPTIDEK");
     try std.testing.expectEqual(@as(usize, 0), try empty.count());
@@ -2779,14 +2912,14 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
     defer parsed.deinit();
     var letters: [MAX_FUZZ_SEQUENCE]u8 = undefined;
     const sequence = fuzzSequence(smith, &letters);
-    var spans = try digest.Spans.init(allocator, parsed.set, .all);
+    var spans = digest.Spans.init(allocator, &parsed, .all);
     defer spans.deinit();
     try spans.prepare(sequence);
     var cursor = try spans.cursor();
     while (cursor.next()) |window| {
         const len = window.end - window.start;
         try std.testing.expect(window.start < window.end and window.end <= sequence.len);
-        try std.testing.expect(len >= parsed.set.min_len and len <= parsed.set.max_len);
+        try std.testing.expect(len >= parsed.length.min and len <= parsed.length.max);
     }
 }
 
@@ -2968,7 +3101,7 @@ test "[property] - [digest]: under reject, records holding ambiguity codes give 
         const emptied = try allocator.alloc([2][]const u8, proteins.len);
         var rejected: usize = 0;
         for (proteins, emptied) |protein, *copy| {
-            const holds = std.mem.indexOfAny(u8, protein[1], digest.AMBIGUITY_CODES) != null;
+            const holds = std.mem.indexOfAny(u8, protein[1], definition.AMBIGUITY_CODES) != null;
             rejected += @intFromBool(holds);
             copy.* = .{ protein[0], if (holds) "" else protein[1] };
         }

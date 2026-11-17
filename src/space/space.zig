@@ -33,6 +33,7 @@
 const std = @import("std");
 
 const cleavage = @import("cleavage");
+const definition = @import("definition");
 const digest = @import("digest");
 const fasta = @import("fasta");
 const identity = @import("identity");
@@ -46,11 +47,7 @@ const sort = @import("sort");
 const spill = @import("spill");
 const transform = @import("transform");
 
-/// How decoys are made. `enzyme-reverse` reverses each distinct target peptidoform and keeps its
-/// cleavage-side residue in place (the C-terminal one for rules that cut after a residue, the
-/// N-terminal one for rules that cut before), moving modifications with their residues; terminal
-/// group modifications stay on their terminus. `none` makes no decoys.
-pub const Decoys = enum { @"enzyme-reverse", none };
+const Definition = definition.Definition;
 
 /// Span occurrences one slice holds: 24 MiB at 16 bytes each. Fixed, so the build's memory does
 /// not grow with the space.
@@ -74,16 +71,9 @@ const SPOOL_BUFFER = 128 << 10;
 /// their decoys' forms and sort pairs. A group with more is built again on scratch.
 const GROUP_FORMS = 1 << 17;
 
-/// The set definition of one search space.
-pub const Settings = struct {
-    /// The rule and every digestion setting. `set.mass` bounds each entry's mass, null keeping
-    /// every mass; its `residues` table is not used, as the modifications decide residue masses.
-    set: digest.SpanSet,
-    modifications: ?*const mods.Plan = null,
-    decoys: Decoys = .@"enzyme-reverse",
-    /// How a decoy's residues are compared with the targets' for a collision.
-    identity: identity.Policy = .il,
-};
+/// The peptide-level decoys and the identity policy a space takes when its definition states none.
+pub const DEFAULT_DECOYS: definition.Decoys = .{};
+pub const DEFAULT_IDENTITY: identity.Policy = .il;
 
 /// What `Space.plan` knows before anything is built: the exact counts of the set, and what the
 /// build will cost.
@@ -493,8 +483,6 @@ const Record = struct {
     }
 };
 
-const EMPTY_PLAN = mods.Plan{};
-
 // --- Mass bins ---
 
 /// Peptide masses are binned for planning: about 1.07 Da wide (2^30 nDa) below 2^46 nDa (about
@@ -586,7 +574,12 @@ const Slice = struct {
 
 pub const Space = struct {
     allocator: std.mem.Allocator,
-    settings: Settings,
+    /// The set; its mass window bounds each entry's mass, null keeping every mass.
+    definition: *const Definition,
+    /// How decoys are made, and how a decoy's residues are compared with the targets' for a
+    /// collision: the definition's, or the defaults where it states none.
+    decoys: definition.Decoys.Method,
+    policy: identity.Policy,
     modifications: *const mods.Plan,
     side: rules.Direction,
     /// Peptide-mass bounds that can hold an entry in the mass bounds, and the entries' own.
@@ -647,32 +640,33 @@ pub const Space = struct {
     /// from the planning pass: the stored record it stopped in, for `record`.
     stopped: ?usize = null,
 
-    /// Fails on length bounds that admit no span (`InvalidLength`), an inverted mass window
-    /// (`InvalidMass`), a fixed modification that leaves a residue without a positive mass
-    /// (`ResidueWithoutMass`), I and L of unequal mass under the I = L policy (`IlMassMismatch`),
-    /// and generated decoys from a rule whose cleavage residues sit on no one side
-    /// (`RuleWithoutCleavageSide`). With `scratch` in memory, the proteins are held in memory and
-    /// each slice reads them again; on disk, they are spooled there, with the slices a pass serves
-    /// past its first. `scratch` must outlive the space.
-    pub fn init(allocator: std.mem.Allocator, settings: Settings, scratch: *spill.Scratch) !Space {
-        return initTuned(allocator, settings, scratch, .{});
+    /// The space of `set`, which must outlive it. A definition that states no decoys or no
+    /// identity policy takes `DEFAULT_DECOYS` and `DEFAULT_IDENTITY`, and fails when it does not
+    /// admit them: generated decoys from a rule whose cleavage residues sit on no one side
+    /// (`RuleWithoutCleavageSide`), or I and L of unequal mass under I = L (`IlMassMismatch`).
+    /// With `scratch` in memory, the proteins are held in memory and each slice reads them
+    /// again; on disk, they are spooled there, with the slices a pass serves past its first.
+    /// `scratch` must outlive the space.
+    pub fn init(allocator: std.mem.Allocator, set: *const Definition, scratch: *spill.Scratch) !Space {
+        return initTuned(allocator, set, scratch, .{});
     }
 
     /// `init` with the build's sizes and layout of `tuning`.
-    fn initTuned(allocator: std.mem.Allocator, settings: Settings, scratch: *spill.Scratch, tuning: Tuning) !Space {
-        try cleavage.checkLengths(settings.set.min_len, settings.set.max_len);
-        const modifications = settings.modifications orelse &EMPTY_PLAN;
-        try modifications.checkResidues();
-        const table = modifications.residues();
-        if (settings.identity == .il and table.of('I') != table.of('L')) return error.IlMassMismatch;
-        const side: rules.Direction = if (settings.decoys == .none) .after else (transform.cleavageOf(settings.set.profile.rule) orelse return error.RuleWithoutCleavageSide).side;
-        const window = settings.set.mass orelse mass.Window{};
-        if (window.min > window.max) return error.InvalidMass;
+    fn initTuned(allocator: std.mem.Allocator, set: *const Definition, scratch: *spill.Scratch, tuning: Tuning) !Space {
+        const decoys = set.decoys orelse DEFAULT_DECOYS;
+        const policy = set.identity orelse DEFAULT_IDENTITY;
+        // The validator checked what the definition states; the defaults are checked here.
+        if (set.decoys == null or set.identity == null) try set.admits(decoys, policy);
+        const modifications = &set.modifications;
+        const side: rules.Direction = if (decoys.method == .none) .after else transform.cleavageOf(set.rule.rule).?.side;
+        const window = set.mass orelse mass.Window{};
         const bounds = modifications.deltaBounds();
         const unbounded = std.math.maxInt(mass.Mass);
         var result: Space = .{
             .allocator = allocator,
-            .settings = settings,
+            .definition = set,
+            .decoys = decoys.method,
+            .policy = policy,
             .modifications = modifications,
             .side = side,
             .span_min = window.min -| bounds.up,
@@ -681,7 +675,7 @@ pub const Space = struct {
             .entry_max = window.max,
             .ends_used = endsUsed(modifications),
             .single_form = modifications.onlyResidueFixed(),
-            .every_form = settings.set.mass == null and !modifications.capped and modifications.formsHaveMass(settings.set.min_len),
+            .every_form = set.mass == null and !modifications.capped and modifications.formsHaveMass(set.length.min),
             .anywhere_only = modifications.anywhereOnly(),
             .longest_term = longestTerm(modifications),
             .layout = tuning.layout orelse if (scratch.place == .memory) .store else .arena,
@@ -720,12 +714,12 @@ pub const Space = struct {
     /// come before the plan: once `plan` or `iterator` has run, `add` fails with `AlreadyPlanned`.
     pub fn add(self: *Space, reader: *fasta.Reader, role: inputs.Role) !void {
         if (self.planned or self.sealed) return error.AlreadyPlanned;
-        if (role == .decoy and self.settings.decoys != .none) return error.DecoyInputWithDecoys;
+        if (role == .decoy and self.decoys != .none) return error.DecoyInputWithDecoys;
         if (self.inputs == std.math.maxInt(u16)) return error.TooManyInputs;
         const input = self.inputs;
         self.inputs += 1;
         while (try reader.next()) |protein| {
-            if (self.settings.set.rejects(protein.sequence)) {
+            if (self.definition.rejects(protein.sequence)) {
                 // Read, so counted, but never stored.
                 self.plan_counts.records += 1;
                 self.plan_counts.residues += protein.sequence.len;
@@ -829,12 +823,9 @@ pub const Space = struct {
         return self.residues.items[self.records.items[index].offset..self.recordEnd(index)];
     }
 
-    /// The settings' spans whose peptide mass is `min` to `max`.
-    fn spanSet(self: *const Space, min: u64, max: u64) digest.SpanSet {
-        var set = self.settings.set;
-        set.mass = .{ .min = min, .max = max };
-        set.residues = self.modifications.residues();
-        return set;
+    /// An engine for the definition's spans whose peptide mass is `min` to `max`.
+    fn spansWithin(self: *const Space, min: u64, max: u64) digest.Spans {
+        return digest.Spans.initWindow(self.allocator, self.definition, .bounding, .{ .min = min, .max = max });
     }
 
     /// Counts every span and peptidoform exactly, without building any, and divides the peptide
@@ -946,7 +937,7 @@ pub const Space = struct {
     /// counted; with `count_forms`, every span's forms in the mass bounds.
     fn countPass(self: *Space, binned: bool, count_forms: bool) !void {
         const allocator = self.allocator;
-        var spans = try digest.Spans.init(allocator, self.spanSet(self.span_min, self.span_max), .bounding);
+        var spans = self.spansWithin(self.span_min, self.span_max);
         defer spans.deinit();
         var placer = mods.Placer.init(allocator, self.modifications);
         defer placer.deinit();
@@ -976,7 +967,7 @@ pub const Space = struct {
                 .residue_histogram = if (binned and self.layout == .arena) self.bin_residues else null,
                 .count_forms = count_forms,
             };
-            try eachSpan(&spans, self.settings.set.specificity, &counter);
+            try eachSpan(&spans, self.definition.specificity, &counter);
         }
     }
 
@@ -1035,7 +1026,7 @@ pub const Space = struct {
             @memset(part_residues, 0);
             owned = .{ .low = low, .high = high, .shift = shift, .parts = parts, .residues = part_residues };
 
-            var spans = try digest.Spans.init(allocator, self.spanSet(low, high), .bounding);
+            var spans = self.spansWithin(low, high);
             defer spans.deinit();
             var proteins = try ProteinReader.init(self);
             defer proteins.deinit();
@@ -1044,7 +1035,7 @@ pub const Space = struct {
                 if (protein.len == 0) continue;
                 try spans.prepare(protein);
                 var counter = PartCounter{ .parts = parts, .residues = part_residues, .low = low, .shift = shift };
-                try eachSpan(&spans, self.settings.set.specificity, &counter);
+                try eachSpan(&spans, self.definition.specificity, &counter);
             }
             break :blk owned.?;
         };
@@ -1092,7 +1083,7 @@ pub const Space = struct {
             crowded_bins.add(bin, low, high, partShift(low, high));
         }
         const last = crowded_bins.division(crowded_bins.len - 1);
-        var spans = try digest.Spans.init(self.allocator, self.spanSet(crowded_bins.division(0).low, last.high), .bounding);
+        var spans = self.spansWithin(crowded_bins.division(0).low, last.high);
         defer spans.deinit();
         var proteins = try ProteinReader.init(self);
         defer proteins.deinit();
@@ -1101,7 +1092,7 @@ pub const Space = struct {
             if (protein.len == 0) continue;
             try spans.prepare(protein);
             var counter = CrowdedCounter{ .crowded_bins = crowded_bins };
-            try eachSpan(&spans, self.settings.set.specificity, &counter);
+            try eachSpan(&spans, self.definition.specificity, &counter);
         }
     }
 
@@ -1532,8 +1523,9 @@ pub const Iterator = struct {
     }
 
     /// Builds slice `index` into sorted items: from the proteins in memory, or from the arena,
-    /// filled by a new pass or from the slice's spool.
-    fn buildSlice(self: *Iterator, index: usize) !void {
+    /// filled by a new pass or from the slice's spool. Kept out of `refill`, whose group loop
+    /// runs 1.2% more instructions on the human proteome with this inlined into it.
+    noinline fn buildSlice(self: *Iterator, index: usize) !void {
         const slice = self.space.slices.items[index];
         self.current = slice;
         self.bucket = 0;
@@ -1586,7 +1578,7 @@ pub const Iterator = struct {
         const items = self.items.items;
         if (self.spans) |*spans| spans.deinit();
         self.spans = null;
-        self.spans = try digest.Spans.init(space.allocator, space.spanSet(slice.min, slice.max), .bounding);
+        self.spans = space.spansWithin(slice.min, slice.max);
         const spans = &self.spans.?;
         for (space.records.items, 0..) |stored, index| {
             const protein = space.sequence(index);
@@ -1601,7 +1593,7 @@ pub const Iterator = struct {
                 .role = inputs.sideOf(stored.role),
                 .initiator = spans.options.initiator_start,
             };
-            try eachSpan(spans, space.settings.set.specificity, &collector);
+            try eachSpan(spans, space.definition.specificity, &collector);
         }
         for (0..buckets) |bucket| {
             if (self.cursors[bucket] != self.starts[bucket + 1]) return error.PlanMismatch;
@@ -1633,7 +1625,7 @@ pub const Iterator = struct {
         }
 
         self.arena.clearRetainingCapacity();
-        var spans = try digest.Spans.init(allocator, space.spanSet(slices[first].min, slices[end - 1].max), .bounding);
+        var spans = space.spansWithin(slices[first].min, slices[end - 1].max);
         defer spans.deinit();
         var proteins = try ProteinReader.init(space);
         defer proteins.deinit();
@@ -1648,7 +1640,7 @@ pub const Iterator = struct {
                 .role = stored.role,
                 .initiator = spans.options.initiator_start,
             };
-            try eachSpan(&spans, space.settings.set.specificity, &distributor);
+            try eachSpan(&spans, space.definition.specificity, &distributor);
         }
         for (self.spools.items) |*slot| try slot.*.?.finish();
     }
@@ -1816,7 +1808,7 @@ pub const Iterator = struct {
             else => |other| return other,
         };
         try self.countOccurrences();
-        if (space.settings.decoys == .@"enzyme-reverse") try self.generateDecoyRuns(target_runs);
+        if (space.decoys == .@"enzyme-reverse") try self.generateDecoyRuns(target_runs);
 
         // Output order and positions: targets, decoy inputs, then generated decoys by residues.
         var position: u32 = 0;
@@ -1828,7 +1820,7 @@ pub const Iterator = struct {
             for (self.runs.items[0..target_runs]) |run| forms += run.forms_len;
             break :blk forms;
         };
-        if (space.settings.decoys == .@"enzyme-reverse") {
+        if (space.decoys == .@"enzyme-reverse") {
             for (self.order.items) |run| self.place(run, &position);
             // Mirrored forms, in placement order, and the pairs across.
             for (self.order.items) |run| {
@@ -2074,7 +2066,7 @@ pub const Iterator = struct {
         const item_runs = self.runs.items.len;
         try self.large_runs.resize(allocator, item_runs);
         @memset(self.large_runs.items, .{});
-        const generate = space.settings.decoys == .@"enzyme-reverse";
+        const generate = space.decoys == .@"enzyme-reverse";
         for (0..item_runs) |index| {
             const run = self.runs.items[index];
             var by_ends: [4]u64 = @splat(0);
@@ -2250,7 +2242,7 @@ pub const Iterator = struct {
     fn sortCrowded(self: *Iterator, slice: Slice) !void {
         const space = self.space;
         const crowded = &self.crowded.?;
-        var spans = try digest.Spans.init(space.allocator, space.spanSet(slice.min, slice.max), .bounding);
+        var spans = space.spansWithin(slice.min, slice.max);
         defer spans.deinit();
         var proteins = try ProteinReader.init(space);
         defer proteins.deinit();
@@ -2266,7 +2258,7 @@ pub const Iterator = struct {
                 .initiator = spans.options.initiator_start,
                 .ends_used = space.ends_used,
             };
-            try eachSpan(&spans, space.settings.set.specificity, &sorter);
+            try eachSpan(&spans, space.definition.specificity, &sorter);
         }
     }
 
@@ -2399,7 +2391,7 @@ pub const Iterator = struct {
         var names: ?spill.Reader = if (crowded.names) |*sorted| try sorted.reader() else null;
         defer if (names) |*reader| reader.deinit();
         self.large = try LargeGroup.init(allocator, space.scratch, space.tuning, crowded.emit);
-        const generate = space.settings.decoys == .@"enzyme-reverse";
+        const generate = space.decoys == .@"enzyme-reverse";
         var decoys = crowded.newSorter();
         defer decoys.deinit();
         var decoy_key: std.ArrayList(u8) = .empty;
@@ -2473,7 +2465,7 @@ pub const Iterator = struct {
         const allocator = space.allocator;
         const crowded = &self.crowded.?;
         try crowded.runs.finish();
-        const generate = space.settings.decoys == .@"enzyme-reverse";
+        const generate = space.decoys == .@"enzyme-reverse";
         var targets = try crowded.runs.reader(0, crowded.buffer(0));
         defer targets.deinit();
         // Generated decoy runs from their sort, or the decoy-input runs after the targets.
@@ -2486,7 +2478,7 @@ pub const Iterator = struct {
         defer if (inputs_reader) |*reader| reader.deinit();
         var firsts = crowded.newSorter();
         defer firsts.deinit();
-        var window = CollisionWindow{ .allocator = allocator, .exact = space.settings.identity == .exact };
+        var window = CollisionWindow{ .allocator = allocator, .exact = space.policy == .exact };
         defer window.deinit();
         var decoy_residues: std.ArrayList(u8) = .empty;
         defer decoy_residues.deinit(allocator);
@@ -2607,7 +2599,7 @@ pub const Iterator = struct {
                 continue;
             };
             var record = CrowdRecord.parse(found.value);
-            if (!crowded.decoy_stage and record.run.side == @intFromEnum(inputs.Side.decoy) and self.space.settings.decoys == .none) {
+            if (!crowded.decoy_stage and record.run.side == @intFromEnum(inputs.Side.decoy) and self.space.decoys == .none) {
                 // A decoy-input run carries its collision flag in `flags`.
                 const flag = (try crowded.flag_reader.?.next()) orelse return error.PlanMismatch;
                 record.run.collision = flag.value[0];
@@ -2707,7 +2699,7 @@ pub const Iterator = struct {
         const candidate = &self.runs.items[run];
         if (candidate.forms_len == 0) return;
         const residues = self.residuesOf(candidate);
-        const exact = self.space.settings.identity == .exact;
+        const exact = self.space.policy == .exact;
         while (self.collision_target < target_runs and
             self.foldedOrder(&self.runs.items[self.collision_target], candidate) == .lt) self.collision_target += 1;
         var target = self.collision_target;
@@ -4283,7 +4275,7 @@ const TestInput = struct { role: inputs.Role, text: []const u8 };
 
 /// Builds the space of `test_inputs` with `tuning` and its scratch in memory or under `parent`,
 /// and writes every entry, with its occurrences and spread, then the built counts, as text.
-fn testSpace(allocator: std.mem.Allocator, settings: Settings, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
+fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
     var scratch = spill.Scratch.init(allocator, std.testing.io, if (parent) |path| .{ .disk = path } else .memory);
     defer scratch.deinit();
     var built = try Space.initTuned(allocator, settings, &scratch, tuning);
@@ -4321,7 +4313,7 @@ fn testSpace(allocator: std.mem.Allocator, settings: Settings, test_inputs: []co
 
 /// Builds the space of `test_inputs` with each of `tunings`, in memory and on disk, and checks
 /// that each gives the entries of the build with the constants in memory.
-fn expectTuningsAgree(settings: Settings, test_inputs: []const TestInput, tunings: []const Tuning) !void {
+fn expectTuningsAgree(settings: *const Definition, test_inputs: []const TestInput, tunings: []const Tuning) !void {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
@@ -4339,11 +4331,12 @@ fn expectTuningsAgree(settings: Settings, test_inputs: []const TestInput, tuning
 test "[property] - [search space]: every slice size, pass size, and layout gives the same entries" {
     var prng = std.Random.DefaultPrng.init(0x51ce);
     const random = prng.random();
-    var plan = mods.Plan{};
-    try plan.add(.variable, "[Oxidation]@M");
-    try plan.add(.variable, "[Phospho]@S,T,Y");
-    try plan.add(.fixed, "[Carbamidomethyl]@C");
-    try plan.setMaxVariable(2);
+    const plan = [_]definition.Declaration{
+        .{ .kind = .variable, .text = "[Oxidation]@M" },
+        .{ .kind = .variable, .text = "[Phospho]@S,T,Y" },
+        .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" },
+    };
+    const plan_limit = 2;
     // Slices of the constants, of a few occurrences or bytes each, which divides crowded bins
     // down to single masses, their parts counted one, two, or many bins to a pass; one slice
     // per pass, two, and as many as allowed; spools that outgrow a small buffer.
@@ -4372,16 +4365,19 @@ test "[property] - [search space]: every slice size, pass size, and layout gives
             }
         }
         const test_inputs = [_]TestInput{ .{ .role = .target, .text = texts[0].items }, .{ .role = .contaminant, .text = texts[1].items } };
-        const settings = Settings{
-            .set = .{ .profile = try rules.resolve("trypsin"), .specificity = if (trial % 2 == 0) .semi else .full, .missed = 2 },
+        const settings = try definition.init(.{
+            .rule = try rules.resolve("trypsin"),
+            .specificity = if (trial % 2 == 0) .semi else .full,
+            .missed = 2,
             .modifications = &plan,
-        };
-        try expectTuningsAgree(settings, &test_inputs, &tunings);
+            .max_variable = plan_limit,
+        }, null);
+        try expectTuningsAgree(&settings, &test_inputs, &tunings);
     }
 }
 
 /// The built totals of `test_inputs` counted by `Iterator.finish`, which hands nothing out.
-fn testCounts(allocator: std.mem.Allocator, settings: Settings, test_inputs: []const TestInput, tuning: Tuning) ![5]u64 {
+fn testCounts(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, tuning: Tuning) ![5]u64 {
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
     var built = try Space.initTuned(allocator, settings, &scratch, tuning);
@@ -4404,18 +4400,20 @@ test "[property] - [search space]: groups past the forms memory holds, built aga
     // Every modification on residues anywhere, one capped, walked in placement order; and
     // modifications on termini, protein termini, and N-terminal Q, one fixed, which the placer
     // merges across protein ends.
-    var anywhere = mods.Plan{};
-    try anywhere.add(.variable, "[Oxidation]@M");
-    try anywhere.add(.variable, "[Phospho]@S,T,Y^1");
-    try anywhere.add(.fixed, "[Carbamidomethyl]@C");
-    try anywhere.setMaxVariable(3);
-    var ends = mods.Plan{};
-    try ends.add(.variable, "[Acetyl]@Protein-N-term,K");
-    try ends.add(.variable, "[Gln->pyro-Glu]@N-term:Q");
-    try ends.add(.variable, "[Deamidated]@N,Q^1");
-    try ends.add(.fixed, "[Formyl]@Protein-N-term:M");
-    try ends.add(.fixed, "[Dimethyl]@C-term:R");
-    try ends.setMaxVariable(2);
+    const anywhere = [_]definition.Declaration{
+        .{ .kind = .variable, .text = "[Oxidation]@M" },
+        .{ .kind = .variable, .text = "[Phospho]@S,T,Y^1" },
+        .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" },
+    };
+    const anywhere_limit = 3;
+    const ends = [_]definition.Declaration{
+        .{ .kind = .variable, .text = "[Acetyl]@Protein-N-term,K" },
+        .{ .kind = .variable, .text = "[Gln->pyro-Glu]@N-term:Q" },
+        .{ .kind = .variable, .text = "[Deamidated]@N,Q^1" },
+        .{ .kind = .fixed, .text = "[Formyl]@Protein-N-term:M" },
+        .{ .kind = .fixed, .text = "[Dimethyl]@C-term:R" },
+    };
+    const ends_limit = 2;
     // One, two, or three forms in memory; sorts of a few records, and spools of a few.
     const tunings = [_]Tuning{
         .{ .group_forms = 1 },
@@ -4439,16 +4437,19 @@ test "[property] - [search space]: groups past the forms memory holds, built aga
         // Every third trial: no generated decoys, and a decoy input instead of a contaminant.
         const decoy_input = trial % 3 == 2;
         const test_inputs = [_]TestInput{ .{ .role = .target, .text = texts[0].items }, .{ .role = if (decoy_input) .decoy else .contaminant, .text = texts[1].items } };
-        const settings = Settings{
-            .set = .{ .profile = try rules.resolve("trypsin"), .specificity = if (trial % 2 == 0) .semi else .full, .missed = 2 },
+        const settings = try definition.init(.{
+            .rule = try rules.resolve("trypsin"),
+            .specificity = if (trial % 2 == 0) .semi else .full,
+            .missed = 2,
             .modifications = if (trial % 4 < 2) &anywhere else &ends,
-            .decoys = if (decoy_input) .none else .@"enzyme-reverse",
+            .max_variable = if (trial % 4 < 2) anywhere_limit else ends_limit,
+            .decoys = .{ .method = if (decoy_input) .none else .@"enzyme-reverse" },
             .identity = if (trial % 5 < 2) .exact else .il,
-        };
-        try expectTuningsAgree(settings, &test_inputs, &tunings);
-        const expected = try testCounts(std.testing.allocator, settings, &test_inputs, .{});
+        }, null);
+        try expectTuningsAgree(&settings, &test_inputs, &tunings);
+        const expected = try testCounts(std.testing.allocator, &settings, &test_inputs, .{});
         for (tunings) |tuning| {
-            try std.testing.expectEqual(expected, try testCounts(std.testing.allocator, settings, &test_inputs, tuning));
+            try std.testing.expectEqual(expected, try testCounts(std.testing.allocator, &settings, &test_inputs, tuning));
         }
     }
 }
@@ -4456,9 +4457,10 @@ test "[property] - [search space]: groups past the forms memory holds, built aga
 test "[property] - [search space]: peptides past 70 kDa, in wide bins divided into parts, give the same entries in slices" {
     var prng = std.Random.DefaultPrng.init(0x70da);
     const random = prng.random();
-    var plan = mods.Plan{};
-    try plan.add(.variable, "[Oxidation]@M");
-    try plan.setMaxVariable(1);
+    const plan = [_]definition.Declaration{
+        .{ .kind = .variable, .text = "[Oxidation]@M" },
+    };
+    const plan_limit = 1;
     // Prefixes and suffixes of 700 and 1,200 residues reach about 150 kDa.
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
@@ -4471,8 +4473,8 @@ test "[property] - [search space]: peptides past 70 kDa, in wide bins divided in
         try text.append(std.testing.allocator, '\n');
     }
     const test_inputs = [_]TestInput{.{ .role = .target, .text = text.items }};
-    const settings = Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .semi }, .modifications = &plan };
-    try expectTuningsAgree(settings, &test_inputs, &.{
+    const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .semi, .modifications = &plan, .max_variable = plan_limit }, null);
+    try expectTuningsAgree(&settings, &test_inputs, &.{
         .{ .layout = .arena },
         .{ .capacity = 7 },
         .{ .layout = .arena, .capacity = 7, .pass_slices = 3 },
@@ -4482,7 +4484,7 @@ test "[property] - [search space]: peptides past 70 kDa, in wide bins divided in
 
 test "[property] - [search space]: one exact peptide mass past a slice, sorted on scratch or held whole, gives the same entries" {
     const allocator = std.testing.allocator;
-    const settings = Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none } };
+    const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none }, null);
     // A, 64 times: the spans of each length share one exact mass.
     const text = ">r\n" ++ "A" ** 64 ++ "\n";
     // Slices of ten occurrences or 1,600 bytes: the 64 occurrences of A, and the 63 of AA, and so
@@ -4494,7 +4496,7 @@ test "[property] - [search space]: one exact peptide mass past a slice, sorted o
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(parent);
     const inputs_one = [_]TestInput{.{ .role = .target, .text = text }};
-    const expected = try testSpace(allocator, settings, &inputs_one, null, .{});
+    const expected = try testSpace(allocator, &settings, &inputs_one, null, .{});
     defer allocator.free(expected);
     for ([_]Tuning{
         .{ .layout = .arena, .slice_bytes = 40 * 40 },
@@ -4505,7 +4507,7 @@ test "[property] - [search space]: one exact peptide mass past a slice, sorted o
         .{ .layout = .arena, .capacity = 10 },
         .{ .layout = .arena, .capacity = 10, .sort_bytes = 1024, .spool_buffer = 64, .group_forms = 1 },
     }) |tuning| for ([_]?[]const u8{ null, parent }) |place| {
-        const actual = try testSpace(allocator, settings, &inputs_one, place, tuning);
+        const actual = try testSpace(allocator, &settings, &inputs_one, place, tuning);
         defer allocator.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
     };
@@ -4513,14 +4515,14 @@ test "[property] - [search space]: one exact peptide mass past a slice, sorted o
 
 test "[property] - [search space]: a pass spools at most its slices' bytes less one, a crowded mass's own slice counted at its size" {
     const allocator = std.testing.allocator;
-    const settings = Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none } };
+    const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none }, null);
     // A, 64 times: each length's spans share one exact mass, and from length 9 on, that mass's
     // own slice has more arena bytes than a slice of 1,600 bytes.
     const text = ">r\n" ++ "A" ** 64 ++ "\n";
     for ([_]usize{ 2, 3 }) |pass_slices| {
         var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer scratch.deinit();
-        var built = try Space.initTuned(allocator, settings, &scratch, .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = pass_slices });
+        var built = try Space.initTuned(allocator, &settings, &scratch, .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = pass_slices });
         defer built.deinit();
         var source = std.Io.Reader.fixed(text);
         var reader = fasta.Reader.init(allocator, &source, 0, .strict);
@@ -4558,8 +4560,8 @@ fn planCrowded(allocator: std.mem.Allocator, layout: Layout) !void {
     }
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    const settings = Settings{ .set = .{ .profile = try rules.resolve("trypsin"), .specificity = .semi, .missed = 2 } };
-    var built = try Space.initTuned(allocator, settings, &scratch, .{ .capacity = 6, .divide_bins = 1, .layout = layout });
+    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .specificity = .semi, .missed = 2 }, null);
+    var built = try Space.initTuned(allocator, &settings, &scratch, .{ .capacity = 6, .divide_bins = 1, .layout = layout });
     defer built.deinit();
     var source = std.Io.Reader.fixed(text.items);
     var reader = fasta.Reader.init(allocator, &source, 0, .strict);
@@ -4580,8 +4582,8 @@ fn planCrowded(allocator: std.mem.Allocator, layout: Layout) !void {
 fn buildCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    const settings = Settings{ .set = .{ .profile = try rules.resolve("no-cleavage"), .specificity = .none } };
-    var built = try Space.initTuned(allocator, settings, &scratch, .{ .capacity = 5, .sort_bytes = 1024, .spool_buffer = 64, .layout = layout });
+    const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none }, null);
+    var built = try Space.initTuned(allocator, &settings, &scratch, .{ .capacity = 5, .sort_bytes = 1024, .spool_buffer = 64, .layout = layout });
     defer built.deinit();
     var source = std.Io.Reader.fixed(">r\n" ++ "A" ** 24 ++ "\n");
     var reader = fasta.Reader.init(allocator, &source, 0, .strict);
@@ -4602,16 +4604,17 @@ fn buildCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
 /// forms to a group in memory, so most groups are built again on scratch, in sorts and spools of
 /// a few records, in `layout`.
 fn buildLargeGroups(allocator: std.mem.Allocator, layout: Layout) !void {
-    var plan = mods.Plan{};
-    try plan.add(.variable, "[Oxidation]@M");
-    try plan.add(.variable, "[Phospho]@S,T,Y^1");
-    try plan.add(.variable, "[Acetyl]@Protein-N-term");
-    try plan.add(.fixed, "[Formyl]@Protein-N-term:M");
-    try plan.setMaxVariable(2);
+    const plan = [_]definition.Declaration{
+        .{ .kind = .variable, .text = "[Oxidation]@M" },
+        .{ .kind = .variable, .text = "[Phospho]@S,T,Y^1" },
+        .{ .kind = .variable, .text = "[Acetyl]@Protein-N-term" },
+        .{ .kind = .fixed, .text = "[Formyl]@Protein-N-term:M" },
+    };
+    const plan_limit = 2;
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    const settings = Settings{ .set = .{ .profile = try rules.resolve("trypsin"), .missed = 1 }, .modifications = &plan };
-    var built = try Space.initTuned(allocator, settings, &scratch, .{ .group_forms = 2, .sort_bytes = 1024, .spool_buffer = 64, .layout = layout });
+    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1, .modifications = &plan, .max_variable = plan_limit }, null);
+    var built = try Space.initTuned(allocator, &settings, &scratch, .{ .group_forms = 2, .sort_bytes = 1024, .spool_buffer = 64, .layout = layout });
     defer built.deinit();
     var source = std.Io.Reader.fixed(">a\nMSTYKMSTYRSMK\n>b\nMSTYKSTMKR\n");
     var reader = fasta.Reader.init(allocator, &source, 0, .strict);
@@ -4638,14 +4641,15 @@ test "[property] - [search space]: a peptidoform renders the same into a slice a
     const random = prng.random();
     // Marks of every kind: variable and fixed on residues, on the N-terminal and C-terminal
     // groups, and on the protein N-terminus.
-    var plan = mods.Plan{};
-    try plan.add(.variable, "[Oxidation]@M");
-    try plan.add(.variable, "[Phospho]@S,T,Y");
-    try plan.add(.fixed, "[Carbamidomethyl]@C");
-    try plan.add(.variable, "[Acetyl]@Protein-N-term");
-    try plan.add(.variable, "[Amidated]@C-term");
-    try plan.add(.fixed, "[+0.984]@N-term");
-    try plan.setMaxVariable(3);
+    const plan = [_]definition.Declaration{
+        .{ .kind = .variable, .text = "[Oxidation]@M" },
+        .{ .kind = .variable, .text = "[Phospho]@S,T,Y" },
+        .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" },
+        .{ .kind = .variable, .text = "[Acetyl]@Protein-N-term" },
+        .{ .kind = .variable, .text = "[Amidated]@C-term" },
+        .{ .kind = .fixed, .text = "[+0.984]@N-term" },
+    };
+    const plan_limit = 3;
     for (0..6) |_| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(allocator);
@@ -4656,8 +4660,8 @@ test "[property] - [search space]: a peptidoform renders the same into a slice a
         }
         var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer scratch.deinit();
-        const settings = Settings{ .set = .{ .profile = try rules.resolve("trypsin"), .specificity = .semi, .missed = 1 }, .modifications = &plan };
-        var built = try Space.init(allocator, settings, &scratch);
+        const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .specificity = .semi, .missed = 1, .modifications = &plan, .max_variable = plan_limit }, null);
+        var built = try Space.init(allocator, &settings, &scratch);
         defer built.deinit();
         var source = std.Io.Reader.fixed(text.items);
         var reader = fasta.Reader.init(allocator, &source, 0, .strict);

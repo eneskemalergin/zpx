@@ -75,7 +75,7 @@ pub fn run(
     defer if (analysis) |*found| found.deinit();
     if (definition_path) |path| {
         const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-        analysis = try overlap.Analysis.init(allocator, parsed.set, parsed.modifications.residues(), &scratch, .{});
+        analysis = overlap.Analysis.init(allocator, parsed, &scratch, .{});
     }
 
     var failure: inputs.Failure = .{};

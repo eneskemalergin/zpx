@@ -4,10 +4,10 @@
 
 const std = @import("std");
 
+const cleavage = @import("cleavage");
+const definition = @import("definition");
 const fasta = @import("fasta");
 const output = @import("output");
-const rules = @import("rules");
-const cleavage = @import("cleavage");
 const mass = @import("mass");
 const mods = @import("mods");
 
@@ -19,14 +19,7 @@ pub const Format = enum {
     forms,
 };
 
-pub const Options = struct {
-    /// The rule and every digestion setting.
-    set: SpanSet,
-    /// Modifications. With `forms` or `count` every peptidoform is placed or counted; `tsv` and
-    /// `fasta` take only fixed modifications on residues anywhere, through `set.residues`.
-    modifications: ?*const mods.Plan = null,
-    format: Format = .tsv,
-};
+const Definition = definition.Definition;
 
 /// Counts from one complete input scan.
 pub const Counts = struct {
@@ -49,42 +42,15 @@ pub const Counts = struct {
 
 // --- Record processing ---
 
-/// The rule and every digestion option: what decides a protein's spans, apart from the protein.
-pub const SpanSet = struct {
-    profile: rules.Profile,
-    specificity: cleavage.Specificity = .full,
-    /// Ignored when `specificity` is `.none`.
-    missed: usize = 0,
-    min_len: usize = 1,
-    max_len: usize = std.math.maxInt(usize),
-    initiator_met: bool = false,
-    /// Keeps only spans whose peptide mass is in the window; null keeps spans of any mass and
-    /// spans with ambiguous residues.
-    mass: ?mass.Window = null,
-    /// Residue masses, fixed modifications on residues anywhere included: what the mass window
-    /// weighs a span by.
-    residues: mass.Residues = .standard(),
-    ambiguity: Ambiguity = .skip,
-
-    /// Whether the set leaves `sequence` out whole: under `reject`, a record holding an
-    /// ambiguity code.
-    pub fn rejects(self: SpanSet, sequence: []const u8) bool {
-        return self.ambiguity == .reject and std.mem.indexOfAny(u8, sequence, AMBIGUITY_CODES) != null;
-    }
-};
-
-/// What a set does with the ambiguity codes B, J, X, and Z, which have no mass: `skip` leaves out
-/// each span that needs a mass and holds one; `reject` leaves out every record holding one.
-pub const Ambiguity = enum { skip, reject };
-
-pub const AMBIGUITY_CODES = "BJXZ";
-
 /// The spans of one protein at a time, as coordinates into its sequence: no text, and no
 /// allocation per protein once the site buffer has grown to the longest protein.
 /// One `Spans` serves a whole input; it is not shared between threads.
 pub const Spans = struct {
     allocator: std.mem.Allocator,
-    set: SpanSet,
+    /// The set whose spans these are; it must outlive the engine.
+    definition: *const Definition,
+    /// The mass window spans are held to: the definition's, or the one `initWindow` was given.
+    window: ?mass.Window,
     sites_found: Sites,
     finder: cleavage.SiteFinder,
     /// Per protein: 0, its sites, then its length.
@@ -107,19 +73,23 @@ pub const Spans = struct {
     /// site count need `all`.
     pub const Sites = enum { all, bounding };
 
-    /// Fails on length bounds that admit no span (`InvalidLength`) and an inverted mass window
-    /// (`InvalidMass`). Allocates nothing until `prepare`.
-    pub fn init(allocator: std.mem.Allocator, set: SpanSet, sites_found: Sites) error{ InvalidLength, InvalidMass }!Spans {
-        try cleavage.checkLengths(set.min_len, set.max_len);
-        var self = Spans{ .allocator = allocator, .set = set, .sites_found = sites_found, .finder = .init(set.profile.rule) };
-        if (set.mass) |window| {
-            if (window.min > window.max) return error.InvalidMass;
-            for (set.residues.masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
+    /// The spans of `set`, in its mass window. Allocates nothing until `prepare`.
+    pub fn init(allocator: std.mem.Allocator, set: *const Definition, sites_found: Sites) Spans {
+        return initWindow(allocator, set, sites_found, set.mass);
+    }
+
+    /// The spans of `set` whose peptide mass is in `window` instead of the set's own, for a
+    /// stage that widens the window by what modifications add or takes it a slice at a time;
+    /// null weighs nothing.
+    pub fn initWindow(allocator: std.mem.Allocator, set: *const Definition, sites_found: Sites, window: ?mass.Window) Spans {
+        var self = Spans{ .allocator = allocator, .definition = set, .window = window, .sites_found = sites_found, .finder = .init(set.rule.rule) };
+        if (window) |bounds| {
+            for (set.residues().masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
             // The window bounds the whole peptide; the spans' sums cover only their residues. Every
             // span has a positive sum, so a window below water's mass holds none.
             const unbounded = std.math.maxInt(mass.Mass);
-            self.residue_min = window.min -| mass.WATER;
-            self.residue_max = if (window.max == unbounded) unbounded else window.max -| mass.WATER;
+            self.residue_min = bounds.min -| mass.WATER;
+            self.residue_max = if (bounds.max == unbounded) unbounded else bounds.max -| mass.WATER;
         }
         return self;
     }
@@ -133,7 +103,8 @@ pub const Spans = struct {
     /// Finds the sites of `sequence`, a normalized protein. The other calls read this protein
     /// until the next `prepare`, and borrow `sequence` as long.
     pub fn prepare(self: *Spans, sequence: []const u8) !void {
-        const without_sites = self.set.profile.rule == .no_cleavage or (self.set.specificity == .none and self.sites_found == .bounding);
+        const set = self.definition;
+        const without_sites = set.rule.rule == .no_cleavage or (set.specificity == .none and self.sites_found == .bounding);
         if (without_sites) {
             self.end_boundaries = .{ 0, sequence.len };
             self.boundaries = &self.end_boundaries;
@@ -141,13 +112,13 @@ pub const Spans = struct {
             self.boundaries = try self.finder.boundaries(self.allocator, &self.boundaries_buffer, sequence);
         }
         self.options = .{
-            .specificity = self.set.specificity,
-            .missed = self.set.missed,
-            .min_len = self.set.min_len,
-            .max_len = self.set.max_len,
-            .initiator_start = cleavage.initiatorStart(self.set.initiator_met, sequence),
+            .specificity = set.specificity,
+            .missed = set.missed,
+            .min_len = set.length.min,
+            .max_len = set.length.max,
+            .initiator_start = cleavage.initiatorStart(set.initiator_met, sequence),
         };
-        if (self.set.mass != null) try self.prepareMasses(sequence);
+        if (self.window != null) try self.prepareMasses(sequence);
     }
 
     /// Sums the residue masses once per protein. A protein's mass plus water must stay below
@@ -195,7 +166,7 @@ pub const Spans = struct {
     /// The number of spans, without building them.
     pub fn count(self: *const Spans) !usize {
         if (self.sequenceLen() == 0) return 0;
-        const set = self.set;
+        const set = self.options;
         if (self.options.mass) |bounds| {
             if (self.fullWindows()) return cleavage.countMassWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start, bounds);
             return cleavage.countMassSpans(self.boundaries, self.options);
@@ -217,7 +188,7 @@ pub const Spans = struct {
         known_options.mass = any_mass;
         var all_options = self.options;
         all_options.mass = null;
-        const set = self.set;
+        const set = self.options;
         if (self.fullWindows()) {
             const all = try cleavage.countBoundaryWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start);
             return all - try cleavage.countMassWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start, any_mass);
@@ -229,19 +200,19 @@ pub const Spans = struct {
     /// Valid only when `fullWindows()`, without a mass window or the initiator start.
     fn windowCursor(self: *const Spans) !cleavage.WindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass == null and !self.options.initiator_start);
-        return cleavage.WindowCursor.init(self.sites(), self.sequenceLen(), self.set.missed, self.set.min_len, self.set.max_len);
+        return cleavage.WindowCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
     }
 
     /// Valid only when `fullWindows()`, without a mass window and with the initiator start.
     fn initiatorWindowCursor(self: *const Spans) !cleavage.InitiatorWindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass == null and self.options.initiator_start);
-        return cleavage.InitiatorWindowCursor.init(self.sites(), self.sequenceLen(), self.set.missed, self.set.min_len, self.set.max_len);
+        return cleavage.InitiatorWindowCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
     }
 
     /// Valid only when `fullWindows()` and with a mass window.
     pub fn massWindowCursor(self: *const Spans) !cleavage.MassWindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass != null);
-        return cleavage.MassWindowCursor.init(self.boundaries, self.set.missed, self.set.min_len, self.set.max_len, self.options.initiator_start, self.options.mass.?);
+        return cleavage.MassWindowCursor.init(self.boundaries, self.options.missed, self.options.min_len, self.options.max_len, self.options.initiator_start, self.options.mass.?);
     }
 
     /// Valid for every set without a mass window; `windowCursor` is faster for full spans.
@@ -256,13 +227,13 @@ pub const Spans = struct {
 
     /// Valid for non-specific sets with a mass window: each end's starts at once, ends increasing.
     pub fn massEndCursor(self: *const Spans) !cleavage.MassEndCursor {
-        std.debug.assert(self.set.specificity == .none);
+        std.debug.assert(self.options.specificity == .none);
         return cleavage.MassEndCursor.init(self.boundaries, self.options);
     }
 
     /// Valid for semi-specific sets with a mass window: spans sharing a site, in runs.
     pub fn massSiteCursor(self: *const Spans) !cleavage.MassSiteCursor {
-        std.debug.assert(self.set.specificity == .semi);
+        std.debug.assert(self.options.specificity == .semi);
         return cleavage.MassSiteCursor.init(self.boundaries, self.options);
     }
 
@@ -294,39 +265,38 @@ pub const Cursor = union(enum) {
 
 /// Span output (TSV, FASTA) carries no modifications: it takes fixed ones on residues anywhere,
 /// which matter only to a mass window.
-pub fn checkFormat(plan: ?*const mods.Plan, has_mass: bool, format: Format) error{ ModificationsNeedForms, FixedModsWithoutMass }!void {
-    const given = plan orelse return;
-    if (given.isEmpty() or format == .forms or format == .count) return;
-    if (!given.onlyResidueFixed()) return error.ModificationsNeedForms;
-    if (!has_mass) return error.FixedModsWithoutMass;
+pub fn checkFormat(set: *const Definition, format: Format) error{ ModificationsNeedForms, FixedModsWithoutMass }!void {
+    const plan = &set.modifications;
+    if (plan.isEmpty() or format == .forms or format == .count) return;
+    if (!plan.onlyResidueFixed()) return error.ModificationsNeedForms;
+    if (set.mass == null) return error.FixedModsWithoutMass;
 }
 
-/// Processes records from a caller-owned FASTA reader. `checkFormat` errors come before any
-/// record is read.
+/// Digests the records of a caller-owned FASTA reader under `set` and writes them as `format`.
+/// `checkFormat` errors come before any record is read.
 /// On failure, `writer` may contain partial output, which the caller must discard.
 pub fn runReader(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
-    options: Options,
+    set: *const Definition,
+    format: Format,
     writer: *std.Io.Writer,
 ) !Counts {
-    try checkFormat(options.modifications, options.set.mass != null, options.format);
+    try checkFormat(set, format);
     // Fixed modifications on residues anywhere need only the residue table the spans use.
-    const modified = if (options.modifications) |plan| !plan.onlyResidueFixed() else false;
-    if (options.format == .forms or (options.format == .count and modified)) return runForms(allocator, reader, options, writer);
-    var span_set = options.set;
-    if (options.modifications) |plan| span_set.residues = plan.residues();
-    var spans = try Spans.init(allocator, span_set, .all);
+    const modified = !set.modifications.onlyResidueFixed();
+    if (format == .forms or (format == .count and modified)) return runForms(allocator, reader, set, format, writer);
+    var spans = Spans.init(allocator, set, .all);
     defer spans.deinit();
 
     var counts: Counts = .{};
-    var emitter = Emitter{ .format = options.format, .writer = writer, .counts = &counts };
+    var emitter = Emitter{ .format = format, .writer = writer, .counts = &counts };
 
     while (try reader.next()) |record| {
         if (!try prepareRecord(&counts, &spans, record)) continue;
         try addCounter(&counts.skipped, try spans.skipped());
 
-        if (options.format == .count) {
+        if (format == .count) {
             try addCounter(&counts.occurrences, try spans.count());
             continue;
         }
@@ -339,7 +309,7 @@ pub fn runReader(
         }
     }
 
-    if (options.format == .count) try writeCount(writer, counts, options.set, false);
+    if (format == .count) try writeCount(writer, counts, set, false);
     return counts;
 }
 
@@ -349,30 +319,27 @@ pub fn runReader(
 fn runForms(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
-    options: Options,
+    set: *const Definition,
+    format: Format,
     writer: *std.Io.Writer,
 ) !Counts {
-    const unmodified = mods.Plan{};
-    const plan = options.modifications orelse &unmodified;
+    const plan = &set.modifications;
     // Without a window, and when no form can weigh zero or less, every form counts, so counting
     // needs neither masses nor forms. Caps need the forms themselves; every other plan counts
     // from prefix sums.
-    if (options.format == .count and options.set.mass == null and !plan.capped and plan.formsHaveMass(options.set.min_len)) return countForms(allocator, reader, options.set, plan, writer);
+    if (format == .count and set.mass == null and !plan.capped and plan.formsHaveMass(set.length.min)) return countForms(allocator, reader, set, writer);
     const unbounded = std.math.maxInt(mass.Mass);
-    const window = options.set.mass orelse mass.Window{};
+    const window = set.mass orelse mass.Window{};
     const bounds = plan.deltaBounds();
-    var span_set = options.set;
-    span_set.mass = .{
+    var spans = Spans.initWindow(allocator, set, .all, .{
         .min = window.min -| bounds.up,
         .max = if (window.max == unbounded) unbounded else window.max +| bounds.down,
-    };
-    span_set.residues = plan.residues();
-    var spans = try Spans.init(allocator, span_set, .all);
+    });
     defer spans.deinit();
     var placer = mods.Placer.init(allocator, plan);
     defer placer.deinit();
     var counts: Counts = .{};
-    var forms = FormWriter{ .writer = writer, .min = window.min, .max = window.max, .write = options.format == .forms };
+    var forms = FormWriter{ .writer = writer, .min = window.min, .max = window.max, .write = format == .forms };
     while (try reader.next()) |record| {
         if (!try prepareRecord(&counts, &spans, record)) continue;
         try addCounter(&counts.skipped, try spans.skipped());
@@ -400,7 +367,7 @@ fn runForms(
             counts.most_forms = @max(counts.most_forms, found);
         }
     }
-    if (options.format == .count) try writeCount(writer, counts, options.set, true);
+    if (format == .count) try writeCount(writer, counts, set, true);
     return counts;
 }
 
@@ -410,13 +377,12 @@ fn runForms(
 fn countForms(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
-    set: SpanSet,
-    plan: *const mods.Plan,
+    set: *const Definition,
     writer: *std.Io.Writer,
 ) !Counts {
-    var spans = try Spans.init(allocator, set, .all);
+    var spans = Spans.init(allocator, set, .all);
     defer spans.deinit();
-    var counter = mods.Counter.init(allocator, plan);
+    var counter = mods.Counter.init(allocator, &set.modifications);
     defer counter.deinit();
     var counts: Counts = .{};
     while (try reader.next()) |record| {
@@ -439,7 +405,7 @@ fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.Record) !bool {
     try addCounter(&counts.records, 1);
     try addCounter(&counts.residues, record.sequence.len);
     if (record.sequence.len == 0) return false;
-    if (spans.set.rejects(record.sequence)) {
+    if (spans.definition.rejects(record.sequence)) {
         try addCounter(&counts.rejected, 1);
         return false;
     }
@@ -614,7 +580,7 @@ const Emitter = struct {
 
 /// The count line: `skipped` with a mass window or forms, `rejected` under `reject`, and the
 /// form counts with forms.
-fn writeCount(writer: *std.Io.Writer, counts: Counts, set: SpanSet, with_forms: bool) !void {
+fn writeCount(writer: *std.Io.Writer, counts: Counts, set: *const Definition, with_forms: bool) !void {
     var buffer: [160]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\toccurrences={d}", .{
         counts.records,

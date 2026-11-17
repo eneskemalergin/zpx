@@ -7,6 +7,7 @@ const check_command = @import("check_command");
 const cli = @import("cli");
 const command = @import("command");
 const decoy = @import("decoy");
+const definition = @import("definition");
 const digest = @import("digest");
 const fasta = @import("fasta");
 const inputs = @import("inputs");
@@ -41,7 +42,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
     const allocator = std.testing.allocator;
     var generator = random.Generator.init(5);
     const profile = try rules.resolve("trypsin-low");
-    const set: digest.SpanSet = .{ .profile = profile, .missed = 1, .min_len = 2, .max_len = 10 };
+    const set = try definition.init(.{ .rule = profile, .missed = 1, .length = .{ .min = 2, .max = 10 } }, null);
     for (0..40) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -63,7 +64,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         }
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{});
+        var analysis = overlap.Analysis.init(allocator, &set, &spill_area, .{});
         defer analysis.deinit();
         var checker = try check.Checker.init(allocator, &.{}, "rev_", &analysis, &spill_area);
         defer checker.deinit();
@@ -121,7 +122,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
 
         // Peptides per group: decoy inputs and records carrying the declared tag, `rev_`, are on the
         // decoy side; the other tags found (`DECOY_`, `_REVERSED`) move nothing.
-        var spans = try digest.Spans.init(allocator, set, .all);
+        var spans = digest.Spans.init(allocator, &set, .all);
         defer spans.deinit();
         for (0..4) |group| {
             var occurrences: usize = 0;
@@ -176,10 +177,10 @@ fn byRole(counts: overlap.ByRole) [4]usize {
     return .{ counts.target, counts.contaminant, counts.entrapment, counts.decoy };
 }
 
-fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const Record) !Summary {
+fn summarize(allocator: std.mem.Allocator, set: *const definition.Definition, records: []const Record) !Summary {
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{});
+    var analysis = overlap.Analysis.init(allocator, set, &spill_area, .{});
     defer analysis.deinit();
     var checker = try check.Checker.init(allocator, &.{}, "rev_", &analysis, &spill_area);
     defer checker.deinit();
@@ -213,7 +214,7 @@ fn summarize(allocator: std.mem.Allocator, set: digest.SpanSet, records: []const
 test "[property] - [check]: record order leaves every count unchanged" {
     const allocator = std.testing.allocator;
     var generator = random.Generator.init(11);
-    const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .missed = 1, .min_len = 2, .max_len = 10 };
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 2, .max = 10 } }, null);
     for (0..40) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -226,14 +227,14 @@ test "[property] - [check]: record order leaves every count unchanged" {
             const identifier = try std.fmt.allocPrint(scratch, "{s}p{d}", .{ ([_][]const u8{ "", "", "rev_" })[@intCast(generator.below(3))], generator.below(8) });
             record.* = .{ .identifier = identifier, .sequence = sequence, .role = @enumFromInt(generator.below(4)) };
         }
-        const before = try summarize(allocator, set, records);
+        const before = try summarize(allocator, &set, records);
         // Fisher-Yates over the records: every role's records move among themselves and the others.
         var index = records.len;
         while (index > 1) {
             index -= 1;
             std.mem.swap(Record, &records[index], &records[@intCast(generator.below(index + 1))]);
         }
-        try std.testing.expectEqual(before, try summarize(allocator, set, records));
+        try std.testing.expectEqual(before, try summarize(allocator, &set, records));
     }
 }
 
@@ -272,7 +273,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .missed = 1, .min_len = 3, .max_len = 30 };
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 3, .max = 30 } }, null);
     var scratch = spill.Scratch.init(allocator, io, .memory);
     defer scratch.deinit();
     var failure: inputs.Failure = .{};
@@ -282,7 +283,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
     var decoy_report: std.Io.Writer.Allocating = .init(allocator);
     defer decoy_report.deinit();
     {
-        var analysis = try overlap.Analysis.init(allocator, set, .standard(), &scratch, .{ .duplicates = true });
+        var analysis = overlap.Analysis.init(allocator, &set, &scratch, .{ .duplicates = true });
         defer analysis.deinit();
         const job_inputs = try inputs.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
         const result = try decoy.run(allocator, io, .{ .options = .{}, .inputs = &job_inputs, .analysis = &analysis, .scratch = &scratch }, &written.writer, &failure);
@@ -294,7 +295,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
 
     var check_report: std.Io.Writer.Allocating = .init(allocator);
     defer check_report.deinit();
-    var analysis = try overlap.Analysis.init(allocator, set, .standard(), &scratch, .{});
+    var analysis = overlap.Analysis.init(allocator, &set, &scratch, .{});
     defer analysis.deinit();
     _ = try check.run(allocator, io, &(try inputs.Inputs.init(&.{.{ .path = path, .role = .target }})), &.{}, "rev_", &analysis, &scratch, &check_report.writer, &failure);
     try std.testing.expectEqualStrings(peptideSection(decoy_report.written()), peptideSection(check_report.written()));

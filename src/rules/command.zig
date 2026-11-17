@@ -50,15 +50,13 @@ const HELP_TEXT =
     "Output from a failed command may be partial and must be discarded.\n";
 
 fn explain(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *std.Io.Writer, diagnostic: ?*command.Diagnostic) !void {
-    var owned_rule: ?rules.OwnedRule = null;
-    defer if (owned_rule) |*rule| rule.deinit();
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
 
     const next = args.peek() orelse return error.MissingOptionValue;
     if (std.mem.startsWith(u8, next, "--")) {
-        const options = try command.parseInspection(allocator, io, args, &owned_rule, &owned_definition, diagnostic);
-        return job.writeExplanation(writer, options.set.profile, if (owned_definition != null) options else null);
+        const request = try command.parseInspection(allocator, io, args, &owned_definition, diagnostic);
+        return job.writeExplanation(writer, request.definition.rule, if (request.from_file) request.definition else null);
     }
     const name = try args.requireValue();
     try args.requireEnd();

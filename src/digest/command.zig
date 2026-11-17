@@ -6,8 +6,6 @@ const cli = @import("cli");
 const command = @import("command");
 const definition = @import("definition");
 const digest = @import("digest");
-const mods = @import("mods");
-const rules = @import("rules");
 
 pub fn run(
     allocator: std.mem.Allocator,
@@ -17,20 +15,17 @@ pub fn run(
     diagnostic: ?*command.Diagnostic,
 ) !digest.Counts {
     if (diagnostic) |detail| detail.* = .{};
-    var owned_rule: ?rules.OwnedRule = null;
-    defer if (owned_rule) |*rule| rule.deinit();
     var owned_definition: ?definition.Definition = null;
     defer if (owned_definition) |*parsed| parsed.deinit();
-    var plan: mods.Plan = .{};
 
     if (try args.help(writer, HELP_TEXT)) return .{};
 
-    var set = command.SetOptions{ .plan = &plan };
+    var set = command.SetOptions{};
     while (args.next()) |arg| try set.take(arg, args, diagnostic);
-    const request = try set.finish(allocator, io, &owned_rule, &owned_definition, .digest, diagnostic);
+    const request = try set.finish(allocator, io, &owned_definition, .digest, diagnostic);
     var opened = try command.openInput(allocator, io, request.input, 0, diagnostic);
     defer opened.deinit();
-    return digest.runReader(allocator, &opened.reader, request.options, writer) catch |err| {
+    return digest.runReader(allocator, &opened.reader, request.definition, request.format, writer) catch |err| {
         command.recordInputFailure(&opened, request.input, err, diagnostic);
         return err;
     };

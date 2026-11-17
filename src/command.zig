@@ -67,17 +67,17 @@ pub fn recordInputFailure(opened: *const inputs.Opened, path: []const u8, err: a
 }
 
 /// Parses the rule options that `zpx rules --explain` takes: one rule (residue flags or a rule
-/// file) or a definition file, and nothing else.
+/// file) or a definition file, and nothing else. `owned` holds the definition the request borrows.
 pub fn parseInspection(
     allocator: std.mem.Allocator,
     io: std.Io,
     args: *cli.Args,
-    owned_rule: *?rules.OwnedRule,
-    owned_definition: *?definition.Definition,
+    owned: *?definition.Definition,
     diagnostic: ?*Diagnostic,
-) !digest.Options {
-    var unused: mods.Plan = .{};
-    return (try parseOptions(allocator, io, args, owned_rule, owned_definition, &unused, .inspection, diagnostic)).options;
+) !Request {
+    var options = SetOptions{};
+    while (args.next()) |arg| try options.take(arg, args, diagnostic);
+    return options.finish(allocator, io, owned, .inspection, diagnostic);
 }
 
 /// The options that name a cleavage rule: a profile, a rule file, or a custom residue rule.
@@ -149,10 +149,13 @@ pub fn takeRoleInput(list: *inputs.Inputs, arg: []const u8, args: *cli.Args) !bo
     return true;
 }
 
-/// A job's FASTA input, as given, and the digest options that apply to it.
+/// A job's FASTA input, as given, its set definition, and the digest output format.
 pub const Request = struct {
     input: []const u8,
-    options: digest.Options,
+    definition: *const definition.Definition,
+    format: digest.Format,
+    /// Whether the definition came from a definition file, not from options.
+    from_file: bool,
 };
 
 /// Reads and compiles a `zpx.rule.v1` file; `owned` holds the rule the profile borrows.
@@ -214,53 +217,49 @@ fn describeInput(failure: inputs.Failure, path: []const u8, diagnostic: ?*Diagno
 pub const Mode = enum { digest, inspection, set };
 
 /// The rule, digestion, and modification options of a set and the input they apply to, read one
-/// argument at a time, so a command can take its own options in the same pass. `plan` receives
-/// the modifications given as options.
+/// argument at a time, so a command can take its own options in the same pass. The values are
+/// collected as given; `finish` hands them to the one validator.
 pub const SetOptions = struct {
-    plan: *mods.Plan,
     input: ?[]const u8 = null,
     rule: RuleOptions = .{},
-    missed: usize = 0,
-    min_len: usize = 1,
-    max_len: usize = std.math.maxInt(usize),
-    format: digest.Format = .tsv,
-    specificity: cleavage.Specificity = .full,
-    specificity_seen: bool = false,
+    missed: ?usize = null,
+    length: ?definition.Length = null,
+    format: ?digest.Format = null,
+    specificity: ?cleavage.Specificity = null,
     initiator_met: bool = false,
-    missed_seen: bool = false,
-    length_seen: bool = false,
-    format_seen: bool = false,
     definition_path: ?[]const u8 = null,
     mass_window: ?mass.Window = null,
     max_variable: ?usize = null,
     strict_sites: bool = false,
-    ambiguity: ?digest.Ambiguity = null,
+    ambiguity: ?definition.Ambiguity = null,
+    /// The modifications in the order given: one more than a definition holds, so the validator
+    /// refuses the one too many.
+    declarations: [2 * mods.MAX_DECLARATIONS + 1]definition.Declaration = undefined,
+    declaration_count: usize = 0,
 
     /// Takes `arg`, and its value from `args` when it has one: a set option or the input.
     pub fn take(self: *SetOptions, arg: []const u8, args: *cli.Args, diagnostic: ?*Diagnostic) !void {
         if (try self.rule.take(arg, args)) return;
         if (std.mem.eql(u8, arg, "--missed")) {
-            if (self.missed_seen) return error.RepeatedOption;
-            self.missed_seen = true;
+            if (self.missed != null) return error.RepeatedOption;
             self.missed = try parseDecimal(usize, try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--length")) {
-            if (self.length_seen) return error.RepeatedOption;
-            self.length_seen = true;
-            const bounds = try parseLength(try args.requireValue());
-            self.min_len = bounds.min;
-            self.max_len = bounds.max;
+            if (self.length != null) return error.RepeatedOption;
+            self.length = try parseLength(try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--mass")) {
             if (self.mass_window != null) return error.RepeatedOption;
             self.mass_window = try parseMass(try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--fixed") or std.mem.eql(u8, arg, "--variable")) {
             const value = try args.requireValue();
-            self.plan.add(if (arg[2] == 'f') .fixed else .variable, value) catch |err| {
+            if (self.declaration_count == self.declarations.len) {
                 if (diagnostic) |detail| {
                     detail.value = value;
-                    detail.rule.message = definition.modificationMessage(err);
+                    detail.rule.message = definition.modificationMessage(error.TooManyModifications);
                 }
-                return if (err == error.UnknownModification) error.UnknownModification else error.InvalidModification;
-            };
+                return error.InvalidModification;
+            }
+            self.declarations[self.declaration_count] = .{ .kind = if (arg[2] == 'f') .fixed else .variable, .text = value };
+            self.declaration_count += 1;
         } else if (std.mem.eql(u8, arg, "--strict-sites")) {
             if (self.strict_sites) return error.RepeatedOption;
             self.strict_sites = true;
@@ -268,14 +267,11 @@ pub const SetOptions = struct {
             if (self.max_variable != null) return error.RepeatedOption;
             self.max_variable = try parseDecimal(usize, try args.requireValue());
         } else if (std.mem.eql(u8, arg, "--format")) {
-            if (self.format_seen) return error.RepeatedOption;
-            self.format_seen = true;
+            if (self.format != null) return error.RepeatedOption;
             self.format = std.meta.stringToEnum(digest.Format, try args.requireValue()) orelse return error.InvalidFormat;
         } else if (std.mem.eql(u8, arg, "--specificity")) {
-            if (self.specificity_seen) return error.RepeatedOption;
-            self.specificity_seen = true;
-            const name = try args.requireValue();
-            self.specificity = std.meta.stringToEnum(cleavage.Specificity, name) orelse return error.InvalidSpecificity;
+            if (self.specificity != null) return error.RepeatedOption;
+            self.specificity = std.meta.stringToEnum(cleavage.Specificity, try args.requireValue()) orelse return error.InvalidSpecificity;
         } else if (std.mem.eql(u8, arg, "--definition")) {
             if (self.definition_path != null) return error.RepeatedOption;
             self.definition_path = try args.requireValue();
@@ -284,7 +280,7 @@ pub const SetOptions = struct {
             self.initiator_met = true;
         } else if (std.mem.eql(u8, arg, "--ambiguity")) {
             if (self.ambiguity != null) return error.RepeatedOption;
-            self.ambiguity = std.meta.stringToEnum(digest.Ambiguity, try args.requireValue()) orelse return error.InvalidAmbiguity;
+            self.ambiguity = std.meta.stringToEnum(definition.Ambiguity, try args.requireValue()) orelse return error.InvalidAmbiguity;
         } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
             return error.UnknownOption;
         } else {
@@ -293,58 +289,62 @@ pub const SetOptions = struct {
         }
     }
 
-    /// The request, once every argument is taken: the options checked against each other and
-    /// against `mode`, and the rule or definition file loaded.
+    /// Whether an option that states a setting of the set was given, the rule aside.
+    fn settingsGiven(self: *const SetOptions) bool {
+        return self.missed != null or self.length != null or self.specificity != null or self.initiator_met or self.ambiguity != null or
+            self.mass_window != null or self.declaration_count > 0 or self.max_variable != null or self.strict_sites;
+    }
+
+    /// The request, once every argument is taken: the options checked against `mode`, and the
+    /// definition made by the validator from them, or read from the definition file. `owned`
+    /// holds the definition, which the request borrows.
     pub fn finish(
         self: *const SetOptions,
         allocator: std.mem.Allocator,
         io: std.Io,
-        owned_rule: *?rules.OwnedRule,
-        owned_definition: *?definition.Definition,
+        owned: *?definition.Definition,
         mode: Mode,
         diagnostic: ?*Diagnostic,
     ) !Request {
-        const plan = self.plan;
-        const mass_seen = self.mass_window != null or !plan.isEmpty() or self.max_variable != null or self.strict_sites;
-        if (mode == .inspection and (self.input != null or self.missed_seen or self.length_seen or self.format_seen or self.specificity_seen or self.initiator_met or mass_seen or self.ambiguity != null)) {
-            return error.SettingsWithExplain;
-        }
-        plan.finish(self.max_variable, self.strict_sites) catch |err| {
-            // Name the declaration at fault.
-            if (diagnostic) |detail| detail.value = switch (err) {
-                error.ResidueWithoutMass => plan.residueWithoutMass(),
-                error.OutsideUnimodSites => plan.outsideUnimodSites(),
-                else => null,
-            };
-            return err;
-        };
-        if (self.specificity == .none and self.missed_seen) return error.MissedWithNonSpecific;
+        if (mode == .inspection and (self.input != null or self.format != null or self.settingsGiven())) return error.SettingsWithExplain;
         // `zpx digest` reads one input; `zpx space` takes its own.
         const input_value = if (mode == .digest) self.input orelse return error.MissingInput else "";
+        const format = self.format orelse .tsv;
         if (self.definition_path) |path| {
-            if (self.rule.given() or self.missed_seen or self.length_seen or self.specificity_seen or self.initiator_met or mass_seen or self.ambiguity != null) {
-                return error.ConflictingDefinition;
-            }
-            const parsed = try loadDefinition(allocator, io, path, owned_definition, diagnostic);
-            if (mode == .digest) try digest.checkFormat(&parsed.modifications, parsed.set.mass != null, self.format);
-            return .{ .input = input_value, .options = .{ .set = parsed.set, .modifications = &parsed.modifications, .format = self.format } };
+            if (self.rule.given() or self.settingsGiven()) return error.ConflictingDefinition;
+            const parsed = try loadDefinition(allocator, io, path, owned, diagnostic);
+            if (mode == .digest) try digest.checkFormat(parsed, format);
+            return .{ .input = input_value, .definition = parsed, .format = format, .from_file = true };
         }
-        if (mode == .digest) try digest.checkFormat(plan, self.mass_window != null, self.format);
-        const profile = try self.rule.resolve(allocator, io, owned_rule, diagnostic) orelse return error.MissingDigest;
-        return .{ .input = input_value, .options = .{
-            .set = .{
-                .profile = profile,
-                .specificity = self.specificity,
-                .missed = self.missed,
-                .min_len = self.min_len,
-                .max_len = self.max_len,
-                .initiator_met = self.initiator_met,
-                .mass = self.mass_window,
-                .ambiguity = self.ambiguity orelse .skip,
-            },
-            .modifications = if (plan.isEmpty()) null else plan,
-            .format = self.format,
-        } };
+        var owned_rule: ?rules.OwnedRule = null;
+        errdefer if (owned_rule) |*rule| rule.deinit();
+        const profile = try self.rule.resolve(allocator, io, &owned_rule, diagnostic) orelse return error.MissingDigest;
+        var fault: definition.Fault = .{};
+        owned.* = definition.init(.{
+            .rule = profile,
+            .owned_rule = owned_rule,
+            .specificity = self.specificity orelse .full,
+            .missed = self.missed,
+            .length = self.length orelse .{},
+            .initiator_met = self.initiator_met,
+            .ambiguity = self.ambiguity orelse .skip,
+            .mass = self.mass_window,
+            .modifications = self.declarations[0..self.declaration_count],
+            .max_variable = self.max_variable,
+            .strict_sites = self.strict_sites,
+        }, &fault) catch |err| {
+            // A modification at fault is named, with what is wrong with it when it is its own text.
+            if (diagnostic) |detail| {
+                detail.value = fault.declaration;
+                if (err == error.InvalidModification or err == error.UnknownModification) detail.rule.message = fault.message;
+            }
+            return err;
+        };
+        // The definition owns the rule now.
+        owned_rule = null;
+        const made = &owned.*.?;
+        if (mode == .digest) try digest.checkFormat(made, format);
+        return .{ .input = input_value, .definition = made, .format = format, .from_file = false };
     }
 };
 
@@ -356,21 +356,6 @@ pub fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
 }
 
 const MAX_RULE_FILE_BYTES: usize = 1 << 20;
-
-fn parseOptions(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    args: *cli.Args,
-    owned_rule: *?rules.OwnedRule,
-    owned_definition: *?definition.Definition,
-    plan: *mods.Plan,
-    mode: Mode,
-    diagnostic: ?*Diagnostic,
-) !Request {
-    var options = SetOptions{ .plan = plan };
-    while (args.next()) |arg| try options.take(arg, args, diagnostic);
-    return options.finish(allocator, io, owned_rule, owned_definition, mode, diagnostic);
-}
 
 /// The JSON documents a job reads: a `zpx.rule.v1` rule and a set definition.
 const Document = enum { rule_file, definition };
@@ -426,20 +411,16 @@ fn notePosition(diagnostic: ?*Diagnostic) void {
     detail.cause = detail.rule.cause;
 }
 
+/// `MIN:MAX` in daltons, `MAX` optional. The validator checks their order.
 fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
     const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidMass;
     const min = try mass.parseDaltons(text[0..colon]);
     const max = if (colon + 1 == text.len) std.math.maxInt(mass.Mass) else try mass.parseDaltons(text[colon + 1 ..]);
-    if (min > max) return error.InvalidMass;
     return .{ .min = min, .max = max };
 }
 
-const LengthBounds = struct {
-    min: usize,
-    max: usize,
-};
-
-fn parseLength(text: []const u8) error{InvalidLength}!LengthBounds {
+/// `MIN:MAX` in residues, `MAX` optional. The validator checks their values.
+fn parseLength(text: []const u8) error{InvalidLength}!definition.Length {
     const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidLength;
     if (colon == 0) return error.InvalidLength;
     const min = parseDecimal(usize, text[0..colon]) catch return error.InvalidLength;
@@ -447,6 +428,5 @@ fn parseLength(text: []const u8) error{InvalidLength}!LengthBounds {
         std.math.maxInt(usize)
     else
         parseDecimal(usize, text[colon + 1 ..]) catch return error.InvalidLength;
-    try cleavage.checkLengths(min, max);
     return .{ .min = min, .max = max };
 }

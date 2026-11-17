@@ -7,6 +7,7 @@ const cleavage = @import("cleavage");
 const command = @import("command");
 const decoy = @import("decoy");
 const decoy_command = @import("decoy_command");
+const definition = @import("definition");
 const digest = @import("digest");
 const mass = @import("mass");
 const fasta = @import("fasta");
@@ -687,12 +688,12 @@ const NaiveSet = struct {
 test "[property] - [decoy overlap]: every count, ratio, and distance equals a naive recount" {
     const allocator = std.testing.allocator;
     var generator = random.Generator.init(31);
-    const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .missed = 1, .min_len = 2, .max_len = 12 };
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 2, .max = 12 } }, null);
     var spilled: usize = 0;
     for (0..25) |round| {
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{ .duplicates = true });
+        var analysis = overlap.Analysis.init(allocator, &set, &spill_area, .{ .duplicates = true });
         defer analysis.deinit();
         // Every other round, tables of a few dozen entries, so that peptides, identifiers, and
         // sequences go to partitions and are split again.
@@ -715,7 +716,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         defer names.deinit(allocator);
         defer sequences.deinit(allocator);
         var name_count: usize = 0;
-        var spans = try digest.Spans.init(allocator, set, .all);
+        var spans = digest.Spans.init(allocator, &set, .all);
         defer spans.deinit();
         const records: usize = @intCast(if (round % 2 == 1) 150 + generator.below(50) else generator.below(30));
         for (0..records) |_| {
@@ -820,7 +821,7 @@ test "[edge] - [decoy overlap]: a group under I = L larger than the peptide tabl
     // Proteins of I and L alone, read without cleavage: every span of one length is the same
     // peptide under I = L, so each length's group holds hundreds of distinct peptides, far more
     // than a table of a few dozen entries; decoys and a contaminant join the groups.
-    const set: digest.SpanSet = .{ .profile = try rules.resolve("trypsin-low"), .specificity = .none, .min_len = 6, .max_len = 14 };
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .specificity = .none, .length = .{ .min = 6, .max = 14 } }, null);
     var generator = random.Generator.init(77);
     var sequences: [6][120]u8 = undefined;
     for (&sequences) |*sequence| {
@@ -830,7 +831,7 @@ test "[edge] - [decoy overlap]: a group under I = L larger than the peptide tabl
     for (&results, [_]usize{ overlap.Analysis.PEPTIDE_TABLE_BYTES, 24 << 10 }) |*result, budget| {
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var analysis = try overlap.Analysis.init(allocator, set, .standard(), &spill_area, .{});
+        var analysis = overlap.Analysis.init(allocator, &set, &spill_area, .{});
         defer analysis.deinit();
         analysis.peptides.budget = budget;
         for (sequences, 0..) |sequence, index| {
@@ -967,7 +968,8 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
     defer spill_area.deinit();
     const copies: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = decoy.MAX_ENTRAPMENT_COPIES + 1 };
     try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .options = copies, .inputs = &(try inputs.Inputs.init(&.{input})), .scratch = &spill_area }, &writer, &failure));
-    var analysis = try overlap.Analysis.init(allocator, .{ .profile = try rules.resolve("trypsin") }, .standard(), &spill_area, .{});
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    var analysis = overlap.Analysis.init(allocator, &set, &spill_area, .{});
     defer analysis.deinit();
     try std.testing.expectError(error.AnalysisWithoutDuplicates, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &(try inputs.Inputs.init(&.{input})), .analysis = &analysis, .scratch = &spill_area }, &writer, &failure));
     // Standard input is read once, by one pass.

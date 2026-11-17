@@ -4,10 +4,10 @@
 
 const std = @import("std");
 
+const definition = @import("definition");
 const digest = @import("digest");
 const identity = @import("identity");
 const inputs = @import("inputs");
-const mass = @import("mass");
 const residue = @import("residue");
 const spill = @import("spill");
 
@@ -35,14 +35,11 @@ pub const Analysis = struct {
     /// The peptide table's memory.
     pub const PEPTIDE_TABLE_BYTES = 16 << 20;
 
-    /// Spills to `scratch`. `residue_masses` holds the definition's fixed modifications on
-    /// residues anywhere (`mods.Plan.residues`), for its mass window.
-    pub fn init(allocator: std.mem.Allocator, set: digest.SpanSet, residue_masses: mass.Residues, scratch: *spill.Scratch, sections: Sections) !Analysis {
-        var span_set = set;
-        span_set.residues = residue_masses;
+    /// The peptides of `set`, which must outlive the analysis. Spills to `scratch`.
+    pub fn init(allocator: std.mem.Allocator, set: *const definition.Definition, scratch: *spill.Scratch, sections: Sections) Analysis {
         return .{
             .allocator = allocator,
-            .spans = try digest.Spans.init(allocator, span_set, .bounding),
+            .spans = digest.Spans.init(allocator, set, .bounding),
             .peptides = .init(allocator, scratch, PEPTIDE_TABLE_BYTES),
             .duplicates = if (sections.duplicates) Repeats.init(allocator, scratch) else null,
         };
@@ -63,7 +60,7 @@ pub const Analysis = struct {
         if (record >= 1 << 40) return error.InputTooLarge;
         self.records += 1;
         // A record the set rejects has no peptides; it still counts for duplicates.
-        if (self.spans.set.rejects(sequence)) return;
+        if (self.spans.definition.rejects(sequence)) return;
         try self.spans.prepare(sequence);
         const state = PeptideState.init(role, record);
         const count = self.occurrences.getPtr(role);

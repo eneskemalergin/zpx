@@ -17,7 +17,8 @@ pub fn main(init: std.process.Init) !void {
     // under /var/tmp, removed with the scratch; an engine passes its own.
     var scratch = zpx.spill.Scratch.init(init.gpa, init.io, .{ .disk = "/var/tmp" });
     defer scratch.deinit();
-    var space = try zpx.space.Space.init(init.gpa, .{ .set = .{ .profile = try zpx.rules.resolve(args[2]) } }, &scratch);
+    const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
+    var space = try zpx.space.Space.init(init.gpa, &set, &scratch);
     defer space.deinit();
     var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
