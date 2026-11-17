@@ -34,7 +34,7 @@ A few of them:
 | `asp-n`                   | before D, B, or X                                  |
 | `no-cleavage`             | nowhere: each protein is one peptide               |
 
-`zpx rules --explain NAME` prints one profile in full: the compiled rule, how zpx applies it, and its evidence, the published rule tables it was compared with and whether it matches each exactly.
+`zpx rules --explain NAME` prints one profile in full: the compiled rule and its evidence, the published rule tables it was compared with and whether it matches each exactly.
 
 ```bash
 zpx rules --explain trypsin

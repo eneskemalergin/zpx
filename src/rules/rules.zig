@@ -1,6 +1,5 @@
 //! Cleavage rules: the catalog of named profiles with their source evidence, rules from residue
-//! flags, the `zpx.rule.v1` rule-file compiler with its field diagnostics, and the text that lists
-//! and explains rules.
+//! flags, and the `zpx.rule.v1` rule-file compiler with its field diagnostics.
 
 const std = @import("std");
 
@@ -126,6 +125,11 @@ pub const Profile = struct {
     canonical_id: []const u8,
     definition: *const RuleDefinition,
     rule: Rule,
+
+    /// The catalog's one-line summary; null for a flag rule or a rule file, which has none.
+    pub fn summary(self: Profile) ?[]const u8 {
+        return if (self.definition == &catalog.CUSTOM) null else self.definition.summary;
+    }
 };
 
 /// Owns one parsed custom rule file and its rule.
@@ -213,133 +217,12 @@ const CATALOG_IDS = ids: {
     break :ids ids;
 };
 
-// --- Catalog output ---
-
-/// Writes the canonical rule catalog and its source or peer evidence.
-pub fn writeCatalog(writer: *std.Io.Writer) !void {
-    try writer.writeAll("name\tkind\tsummary\tevidence\n");
-    for (catalog.DEFINITIONS) |definition| {
-        try writeDefinition(writer, definition);
-    }
-}
-
-/// Writes the profile's name, summary, and compiled rule.
-pub fn writeRule(writer: *std.Io.Writer, profile: Profile) !void {
-    try writer.print("profile: {s}\n", .{profile.canonical_id});
-    try writer.print("summary: {s}\n", .{profile.definition.summary});
-    try writer.writeAll("rule:\n");
-    try writeRuleExplanation(writer, profile.rule);
-}
-
-/// Writes the sources the profile was checked against, one block each.
-pub fn writeEvidence(writer: *std.Io.Writer, profile: Profile) !void {
-    try writer.writeAll("evidence:\n");
-    for (profile.definition.evidence, 0..) |evidence, index| {
-        try writer.print("  [{d}]\n", .{index});
-        try writer.print("    class: {s}\n", .{@tagName(evidence.class)});
-        try writer.print("    relation: {s}\n", .{@tagName(evidence.relation)});
-        try writer.print("    source: {s}\n", .{evidence.source});
-        try writer.print("    selector: {s}\n", .{evidence.selector});
-        try writer.print("    revision: {s}\n", .{evidence.revision});
-        try writer.print("    expression: {s}\n", .{evidence.expression});
-        try writer.print("    note: {s}\n", .{evidence.note});
-    }
-}
-
 /// Refuses residue text that is longer than 26 bytes or holds a byte outside A to Z.
 pub fn validateResidues(bytes: []const u8) ResolveError!void {
     if (bytes.len > 26) return error.RuleTooLong;
     for (bytes) |byte| {
         if (byte < 'A' or byte > 'Z') return error.InvalidRuleResidue;
     }
-}
-
-fn writeDefinition(writer: *std.Io.Writer, definition: RuleDefinition) !void {
-    try writer.writeAll(definition.canonical_id);
-    try writer.writeAll("\t");
-    try writer.writeAll(@tagName(definition.rule.?));
-    try writer.writeAll("\t");
-    try writer.writeAll(definition.summary);
-    try writer.writeAll("\t");
-    for (definition.evidence, 0..) |evidence, index| {
-        if (index > 0) try writer.writeAll(";");
-        try writer.print("{s}:{s}:{s}@{s}={s}[{s},{s}]", .{
-            @tagName(evidence.class),
-            evidence.source,
-            evidence.selector,
-            evidence.revision,
-            evidence.expression,
-            @tagName(evidence.relation),
-            evidence.note,
-        });
-    }
-    try writer.writeAll("\n");
-}
-
-fn writeRuleExplanation(writer: *std.Io.Writer, compiled: Rule) !void {
-    switch (compiled) {
-        .pockets => |rule| {
-            try writer.writeAll("  kind: pockets\n");
-            try writer.print("  direction: {s}\n", .{@tagName(rule.direction)});
-            try writer.writeAll("  cut: ");
-            try writeByteSet(writer, rule.cut);
-            try writer.writeByte('\n');
-            try writer.writeAll("  restrict: ");
-            try writeByteSet(writer, rule.restrict);
-            try writer.writeByte('\n');
-        },
-        .context => |rule| {
-            try writer.writeAll("  kind: context\n");
-            for (rule.alternatives, 0..) |alternative, index| {
-                try writePatternExplanation(writer, "accept", index, alternative.match);
-                var label_buffer: [32]u8 = undefined;
-                const label = std.fmt.bufPrint(&label_buffer, "accept[{d}].reject", .{index}) catch unreachable;
-                for (alternative.reject, 0..) |pattern, reject_index| try writePatternExplanation(writer, label, reject_index, pattern);
-            }
-            for (rule.reject, 0..) |pattern, index| {
-                try writePatternExplanation(writer, "reject", index, pattern);
-            }
-            try writer.writeAll(
-                "  context order: nearest to the bond first on each side\n" ++
-                    "  example: MQD|A uses before=[[D],[Q],[M]] after=[[A]]\n" ++
-                    "  anchor=start requires before to reach the protein start\n" ++
-                    "  rejection: local reject blocks its accept alternative; global reject blocks every alternative\n" ++
-                    "  example: a second accept for WK|P permits that cut despite a local reject for K|P, but a global reject for K|P blocks it\n",
-            );
-        },
-        .no_cleavage => try writer.writeAll("  kind: no_cleavage\n"),
-    }
-}
-
-fn writePatternExplanation(
-    writer: *std.Io.Writer,
-    label: []const u8,
-    index: usize,
-    pattern: Pattern,
-) !void {
-    try writer.print("  {s}[{d}]: before=", .{ label, index });
-    try writeByteSetList(writer, pattern.before);
-    try writer.writeAll(" after=");
-    try writeByteSetList(writer, pattern.after);
-    try writer.print(" anchor={s}\n", .{@tagName(pattern.anchor)});
-}
-
-fn writeByteSetList(writer: *std.Io.Writer, sets: []const residue.Set) !void {
-    try writer.writeByte('[');
-    for (sets, 0..) |set, index| {
-        if (index > 0) try writer.writeByte(',');
-        try writeByteSet(writer, set);
-    }
-    try writer.writeByte(']');
-}
-
-fn writeByteSet(writer: *std.Io.Writer, set: residue.Set) !void {
-    try writer.writeByte('[');
-    var byte: u8 = 'A';
-    while (byte <= 'Z') : (byte += 1) {
-        if (set.contains(byte)) try writer.writeByte(byte);
-    }
-    try writer.writeByte(']');
 }
 
 // --- Tests ---
@@ -455,31 +338,6 @@ test "[property] - [rule catalog]: canonical definitions do not duplicate rule r
             try std.testing.expect(!representationEql(left_semantic, right_semantic));
         }
     }
-}
-
-test "[unit] - [profile catalog]: writes canonical metadata and source evidence" {
-    var buffer: [32768]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    try writeCatalog(&writer);
-    const text = writer.buffered();
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        text,
-        "name\tkind\tsummary\tevidence\n" ++
-            "trypsin\tcontext\tafter KR; block P; allow WKP and MRP\t",
-    ));
-    try std.testing.expect(std.mem.indexOf(u8, text, "Pyteomics expasy_rules:pyteomics:trypsin@5.0.2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "OpenMS Enzymes.xml:Trypsin") != null);
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    _ = lines.next();
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        var fields = std.mem.splitScalar(u8, line, '\t');
-        var field_count: usize = 0;
-        while (fields.next() != null) field_count += 1;
-        try std.testing.expectEqual(@as(usize, 4), field_count);
-    }
-    try std.testing.expectEqual(@as(usize, 73), catalog.DEFINITIONS.len);
 }
 
 test "[property] - [profile catalog]: every source mapping identifies its rule" {

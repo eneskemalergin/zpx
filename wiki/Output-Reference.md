@@ -82,14 +82,14 @@ Entries come by peptide mass, then targets before decoys, then residues, then mo
 
 **`--list`:**
 
-| Column     | Meaning                                              |
-| ---------- | ---------------------------------------------------- |
-| `name`     | the profile's name                                   |
-| `kind`     | `pockets`, `context`, or `no_cleavage`               |
-| `summary`  | one line on what it cuts                             |
-| `evidence` | the sources it was checked against, separated by `;` |
+| Column    | Meaning                                              |
+| --------- | ---------------------------------------------------- |
+| `name`    | the profile's name                                   |
+| `kind`    | `pockets`, `context`, or `no_cleavage`               |
+| `summary` | one line on what it cuts                             |
+| `sources` | the sources it was checked against, separated by `,` |
 
-Each source reads `role:source:identity@revision=what it says[agreement, note]`.
+`zpx rules --explain NAME` gives each source's record: what the source says, at which revision, and how the profile agrees with it.
 
 **`--compare`, `--format tsv`**, one row per bond where exactly one rule cuts:
 

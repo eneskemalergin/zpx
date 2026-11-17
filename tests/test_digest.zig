@@ -15,6 +15,7 @@ const cleavage = @import("cleavage");
 const mods = @import("mods");
 const ResidueSet = @import("residue").Set;
 const rules_command = @import("rules_command");
+const rules_job = @import("rules_job");
 const rules = @import("rules");
 const mass = @import("mass");
 
@@ -1528,7 +1529,7 @@ test "[integration] - [custom rule file]: distinguishes local and global rejecti
 test "[integration] - [profile inspection]: emits only rule source fields" {
     var catalog_buffer: [32768]u8 = undefined;
     var catalog = std.Io.Writer.fixed(&catalog_buffer);
-    try rules.writeCatalog(&catalog);
+    try rules_job.writeCatalog(&catalog);
     var profiles = std.mem.splitScalar(u8, catalog.buffered(), '\n');
     _ = profiles.next();
 
@@ -1537,7 +1538,7 @@ test "[integration] - [profile inspection]: emits only rule source fields" {
         const name = row[0 .. std.mem.indexOfScalar(u8, row, '\t') orelse return error.TestUnexpectedResult];
         var buffer: [8192]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try rules.writeEvidence(&writer, try rules.resolve(name));
+        try rules_job.writeExplanation(&writer, try rules.resolve(name), null);
         const text = writer.buffered();
         const start = std.mem.indexOf(u8, text, "evidence:\n") orelse return error.TestUnexpectedResult;
         var lines = std.mem.splitScalar(u8, text[start + "evidence:\n".len ..], '\n');
@@ -1576,8 +1577,8 @@ test "[integration] - [custom rule file]: owns its label and contexts after inpu
     try std.testing.expectEqualSlices(usize, &.{2}, sites[0..count]);
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try rules.writeRule(&writer, owned.profile());
-    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "profile: owned\n"));
+    try rules_job.writeExplanation(&writer, owned.profile(), null);
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "profile: owned\nrule:\n  kind: context\n"));
 }
 
 test "[unit] - [definition file]: an explanation writes every setting once, modifications and strict sites included" {
@@ -2692,8 +2693,9 @@ test "[property] - [rule comparison]: rows are the bonds where exactly one rule'
                 if (in_first == in_second) continue;
                 if (in_first) first_only += 1 else second_only += 1;
                 if (first_only + second_only == 1) try expected.writeAll("record\tidentifier\tbond\tcut_by\tcontext\n");
-                const left = sequence[bond -| compare.CONTEXT_WIDTH..bond];
-                const right = sequence[bond..@min(length, bond + compare.CONTEXT_WIDTH)];
+                // Four residues on each side, as the contract states.
+                const left = sequence[bond -| 4..bond];
+                const right = sequence[bond..@min(length, bond + 4)];
                 try expected.print("{d}\tp{d}\t{d}\t{s}\t{s}|{s}\n", .{ record, record, bond, if (in_first) first.canonical_id else second.canonical_id, left, right });
             }
         }

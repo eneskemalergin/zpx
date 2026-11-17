@@ -550,17 +550,12 @@ test "[cli] - [profile listing]: writes canonical semantic and source metadata" 
     try std.testing.expect(std.mem.startsWith(
         u8,
         result.stdout,
-        "name\tkind\tsummary\tevidence\n" ++
-            "trypsin\tcontext\tafter KR; block P; allow WKP and MRP\t",
+        "name\tkind\tsummary\tsources\n" ++
+            "trypsin\tcontext\tafter KR; block P; allow WKP and MRP\tPyteomics expasy_rules,Sage adapter\n",
     ));
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        result.stdout,
-        "Pyteomics expasy_rules:pyteomics:trypsin@5.0.2",
-    ) != null);
 }
 
-test "[cli] - [profile inspection]: writes the resolved rule, policy, and evidence" {
+test "[cli] - [profile inspection]: writes the resolved rule and its evidence" {
     var stdout_buffer: [4096]u8 = undefined;
     var stderr_buffer: [256]u8 = undefined;
     const args = [_][]const u8{ "rules", "--explain", "trypsin-no-proline" };
@@ -569,7 +564,9 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
 
     try std.testing.expectEqual(cli.Status.success, result.exit_code);
     try std.testing.expectEqualStrings("", result.stderr);
-    try std.testing.expectEqualStrings(
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        result.stdout,
         "profile: trypsin-no-proline\n" ++
             "summary: after KR; no next-residue restriction\n" ++
             "rule:\n" ++
@@ -577,33 +574,13 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "  direction: after\n" ++
             "  cut: [KR]\n" ++
             "  restrict: []\n" ++
-            "policy:\n" ++
-            "  specificity: selected per run: full (default), semi, or none\n" ++
-            "  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n" ++
-            "  missed: maximum N; emits spans with 0 through N internal sites; not applied to non-specific spans\n" ++
-            "  length: inclusive bounds supplied to the digest command\n" ++
-            "  normalization: ASCII lowercase is uppercased\n" ++
-            "  alphabet: literal A-Z residues; ambiguity is not expanded\n" ++
-            "  coordinates: zero-based half-open [start,end)\n" ++
-            "  order: input record, then increasing start, then increasing end\n" ++
             "evidence:\n" ++
-            "  [0]\n" ++
-            "    class: project_owned\n" ++
-            "    relation: exact\n" ++
-            "    source: project\n" ++
-            "    selector: project:trypsin_p\n" ++
-            "    revision: zpx\n" ++
-            "    expression: cut after KR\n" ++
-            "    note: \n" ++
-            "  [1]\n" ++
-            "    class: implementation_exact\n" ++
-            "    relation: equivalent\n" ++
-            "    source: Pyteomics psims_rules\n" ++
-            "    selector: Trypsin/P\n" ++
-            "    revision: 5.0.2\n" ++
-            "    expression: (?<=[KR])\n" ++
-            "    note: root terminal policy is explicit\n" ++
-            "  [2]\n" ++
+            "  [0]\n",
+    ));
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        result.stdout,
+        "  [2]\n" ++
             "    class: peer_comparator\n" ++
             "    relation: equivalent\n" ++
             "    source: Sage adapter\n" ++
@@ -611,8 +588,7 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    revision: v0.15.0-beta.2@df921995\n" ++
             "    expression: cut after KR; no suffix restriction\n" ++
             "    note: Sage additionally deduplicates peptide strings per protein\n",
-        result.stdout,
-    );
+    ));
 }
 
 test "[cli] - [profile inspection]: explains a definition file with every setting explicit" {
@@ -733,16 +709,7 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
         .{ .fields = "\"kind\":\"context\",\"accept\":[{\"before\":[\"K\"],\"reject\":[{\"after\":[\"P\"]}]}],\"reject\":[{\"before\":[\"K\",\"D\"]}]}", .kind = "context", .rule = "  accept[0]: before=[[K]] after=[] anchor=none\n  accept[0].reject[0]: before=[] after=[[P]] anchor=none\n  reject[0]: before=[[K],[D]] after=[] anchor=none\n" },
         .{ .fields = "\"kind\":\"no_cleavage\"}", .kind = "no_cleavage", .rule = "" },
     };
-    const policy_and_evidence =
-        "policy:\n" ++
-        "  specificity: selected per run: full (default), semi, or none\n" ++
-        "  terminal: implicit protein ends; no terminal cleavage site or empty peptide\n" ++
-        "  missed: maximum N; emits spans with 0 through N internal sites; not applied to non-specific spans\n" ++
-        "  length: inclusive bounds supplied to the digest command\n" ++
-        "  normalization: ASCII lowercase is uppercased\n" ++
-        "  alphabet: literal A-Z residues; ambiguity is not expanded\n" ++
-        "  coordinates: zero-based half-open [start,end)\n" ++
-        "  order: input record, then increasing start, then increasing end\n" ++
+    const evidence =
         "evidence:\n" ++
         "  [0]\n" ++
         "    class: project_owned\n" ++
@@ -764,7 +731,7 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
         var expected_buffer: [4096]u8 = undefined;
         const expected = try std.fmt.bufPrint(
             &expected_buffer,
-            "profile: inspection\nsummary: user-supplied bounded rule\nrule:\n  kind: {s}\n{s}{s}{s}",
+            "profile: inspection\nrule:\n  kind: {s}\n{s}{s}{s}",
             .{
                 case.kind,
                 case.rule,
@@ -776,7 +743,7 @@ test "[cli] - [profile inspection]: explains each custom rule kind without FASTA
                         "  example: a second accept for WK|P permits that cut despite a local reject for K|P, but a global reject for K|P blocks it\n"
                 else
                     "",
-                policy_and_evidence,
+                evidence,
             },
         );
         try std.testing.expectEqualStrings(expected, result.stdout);
@@ -824,8 +791,7 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
     try std.testing.expect(std.mem.startsWith(
         u8,
         valid.stdout,
-        "profile: custom\n" ++
-            "summary: user-supplied bounded rule\nrule:\n" ++
+        "profile: custom\nrule:\n" ++
             "  kind: pockets\n  direction: after\n  cut: [KR]\n  restrict: [P]\n",
     ));
     for ([_][]const []const u8{

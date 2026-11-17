@@ -26,23 +26,23 @@ pub const Counts = struct {
 };
 
 /// Residues shown on each side of a differing bond.
-pub const CONTEXT_WIDTH = 4;
+const CONTEXT_WIDTH = 4;
 
 /// A bond where exactly one rule cuts.
-pub const Difference = struct {
+const Difference = struct {
     bond: usize,
     /// True when the first rule cuts it, false when the second does.
     first: bool,
 };
 
 /// The differing bonds of one protein in increasing order, from both rules' sorted sites.
-pub const Differences = struct {
+const Differences = struct {
     first: []const usize,
     second: []const usize,
     i: usize = 0,
     j: usize = 0,
 
-    pub fn next(self: *Differences) ?Difference {
+    fn next(self: *Differences) ?Difference {
         while (true) {
             const a = if (self.i < self.first.len) self.first[self.i] else std.math.maxInt(usize);
             const b = if (self.j < self.second.len) self.second[self.j] else std.math.maxInt(usize);

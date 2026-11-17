@@ -11,6 +11,7 @@ pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("buil
 pub const fasta = @import("fasta");
 pub const inputs = @import("inputs");
 pub const rules = @import("rules");
+pub const rules_job = @import("rules_job");
 pub const cleavage = @import("cleavage");
 pub const digest = @import("digest");
 pub const compare = @import("compare");
