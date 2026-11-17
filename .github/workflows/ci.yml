@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+    paths-ignore: ["**.md", "LICENSE", "NOTICE", "DSL.txt", "assets/**", "wiki/**", "bench/**", "tools/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: x86_64-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-zig
+      # Formatting, the Debug and ReleaseFast tests, the ReleaseFast build, and the built
+      # executable's behavior on the fixtures.
+      - name: Check
+        run: ZIG="$(command -v zig)" validation/check.sh
+
+  citation:
+    name: CITATION.cff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate
+        run: pipx run --spec cffconvert==2.0.0 cffconvert --validate -i CITATION.cff

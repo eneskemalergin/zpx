@@ -1,0 +1,21 @@
+<!-- markdownlint-disable MD024 MD034 -->
+
+# Changelog
+
+All notable changes to zpx are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the commands, their output, and the API.
+
+## [Unreleased]
+
+The first public release of zpx, a streaming Zig library and command line that turns protein FASTA into exactly defined peptide sets. Every job runs in memory set by constants, whatever the input, and the same input and settings always give the same bytes.
+
+### Added
+
+- **Digestion** (`zpx digest`): full, semi-specific, and non-specific digestion with missed cleavages, length limits, the initiator methionine, and a neutral mass window; output as TSV with coordinates, FASTA, peptidoforms, or counts.
+- **Rules** (`zpx rules`): a catalog of named enzyme profiles, each with the sources it was checked against; custom rules from options or a `zpx.rule.v1` file; and a comparison of two rules, bond by bond, on a database.
+- **Modifications** (`zpx mods`, and `--fixed` and `--variable` on the digesting commands): Unimod names and accessions, formulas, and mass deltas in ProForma 2.1 notation; exact neutral masses from elemental compositions and the AME2020 atomic masses; lookup of Unimod records by name, accession, or mass.
+- **Decoys** (`zpx decoy`): target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminant, entrapment, and decoy inputs, shuffled-peptide entrapment proteins, and a JSON report of the target-decoy peptide overlap.
+- **Database checks** (`zpx check`): malformed records with their line and column, the residue census, duplicate identifiers and sequences, decoy tags, and per-role peptide counts, as a JSON report.
+- **Search space** (`zpx space`): every distinct target peptidoform of a definition with its exact mass, the proteins that hold it, its peptide-level decoy, and whether that decoy equals a target; counts before the build.
+- **Definition files**: one `zpx.definition.v2` JSON document holds the settings that define a peptide set, so the commands that take one agree on it.
+- **Library**: the same jobs as the `zpx` Zig package module, with example programs under `examples/`.
+- **Flat memory**: a job whose answer spans the whole database groups and sorts on scratch disk in fixed memory; `--in-memory` keeps that data in memory instead.
