@@ -39,7 +39,7 @@ const Input = struct {
 
 const Built = struct {
     rows: []Row,
-    counts: space.Counts,
+    counts: space.Built,
 };
 
 /// Where a build's scratch goes: memory, which holds the proteins in memory, or a directory, where
@@ -51,7 +51,7 @@ fn build(allocator: std.mem.Allocator, settings: space.Settings, inputs: []const
     const spooled = try buildIn(allocator, settings, inputs, .disk);
     const held = try buildIn(allocator, settings, inputs, .memory);
     try expectSameRows(spooled.rows, held.rows, null, null);
-    // The space's counts; slices and passes are the build's, and differ.
+    // The space's counts; the scratch written is the build's, and differs.
     inline for (.{ "records", "residues", "occurrences", "skipped", "rejected", "peptidoforms", "targets", "decoys", "collisions" }) |name| {
         try std.testing.expectEqual(@field(spooled.counts, name), @field(held.counts, name));
     }
@@ -105,11 +105,15 @@ fn buildIn(allocator: std.mem.Allocator, settings: space.Settings, inputs: []con
             .occurrences = occurrences,
         });
     }
-    // The plan's own count, span by span with the placer, equals the build's.
-    const built_counts = built.counts;
+    // The plan's own count, span by span with the placer, equals the build's, and the build
+    // runs in the slices and passes the plan states.
+    const built_counts = try entries.finish();
     const planned = try built.plan();
-    try std.testing.expectEqual(built_counts.occurrences, planned.occurrences);
-    try std.testing.expectEqual(built_counts.peptidoforms, planned.peptidoforms);
+    inline for (.{ "records", "residues", "occurrences", "skipped", "rejected", "peptidoforms" }) |name| {
+        try std.testing.expectEqual(@field(built_counts, name), @field(planned, name));
+    }
+    try std.testing.expect(planned.slices >= @intFromBool(planned.occurrences > 0));
+    try std.testing.expect(planned.passes <= planned.slices);
     return .{ .rows = rows.items, .counts = built_counts };
 }
 
@@ -599,13 +603,13 @@ test "[integration] - [search space]: a second iteration gives the same entries 
         var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
         defer reader.deinit();
         try built.add(&reader, .target);
-        var totals: [2]space.Counts = undefined;
+        var totals: [2]space.Built = undefined;
         var entries: [2]usize = .{ 0, 0 };
         for (&totals, &entries) |*total, *count| {
             var each = try built.iterator();
             defer each.deinit();
             while (try each.next()) |_| count.* += 1;
-            total.* = built.counts;
+            total.* = try each.finish();
         }
         try std.testing.expectEqual(entries[0], entries[1]);
         try std.testing.expectEqual(totals[0], totals[1]);

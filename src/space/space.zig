@@ -85,30 +85,43 @@ pub const Settings = struct {
     identity: identity.Policy = .il,
 };
 
-/// Exact counts. The first group comes from the planning pass; the build fills the second.
-pub const Counts = struct {
-    records: usize = 0,
-    residues: usize = 0,
+/// What `Space.plan` knows before anything is built: the exact counts of the set, and what the
+/// build will cost.
+pub const Plan = struct {
+    records: u64 = 0,
+    residues: u64 = 0,
     /// Spans of the set with at least one peptidoform in the mass bounds, one per record and span.
     occurrences: u64 = 0,
     /// Spans of the set left out because they hold B, J, X, or Z, which have no mass.
     skipped: u64 = 0,
     /// Under the `reject` ambiguity policy: records left out because they hold B, J, X, or Z.
-    rejected: usize = 0,
+    rejected: u64 = 0,
     /// Peptidoform occurrences in the mass bounds, before deduplication.
     peptidoforms: u64 = 0,
-    /// Mass slices the build runs in, and the span occurrences of the largest.
-    slices: usize = 0,
-    largest: u64 = 0,
-    /// Passes the build makes over the proteins, and the bytes it writes to scratch: the
-    /// spooled proteins and identifiers, and the slice spools of every pass that outgrow their
-    /// write buffers, planned; then, as the build writes them, the groups built on scratch.
-    passes: usize = 0,
+    /// Mass slices the build runs in, and the passes it makes over the proteins.
+    slices: u32 = 0,
+    passes: u32 = 0,
+    /// Bytes the build writes to scratch: the spooled proteins and identifiers, and the slice
+    /// spools of every pass that outgrow their write buffers.
     scratch_bytes: u64 = 0,
+};
+
+/// What a build counted, from `Iterator.finish`: every count of the set, with no planning pass
+/// over the forms.
+pub const Built = struct {
+    /// As in `Plan`. The build counts occurrences and peptidoforms itself, from its groups.
+    records: u64 = 0,
+    residues: u64 = 0,
+    occurrences: u64 = 0,
+    skipped: u64 = 0,
+    rejected: u64 = 0,
+    peptidoforms: u64 = 0,
     /// Distinct target entries, decoy entries, and decoys flagged as collisions.
     targets: u64 = 0,
     decoys: u64 = 0,
     collisions: u64 = 0,
+    /// Bytes written to scratch beyond the plan's, for the groups and peptide masses built there.
+    scratch_bytes: u64 = 0,
 };
 
 /// The modifications of one peptidoform that its residues do not imply: the variable ones, and the
@@ -610,7 +623,10 @@ pub const Space = struct {
     /// Records stored, in memory or spooled.
     stored: usize = 0,
     inputs: u16 = 0,
-    counts: Counts = .{},
+    /// The plan, once `planned`; its records, residues, and rejected records count from `add`.
+    plan_counts: Plan = .{},
+    /// The span occurrences of the largest slice held in memory.
+    largest: u64 = 0,
     slices: std.ArrayList(Slice) = .empty,
     /// Per block of `1 << RECORD_BLOCK_SHIFT` store offsets: the record holding its first.
     record_index: std.ArrayList(u32) = .empty,
@@ -622,7 +638,7 @@ pub const Space = struct {
     /// The bytes of the largest slice's arena.
     largest_arena: u64 = 0,
     planned: bool = false,
-    /// `counts.occurrences` and `counts.peptidoforms` come from a counting pass, not only from a build.
+    /// The plan's occurrences and peptidoforms are counted: `plan` ran, not only `iterator`.
     forms_counted: bool = false,
     tuning: Tuning,
     /// The identifier `record` read last from the identifier spool.
@@ -711,9 +727,9 @@ pub const Space = struct {
         while (try reader.next()) |protein| {
             if (self.settings.set.rejects(protein.sequence)) {
                 // Read, so counted, but never stored.
-                self.counts.records += 1;
-                self.counts.residues += protein.sequence.len;
-                self.counts.rejected += 1;
+                self.plan_counts.records += 1;
+                self.plan_counts.residues += protein.sequence.len;
+                self.plan_counts.rejected += 1;
                 continue;
             }
             if (self.stored == std.math.maxInt(u32)) return error.InputTooLarge;
@@ -744,8 +760,8 @@ pub const Space = struct {
                 },
             }
             self.stored += 1;
-            self.counts.records += 1;
-            self.counts.residues += protein.sequence.len;
+            self.plan_counts.records += 1;
+            self.plan_counts.residues += protein.sequence.len;
         }
     }
 
@@ -826,16 +842,16 @@ pub const Space = struct {
     /// proteins, `SLICE_BYTES` bytes. One exact peptide mass past that is a slice of its own,
     /// held whole, or with spooled proteins and past `SLICE_CAPACITY` occurrences or a 4 GiB
     /// arena, sorted on scratch. Plans once; later calls return the same counts.
-    pub fn plan(self: *Space) !Counts {
+    pub fn plan(self: *Space) !Plan {
         return self.planWith(true);
     }
 
     /// Plans the slices; with `count_forms`, also every span's forms, which needs the placer on
     /// each span. A build counts them itself.
-    fn planWith(self: *Space, count_forms: bool) !Counts {
+    fn planWith(self: *Space, count_forms: bool) !Plan {
         if (self.planned) {
             if (count_forms and !self.forms_counted) try self.countForms();
-            return self.counts;
+            return self.plan_counts;
         }
         const allocator = self.allocator;
         try self.seal();
@@ -848,7 +864,8 @@ pub const Space = struct {
         }
         self.slices.clearRetainingCapacity();
         self.part_counts.clearRetainingCapacity();
-        self.counts = .{ .records = self.counts.records, .residues = self.counts.residues, .rejected = self.counts.rejected };
+        self.largest = 0;
+        self.plan_counts = .{ .records = self.plan_counts.records, .residues = self.plan_counts.residues, .rejected = self.plan_counts.rejected };
 
         try self.countPass(true, count_forms);
         self.forms_counted = count_forms;
@@ -879,29 +896,27 @@ pub const Space = struct {
             slice.min = @max(slice.min, self.span_min);
             slice.max = @min(slice.max, self.span_max);
             if (slice.sorted) continue;
-            self.counts.largest = @max(self.counts.largest, slice.spans);
+            self.largest = @max(self.largest, slice.spans);
             if (self.layout == .arena) self.largest_arena = @max(self.largest_arena, arenaBytes(slice.spans, slice.residues));
         }
-        self.counts.slices = self.slices.items.len;
-        self.counts.passes = 0;
-        self.counts.scratch_bytes = 0;
+        self.plan_counts.slices = @intCast(self.slices.items.len);
         if (self.layout == .store) {
-            self.counts.passes = self.slices.items.len;
+            self.plan_counts.passes = self.plan_counts.slices;
         } else {
-            self.counts.scratch_bytes = spoolWritten(self.proteins.?) + spoolWritten(self.identifiers.?);
+            self.plan_counts.scratch_bytes = spoolWritten(self.proteins.?) + spoolWritten(self.identifiers.?);
             var first: usize = 0;
             while (first < self.slices.items.len) {
                 const end = self.passEnd(first);
                 for (self.slices.items[first + 1 .. end]) |slice| {
                     const bytes = arenaBytes(slice.spans, slice.residues);
-                    if (bytes > self.tuning.spool_buffer) self.counts.scratch_bytes += bytes;
+                    if (bytes > self.tuning.spool_buffer) self.plan_counts.scratch_bytes += bytes;
                 }
-                self.counts.passes += 1;
+                self.plan_counts.passes += 1;
                 first = end;
             }
         }
         self.planned = true;
-        return self.counts;
+        return self.plan_counts;
     }
 
     /// The slice after the last of a pass starting at slice `first`: at most `pass_slices`, and
@@ -947,7 +962,7 @@ pub const Space = struct {
             const protein = stored.residues;
             if (protein.len == 0) continue;
             try spans.prepare(protein);
-            if (binned) self.counts.skipped += try spans.skipped();
+            if (binned) self.plan_counts.skipped += try spans.skipped();
             if (with_placer) {
                 if (self.every_form) try form_counter.prepare(protein) else try placer.prepare(protein);
             }
@@ -967,8 +982,8 @@ pub const Space = struct {
 
     /// Counts the spans and forms in the mass bounds after a plan without them.
     fn countForms(self: *Space) !void {
-        self.counts.occurrences = 0;
-        self.counts.peptidoforms = 0;
+        self.plan_counts.occurrences = 0;
+        self.plan_counts.peptidoforms = 0;
         try self.countPass(false, true);
         self.forms_counted = true;
     }
@@ -1125,20 +1140,14 @@ pub const Space = struct {
     }
 
     /// The entries in order. Plans the slices first when `plan` has not run, without counting
-    /// forms: the build counts spans and forms itself, and `counts` holds them, with the built
-    /// totals, once the iterator ends. Fails as `plan` does. Release with `deinit`.
+    /// forms: the build counts spans and forms itself, and `Iterator.finish` returns them with
+    /// the built totals. Fails as `plan` does. Release with `deinit`.
     pub fn iterator(self: *Space) !Iterator {
         _ = try self.planWith(false);
-        // The built totals count this iteration alone.
-        self.counts.occurrences = 0;
-        self.counts.peptidoforms = 0;
-        self.counts.targets = 0;
-        self.counts.decoys = 0;
-        self.counts.collisions = 0;
         const allocator = self.allocator;
         var items: std.ArrayList(Item) = .empty;
         errdefer items.deinit(allocator);
-        try items.ensureTotalCapacityPrecise(allocator, @intCast(self.counts.largest));
+        try items.ensureTotalCapacityPrecise(allocator, @intCast(self.largest));
         const starts = try allocator.alloc(u32, BIN_COUNT + 1);
         errdefer allocator.free(starts);
         const cursors = try allocator.alloc(u32, BIN_COUNT);
@@ -1153,8 +1162,10 @@ pub const Space = struct {
         errdefer allocator.free(read_buffer);
         if (self.layout == .arena) try arena.ensureTotalCapacityPrecise(allocator, @intCast(self.largest_arena));
         const expander = mods.Placer.init(allocator, self.modifications);
+        const planned = self.plan_counts;
         return .{
             .space = self,
+            .built = .{ .records = planned.records, .residues = planned.residues, .skipped = planned.skipped, .rejected = planned.rejected },
             .items = items,
             .starts = starts,
             .cursors = cursors,
@@ -1347,6 +1358,8 @@ fn spanContext(spans: *const digest.Spans, span: anytype, protein_len: usize) mo
 /// call. Release with `deinit`.
 pub const Iterator = struct {
     space: *Space,
+    /// What the build has counted so far; complete once `next` returned null.
+    built: Built = .{},
     /// The current slice's span occurrences, bucket after bucket; `starts[b]` is where bucket `b`
     /// begins and `cursors[b]` where its next one goes while collecting.
     items: std.ArrayList(Item),
@@ -1437,8 +1450,8 @@ pub const Iterator = struct {
         self.disk_runs.deinit(allocator);
     }
 
-    /// The next entry, or null after the last. The space's `counts` hold the built totals once
-    /// this returns null.
+    /// The next entry, or null after the last. The entry and everything it borrows (its residues,
+    /// its occurrences, and what they read) are valid until the next call of `next` or `finish`.
     pub fn next(self: *Iterator) !?Entry {
         if (self.emit_at == self.emission.items.len and !try self.refill()) return null;
         const run = &self.runs.items[self.emission.items[self.emit_at]];
@@ -1451,12 +1464,13 @@ pub const Iterator = struct {
         return self.entry(run, form);
     }
 
-    /// Builds every remaining entry without handing it out, so `counts` holds the built totals.
-    pub fn finish(self: *Iterator) !void {
+    /// Builds every remaining entry without handing it out and returns what the build counted;
+    /// after `next` returned null, nothing remains and the totals are returned at once.
+    pub fn finish(self: *Iterator) !Built {
         self.named = false;
         while (true) {
             self.emit_at = self.emission.items.len;
-            if (!try self.refill()) return;
+            if (!try self.refill()) return self.built;
         }
     }
 
@@ -1827,8 +1841,8 @@ pub const Iterator = struct {
         }
 
         self.next_id += position;
-        space.counts.targets += target_forms;
-        space.counts.decoys += position - target_forms;
+        self.built.targets += target_forms;
+        self.built.decoys += position - target_forms;
         self.collision_target = 0;
         if (self.runs.items.len > target_runs) self.flagCollisions(target_runs);
     }
@@ -1914,7 +1928,7 @@ pub const Iterator = struct {
     /// Adds the group's span occurrences with a form in the mass bounds, and their forms, to the
     /// counts: what the plan counts span by span with the placer.
     fn countOccurrences(self: *Iterator) error{CounterOverflow}!void {
-        const counts = &self.space.counts;
+        const counts = &self.built;
         for (self.runs.items) |*run| {
             if (run.forms_len == 0) continue;
             if (run.single) {
@@ -2086,8 +2100,8 @@ pub const Iterator = struct {
             position += self.large_runs.items[run].forms;
         }
         self.next_id += position;
-        space.counts.targets += target_forms;
-        space.counts.decoys += position - target_forms;
+        self.built.targets += target_forms;
+        self.built.decoys += position - target_forms;
         self.collision_target = 0;
         if (self.runs.items.len > target_runs) self.flagCollisions(target_runs);
 
@@ -2152,7 +2166,7 @@ pub const Iterator = struct {
     /// Adds a run built on scratch to the counts, as `countOccurrences` does: each of its
     /// `by_ends` occurrences of an `ends` value with the forms that hold it.
     fn countLarge(self: *Iterator, info: LargeRun, by_ends: [4]u64) error{CounterOverflow}!void {
-        const counts = &self.space.counts;
+        const counts = &self.built;
         for (by_ends, info.held) |occurrences, held| {
             if (held == 0) continue;
             counts.occurrences += occurrences;
@@ -2196,7 +2210,7 @@ pub const Iterator = struct {
     /// Frees the group built on scratch, its scratch counted in `scratch_bytes`.
     noinline fn endLarge(self: *Iterator) void {
         const large = &self.large.?;
-        self.space.counts.scratch_bytes += large.scratch.written - large.written_before;
+        self.built.scratch_bytes += large.scratch.written - large.written_before;
         large.deinit();
         self.large = null;
     }
@@ -2420,7 +2434,7 @@ pub const Iterator = struct {
             run.decoy_offset = info.decoy_offset;
             run.held = info.held;
             position += info.forms;
-            if (run.side == @intFromEnum(inputs.Side.target)) space.counts.targets += info.forms else space.counts.decoys += info.forms;
+            if (run.side == @intFromEnum(inputs.Side.target)) self.built.targets += info.forms else self.built.decoys += info.forms;
             // The spreads with their representatives' records.
             crowded.spreads.clearRetainingCapacity();
             var walk = SpreadWalk{ .bytes = record.spreads };
@@ -2491,12 +2505,12 @@ pub const Iterator = struct {
                 break :blk decoy_residues.items;
             } else record.residues;
             const collision = run.forms > 0 and try window.collides(&targets, residues);
-            if (collision) space.counts.collisions += run.forms;
+            if (collision) self.built.collisions += run.forms;
             if (!generate) {
                 if (crowded.emit) _ = try crowded.flags.add(&.{}, &.{&.{@intFromBool(collision)}});
                 continue;
             }
-            space.counts.decoys += run.forms;
+            self.built.decoys += run.forms;
             if (crowded.emit) {
                 run.target_first = run.first;
                 run.first = position;
@@ -2641,7 +2655,7 @@ pub const Iterator = struct {
     /// Frees the sorted mass and its group, their scratch counted in `scratch_bytes`.
     noinline fn endCrowded(self: *Iterator) void {
         const crowded = &self.crowded.?;
-        self.space.counts.scratch_bytes += crowded.scratch.written - crowded.written_before;
+        self.built.scratch_bytes += crowded.scratch.written - crowded.written_before;
         crowded.deinit();
         self.crowded = null;
         if (self.large) |*large| large.deinit();
@@ -2704,7 +2718,7 @@ pub const Iterator = struct {
             if (target_run.forms_len == 0) continue;
             if (exact and !std.mem.eql(u8, target_residues, residues)) continue;
             candidate.collision = true;
-            self.space.counts.collisions += if (self.large != null) self.large_runs.items[run].forms else candidate.forms_len;
+            self.built.collisions += if (self.large != null) self.large_runs.items[run].forms else candidate.forms_len;
             return;
         }
     }
@@ -2809,8 +2823,8 @@ const PlanCounter = struct {
             break :blk try self.placer.countWithin(base, space.entry_min, space.entry_max);
         };
         if (forms == 0) return;
-        space.counts.occurrences += 1;
-        space.counts.peptidoforms = std.math.add(u64, space.counts.peptidoforms, forms) catch return error.CounterOverflow;
+        space.plan_counts.occurrences += 1;
+        space.plan_counts.peptidoforms = std.math.add(u64, space.plan_counts.peptidoforms, forms) catch return error.CounterOverflow;
     }
 };
 
@@ -4298,10 +4312,10 @@ fn testSpace(allocator: std.mem.Allocator, settings: Settings, test_inputs: []co
         }
         try writer.writeByte('\n');
     }
-    const counts = built.counts;
+    const counts = try entries.finish();
     try writer.print("{d} {d} {d} {d} {d}\n", .{ counts.occurrences, counts.peptidoforms, counts.targets, counts.decoys, counts.collisions });
-    // A build on disk writes what its plan says it writes.
-    if (parent != null) try std.testing.expectEqual(counts.scratch_bytes, scratch.written);
+    // A build on disk writes what its plan says it writes, and what its groups built on scratch add.
+    if (parent != null) try std.testing.expectEqual(built.plan_counts.scratch_bytes + counts.scratch_bytes, scratch.written);
     return out.toOwnedSlice();
 }
 
@@ -4380,8 +4394,7 @@ fn testCounts(allocator: std.mem.Allocator, settings: Settings, test_inputs: []c
     }
     var entries = try built.iterator();
     defer entries.deinit();
-    try entries.finish();
-    const counts = built.counts;
+    const counts = try entries.finish();
     return .{ counts.occurrences, counts.peptidoforms, counts.targets, counts.decoys, counts.collisions };
 }
 

@@ -61,14 +61,14 @@ pub fn run(
 
     const format = request.format orelse .tsv;
     if (format == .plan) {
-        const counts = built.plan() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
-        return writeCounts(writer, counts, parsed.options.set, false);
+        const planned = built.plan() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
+        return writeCounts(writer, planned, parsed.options.set);
     }
     var entries = built.iterator() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
     defer entries.deinit();
     if (format == .count) {
-        entries.finish() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
-        return writeCounts(writer, built.counts, parsed.options.set, true);
+        const totals = entries.finish() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
+        return writeCounts(writer, totals, parsed.options.set);
     }
     writeTable(&entries, writer) catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
 }
@@ -150,12 +150,13 @@ const Request = struct {
     }
 };
 
-fn writeCounts(writer: *std.Io.Writer, counts: space.Counts, set: digest.SpanSet, built: bool) !void {
+/// Writes a plan's counts as one line, or a build's, which adds its targets, decoys, and collisions.
+fn writeCounts(writer: *std.Io.Writer, counts: anytype, set: digest.SpanSet) !void {
     try writer.print("records={d}\tresidues={d}\toccurrences={d}\tskipped={d}\tpeptidoforms={d}", .{
         counts.records, counts.residues, counts.occurrences, counts.skipped, counts.peptidoforms,
     });
     if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
-    if (built) try writer.print("\ttargets={d}\tdecoys={d}\tcollisions={d}", .{ counts.targets, counts.decoys, counts.collisions });
+    if (@TypeOf(counts) == space.Built) try writer.print("\ttargets={d}\tdecoys={d}\tcollisions={d}", .{ counts.targets, counts.decoys, counts.collisions });
     try writer.writeByte('\n');
 }
 
