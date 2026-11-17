@@ -34,7 +34,8 @@ rule_sites() { # profile
     "$DEBUG" digest "$CASE_WORK/sequences.fa" --digest "$1" --format tsv 2>>"$CASE_WORK/err" |
         awk -F'\t' '
             FNR == NR { len[FNR - 1] = length($0); n = FNR; next }
-            FNR > 1 && $4 < len[$1] { sites[$1] = sites[$1] (sites[$1] == "" ? "" : ",") $4 }
+            FNR <= 2 { next } # the set definition, then the column header
+            $4 < len[$1] { sites[$1] = sites[$1] (sites[$1] == "" ? "" : ",") $4 }
             END { for (i = 0; i < n; i++) print i "\t" sites[i] }' "$CASE_WORK/sequences" -
 }
 

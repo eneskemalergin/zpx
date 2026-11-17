@@ -68,6 +68,103 @@ pub fn compileValue(
     };
 }
 
+/// Writes a rule as one `zpx.rule.v1` object through the JSON writer `jw`, every field written
+/// out, residue sets as their letters in order. `compileValue` reads it back to the same rule.
+/// A rule file keeps its name; a flag rule, named `custom` like every other, is written under a
+/// name made from its residues (`custom-after-KR-restrict-P`), since a rule object needs a name
+/// of its own.
+pub fn write(jw: anytype, profile: rules.Profile) !void {
+    try jw.beginObject();
+    try jw.objectField("schema");
+    try jw.write(RULE_FILE_SCHEMA);
+    try jw.objectField("name");
+    if (std.mem.eql(u8, profile.canonical_id, rules.FLAG_RULE_NAME)) {
+        const pocket = profile.rule.pockets;
+        var buffer: [80]u8 = undefined;
+        var name = std.Io.Writer.fixed(&buffer);
+        name.print("custom-{s}-", .{@tagName(pocket.direction)}) catch unreachable;
+        writeLetters(&name, pocket.cut) catch unreachable;
+        if (pocket.restrict.bits != 0) {
+            name.writeAll("-restrict-") catch unreachable;
+            writeLetters(&name, pocket.restrict) catch unreachable;
+        }
+        try jw.write(name.buffered());
+    } else {
+        try jw.write(profile.canonical_id);
+    }
+    try jw.objectField("kind");
+    try jw.write(@tagName(profile.rule));
+    try jw.objectField("alphabet");
+    try jw.write(RULE_FILE_ALPHABET);
+    try jw.objectField("boundary");
+    try jw.write("internal");
+    switch (profile.rule) {
+        .pockets => |pocket| {
+            try jw.objectField("direction");
+            try jw.write(@tagName(pocket.direction));
+            try jw.objectField("cut");
+            try writeSet(jw, pocket.cut);
+            try jw.objectField("restrict");
+            try writeSet(jw, pocket.restrict);
+        },
+        .context => |context| {
+            try jw.objectField("accept");
+            try jw.beginArray();
+            for (context.alternatives) |alternative| {
+                try jw.beginObject();
+                try writePatternFields(jw, alternative.match);
+                try jw.objectField("reject");
+                try writePatterns(jw, alternative.reject);
+                try jw.endObject();
+            }
+            try jw.endArray();
+            try jw.objectField("reject");
+            try writePatterns(jw, context.reject);
+        },
+        .no_cleavage => {},
+    }
+    try jw.endObject();
+}
+
+fn writePatterns(jw: anytype, patterns: []const Pattern) !void {
+    try jw.beginArray();
+    for (patterns) |pattern| {
+        try jw.beginObject();
+        try writePatternFields(jw, pattern);
+        try jw.endObject();
+    }
+    try jw.endArray();
+}
+
+fn writePatternFields(jw: anytype, pattern: Pattern) !void {
+    for ([_][]const u8{ "before", "after" }, [_][]const residue.Set{ pattern.before, pattern.after }) |key, sets| {
+        try jw.objectField(key);
+        try jw.beginArray();
+        for (sets) |set| {
+            // A position no residue matches has no letters to write: it is one residue less itself.
+            if (set.bits == 0) try jw.write(.{ .include = "A", .exclude = "A" }) else try writeSet(jw, set);
+        }
+        try jw.endArray();
+    }
+    try jw.objectField("anchor");
+    try jw.write(@tagName(pattern.anchor));
+}
+
+/// Writes the set's letters, A to Z, as a JSON string.
+fn writeSet(jw: anytype, set: residue.Set) !void {
+    var buffer: [26]u8 = undefined;
+    var letters = std.Io.Writer.fixed(&buffer);
+    writeLetters(&letters, set) catch unreachable;
+    try jw.write(letters.buffered());
+}
+
+fn writeLetters(writer: *std.Io.Writer, set: residue.Set) std.Io.Writer.Error!void {
+    var letter: u8 = 'A';
+    while (letter <= 'Z') : (letter += 1) {
+        if (set.contains(letter)) try writer.writeByte(letter);
+    }
+}
+
 const ContextAlternative = rules.ContextAlternative;
 const Direction = rules.Direction;
 const OwnedRule = rules.OwnedRule;
@@ -370,6 +467,73 @@ fn validateRuleLabel(label: []const u8) ResolveError!void {
 }
 
 // --- Tests ---
+
+/// Writes `profile` as a rule object and compiles the text back; the caller releases the rule.
+fn writtenAndRead(allocator: std.mem.Allocator, profile: rules.Profile, text: *std.Io.Writer.Allocating) !OwnedRule {
+    var jw: std.json.Stringify = .{ .writer = &text.writer };
+    try write(&jw, profile);
+    return compile(allocator, text.written(), null);
+}
+
+test "[property] - [custom rule file]: every catalog rule, written as a rule object, compiles back to itself" {
+    const allocator = std.testing.allocator;
+    for (rules.catalogIds()) |name| {
+        const profile = try rules.resolve(name);
+        // Under another name: a rule object may not take a profile's.
+        var text: std.Io.Writer.Allocating = .init(allocator);
+        defer text.deinit();
+        var read = try writtenAndRead(allocator, .{ .canonical_id = "copy", .definition = profile.definition, .rule = profile.rule }, &text);
+        defer read.deinit();
+        try std.testing.expectEqualStrings("copy", read.label);
+        try std.testing.expectEqualDeep(profile.rule, read.rule);
+        // One line, and the same text again from the rule read back.
+        try std.testing.expect(std.mem.indexOfScalar(u8, text.written(), '\n') == null);
+        var again: std.Io.Writer.Allocating = .init(allocator);
+        defer again.deinit();
+        var reread = try writtenAndRead(allocator, read.profile(), &again);
+        defer reread.deinit();
+        try std.testing.expectEqualStrings(text.written(), again.written());
+    }
+}
+
+test "[unit] - [custom rule file]: a flag rule is written under a name made from its residues, an empty position as a residue less itself" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { profile: rules.Profile, text: []const u8 }{
+        .{
+            .profile = try rules.compileCustom("RK", "", "P"),
+            .text = "{\"schema\":\"zpx.rule.v1\",\"name\":\"custom-after-KR-restrict-P\",\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"KR\",\"restrict\":\"P\"}",
+        },
+        .{
+            .profile = try rules.compileCustom("", "D", ""),
+            .text = "{\"schema\":\"zpx.rule.v1\",\"name\":\"custom-before-D\",\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"before\",\"cut\":\"D\",\"restrict\":\"\"}",
+        },
+    };
+    for (cases) |case| {
+        var text: std.Io.Writer.Allocating = .init(allocator);
+        defer text.deinit();
+        var read = try writtenAndRead(allocator, case.profile, &text);
+        defer read.deinit();
+        try std.testing.expectEqualStrings(case.text, text.written());
+        try std.testing.expectEqualDeep(case.profile.rule, read.rule);
+    }
+
+    // A position whose exclusions leave no residue matches nothing, and is written so it reads back.
+    var empty = try compile(allocator,
+        \\{"schema":"zpx.rule.v1","name":"never","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
+        \\ "accept":[{"before":[{"include":"KR","exclude":"RK"}],"after":["A"],"anchor":"start"}]}
+    , null);
+    defer empty.deinit();
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    var read = try writtenAndRead(allocator, empty.profile(), &text);
+    defer read.deinit();
+    try std.testing.expectEqualStrings(
+        "{\"schema\":\"zpx.rule.v1\",\"name\":\"never\",\"kind\":\"context\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\"," ++
+            "\"accept\":[{\"before\":[{\"include\":\"A\",\"exclude\":\"A\"}],\"after\":[\"A\"],\"anchor\":\"start\",\"reject\":[]}],\"reject\":[]}",
+        text.written(),
+    );
+    try std.testing.expectEqualDeep(empty.rule, read.rule);
+}
 
 test "[unit] - [custom rule file]: compiles pockets into the canonical rule" {
     const text =

@@ -19,7 +19,12 @@ oracle_bytes() { # label zpx-binary oracle-arguments -- zpx-arguments
     shift 2
     for ((at = 1; at <= $#; at++)); do [[ "${!at}" != -- ]] || break; done
     case_begin
-    variant "equals the oracle" "$zpx" /dev/null "${@:at + 1}"
+    # The oracle writes rows; zpx's table has the set definition above them.
+    if [[ "$1" == forms ]]; then
+        variant --rows "equals the oracle" "$zpx" /dev/null "${@:at + 1}"
+    else
+        variant "equals the oracle" "$zpx" /dev/null "${@:at + 1}"
+    fi
     same_output "$label" "$ORACLE" "${@:1:at - 1}"
     case_done
 }

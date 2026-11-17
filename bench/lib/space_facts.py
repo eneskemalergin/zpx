@@ -35,7 +35,11 @@ def main():
     if len(sys.argv) != 2 or sys.argv[1] not in ("sage", "crux"):
         sys.exit("usage: space_facts.py sage|crux < zpx-space.tsv")
     convention = sys.argv[1]
-    header = sys.stdin.readline().rstrip("\n").split("\t")
+    # The table starts with the line recording its set definition, then the column header.
+    line = sys.stdin.readline()
+    while line.startswith("#"):
+        line = sys.stdin.readline()
+    header = line.rstrip("\n").split("\t")
     col = {name: i for i, name in enumerate(header)}
     targets = []
     for line in sys.stdin:

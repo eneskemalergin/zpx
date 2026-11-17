@@ -104,7 +104,7 @@ const HELP_TEXT =
     "--in-memory holds the proteins in memory instead (one byte per residue, their identifiers, and 16 bytes per record) and reads them again for each slice, writing nothing to disk; use it only where the scratch disk is slow or small.\n" ++
     "\n" ++
     "Entries are ordered by peptide mass (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
-    "--format tsv writes one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
+    "--format tsv writes one line, # and the whole set definition as a zpx.definition.v3 document with the decoys and the identity policy used, then the column header and one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
     "--format count writes the exact counts after the build: records, residues, occurrences (spans with a form in the mass bounds), skipped, peptidoforms (their forms in the bounds, before deduplication), rejected under --ambiguity reject, targets, decoys, collisions.\n" ++
     "--format plan writes the counts known before the build, from one counting pass that builds nothing: records, residues, occurrences, skipped, peptidoforms, and rejected under --ambiguity reject.\n" ++
     "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
@@ -191,7 +191,7 @@ fn writeTable(entries: *space.Iterator, writer: *std.Io.Writer) !void {
     var last: ?space.Occurrences = null;
     while (try entries.next()) |entry| {
         if (!wrote_header) {
-            try writer.writeAll(TABLE_HEADER);
+            try writeTableHead(built, writer);
             wrote_header = true;
         }
         // A decoy shares its target's occurrences: the spread is reused, not walked again.
@@ -209,7 +209,13 @@ fn writeTable(entries: *space.Iterator, writer: *std.Io.Writer) !void {
         }
     }
     // The header waits for the first entry so that a build failing early writes nothing.
-    if (!wrote_header) try writer.writeAll(TABLE_HEADER);
+    if (!wrote_header) try writeTableHead(built, writer);
+}
+
+/// Writes the line recording the space's set definition, then the column header.
+fn writeTableHead(built: *const space.Space, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try definition.writeLine(built.definition, writer);
+    try writer.writeAll(TABLE_HEADER);
 }
 
 /// The most bytes of a row besides its peptidoform and identifier: nine numbers of at most

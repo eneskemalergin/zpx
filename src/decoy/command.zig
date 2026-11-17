@@ -63,7 +63,7 @@ pub fn run(
         };
         return err;
     };
-    if (request.report) |path| try writeReportFile(io, path, &request, result, diagnostic);
+    if (request.report) |path| try writeReportFile(io, path, &request, if (analysis) |*found| found.definition() else null, result, diagnostic);
 }
 
 const HELP_TEXT =
@@ -93,7 +93,7 @@ const HELP_TEXT =
     "--order targets-first and --entrapment-copies read the target-side inputs more than once, so they need paths, not -.\n" ++
     "Entrapment generation sorts the target side's pieces, and the shuffles that may equal one, on scratch disk in at most about 55 MiB of memory, whatever the input, less for a small target side (its filter of the target side's pieces takes two bits per input byte, up to 16 MiB): about 1 byte per target-side residue, and 1 to 1.6 bytes per target residue for each copy, in a directory under $TMPDIR, else /var/tmp, removed at exit (a killed job leaves it behind); --in-memory keeps them in memory instead.\n" ++
     "\n" ++
-    "--report PATH writes a zpx.decoy-report.v3 JSON document: the settings; per role, the records and residues read and the decoys written; the tagged records passed; the entrapment pieces shuffled; and with --overlap, the peptide and duplicates sections.\n" ++
+    "--report PATH writes a zpx.decoy-report.v4 JSON document: the set definition of --overlap, written out whole, or null; the settings; per role, the records and residues read and the decoys written; the tagged records passed; the entrapment pieces shuffled; and with --overlap, the peptide and duplicates sections.\n" ++
     "--overlap DEFINITION adds the peptide section to the report (it needs --report). DEFINITION is a zpx.definition.v3 file (v2 is also read), as --definition elsewhere; every record read and every decoy written is digested under it.\n" ++
     "The section gives per role the occurrences, distinct peptides, peptides shared by two or more records, and unique ones; distinct peptides per side; target-side peptides also among the decoys, exactly and under I = L; distinct decoy peptides over distinct target-side peptides; the total variation distance between their length distributions; and with entrapment, its peptides also among the targets and contaminants and the entrapment ratio. The duplicates section counts duplicate identifiers and sequences.\n" ++
     "Equal peptides are grouped exactly in a 16 MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 13 bytes per input residue full tryptic and 110 semi-specific, since decoys double what is written. Duplicates are counted the same way, every identifier and sequence in tables of 2 MiB, past which they go there too, about 2.4 bytes per input residue. The job holds about 40 MiB of memory whatever the input, and writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
@@ -111,7 +111,7 @@ const Request = struct {
     in_memory: bool = false,
 };
 
-fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, result: decoy.Result, diagnostic: ?*command.Diagnostic) !void {
+fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, set: ?*const definition.Definition, result: decoy.Result, diagnostic: ?*command.Diagnostic) !void {
     errdefer if (diagnostic) |detail| {
         detail.source = path;
     };
@@ -122,7 +122,7 @@ fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, result
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
-    decoy.writeReport(&file_writer.interface, request.inputs.items(), request.options, request.order, request.overlap, result) catch {
+    decoy.writeReport(&file_writer.interface, request.inputs.items(), request.options, request.order, request.overlap, set, result) catch {
         if (diagnostic) |detail| detail.cause = file_writer.err;
         return error.ReportWriteFailed;
     };

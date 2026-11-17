@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-const definition = @import("definition");
+const Definition = @import("definition").Definition;
 const digest = @import("digest");
 const identity = @import("identity");
 const inputs = @import("inputs");
@@ -36,13 +36,18 @@ pub const Analysis = struct {
     pub const PEPTIDE_TABLE_BYTES = 16 << 20;
 
     /// The peptides of `set`, which must outlive the analysis. Spills to `scratch`.
-    pub fn init(allocator: std.mem.Allocator, set: *const definition.Definition, scratch: *spill.Scratch, sections: Sections) Analysis {
+    pub fn init(allocator: std.mem.Allocator, set: *const Definition, scratch: *spill.Scratch, sections: Sections) Analysis {
         return .{
             .allocator = allocator,
             .spans = digest.Spans.init(allocator, set, .bounding),
             .peptides = .init(allocator, scratch, PEPTIDE_TABLE_BYTES),
             .duplicates = if (sections.duplicates) Repeats.init(allocator, scratch) else null,
         };
+    }
+
+    /// The set definition the records are digested under.
+    pub fn definition(self: *const Analysis) *const Definition {
+        return self.spans.definition;
     }
 
     pub fn deinit(self: *Analysis) void {

@@ -46,6 +46,12 @@ const OXIDATION_AND_CARBAMIDOMETHYL = [_]definition.Declaration{
     .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" },
 };
 
+/// `output` from its column header on: without the line above it that records the set definition.
+fn rowsOf(output: []const u8) []const u8 {
+    if (output.len == 0 or output[0] != '#') return output;
+    return output[std.mem.indexOfScalar(u8, output, '\n').? + 1 ..];
+}
+
 const Built = struct {
     rows: []Row,
     counts: space.Built,
@@ -688,8 +694,11 @@ test "[integration] - [space command]: writes the reviewed rows, counts, and pla
             "7\tdecoy\tWK\t332.184840641\t6\t1\t1\t1\ttarget\t0\t0\talpha\t2\t4\n" ++
             "8\ttarget\tRPAAK\t541.333630126\t9\t\t1\t1\ttarget\t0\t0\talpha\t4\t9\n" ++
             "9\tdecoy\tAAPRK\t541.333630126\t8\t0\t1\t1\ttarget\t0\t0\talpha\t4\t9\n",
-        rows,
+        rowsOf(rows),
     );
+    // Above the header, the definition with the decoys and the identity policy the space used.
+    try std.testing.expect(std.mem.startsWith(u8, rows, "#{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"specificity\":\"full\",\"missed\":0,\"length\":{\"min\":1,\"max\":null},\"initiator_met\":false,\"ambiguity\":\"skip\",\"mass\":null,\"fixed\":[],\"variable\":[],\"max_variable\":null,\"strict_sites\":false," ++
+        "\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"},\"identity\":\"il\"}\nentry\t"));
     const counts = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "count" });
     defer allocator.free(counts);
     try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\ttargets=5\tdecoys=5\tcollisions=4\n", counts);
@@ -757,20 +766,27 @@ test "[integration] - [space command]: the golden fixture's rows match their rev
     // equal to targets exactly (DLLGR, GLLDR) and only under I = L (GLIDR), two modification
     // sites (AMMLK), and a fixed modification (GICR).
     const allocator = std.testing.allocator;
-    const cases = [_]struct { args: []const []const u8, golden: []const u8 }{
+    const cases = [_]struct { args: []const []const u8, golden: []const u8, settings: []const u8 }{
         .{
             .args = &.{ "tests/data/space.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "2", "--fixed", "[Carbamidomethyl]@C" },
             .golden = @embedFile("golden/space/oxidation.tsv"),
+            .settings = "\"fixed\":[\"[Carbamidomethyl]@C\"],\"variable\":[\"[Oxidation]@M\"],\"max_variable\":2,\"strict_sites\":false,\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"},\"identity\":\"il\"}\nentry\t",
         },
         .{
             .args = &.{ "tests/data/space.fa", "--digest", "trypsin", "--contaminants", "tests/data/digest.fa", "--decoy-input", "tests/data/decoy-decoys.fa", "--decoys", "none", "--identity", "exact" },
             .golden = @embedFile("golden/space/roles.tsv"),
+            .settings = "\"fixed\":[],\"variable\":[],\"max_variable\":null,\"strict_sites\":false,\"decoys\":{\"method\":\"none\",\"collisions\":\"flag\"},\"identity\":\"exact\"}\nentry\t",
         },
     };
     for (cases) |case| {
         const output = try runCommand(allocator, case.args);
         defer allocator.free(output);
-        try std.testing.expectEqualStrings(case.golden, output);
+        try std.testing.expectEqualStrings(case.golden, rowsOf(output));
+        // The line above the header ends with the modifications, the decoys, and the identity
+        // policy the space used.
+        const line = output[0 .. output.len - rowsOf(output).len + "entry\t".len];
+        try std.testing.expect(std.mem.startsWith(u8, line, "#{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\","));
+        try std.testing.expect(std.mem.endsWith(u8, line, case.settings));
     }
 }
 
@@ -865,8 +881,11 @@ test "[integration] - [space command]: two target inputs give the entries of the
     // Columns: entry, role, peptidoform, mass, pair, collision, records, occurrences, sources,
     // then the first occurrence's input, record, identifier, start, end. The first file holds two
     // records, so input 1's record r is the concatenation's record r + 2.
-    var split_lines = std.mem.splitScalar(u8, split, '\n');
-    var whole_lines = std.mem.splitScalar(u8, whole, '\n');
+    // Both spaces are of one definition, so they start with the same line.
+    try std.testing.expectEqualStrings(whole[0 .. whole.len - rowsOf(whole).len], split[0 .. split.len - rowsOf(split).len]);
+    try std.testing.expect(whole[0] == '#');
+    var split_lines = std.mem.splitScalar(u8, rowsOf(split), '\n');
+    var whole_lines = std.mem.splitScalar(u8, rowsOf(whole), '\n');
     var rows: usize = 0;
     var second_input: usize = 0;
     while (whole_lines.next()) |whole_line| {

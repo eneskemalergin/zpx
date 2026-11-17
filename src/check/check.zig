@@ -9,6 +9,8 @@ const inputs = @import("inputs");
 const overlap = @import("overlap");
 const spill = @import("spill");
 
+const Definition = @import("definition").Definition;
+
 /// A decoy tag: text at the start or the end of a record's identifier.
 pub const Tag = struct {
     text: []const u8,
@@ -370,7 +372,7 @@ pub fn confirmCandidates(
 /// The second read's buffer, and standard input's copy buffer.
 const SECOND_READ_BYTES = 64 << 10;
 
-/// Reads every input to the end, leniently, and writes the `zpx.check-report.v3` document to
+/// Reads every input to the end, leniently, and writes the `zpx.check-report.v4` document to
 /// `writer`; returns whether no record is malformed. `extra_tags` are prefixes looked for besides
 /// the common tags, and `decoy_tag` the declared tag that puts records on the decoy side;
 /// `analysis`, when set, takes every record for the peptide section. Duplicates spill to
@@ -445,7 +447,8 @@ pub const Report = struct {
     }
 };
 
-/// Writes the `zpx.check-report.v3` document.
+/// Writes the `zpx.check-report.v4` document: the set definition the peptides are counted
+/// under, null without one, then the settings, the inputs, and the sections.
 pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     const checker = report.checker;
     const ReportInput = struct { path: []const u8, role: []const u8, byte_order_mark: bool, records: usize, residues: usize, empty_records: usize, shortest: ?usize, longest: usize };
@@ -481,7 +484,8 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
     }
 
     try std.json.Stringify.value(.{
-        .schema = "zpx.check-report.v3",
+        .schema = "zpx.check-report.v4",
+        .definition = if (checker.analysis) |analysis| @as(?*const Definition, analysis.definition()) else null,
         .settings = .{ .decoy_tag = checker.decoy_tag },
         .inputs = listed[0..report.inputs.len],
         .roles = .{

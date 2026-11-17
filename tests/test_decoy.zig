@@ -1031,10 +1031,10 @@ test "[unit] - [decoy job]: the report names the rule entrapment generation uses
     var writer = std.Io.Writer.fixed(&buffer);
     const listed = [_]inputs.Input{.{ .path = "in.fa", .role = .target }};
     const options: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = 1 };
-    try decoy.writeReport(&writer, &listed, options, .interleaved, null, .{});
+    try decoy.writeReport(&writer, &listed, options, .interleaved, null, null, .{});
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"rule\": \"trypsin\"") != null);
     const without: decoy.Options = .{ .entrapment_copies = 1 };
-    try std.testing.expectError(error.MissingDecoyRule, decoy.writeReport(&writer, &listed, without, .interleaved, null, .{}));
+    try std.testing.expectError(error.MissingDecoyRule, decoy.writeReport(&writer, &listed, without, .interleaved, null, null, .{}));
 }
 
 test "[unit] - [decoy job]: the report names every setting and count" {
@@ -1045,10 +1045,11 @@ test "[unit] - [decoy job]: the report names every setting and count" {
     counts.read.set(.target, .{ .records = 4, .residues = 9, .decoys = 3 });
     counts.read.set(.contaminant, .{ .records = 1, .residues = 2 });
     const listed = [_]inputs.Input{ .{ .path = "in\"put.fa", .role = .target }, .{ .path = "crap.fa", .role = .contaminant } };
-    try decoy.writeReport(&writer, &listed, options, .@"targets-first", null, .{ .counts = counts });
+    try decoy.writeReport(&writer, &listed, options, .@"targets-first", null, null, .{ .counts = counts });
     try std.testing.expectEqualStrings(
         \\{
-        \\  "schema": "zpx.decoy-report.v3",
+        \\  "schema": "zpx.decoy-report.v4",
+        \\  "definition": null,
         \\  "settings": {
         \\    "inputs": [
         \\      {
@@ -1235,6 +1236,8 @@ test "[integration] - [decoy command]: the peptide section counts every role's p
     ;
     try std.testing.expect(std.mem.endsWith(u8, report, expected));
     try std.testing.expect(std.mem.indexOf(u8, report, "\"overlap\": \"tests/data/decoy-overlap.json\"") != null);
+    // The report holds the definition the overlap was counted under, not only its path.
+    try std.testing.expect(std.mem.startsWith(u8, report, "{\n  \"schema\": \"zpx.decoy-report.v4\",\n  \"definition\": {\n    \"schema\": \"zpx.definition.v3\",\n    \"rule\": \"trypsin-low\",\n    \"specificity\": \"full\",\n    \"missed\": 1,\n    \"length\": {\n      \"min\": 3,\n      \"max\": 30\n    },\n"));
 }
 
 test "[integration] - [decoy command]: writes the report next to the records" {

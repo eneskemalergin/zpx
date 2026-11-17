@@ -93,6 +93,20 @@ settings:
   missed: 1
 ```
 
+## Every table records its definition
+
+A table of peptides is only as good as the knowledge of how it was made. The `tsv` and `forms` tables of `zpx digest` and the table of `zpx space` start with one line above the column header: `#`, then the whole definition on one line, every default written out.
+
+```text
+#{"schema":"zpx.definition.v3","rule":"trypsin","specificity":"full","missed":2,"length":{"min":7,"max":50},"initiator_met":false,"ambiguity":"skip","mass":null,"fixed":["[Carbamidomethyl]@C"],"variable":["[Oxidation]@M"],"max_variable":2,"strict_sites":false,"decoys":null,"identity":null}
+```
+
+- The line is the same whether the settings came from options or from a file, and two runs with equal definitions write the same line.
+- Without the `#`, it is a definition file that gives the same peptides: `head -n 1 peptides.tsv | cut -c2- > peptides.json`.
+- A rule given by options or a rule file is written whole, as a rule object, so the line needs no other file. A rule from `--cut-after` or `--cut-before` gets a name made from its residues, such as `custom-after-KR-restrict-P`.
+- `zpx space` writes the decoys and the identity policy it used. `zpx digest` uses neither, and writes `null` unless the definition states them.
+- FASTA output and the one-line counts have no header and carry no definition line. The `check` and `decoy` reports hold the same object as their `definition` field.
+
 ## Versions
 
 The schema name carries its version. zpx writes and documents `zpx.definition.v3`, and still reads `zpx.definition.v2`, which has every field but `decoys` and `identity`. A `zpx.definition.v1` document is refused, with a message that names the version.

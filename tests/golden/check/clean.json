@@ -1,5 +1,24 @@
 {
-  "schema": "zpx.check-report.v3",
+  "schema": "zpx.check-report.v4",
+  "definition": {
+    "schema": "zpx.definition.v3",
+    "rule": "trypsin-low",
+    "specificity": "full",
+    "missed": 1,
+    "length": {
+      "min": 3,
+      "max": 30
+    },
+    "initiator_met": false,
+    "ambiguity": "skip",
+    "mass": null,
+    "fixed": [],
+    "variable": [],
+    "max_variable": null,
+    "strict_sites": false,
+    "decoys": null,
+    "identity": null
+  },
   "settings": {
     "decoy_tag": null
   },

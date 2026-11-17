@@ -56,7 +56,7 @@ Each row ends with five more columns, the entry's first occurrence:
 |       8 |       0 |        0 | P1           |       3 |     8 |
 |       9 |       0 |        0 | P1           |       3 |     8 |
 
-<sub>Shown as two tables for width. zpx writes one row per entry, all fourteen columns separated by tabs.</sub>
+<sub>Shown as two tables for width. zpx writes one row per entry, all fourteen columns separated by tabs, under a first line that records the [definition](Definition-Files#every-table-records-its-definition) with the decoys and the identity policy the space used.</sub>
 
 The rule and every digestion and modification option are those of [`zpx digest`](Digestion): `--missed`, `--length`, `--specificity`, `--mass`, `--fixed`, `--variable`. A [definition file](Definition-Files) gives them all at once: `zpx space two.fasta --definition peptides.json`.
 

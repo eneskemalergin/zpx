@@ -1,5 +1,6 @@
 {
-  "schema": "zpx.check-report.v3",
+  "schema": "zpx.check-report.v4",
+  "definition": null,
   "settings": {
     "decoy_tag": null
   },

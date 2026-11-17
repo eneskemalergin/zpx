@@ -13,6 +13,8 @@ const rules = @import("rules");
 const spill = @import("spill");
 const transform = @import("transform");
 
+const Definition = @import("definition").Definition;
+
 pub const Method = enum {
     reverse,
     @"reverse-switch",
@@ -851,11 +853,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     return result;
 }
 
-/// The `zpx.decoy-report.v3` document: the request, the counts of the passes that read every
-/// record, and the job's peptide and duplicates sections. It holds nothing about time or host, so
+/// The `zpx.decoy-report.v4` document: the set definition of the overlap, null without one, the
+/// request, the counts of the passes that read every record, and the job's peptide and
+/// duplicates sections. It holds nothing about time or host, so
 /// equal runs give equal reports. The rule is named when the method or entrapment generation uses
 /// it.
-pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, options: Options, order: Order, overlap_definition: ?[]const u8, result: Result) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
+pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, options: Options, order: Order, overlap_definition: ?[]const u8, set: ?*const Definition, result: Result) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
     const counts = result.counts;
     const uses_rule = options.method.usesRule() or options.entrapment_copies > 0;
     const rule = if (uses_rule) (options.profile orelse return error.MissingDecoyRule).canonical_id else null;
@@ -863,7 +866,8 @@ pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, opt
     var listed: [inputs.MAX_INPUTS]ReportInput = undefined;
     for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
-        .schema = "zpx.decoy-report.v3",
+        .schema = "zpx.decoy-report.v4",
+        .definition = set,
         .settings = .{
             .inputs = listed[0..job_inputs.len],
             .method = @tagName(options.method),

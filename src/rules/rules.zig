@@ -130,6 +130,13 @@ pub const Profile = struct {
     pub fn summary(self: Profile) ?[]const u8 {
         return if (self.definition == &catalog.CUSTOM) null else self.definition.summary;
     }
+
+    /// The rule as a definition file names it: a catalog profile by its name, any other rule
+    /// as an inline `zpx.rule.v1` object (`file.write`).
+    pub fn jsonStringify(self: Profile, jw: anytype) !void {
+        if (self.summary() != null) return jw.write(self.canonical_id);
+        try file.write(jw, self);
+    }
 };
 
 /// Owns one parsed custom rule file and its rule.
@@ -171,9 +178,12 @@ pub fn catalogIds() []const []const u8 {
     return &CATALOG_IDS;
 }
 
+/// The name every rule given by residue flags has.
+pub const FLAG_RULE_NAME = catalog.CUSTOM.canonical_id;
+
 /// Whether `name` is taken: a catalog profile's canonical name, or `custom`, the name of flag rules.
 pub fn reservedName(name: []const u8) bool {
-    if (std.mem.eql(u8, name, catalog.CUSTOM.canonical_id)) return true;
+    if (std.mem.eql(u8, name, FLAG_RULE_NAME)) return true;
     _ = resolve(name) catch return false;
     return true;
 }

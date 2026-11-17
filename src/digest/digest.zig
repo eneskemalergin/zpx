@@ -290,7 +290,7 @@ pub fn runReader(
     defer spans.deinit();
 
     var counts: Counts = .{};
-    var emitter = Emitter{ .format = format, .writer = writer, .counts = &counts };
+    var emitter = Emitter{ .format = format, .writer = writer, .counts = &counts, .set = set };
 
     while (try reader.next()) |record| {
         if (!try prepareRecord(&counts, &spans, record)) continue;
@@ -339,7 +339,7 @@ fn runForms(
     var placer = mods.Placer.init(allocator, plan);
     defer placer.deinit();
     var counts: Counts = .{};
-    var forms = FormWriter{ .writer = writer, .min = window.min, .max = window.max, .write = format == .forms };
+    var forms = FormWriter{ .writer = writer, .min = window.min, .max = window.max, .write = format == .forms, .set = set };
     while (try reader.next()) |record| {
         if (!try prepareRecord(&counts, &spans, record)) continue;
         try addCounter(&counts.skipped, try spans.skipped());
@@ -443,6 +443,8 @@ const FormWriter = struct {
     min: mass.Mass,
     max: mass.Mass,
     write: bool,
+    /// The set the rows are of, which the line above the header records.
+    set: *const Definition,
     wrote_header: bool = false,
     ordinal: output.NumberField = .{},
     identifier: []const u8 = "",
@@ -507,7 +509,7 @@ const FormWriter = struct {
         if (!self.write) return;
         if (!self.wrote_header) {
             @branchHint(.unlikely);
-            try self.writer.writeAll(header);
+            try writeTableHead(self.writer, self.set, header);
             self.wrote_header = true;
         }
         try self.writeHead();
@@ -527,10 +529,19 @@ pub fn addCounter(target: *usize, amount: usize) error{CounterOverflow}!void {
 
 const TSV_HEADER = "record\tidentifier\tstart\tend\tmissed\tpeptide\n";
 
+/// Writes what comes before the first row of a table: the line recording its set definition,
+/// then the column header. Out of line, since it runs once and the row loops call it.
+noinline fn writeTableHead(writer: *std.Io.Writer, set: *const Definition, header: []const u8) std.Io.Writer.Error!void {
+    try definition.writeLine(set, writer);
+    try writer.writeAll(header);
+}
+
 const Emitter = struct {
     format: Format,
     writer: *std.Io.Writer,
     counts: *Counts,
+    /// The set the rows are of, which the line above the header records.
+    set: *const Definition,
     /// The current record's ordinal and a tab, formatted once for all of its TSV rows.
     ordinal: output.NumberField = .{},
     wrote_header: bool = false,
@@ -563,7 +574,7 @@ const Emitter = struct {
                 .tsv => {
                     if (!self.wrote_header) {
                         @branchHint(.unlikely);
-                        try self.writer.writeAll(TSV_HEADER);
+                        try writeTableHead(self.writer, self.set, TSV_HEADER);
                         self.wrote_header = true;
                     }
                     const head = .{ self.ordinal.slice(), record.identifier, "\t" };

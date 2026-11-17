@@ -144,12 +144,13 @@ edges full
 
 # Each lane's output as canonical rows: `identifier TAB peptide` in the
 # families of each protein's peptides, the peptide alone in the families of
-# the database's distinct peptides.
+# the database's distinct peptides. A zpx table starts with two lines that are
+# no rows: the set definition, then the column header.
 facts() {
     case "$FAMILY:$LANE" in
-        forms*:zpx) awk -F'\t' 'NR > 1 { printf "%s\t%s\t%s\t%s\t%.3f\n", $2, $3, $4, $6, $7 }' ;;
+        forms*:zpx) awk -F'\t' 'NR > 2 { printf "%s\t%s\t%s\t%s\t%.3f\n", $2, $3, $4, $6, $7 }' ;;
         forms*:*) awk -F'\t' '{ printf "%s\t%s\t%s\t%s\t%.3f\n", $1, $2, $3, $4, $5 }' ;;
-        *:zpx) awk -F'\t' 'NR > 1 { print $2 "\t" $6 }' ;;
+        *:zpx) awk -F'\t' 'NR > 2 { print $2 "\t" $6 }' ;;
         *:sage-digest) awk -F'\t' 'NR > 1 { print $1 "\t" $3 }' ;;
         *:openms-digestor) cat >/dev/null; awk '/^>/ { id = substr($1, 2); next } { print id "\t" $0 }' "$RUN.fasta" ;;
         *:rpg) cat >/dev/null; awk -F'\t' 'NR > 1 && length($NF) >= 7 && length($NF) <= 50 { split($1, h, " "); print h[1] "\t" $NF }' "$RUN.tsv" ;;

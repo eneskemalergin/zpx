@@ -88,10 +88,20 @@ expect_help() {
 
 expect_help digest 'Usage: zpx digest INPUT'
 
+# A table from its column header on, written beside it as NAME.rows, after checking that its
+# first line records the set definition: `#` and one zpx.definition.v3 object.
+table_rows() {
+    local table=$1 first
+    IFS= read -r first <"$table"
+    [[ $first == '#{"schema":"zpx.definition.v3",'*'}' ]]
+    tail -n +2 -- "$table" >"${table%.out}.rows"
+}
+
 "$binary" digest tests/data/mods.fa --digest trypsin --missed 1 --fixed '[Carbamidomethyl]@C' \
     --variable '[Oxidation]@M' --variable '[Phospho]@S,T,Y' --variable '[Acetyl]@Protein-N-term' \
     --variable '[Gln->pyro-Glu]@N-term:Q' --max-variable 2 --format forms >"$check_dir/forms.out" 2>"$check_dir/forms.err"
-cmp -- tests/golden/mods/forms.tsv "$check_dir/forms.out"
+table_rows "$check_dir/forms.out"
+cmp -- tests/golden/mods/forms.tsv "$check_dir/forms.rows"
 [[ ! -s $check_dir/forms.err ]]
 
 expect_help mods 'Usage: zpx mods --list'
@@ -159,15 +169,18 @@ cmp -- "$check_dir/custom-count.expected" "$check_dir/custom-count.out"
 
 "$binary" digest tests/data/digest.fa --cut-after K --specificity semi --missed 1 --length 2:5 \
     >"$check_dir/semi.out" 2>"$check_dir/semi.err"
-cmp -- tests/golden/digest/semi.tsv "$check_dir/semi.out"
+table_rows "$check_dir/semi.out"
+cmp -- tests/golden/digest/semi.tsv "$check_dir/semi.rows"
 [[ ! -s $check_dir/semi.err ]]
 "$binary" digest tests/data/digest.fa --cut-after K --specificity none --length 3:4 \
     >"$check_dir/none.out" 2>"$check_dir/none.err"
-cmp -- tests/golden/digest/none.tsv "$check_dir/none.out"
+table_rows "$check_dir/none.out"
+cmp -- tests/golden/digest/none.tsv "$check_dir/none.rows"
 [[ ! -s $check_dir/none.err ]]
 "$binary" digest tests/data/digest.fa --cut-after K --missed 1 --initiator-met \
     >"$check_dir/initiator.out" 2>"$check_dir/initiator.err"
-cmp -- tests/golden/digest/initiator.tsv "$check_dir/initiator.out"
+table_rows "$check_dir/initiator.out"
+cmp -- tests/golden/digest/initiator.tsv "$check_dir/initiator.rows"
 [[ ! -s $check_dir/initiator.err ]]
 
 "$binary" rules --explain --definition tests/data/digest-definition.json >"$check_dir/definition-explain.out" 2>"$check_dir/definition-explain.err"
@@ -319,6 +332,9 @@ space_count=$("$binary" "${space_args[@]}" --format count)
 space_targets=${BASH_REMATCH[1]}
 space_decoys=${BASH_REMATCH[2]}
 "$binary" "${space_args[@]}" > "$check_dir/space.tsv"
+# The line above the header records the definition, with the decoys and identity the space used.
+IFS= read -r space_definition <"$check_dir/space.tsv"
+[[ $space_definition == '#{"schema":"zpx.definition.v3","rule":"trypsin","specificity":"semi","missed":1,'*'"fixed":["[Carbamidomethyl]@C"],"variable":["[Oxidation]@M"],"max_variable":2,"strict_sites":false,"decoys":{"method":"enzyme-reverse","collisions":"flag"},"identity":"il"}' ]]
 [[ $(awk -F '\t' '$2 == "target"' "$check_dir/space.tsv" | wc -l) -eq $space_targets ]]
 [[ $(awk -F '\t' '$2 == "decoy"' "$check_dir/space.tsv" | wc -l) -eq $space_decoys ]]
 "$binary" "${space_args[@]}" --in-memory | cmp -- "$check_dir/space.tsv" -

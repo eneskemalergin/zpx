@@ -66,6 +66,8 @@ Every command exits 0 on success, 1 when it fails, 2 for a usage error, and 141 
 
 A `zpx.definition.v3` JSON object. Unknown fields and repeated keys are refused, and errors name the field path. Every command checks the whole definition, also the fields it does not use.
 
+Every output records the definition it was made under. The TSV and forms tables of `zpx digest` and the table of `zpx space` start with one line above the column header, `#` and the whole definition with every default written out; without the `#`, that line is a definition file that gives the same peptides. The `check` and `decoy` reports hold it as their `definition` field. A reader of a table skips lines that start with `#`.
+
 - `schema`: `"zpx.definition.v3"`, required. A `zpx.definition.v2` document, which has every field below but `decoys` and `identity`, is still read.
 - `rule`: required; a profile name (`"trypsin"`) or a rule object as below.
 - `specificity`: `"full"` (default), `"semi"`, or `"none"`.

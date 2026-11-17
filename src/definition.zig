@@ -1,5 +1,6 @@
 //! The set definition: one value with every setting that decides a peptide set, the one
-//! validator that makes it from options, a file, or a caller's fields, and the definition file.
+//! validator that makes it from options, a file, or a caller's fields, the definition file, and
+//! the canonical text that every table and report records it by.
 //!
 //! A `zpx.definition.v3` document holds one complete definition in one JSON file, with
 //! modifications in ProForma 2.1's global form (`fixed`, `variable`, `max_variable`), the
@@ -103,11 +104,80 @@ pub const Definition = struct {
         self.identity = used_policy;
     }
 
+    /// The definition as a `zpx.definition.v3` object, through the JSON writer `jw`: keys in a
+    /// fixed order, every default written out, null for what is not stated or has no limit, and
+    /// a rule that is no catalog profile as an inline rule object. `parse` reads it back to an
+    /// equal definition.
+    pub fn jsonStringify(self: *const Definition, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("schema");
+        try jw.write(SCHEMA);
+        try jw.objectField("rule");
+        try jw.write(self.rule);
+        try jw.objectField("specificity");
+        try jw.write(@tagName(self.specificity));
+        try jw.objectField("missed");
+        try jw.write(if (self.specificity == .none) null else @as(?usize, self.missed));
+        try jw.objectField("length");
+        try jw.write(.{ .min = self.length.min, .max = if (self.length.max == std.math.maxInt(usize)) null else @as(?usize, self.length.max) });
+        try jw.objectField("initiator_met");
+        try jw.write(self.initiator_met);
+        try jw.objectField("ambiguity");
+        try jw.write(@tagName(self.ambiguity));
+        try jw.objectField("mass");
+        if (self.mass) |window| {
+            try jw.beginObject();
+            try jw.objectField("min");
+            try writeDaltons(jw, window.min);
+            try jw.objectField("max");
+            if (window.max == std.math.maxInt(mass.Mass)) try jw.write(null) else try writeDaltons(jw, window.max);
+            try jw.endObject();
+        } else try jw.write(null);
+        const plan = &self.modifications;
+        var texts: [2 * mods.MAX_DECLARATIONS][]const u8 = undefined;
+        for ([_]mods.Kind{ .fixed, .variable }) |kind| {
+            try jw.objectField(@tagName(kind));
+            try jw.write(plan.declarationTexts(kind, &texts));
+        }
+        try jw.objectField("max_variable");
+        try jw.write(if (plan.hasVariable()) @as(?u8, plan.max_variable) else null);
+        try jw.objectField("strict_sites");
+        try jw.write(plan.strict_sites);
+        try jw.objectField("decoys");
+        if (self.decoys) |decoys| {
+            try jw.write(.{ .method = @tagName(decoys.method), .collisions = @tagName(decoys.collisions) });
+        } else try jw.write(null);
+        try jw.objectField("identity");
+        try jw.write(if (self.identity) |policy| @as(?[]const u8, @tagName(policy)) else null);
+        try jw.endObject();
+    }
+
     pub fn deinit(self: *Definition) void {
         if (self.owned_rule) |*rule| rule.deinit();
         self.* = undefined;
     }
 };
+
+/// Writes a mass as a JSON number of daltons with nine decimals, exactly.
+fn writeDaltons(jw: anytype, value: mass.Mass) !void {
+    try jw.beginWriteRaw();
+    try mass.formatDaltons(value, jw.writer);
+    jw.endWriteRaw();
+}
+
+/// Writes the canonical text of `set`: its `zpx.definition.v3` document on one line, without
+/// spaces. Equal definitions give equal text, and `parse` reads the text back to an equal one.
+pub fn write(set: *const Definition, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try std.json.Stringify.value(set, .{}, writer);
+}
+
+/// Writes the line that records `set` above the column header of an output: `#`, the canonical
+/// text, and a newline.
+pub fn writeLine(set: *const Definition, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writer.writeByte('#');
+    try write(set, writer);
+    try writer.writeByte('\n');
+}
 
 /// One modification declaration as given: `[TERM]@POSITIONS`, fixed or variable.
 pub const Declaration = struct {
@@ -296,7 +366,7 @@ pub fn parse(
         fields.specificity = std.meta.stringToEnum(cleavage.Specificity, field.string) orelse
             return invalid(diagnostic, "specificity", "expected full, semi, or none");
     }
-    if (object.get("missed")) |field| fields.missed = try unsigned(field, null, "missed", 0, diagnostic);
+    if (stated(&object, "missed", current)) |field| fields.missed = try unsigned(field, null, "missed", 0, diagnostic);
     if (object.get("length")) |field| {
         const length = switch (field) {
             .object => |length| length,
@@ -321,7 +391,7 @@ pub fn parse(
         fields.ambiguity = std.meta.stringToEnum(Ambiguity, field.string) orelse
             return invalid(diagnostic, "ambiguity", "expected skip or reject");
     }
-    if (object.get("mass")) |field| {
+    if (stated(&object, "mass", current)) |field| {
         const bounds = switch (field) {
             .object => |bounds| bounds,
             else => return invalid(diagnostic, "mass", "expected an object"),
@@ -335,30 +405,27 @@ pub fn parse(
         fields.mass = window;
     }
     var declarations: std.ArrayList(Declaration) = .empty;
-    try parseModifications(document_allocator, &object, &fields, &declarations, diagnostic);
+    try parseModifications(document_allocator, &object, current, &fields, &declarations, diagnostic);
     fields.modifications = declarations.items;
-    // Null states nothing, as an absent field does.
-    if (object.get("decoys")) |field| switch (field) {
-        .null => {},
+    if (stated(&object, "decoys", current)) |field| switch (field) {
         .object => |decoys| {
             try rejectUnknownKeys(&decoys, DECOYS_KEYS[0..], "decoys", diagnostic);
-            var stated: Decoys = .{};
+            var given_decoys: Decoys = .{};
             if (decoys.get("method")) |method| {
                 if (method != .string) return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse or none");
-                stated.method = std.meta.stringToEnum(Decoys.Method, method.string) orelse
+                given_decoys.method = std.meta.stringToEnum(Decoys.Method, method.string) orelse
                     return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse or none");
             }
             if (decoys.get("collisions")) |collisions| {
                 if (collisions != .string) return invalidIn(diagnostic, "decoys", "collisions", "expected flag");
-                stated.collisions = std.meta.stringToEnum(Decoys.Collisions, collisions.string) orelse
+                given_decoys.collisions = std.meta.stringToEnum(Decoys.Collisions, collisions.string) orelse
                     return invalidIn(diagnostic, "decoys", "collisions", "expected flag");
             }
-            fields.decoys = stated;
+            fields.decoys = given_decoys;
         },
         else => return invalid(diagnostic, "decoys", "expected an object or null"),
     };
-    if (object.get("identity")) |field| switch (field) {
-        .null => {},
+    if (stated(&object, "identity", current)) |field| switch (field) {
         .string => |name| fields.identity = std.meta.stringToEnum(identity.Policy, name) orelse
             return invalid(diagnostic, "identity", "expected exact, il, or null"),
         else => return invalid(diagnostic, "identity", "expected exact, il, or null"),
@@ -397,6 +464,7 @@ const MASS_KEYS = LENGTH_KEYS;
 fn parseModifications(
     allocator: std.mem.Allocator,
     object: *const std.json.ObjectMap,
+    current: bool,
     fields: *Fields,
     declarations: *std.ArrayList(Declaration),
     diagnostic: ?*document.Diagnostic,
@@ -415,11 +483,18 @@ fn parseModifications(
             try declarations.append(allocator, .{ .kind = kind, .text = text });
         }
     }
-    if (object.get("max_variable")) |field| fields.max_variable = try unsigned(field, null, "max_variable", 0, diagnostic);
+    if (stated(object, "max_variable", current)) |field| fields.max_variable = try unsigned(field, null, "max_variable", 0, diagnostic);
     if (object.get("strict_sites")) |field| fields.strict_sites = switch (field) {
         .bool => |value| value,
         else => return invalid(diagnostic, "strict_sites", "expected true or false"),
     };
+}
+
+/// The value of an optional field, or null when it states nothing: when it is absent, and in
+/// the current version also when it is `null`, which the canonical text writes for it.
+fn stated(object: *const std.json.ObjectMap, key: []const u8, current: bool) ?std.json.Value {
+    const value = object.get(key) orelse return null;
+    return if (current and value == .null) null else value;
 }
 
 fn daltons(value: std.json.Value, key: []const u8, diagnostic: ?*document.Diagnostic) error{InvalidDefinitionFile}!mass.Mass {

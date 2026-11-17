@@ -10,7 +10,7 @@ A protein database is a text file that many hands have touched: downloaded, merg
 zpx check example.fasta
 ```
 
-`check` writes one JSON document, `zpx.check-report.v3`, to standard output. For a clean database it ends:
+`check` writes one JSON document, `zpx.check-report.v4`, to standard output. For a clean database it ends:
 
 ```json
   "valid": true

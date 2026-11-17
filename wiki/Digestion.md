@@ -138,6 +138,8 @@ Lowercase residues are read as uppercase.
 - **`forms`**: one row per peptidoform: the `tsv` columns, with the peptidoform and its mass in place of the bare peptide.
 - **`count`**: one line for the whole run: records, residues, sites, and occurrences.
 
+The `tsv` and `forms` tables start with one line above the column header: `#` and the [definition](Definition-Files#every-table-records-its-definition) the peptides were made under, every setting written out. A reader of the table skips lines that start with `#`.
+
 With modifications, `forms` writes each combination as its own row ([Modifications and masses](Modifications-and-Masses)):
 
 ```bash

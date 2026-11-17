@@ -73,7 +73,7 @@ flowchart TD
     C -->|yes| D[a real difference:<br/>zpx rules --compare,<br/>then report it]
 ```
 
-1. **Occurrences against distinct peptides.** This is the usual cause. `zpx digest ... | tail -n +2 | cut -f6 | sort -u | wc -l` counts distinct peptides.
+1. **Occurrences against distinct peptides.** This is the usual cause. `zpx digest ... | tail -n +3 | cut -f6 | sort -u | wc -l` counts distinct peptides.
 2. **A different trypsin.** [Enzyme rules](Enzyme-Rules#which-trypsin-is-whose) has the profile for each tool, and `zpx rules --compare A B FILE` lists every bond two rules treat differently.
 3. **Different limits.** Check the length bounds, the missed cleavages, and whether the tool drops peptides holding B, J, X, or Z ([Digestion](Digestion#ambiguity-codes)).
 

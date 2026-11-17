@@ -287,7 +287,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
         defer analysis.deinit();
         const job_inputs = try inputs.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
         const result = try decoy.run(allocator, io, .{ .options = .{}, .inputs = &job_inputs, .analysis = &analysis, .scratch = &scratch }, &written.writer, &failure);
-        try decoy.writeReport(&decoy_report.writer, job_inputs.items(), .{}, .interleaved, null, result);
+        try decoy.writeReport(&decoy_report.writer, job_inputs.items(), .{}, .interleaved, null, null, result);
     }
     try directory.dir.writeFile(io, .{ .sub_path = "database.fa", .data = written.written() });
     const path = try directory.dir.realPathFileAlloc(io, "database.fa", allocator);
@@ -313,7 +313,15 @@ test "[integration] - [check command]: the report names the declared tag, each i
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
     defer parsed.deinit();
     const report = parsed.value.object;
-    try std.testing.expectEqualStrings("zpx.check-report.v3", report.get("schema").?.string);
+    try std.testing.expectEqualStrings("zpx.check-report.v4", report.get("schema").?.string);
+    // The definition the peptides are counted under, every field written out.
+    const stated = report.get("definition").?.object;
+    try std.testing.expectEqualStrings("zpx.definition.v3", stated.get("schema").?.string);
+    try std.testing.expectEqualStrings("trypsin-low", stated.get("rule").?.string);
+    try std.testing.expectEqual(@as(i64, 1), stated.get("missed").?.integer);
+    try std.testing.expectEqual(@as(i64, 30), stated.get("length").?.object.get("max").?.integer);
+    try std.testing.expect(stated.get("mass").? == .null and stated.get("decoys").? == .null and stated.get("identity").? == .null);
+    try std.testing.expectEqual(@as(usize, 14), stated.count());
     try std.testing.expectEqualStrings("rev_", report.get("settings").?.object.get("decoy_tag").?.string);
     const listed = report.get("inputs").?.array.items;
     try std.testing.expect(listed[0].object.get("byte_order_mark").?.bool);

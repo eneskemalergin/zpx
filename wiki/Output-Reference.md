@@ -1,6 +1,6 @@
 # Output reference
 
-Every column of every table and every field of both reports. zpx writes tables as tab-separated text with one header row; these pages show them as tables. Record numbers and coordinates count from zero, and a span is `[start, end)` ([Digestion](Digestion#coordinates)). Masses are neutral, monoisotopic, in daltons, with nine decimals.
+Every column of every table and every field of both reports. zpx writes tables as tab-separated text with one header row; these pages show them as tables. Above the header, the `digest` tables (`tsv`, `forms`) and the `space` table have one more line: `#` and the [set definition](Definition-Files#every-table-records-its-definition) they were made under. A table without rows has neither line, except `space`, which always writes both. Record numbers and coordinates count from zero, and a span is `[start, end)` ([Digestion](Digestion#coordinates)). Masses are neutral, monoisotopic, in daltons, with nine decimals.
 
 [digest](#digest) | [space](#space) | [rules](#rules) | [mods](#mods) | [The check report](#the-check-report) | [The decoy report](#the-decoy-report) | [The peptide section](#the-peptide-section)
 
@@ -131,9 +131,10 @@ The closest come first.
 
 ## The check report
 
-`zpx.check-report.v3`, one JSON object.
+`zpx.check-report.v4`, one JSON object.
 
-- **`schema`**: `"zpx.check-report.v3"`.
+- **`schema`**: `"zpx.check-report.v4"`.
+- **`definition`**: the definition of `--definition`, every field written out ([Definition files](Definition-Files#fields)), or `null`.
 - **`settings`**
   - `decoy_tag`: the declared tag, or `null`.
 - **`inputs`**, one object per input:
@@ -156,9 +157,10 @@ The closest come first.
 
 ## The decoy report
 
-`zpx.decoy-report.v3`, one JSON object, written by `--report`.
+`zpx.decoy-report.v4`, one JSON object, written by `--report`.
 
-- **`schema`**: `"zpx.decoy-report.v3"`.
+- **`schema`**: `"zpx.decoy-report.v4"`.
+- **`definition`**: the definition of `--overlap`, every field written out ([Definition files](Definition-Files#fields)), or `null`.
 - **`settings`**, the job as it ran:
   - `inputs`: each input's `path` and `role`
   - `method`, `rule`, `seed`, `keep_initiator`

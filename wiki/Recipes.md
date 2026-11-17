@@ -30,10 +30,10 @@ records=1  residues=31  sites=4  occurrences=7  skipped=0
 
 ## Count distinct peptides
 
-zpx writes every occurrence; `sort -u` makes them distinct.
+zpx writes every occurrence; `sort -u` makes them distinct. A table starts with two lines that are no rows, the set definition and the column header, so `tail -n +3` gives the rows.
 
 ```bash
-zpx digest example.fasta --digest trypsin --missed 2 | tail -n +2 | cut -f6 | sort -u | wc -l
+zpx digest example.fasta --digest trypsin --missed 2 | tail -n +3 | cut -f6 | sort -u | wc -l
 ```
 
 For distinct peptidoforms across a whole database with their proteins, use [`zpx space`](Search-Space), which does this in fixed memory.
@@ -99,19 +99,19 @@ zpx decoy human.fasta --method reverse-switch --digest trypsin --entrapment-copi
 gzip -dc human.fasta.gz | zpx digest - --digest trypsin --format count
 
 # The targets of a search space between 700 and 800 Da; the table is ordered by mass.
-zpx space example.fasta --definition peptides.json | awk -F'\t' 'NR > 1 && $2 == "target" && $4 >= 700 && $4 <= 800'
+zpx space example.fasta --definition peptides.json | awk -F'\t' '$2 == "target" && $4 >= 700 && $4 <= 800'
 
 # The Unimod records that explain a mass shift.
 zpx mods --mass 79.966
 
 # Peptides per protein.
-zpx digest example.fasta --digest trypsin --missed 1 | tail -n +2 | cut -f2 | sort | uniq -c
+zpx digest example.fasta --digest trypsin --missed 1 | tail -n +3 | cut -f2 | sort | uniq -c
 
 # The longest peptides.
-zpx digest example.fasta --digest trypsin | tail -n +2 | awk -F'\t' '{ print $4 - $3 "\t" $6 }' | sort -rn | head
+zpx digest example.fasta --digest trypsin | tail -n +3 | awk -F'\t' '{ print $4 - $3 "\t" $6 }' | sort -rn | head
 
 # Peptides that hold a cysteine.
-zpx digest example.fasta --digest trypsin | awk -F'\t' 'NR == 1 || $6 ~ /C/'
+zpx digest example.fasta --digest trypsin | awk -F'\t' 'NR <= 2 || $6 ~ /C/'
 
 # Two digests of one database: are they byte for byte the same?
 cmp <(zpx digest a.fasta --definition peptides.json) <(zpx digest b.fasta --definition peptides.json)

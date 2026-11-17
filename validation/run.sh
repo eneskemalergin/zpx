@@ -125,17 +125,28 @@ case_done() {
 # through pipes: nothing is stored, sorted, or hashed. A variant passes when
 # its bytes equal the base's, both exit 0, and it wrote nothing to stderr,
 # which is where a Debug build reports a leak.
-#   variant NAME BINARY STDIN ARG...   one variant, started at once
-#   same_output LABEL BINARY ARG...    the base, then every verdict
+#   variant [--rows] NAME BINARY STDIN ARG...   one variant, started at once
+#   same_output LABEL BINARY ARG...             the base, then every verdict
+# With --rows the variant is a table compared from its column header on,
+# without the line above it that records the set definition, for a base that
+# is no zpx and writes none.
 VARIANT_NAMES=() VARIANT_PIDS=() VARIANT_RUNS=()
 variant() {
+    local rows=false
+    if [[ "$1" == --rows ]]; then rows=true; shift; fi
     local n=${#VARIANT_NAMES[@]} name="$1" from="$3"
     local -a command=("$2" "${@:4}")
     VARIANT_NAMES+=("$name")
     mkfifo -- "$CASE_WORK/base.$n" "$CASE_WORK/variant.$n"
     (
         status=0
-        "${command[@]}" <"$from" >"$CASE_WORK/variant.$n" 2>"$CASE_WORK/err.$n" || status=$?
+        if $rows; then
+            set +e
+            "${command[@]}" <"$from" 2>"$CASE_WORK/err.$n" | tail -n +2 >"$CASE_WORK/variant.$n"
+            status="${PIPESTATUS[0]}"
+        else
+            "${command[@]}" <"$from" >"$CASE_WORK/variant.$n" 2>"$CASE_WORK/err.$n" || status=$?
+        fi
         printf '%s\n' "$status" >"$CASE_WORK/status.$n"
     ) &
     VARIANT_RUNS+=($!)
