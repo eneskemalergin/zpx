@@ -108,7 +108,7 @@ pub fn build(b: *std.Build) void {
     const unimod_generator = b.addExecutable(.{
         .name = "unimod-generate",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/unimod/generate.zig"),
+            .root_source_file = b.path("src/mods/generate.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
             .imports = &.{.{ .name = "mass", .module = built.get("mass").? }},

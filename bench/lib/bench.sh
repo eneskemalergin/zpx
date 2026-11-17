@@ -28,7 +28,7 @@ BENCH_MEM="${BENCH_MEM:-4G}"
 # fit BENCH_LIMIT_MEM. A check caps its lane at BENCH_CHECK_MEM (or the
 # family's `memory`) and zpx at 256M; an edge run caps its lane at 2G (pyOpenMS
 # holds 1.5 GiB on the 8 MiB sequence line).
-BENCH_CHECK_CORES="${BENCH_CHECK_CORES:-16}"
+BENCH_CHECK_CORES="${BENCH_CHECK_CORES:-8}"
 BENCH_CHECK_MEM="${BENCH_CHECK_MEM:-1G}"
 CHECK_ZPX_MEM=256M EDGE_MEM=2G
 BENCH_MAX_CORES="${BENCH_MAX_CORES:-8}"
@@ -484,6 +484,7 @@ validate() {
     [[ -n "$JOB" ]] || errs+=("job is not declared")
     [[ -n "$TRUTH" ]] || errs+=("truth is not declared")
     [[ "$BENCH_CHECK_CORES" =~ ^[1-9][0-9]*$ ]] || errs+=("BENCH_CHECK_CORES must be a positive count")
+    [[ ! "$BENCH_CHECK_CORES$BENCH_LIMIT_CORES" =~ ^[0-9]+$ ]] || ((BENCH_CHECK_CORES <= BENCH_LIMIT_CORES)) || errs+=("BENCH_CHECK_CORES $BENCH_CHECK_CORES is above BENCH_LIMIT_CORES ($BENCH_LIMIT_CORES)")
     check_size BENCH_CHECK_MEM "$BENCH_CHECK_MEM"
     [[ "$BENCH_CPU" =~ ^[0-9]+$ ]] || errs+=("BENCH_CPU must be a CPU number")
     if [[ "$BENCH_MAX_CORES" =~ ^[1-9][0-9]*$ && "$BENCH_LIMIT_CORES" =~ ^[1-9][0-9]*$ ]]; then
@@ -1133,7 +1134,7 @@ check_passed() { # family case path params lane
     [[ "$(check_status "$1" "$5" "$outcome" "$causes")" == pass ]]
 }
 
-# Every lane of the edge family on every edge input (bench/lib/edges), with
+# Every lane of the edge family on every edge input (make_edges writes them), with
 # the family's compare command. A lane's verdict is right when it accepts a
 # valid input and rejects a malformed one, wrong when it accepts a malformed
 # one with exit 0, refused when it rejects a valid one, crash on a signal, and

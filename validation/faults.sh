@@ -1,0 +1,69 @@
+# Faults: when the system refuses a job, the job stops with status 1 and a
+# diagnostic, or with 141 and no diagnostic when the reader of its output
+# leaves, and removes its scratch directory either way. The stage runs the
+# Debug build; the release stage runs the same faults on the ReleaseFast build.
+fault_verdict() { # label expected status
+    local detail=""
+    [[ "$3" == "$2" ]] || detail="exits $3, not $2: $(head -c 200 -- "$CASE_WORK/err")"
+    if [[ -z "$detail" && "$2" == 1 ]] && ! grep -q '^error: ' -- "$CASE_WORK/err"; then detail="no diagnostic on stderr"; fi
+    if [[ -z "$detail" && "$2" == 141 && -s "$CASE_WORK/err" ]]; then detail="writes to stderr: $(head -c 200 -- "$CASE_WORK/err")"; fi
+    if [[ -z "$detail" ]] && scratch_left; then detail="scratch left under $TMPDIR"; fi
+    if [[ -z "$detail" ]]; then report pass "$1"; else report fail "$1" "$detail"; fi
+}
+stage_faults() { faults_of "$DEBUG"; }
+faults_of() { # binary
+    local zpx="$1" name status
+    local -A arguments=()
+    input "${TIERS[0]}" || return 0
+    for name in "${CASES[@]}"; do arguments[${name%%|*}]="${name##*|}"; done
+
+    # The scratch disk fills: a file-size limit of 64 KiB, with its signal
+    # ignored so that the write fails as it does on a full disk.
+    for name in space decoy-entrap; do
+        case_begin
+        case_argv "${arguments[$name]}" "$INPUT"
+        status=0
+        (trap '' XFSZ; ulimit -f 64; exec "$zpx" "${ARGV[@]}") >/dev/null 2>"$CASE_WORK/err" || status=$?
+        fault_verdict "$name, scratch disk full" 1 "$status"
+        case_done
+    done
+
+    # The scratch parent is missing, then not writable.
+    case_begin
+    case_argv "${arguments[space]}" "$INPUT"
+    status=0
+    TMPDIR="$CASE_WORK/absent" "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err" || status=$?
+    fault_verdict "space, scratch parent missing" 1 "$status"
+    chmod 555 -- "$TMPDIR"
+    status=0
+    "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err" || status=$?
+    chmod 755 -- "$TMPDIR"
+    fault_verdict "space, scratch parent read-only" 1 "$status"
+    case_done
+
+    # The reader of the output leaves after its first 64 KiB.
+    for name in digest-rows decoy-reverse space; do
+        case_begin
+        case_argv "${arguments[$name]}" "$INPUT"
+        set +e
+        "$zpx" "${ARGV[@]}" 2>"$CASE_WORK/err" | head -c 65536 >/dev/null
+        status="${PIPESTATUS[0]}"
+        set -e
+        fault_verdict "$name, reader leaves early" 141 "$status"
+        case_done
+    done
+
+    # The output device is full.
+    if [[ ! -c /dev/full ]]; then
+        report skip "output device full" "needs /dev/full"
+        return 0
+    fi
+    for name in digest-rows space; do
+        case_begin
+        case_argv "${arguments[$name]}" "$INPUT"
+        status=0
+        "$zpx" "${ARGV[@]}" >/dev/full 2>"$CASE_WORK/err" || status=$?
+        fault_verdict "$name, output device full" 1 "$status"
+        case_done
+    done
+}

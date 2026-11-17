@@ -1,0 +1,36 @@
+# Memory, in the ReleaseFast build: each job's peak resident memory stays within what its --help states,
+# on every input. The limit is the same for the human proteome and for whole
+# Swiss-Prot, 21 times as large: a job that grows with its input fails here.
+stage_memory() {
+    local tier spec name limit args status peak
+    [[ -x /usr/bin/time ]] || { report skip "peak memory" "needs GNU time at /usr/bin/time"; return 0; }
+    for tier in "${TIERS[@]}"; do
+        input "$tier" || continue
+        case_begin
+        for spec in "${CASES[@]}"; do
+            IFS='|' read -r name _ _ args <<<"$spec"
+            case_argv "$args" "$INPUT"
+            while (($(jobs -rp | wc -l) >= JOBS)); do wait -n || true; done
+            (
+                status=0
+                /usr/bin/time -f '%M' -o "$CASE_WORK/peak.$name" "$RELEASE" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err.$name" || status=$?
+                printf '%s\n' "$status" >"$CASE_WORK/status.$name"
+            ) &
+        done
+        wait
+        for spec in "${CASES[@]}"; do
+            IFS='|' read -r name _ limit _ <<<"$spec"
+            status="$(cat -- "$CASE_WORK/status.$name")"
+            peak="$(tail -n 1 -- "$CASE_WORK/peak.$name")"
+            if [[ "$status" != 0 ]]; then
+                report fail "$tier $name" "exits $status: $(head -c 200 -- "$CASE_WORK/err.$name")"
+            elif ((peak > limit * 1024)); then
+                report fail "$tier $name" "peak $((peak / 1024)) MiB is over its $limit MiB"
+            else
+                report pass "$tier $name" "peak $(awk -v k="$peak" 'BEGIN { printf "%.1f", k / 1024 }') of $limit MiB"
+            fi
+        done
+        if scratch_left; then report fail "$tier scratch" "left under $TMPDIR"; fi
+        case_done
+    done
+}

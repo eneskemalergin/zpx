@@ -1,32 +1,21 @@
-# Repository tools
+# Comparison tools
 
-The scripts in this directory check the repository and install the comparison tools the benchmarks in [bench/](../bench/README.md) time. They are separate from the `zpx` runtime.
+The peers zpx is compared with: the scripts here install them at pinned versions and adapt them, so that the benchmarks in [bench/](../bench/README.md) can check their output against zpx's and time them. They are separate from the `zpx` runtime, and nothing here checks zpx itself; [validation/](../validation/README.md) does.
 
-## Check the repository
-
-Set `ZIG` to an absolute path to Zig 0.16.0:
-
-```bash
-ZIG=/path/to/zig-0.16.0/zig tools/check.sh
-```
-
-`check.sh` checks formatting, runs Debug and ReleaseFast tests, verifies that ReleaseSmall is rejected, builds the stripped ReleaseFast executable, and checks its CLI behavior. Its fixtures cover every command: digestion and its formats, modifications and peptidoforms, profile inspection, rule comparison, custom rules, decoy output and its report, database checks, the search space, file and stdin input, diagnostics, and output failures. The output-failure checks use Linux `/dev/full`.
-
-The script accepts no arguments and builds from the existing checkout. It does not install comparison tools or compare their results with `zpx`.
-
-## Install comparison tools
+## Install
 
 ```bash
 tools/install.sh all
 tools/install.sh --check all
 ```
 
-Use `python`, `sage`, `openms`, `crux`, `seqkit`, or `decoypyrat` instead of `all` to select one installation. Both scripts resolve the repository from their own location. `install.sh --check` verifies existing installations using version checks and small digestion fixtures; it does not download or rebuild them.
+Use `python`, `sage`, `openms`, `crux`, `seqkit`, `decoypyrat`, or `cleaver` instead of `all` to select one installation. The script resolves the repository from its own location. `install.sh --check` verifies existing installations using version checks and small digestion fixtures; it does not download or rebuild them.
 
 - [requirements.txt](requirements.txt) pins Pyteomics, pyOpenMS, AlphaBase (with its `numba` extra), RPG, matplotlib, and their Python dependencies.
-- [versions.sh](versions.sh) pins the Sage and OpenMS source revisions, the Crux and seqkit release archives, and the DecoyPyrat source, each with its SHA-256, plus expected executable versions and OpenMS's native dependency packages.
-- [adapters/sage/](adapters/sage/) contains two callers of `sage-core` and their Cargo lockfile: `sage-digest`, Sage's digest alone, and `sage-space`, Sage's peptide database build without its fragment index.
-- [adapters/python/](adapters/python/) holds the Python lanes: `digest.py`, `decoy.py`, `check.py`, and `forms.py`, each running one job with Pyteomics, pyOpenMS, or (for `digest.py`) AlphaBase.
+- [versions.sh](versions.sh) pins the Sage and OpenMS source revisions, the Crux and seqkit release archives, the DecoyPyrat source, and Bioconductor's cleaver source package, each with its SHA-256, plus expected executable versions and OpenMS's native dependency packages.
+- [adapters/sage/](adapters/sage/) contains two callers of `sage-core` and their Cargo lockfile: `sage-digest`, Sage's digest alone, and `sage-space`, Sage's peptide database build without its fragment index, with `space.sh`, which writes the database settings `sage-space` reads.
+- [adapters/python/](adapters/python/) holds the Python lanes: `digest.py`, `decoy.py`, `check.py`, `forms.py`, and `overlap.py`, each running one job with Pyteomics, pyOpenMS, or (for `digest.py`) AlphaBase. `rules.py` writes the cleavage sites of Pyteomics' and OpenMS's rule expressions. They are Python because those peers are Python libraries.
+- [adapters/r/](adapters/r/) holds `cleaver.R`, which writes the cleavage sites of Bioconductor's cleaver from the package's own R sources. cleaver is not installed into R and needs `Rscript` alone; only the rule check of [validation/](../validation/README.md) runs it, once, since R is the slowest peer here.
 
 The installed executables are linked from `tools/bin/`: `sage`, `sage-digest`, `sage-space`, OpenMS's `Digestor`, `DecoyDatabase`, and `FileInfo`, `crux`, `seqkit`, `decoypyrat` (a wrapper that runs its script with the tools Python), and `rpg`.
 
@@ -34,7 +23,7 @@ Python installation needs `uv` and an interpreter with compatible wheels. Sage i
 
 The default OpenMS dependency recipe requires Fedora 44 x86_64, with `dnf`, `rpmkeys`, `rpm2cpio`, and `cpio`. It verifies downloaded RPM signatures and unpacks dependencies locally. OpenMS 3.6 also needs Apache Arrow and Parquet 23 or newer, linked shared; the build turns off its Bruker and Thermo raw-file readers, which would fetch more code at configure time, and still fetches three pinned header-only libraries (pylmcf, wnet, wnetalign) while it configures. Set `OPENMS_PREFIX` to an existing development-dependency prefix to use another setup. The recipe does not install system packages.
 
-`TOOL_JOBS` sets parallel build jobs (default 8). `PYTHON` selects the interpreter used to create the Python environment. Installation does not activate an environment or change shell startup files.
+`TOOL_JOBS` sets parallel build jobs (default 4). `PYTHON` selects the interpreter used to create the Python environment. Installation does not activate an environment or change shell startup files.
 
 Each installation must pass its checks before executable links are created. The installer rejects an existing non-symlink at a link destination and prevents concurrent installations. Run installation separately from comparisons because rebuilding changes the executables being used.
 

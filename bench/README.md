@@ -16,7 +16,7 @@ Each suite runs one zpx job beside the tools that do the same job in other prote
 ## Levels
 
 - **Routine** (the default): the families run on every version or feature, a few minutes a suite.
-- **Heavy** (`BENCH_LEVEL=heavy`): adds the large inputs, such as whole Swiss-Prot and semi-specific spaces, where a peer needs tens of GiB.
+- **Heavy** (`BENCH_LEVEL=heavy`): adds the search spaces of whole Swiss-Prot and of semi-specific digestion, where a peer needs tens of GiB. The other suites run whole Swiss-Prot at the routine level.
 
 ## Run
 
@@ -31,6 +31,6 @@ Each `run.sh` takes a mode: `init` checks the tools, inputs, and machine; `check
 
 ## How the suites measure
 
-- Every command runs on one CPU (`BENCH_CPU`, default 4), with its child processes, under a memory cap; zpx is single-threaded, and every other tool runs with one thread where it has the option.
+- Every command runs on one CPU (`BENCH_CPU` names it, by default CPU 4), with its child processes, under a memory cap; zpx is single-threaded, and every other tool runs with one thread where it has the option.
 - zebrac starts each command without a shell; a tool that only writes files writes them to scratch.
 - The inputs are UniProt reference proteomes and Swiss-Prot in nested size tiers (`bench/lib/corpus/`), and synthetic shapes that each change one property a reader depends on (`bench/lib/shapes/`).

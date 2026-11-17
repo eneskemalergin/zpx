@@ -7,8 +7,8 @@ tools_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$tools_dir/versions.sh"
 
 usage() {
-    printf '%s\n' 'Usage: tools/install.sh [all|python|sage|openms|crux|seqkit|decoypyrat]' \
-        '       tools/install.sh --check [all|python|sage|openms|crux|seqkit|decoypyrat]' \
+    printf '%s\n' 'Usage: tools/install.sh [all|python|sage|openms|crux|seqkit|decoypyrat|cleaver]' \
+        '       tools/install.sh --check [all|python|sage|openms|crux|seqkit|decoypyrat|cleaver]' \
         'Builds local peers; --check runs version and digestion checks without installing.'
 }
 
@@ -22,7 +22,7 @@ if [[ ${1:-} == --help ]]; then usage; exit 0; fi
 if [[ ${1:-} == --check ]]; then check_only=true; shift; fi
 peer=${1:-all}
 [[ $# -le 1 ]] || { usage >&2; exit 2; }
-case $peer in all|python|sage|openms|crux|seqkit|decoypyrat) ;; *) usage >&2; exit 2 ;; esac
+case $peer in all|python|sage|openms|crux|seqkit|decoypyrat|cleaver) ;; *) usage >&2; exit 2 ;; esac
 jobs=${TOOL_JOBS:-4}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail 'TOOL_JOBS must be a positive integer'
 
@@ -363,6 +363,35 @@ install_decoypyrat() {
     publish "$dest/decoypyrat" decoypyrat
 }
 
+# cleaver is an R package. Only its rule table and site finder are used, read from its sources by
+# tools/adapters/r/cleaver.R, so nothing is built or installed into R.
+check_cleaver() {
+    local src=$tools_dir/src/cleaver-$CLEAVER_VERSION
+    grep -qx "Version: $CLEAVER_VERSION" "$src/DESCRIPTION" || fail 'unexpected cleaver source'
+    grep -qx "git_last_commit: $CLEAVER_COMMIT" "$src/DESCRIPTION" || fail 'unexpected cleaver revision'
+    command -v Rscript > /dev/null || fail 'cleaver needs Rscript'
+    printf 'trypsin\n' > "$check_dir/cleaver-rules"
+    printf 'AKAKRPA\n' > "$check_dir/cleaver-sequences"
+    Rscript --vanilla "$tools_dir/adapters/r/cleaver.R" "$src/R" "$check_dir/cleaver-rules" \
+        "$check_dir/cleaver-sequences" > "$check_dir/cleaver.out"
+    [[ $(tail -n 1 "$check_dir/cleaver.out") == $'sites\tcleaver\ttrypsin\t0\t2,4' ]] || fail 'unexpected cleaver sites'
+    printf '%s\n' 'cleaver: version, revision, and trypsin site checks passed'
+}
+
+install_cleaver() {
+    local archive_dir=$tools_dir/build/downloads/cleaver-$CLEAVER_VERSION file=${CLEAVER_URL##*/}
+    fetch_pinned "$CLEAVER_URL" "$CLEAVER_SHA256" "$archive_dir" "$file"
+    local src=$tools_dir/src/cleaver-$CLEAVER_VERSION
+    if [[ ! -d $src ]]; then
+        local unpack=$src.part
+        [[ ! -e $unpack ]] || fail "an earlier unpack failed; remove $unpack and run again"
+        mkdir "$unpack"
+        tar -xzf "$archive_dir/$file" -C "$unpack" --strip-components=1 cleaver/DESCRIPTION cleaver/R
+        mv -- "$unpack" "$src"
+    fi
+    check_cleaver
+}
+
 if ! $check_only; then
     mkdir -p "$tools_dir/bin" "$tools_dir/src" "$tools_dir/build/downloads"
     exec 9> "$tools_dir/build/install.lock"
@@ -370,7 +399,7 @@ if ! $check_only; then
 fi
 
 peers=("$peer")
-if [[ $peer == all ]]; then peers=(python sage openms crux seqkit decoypyrat); fi
+if [[ $peer == all ]]; then peers=(python sage openms crux seqkit decoypyrat cleaver); fi
 for peer in "${peers[@]}"; do
     if $check_only; then
         case $peer in
@@ -380,6 +409,7 @@ for peer in "${peers[@]}"; do
             crux) check_crux "$tools_dir/bin/crux" ;;
             seqkit) check_seqkit "$tools_dir/bin/seqkit" ;;
             decoypyrat) check_decoypyrat "$tools_dir/bin/decoypyrat" ;;
+            cleaver) check_cleaver ;;
         esac
     else
         "install_$peer"

@@ -555,7 +555,7 @@ test "[cli] - [profile listing]: writes canonical semantic and source metadata" 
     try std.testing.expect(std.mem.indexOf(
         u8,
         result.stdout,
-        "Pyteomics expasy_rules:pyteomics:trypsin@5.0.1",
+        "Pyteomics expasy_rules:pyteomics:trypsin@5.0.2",
     ) != null);
 }
 
@@ -599,7 +599,7 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    relation: equivalent\n" ++
             "    source: Pyteomics psims_rules\n" ++
             "    selector: Trypsin/P\n" ++
-            "    revision: 5.0.1\n" ++
+            "    revision: 5.0.2\n" ++
             "    expression: (?<=[KR])\n" ++
             "    note: root terminal policy is explicit\n" ++
             "  [2]\n" ++
@@ -607,7 +607,7 @@ test "[cli] - [profile inspection]: writes the resolved rule, policy, and eviden
             "    relation: equivalent\n" ++
             "    source: Sage adapter\n" ++
             "    selector: sage:trypsin_p\n" ++
-            "    revision: v0.14.7@99407db6\n" ++
+            "    revision: v0.15.0-beta.2@df921995\n" ++
             "    expression: cut after KR; no suffix restriction\n" ++
             "    note: Sage additionally deduplicates peptide strings per protein\n",
         result.stdout,

@@ -8,7 +8,7 @@ src/mods/unimod.zig, "the zpx Unimod table", is derived from Unimod
 (https://www.unimod.org), Copyright (C) 2002-2006 Unimod, which is distributed under the
 Design Science License; a copy of that license is in DSL.txt. The table is a derivative work
 distributed under the same license. It was generated from the Unimod snapshot of 2026-02-17
-(unimod.xml) on 2026-10-13 by tools/unimod/generate.zig, which keeps each record's accession, PSI-MS name,
+(unimod.xml) on 2026-10-13 by src/mods/generate.zig, which keeps each record's accession, PSI-MS name,
 monoisotopic mass, elemental composition, and sites, and leaves out everything else. The rest of
 zpx is not derived from Unimod; its aggregation with the table does not bring it under the
 Design Science License.

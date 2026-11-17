@@ -468,7 +468,7 @@ test "[unit] - [profile catalog]: writes canonical metadata and source evidence"
         "name\tkind\tsummary\tevidence\n" ++
             "trypsin\tcontext\tafter KR; block P; allow WKP and MRP\t",
     ));
-    try std.testing.expect(std.mem.indexOf(u8, text, "Pyteomics expasy_rules:pyteomics:trypsin@5.0.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Pyteomics expasy_rules:pyteomics:trypsin@5.0.2") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "OpenMS Enzymes.xml:Trypsin") != null);
     var lines = std.mem.splitScalar(u8, text, '\n');
     _ = lines.next();

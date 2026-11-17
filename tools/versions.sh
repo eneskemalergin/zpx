@@ -27,6 +27,11 @@ DECOYPYRAT_COMMIT=3c184c35d2dbf0c8fa26d7ee82af546eb11e250c
 DECOYPYRAT_URL=https://github.com/wtsi-proteomics/DecoyPYrat/archive/$DECOYPYRAT_COMMIT.tar.gz
 DECOYPYRAT_SHA256=9407f54e695fb1c7405b3cf021a65f256b6483aa6db9e2bbfb610400dc13dc8a
 
+CLEAVER_VERSION=1.50.0
+CLEAVER_COMMIT=cdc76db
+CLEAVER_URL=https://bioconductor.org/packages/3.23/bioc/src/contrib/cleaver_1.50.0.tar.gz
+CLEAVER_SHA256=a34d8d004a2ecb20337a2ef44af7567fd69012862e5909f1c2690c22850bac9e
+
 OPENMS_RPMS=(
     qt6-qtbase-devel-6.11.2-2.fc44.x86_64
     qt6-qtbase-6.11.2-2.fc44.x86_64

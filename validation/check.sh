@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# -ne 0 ]]; then
-    printf '%s\n' 'usage: tools/check.sh' >&2
+    printf '%s\n' 'usage: validation/check.sh' >&2
     exit 2
 fi
 
@@ -29,7 +29,7 @@ cd -- "$root_dir"
 
 # --- Toolchain and build checks ---
 
-"$ZIG" fmt --check src tests examples tools/unimod build.zig build.zig.zon
+"$ZIG" fmt --check src tests examples build.zig build.zig.zon
 "$ZIG" build test --summary all
 "$ZIG" build test -Doptimize=ReleaseFast --summary all
 set +e

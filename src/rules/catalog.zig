@@ -489,7 +489,7 @@ const CASPASE_10_SEMANTIC = contextSemantic(
     &.{},
 );
 
-const OPENMS_REVISION = "release/3.5.0@c49149d";
+const OPENMS_REVISION = "v3.6.0@5d5cbff";
 
 // --- Rule catalog ---
 
@@ -546,7 +546,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
                 .equivalent,
                 "Pyteomics psims_rules",
                 "Trypsin/P",
-                "5.0.1",
+                "5.0.2",
                 "(?<=[KR])",
                 "root terminal policy is explicit",
             ),
@@ -604,7 +604,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
                 .equivalent,
                 "Pyteomics psims_rules",
                 "Lys-C",
-                "5.0.1",
+                "5.0.2",
                 "(?<=K)(?!P)",
                 "root terminal policy is explicit",
             ),
@@ -1139,7 +1139,7 @@ fn pyteomicsEvidence(
         relation,
         "Pyteomics expasy_rules",
         selector,
-        "5.0.1",
+        "5.0.2",
         expression,
         note,
     );
@@ -1213,7 +1213,7 @@ fn sageEvidence(
         relation,
         "Sage adapter",
         selector,
-        "v0.14.7@99407db6",
+        "v0.15.0-beta.2@df921995",
         expression,
         note,
     );

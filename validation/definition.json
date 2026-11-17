@@ -1,0 +1,2 @@
+{"schema": "zpx.definition.v2", "rule": "trypsin", "missed": 2, "length": {"min": 7, "max": 50},
+ "fixed": ["[Carbamidomethyl]@C"], "variable": ["[Oxidation]@M"], "max_variable": 2}
