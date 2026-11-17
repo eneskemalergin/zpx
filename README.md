@@ -40,7 +40,7 @@ The executable is `zpx`:
 A definition file holds the settings that define a peptide set, so the commands that take one agree on it. The examples below use this one as `peptides.json`:
 
 ```json
-{"schema": "zpx.definition.v2", "rule": "trypsin", "missed": 2, "length": {"min": 7, "max": 50},
+{"schema": "zpx.definition.v3", "rule": "trypsin", "missed": 2, "length": {"min": 7, "max": 50},
  "fixed": ["[Carbamidomethyl]@C"], "variable": ["[Oxidation]@M"], "max_variable": 2}
 ```
 
@@ -64,9 +64,9 @@ Every command exits 0 on success, 1 when it fails, 2 for a usage error, and 141 
 
 ## Definition files
 
-A `zpx.definition.v2` JSON object. Unknown fields and repeated keys are refused, and errors name the field path.
+A `zpx.definition.v3` JSON object. Unknown fields and repeated keys are refused, and errors name the field path. Every command checks the whole definition, also the fields it does not use.
 
-- `schema`: `"zpx.definition.v2"`, required. A `zpx.definition.v1` document is still read.
+- `schema`: `"zpx.definition.v3"`, required. A `zpx.definition.v2` document, which has every field below but `decoys` and `identity`, is still read.
 - `rule`: required; a profile name (`"trypsin"`) or a rule object as below.
 - `specificity`: `"full"` (default), `"semi"`, or `"none"`.
 - `missed`: missed cleavages, 0 by default; not with `"none"`.
@@ -76,6 +76,8 @@ A `zpx.definition.v2` JSON object. Unknown fields and repeated keys are refused,
 - `ambiguity`: `"skip"` (default) leaves out the peptides that need a mass and hold B, J, X, or Z; `"reject"` leaves out every record holding one.
 - `fixed`, `variable`: arrays of modifications written as above; `max_variable` (0 to 5) is required with `variable`.
 - `strict_sites`: refuse a Unimod modification on a position none of its Unimod sites covers; `false` by default.
+- `decoys`: the peptide-level decoys of the search space, `{"method": "enzyme-reverse", "collisions": "flag"}`; `method` may be `"none"`. Not stated by default, and `zpx space` then takes `--decoys`.
+- `identity`: `"il"` reads I as L when a decoy is compared with the targets, `"exact"` compares residues as written. Not stated by default, and `zpx space` then takes `--identity`.
 
 ## Rule files
 

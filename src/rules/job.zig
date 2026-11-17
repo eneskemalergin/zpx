@@ -83,6 +83,8 @@ fn writeSettings(writer: *std.Io.Writer, set: *const Definition) !void {
     for (plan.declarationTexts(.variable, &texts)) |text| try writer.print("  variable: {s}\n", .{text});
     if (plan.hasVariable()) try writer.print("  max_variable: {d}\n", .{plan.max_variable});
     if (!plan.isEmpty()) try writer.print("  strict_sites: {}\n", .{plan.strict_sites});
+    if (set.decoys) |decoys| try writer.print("  decoys: {s}, collisions {s}\n", .{ @tagName(decoys.method), @tagName(decoys.collisions) });
+    if (set.identity) |policy| try writer.print("  identity: {s}\n", .{@tagName(policy)});
 }
 
 fn writeRule(writer: *std.Io.Writer, compiled: rules.Rule) !void {
@@ -230,6 +232,20 @@ test "[unit] - [profile inspection]: a catalog profile explains with its summary
     try std.testing.expectEqual(profile.definition.evidence.len, std.mem.count(u8, text, "    class: "));
     try std.testing.expect(std.mem.indexOf(u8, text, "policy:") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "settings:") == null);
+}
+
+test "[unit] - [profile inspection]: a definition's settings follow, with its decoys and identity when it states them" {
+    const definition = @import("definition");
+    const trypsin = try rules.resolve("trypsin");
+    var buffer: [4096]u8 = undefined;
+    const open = try definition.init(.{ .rule = trypsin, .missed = 2, .length = .{ .min = 7 } }, null);
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeExplanation(&writer, trypsin, &open);
+    try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "settings:\n  specificity: full\n  missed: 2\n  length: 7:\n  initiator_met: false\n  ambiguity: skip\n"));
+    const stated = try definition.init(.{ .rule = trypsin, .decoys = .{ .method = .none }, .identity = .exact }, null);
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeExplanation(&writer, trypsin, &stated);
+    try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "  ambiguity: skip\n  decoys: none, collisions flag\n  identity: exact\n"));
 }
 
 test "[unit] - [profile inspection]: a flag rule explains with no summary and the project's record alone" {

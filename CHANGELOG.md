@@ -16,6 +16,6 @@ The first public release of zpx, a streaming Zig library and command line that t
 - **Decoys** (`zpx decoy`): target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminant, entrapment, and decoy inputs, shuffled-peptide entrapment proteins, and a JSON report of the target-decoy peptide overlap.
 - **Database checks** (`zpx check`): malformed records with their line and column, the residue census, duplicate identifiers and sequences, decoy tags, and per-role peptide counts, as a JSON report.
 - **Search space** (`zpx space`): every distinct target peptidoform of a definition with its exact mass, the proteins that hold it, its peptide-level decoy, and whether that decoy equals a target; counts before the build.
-- **Definition files**: one `zpx.definition.v2` JSON document holds the settings that define a peptide set, so the commands that take one agree on it.
+- **Definition files**: one `zpx.definition.v3` JSON document holds the settings that define a peptide set, the search space's decoys and identity policy included, so the commands that take one agree on it.
 - **Library**: the same jobs as the `zpx` Zig package module, with example programs under `examples/`.
 - **Flat memory**: a job whose answer spans the whole database groups and sorts on scratch disk in fixed memory; `--in-memory` keeps that data in memory instead.

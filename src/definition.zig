@@ -1,11 +1,11 @@
 //! The set definition: one value with every setting that decides a peptide set, the one
 //! validator that makes it from options, a file, or a caller's fields, and the definition file.
 //!
-//! `zpx.definition.v2` and `zpx.definition.v1` documents hold one complete definition in one JSON
-//! file. Version 2 declares modifications in ProForma 2.1's global form (`fixed`, `variable`,
-//! `max_variable`); version 1's `fixed_mods` read as fixed mass deltas. Unknown fields and
-//! duplicate keys are rejected; omitted optional fields take the same defaults as the
-//! command-line options.
+//! A `zpx.definition.v3` document holds one complete definition in one JSON file, with
+//! modifications in ProForma 2.1's global form (`fixed`, `variable`, `max_variable`), the
+//! peptide-level decoys (`decoys`), and the identity policy (`identity`). `zpx.definition.v2`,
+//! which has neither of the last two, is still read. Unknown fields and duplicate keys are
+//! rejected; omitted optional fields take the same defaults as the command-line options.
 
 const std = @import("std");
 
@@ -17,8 +17,9 @@ const mods = @import("mods");
 const rules = @import("rules");
 const transform = @import("transform");
 
-pub const SCHEMA = "zpx.definition.v2";
-pub const SCHEMA_V1 = "zpx.definition.v1";
+pub const SCHEMA = "zpx.definition.v3";
+/// The schema before `decoys` and `identity`, still read.
+pub const SCHEMA_V2 = "zpx.definition.v2";
 
 /// The largest document read from a file, in bytes.
 pub const MAX_BYTES: usize = 1 << 20;
@@ -262,15 +263,14 @@ pub fn parse(
         else => return invalid(diagnostic, "$", "expected an object"),
     };
     const schema = object.get("schema") orelse return invalid(diagnostic, "schema", "required field");
-    const version: u8 = if (schema != .string)
-        return invalid(diagnostic, "schema", "expected zpx.definition.v2 or zpx.definition.v1")
-    else if (std.mem.eql(u8, schema.string, SCHEMA))
-        2
-    else if (std.mem.eql(u8, schema.string, SCHEMA_V1))
-        1
-    else
-        return invalid(diagnostic, "schema", "expected zpx.definition.v2 or zpx.definition.v1");
-    try rejectUnknownKeys(&object, if (version == 2) KEYS[0..] else KEYS_V1[0..], null, diagnostic);
+    const expected = "expected zpx.definition.v3 or zpx.definition.v2";
+    if (schema != .string) return invalid(diagnostic, "schema", expected);
+    const current = std.mem.eql(u8, schema.string, SCHEMA);
+    if (!current and !std.mem.eql(u8, schema.string, SCHEMA_V2)) {
+        const retired = std.mem.eql(u8, schema.string, "zpx.definition.v1");
+        return invalid(diagnostic, "schema", if (retired) "zpx.definition.v1 is no longer read; write zpx.definition.v3" else expected);
+    }
+    try rejectUnknownKeys(&object, if (current) KEYS[0..] else KEYS_V2[0..], null, diagnostic);
 
     const rule_value = object.get("rule") orelse return invalid(diagnostic, "rule", "required field");
     var owned_rule: ?rules.OwnedRule = null;
@@ -335,20 +335,38 @@ pub fn parse(
         fields.mass = window;
     }
     var declarations: std.ArrayList(Declaration) = .empty;
-    if (version == 1) {
-        try parseFixedMods(document_allocator, &object, fields.mass != null, &declarations, diagnostic);
-    } else {
-        try parseModifications(document_allocator, &object, &fields, &declarations, diagnostic);
-    }
+    try parseModifications(document_allocator, &object, &fields, &declarations, diagnostic);
     fields.modifications = declarations.items;
+    // Null states nothing, as an absent field does.
+    if (object.get("decoys")) |field| switch (field) {
+        .null => {},
+        .object => |decoys| {
+            try rejectUnknownKeys(&decoys, DECOYS_KEYS[0..], "decoys", diagnostic);
+            var stated: Decoys = .{};
+            if (decoys.get("method")) |method| {
+                if (method != .string) return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse or none");
+                stated.method = std.meta.stringToEnum(Decoys.Method, method.string) orelse
+                    return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse or none");
+            }
+            if (decoys.get("collisions")) |collisions| {
+                if (collisions != .string) return invalidIn(diagnostic, "decoys", "collisions", "expected flag");
+                stated.collisions = std.meta.stringToEnum(Decoys.Collisions, collisions.string) orelse
+                    return invalidIn(diagnostic, "decoys", "collisions", "expected flag");
+            }
+            fields.decoys = stated;
+        },
+        else => return invalid(diagnostic, "decoys", "expected an object or null"),
+    };
+    if (object.get("identity")) |field| switch (field) {
+        .null => {},
+        .string => |name| fields.identity = std.meta.stringToEnum(identity.Policy, name) orelse
+            return invalid(diagnostic, "identity", "expected exact, il, or null"),
+        else => return invalid(diagnostic, "identity", "expected exact, il, or null"),
+    };
 
     fields.owned_rule = owned_rule;
     var fault: Fault = .{};
-    const result = init(fields, &fault) catch {
-        // Version 1 names its one modification field, with one message for every fault of it.
-        if (version == 1 and std.mem.eql(u8, fault.key, "fixed")) return invalid(diagnostic, "fixed_mods", FIXED_MODS_MESSAGE);
-        return invalidIn(diagnostic, fault.parent, fault.key, fault.message);
-    };
+    const result = init(fields, &fault) catch return invalidIn(diagnostic, fault.parent, fault.key, fault.message);
     // The definition owns the rule now.
     owned_rule = null;
     return result;
@@ -367,8 +385,9 @@ pub fn modificationMessage(err: mods.PlanError) []const u8 {
     };
 }
 
-const KEYS = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable", "strict_sites", "ambiguity" };
-const KEYS_V1 = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed_mods" };
+const KEYS_V2 = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable", "strict_sites", "ambiguity" };
+const KEYS = KEYS_V2 ++ [_][]const u8{ "decoys", "identity" };
+const DECOYS_KEYS = [_][]const u8{ "method", "collisions" };
 const LENGTH_KEYS = [_][]const u8{ "min", "max" };
 const MASS_KEYS = LENGTH_KEYS;
 
@@ -401,42 +420,6 @@ fn parseModifications(
         .bool => |value| value,
         else => return invalid(diagnostic, "strict_sites", "expected true or false"),
     };
-}
-
-const FIXED_MODS_MESSAGE = "expected residues A-Z with masses, each modified once, staying positive";
-
-/// Reads version 1's `fixed_mods` into `declarations`: each entry, residue letters with a signed
-/// mass, is the fixed modification `[+DELTA]@R,S` on its residues. It needs a mass window.
-fn parseFixedMods(
-    allocator: std.mem.Allocator,
-    object: *const std.json.ObjectMap,
-    has_mass: bool,
-    declarations: *std.ArrayList(Declaration),
-    diagnostic: ?*document.Diagnostic,
-) ParseError!void {
-    const field = object.get("fixed_mods") orelse return;
-    const entries = switch (field) {
-        .object => |entries| entries,
-        else => return invalid(diagnostic, "fixed_mods", "expected an object"),
-    };
-    if (!has_mass) return invalid(diagnostic, "fixed_mods", "requires mass");
-    var iterator = entries.iterator();
-    while (iterator.next()) |entry| {
-        const residues = entry.key_ptr.*;
-        const number = switch (entry.value_ptr.*) {
-            .number_string => |text| text,
-            else => return invalidIn(diagnostic, "fixed_mods", residues, "expected a number of daltons"),
-        };
-        _ = mass.parseSignedDaltons(number) catch
-            return invalidIn(diagnostic, "fixed_mods", residues, "expected at most nine decimal places");
-        var text: std.Io.Writer.Allocating = .init(allocator);
-        text.writer.print("[{s}{s}]@", .{ if (number[0] == '-') "" else "+", number }) catch return error.OutOfMemory;
-        for (residues, 0..) |letter, at| {
-            if (at > 0) text.writer.writeByte(',') catch return error.OutOfMemory;
-            text.writer.writeByte(letter) catch return error.OutOfMemory;
-        }
-        try declarations.append(allocator, .{ .kind = .fixed, .text = text.written() });
-    }
 }
 
 fn daltons(value: std.json.Value, key: []const u8, diagnostic: ?*document.Diagnostic) error{InvalidDefinitionFile}!mass.Mass {

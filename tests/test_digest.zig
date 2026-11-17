@@ -539,7 +539,7 @@ test "[integration] - [digest]: specificity and initiator rows match the reviewe
 
 test "[unit] - [definition file]: applies every field and the documented defaults" {
     var minimal = try definition.parse(std.testing.allocator,
-        \\{"schema":"zpx.definition.v1","rule":"trypsin"}
+        \\{"schema":"zpx.definition.v3","rule":"trypsin"}
     , null);
     defer minimal.deinit();
     try std.testing.expectEqualStrings("trypsin", minimal.rule.canonical_id);
@@ -550,6 +550,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     try std.testing.expect(!minimal.initiator_met);
     try std.testing.expectEqual(definition.Ambiguity.skip, minimal.ambiguity);
     try std.testing.expect(minimal.owned_rule == null);
+    try std.testing.expect(minimal.decoys == null and minimal.identity == null);
 
     var complete = try definition.parse(std.testing.allocator, @embedFile("data/digest-definition.json"), null);
     defer complete.deinit();
@@ -561,7 +562,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     try std.testing.expect(complete.initiator_met);
 
     var inline_rule = try definition.parse(std.testing.allocator,
-        \\{"schema":"zpx.definition.v1","specificity":"none","length":{"min":3,"max":null},
+        \\{"schema":"zpx.definition.v3","specificity":"none","length":{"min":3,"max":null},
         \\ "rule":{"schema":"zpx.rule.v1","name":"inline-k","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}}
     , null);
     defer inline_rule.deinit();
@@ -578,42 +579,66 @@ test "[unit] - [definition file]: applies every field and the documented default
     try std.testing.expectEqual(definition.Ambiguity.reject, rejecting.ambiguity);
 
     var masses = try definition.parse(std.testing.allocator,
-        \\{"schema":"zpx.definition.v1","rule":"trypsin","mass":{"min":500,"max":4999.999999999},"fixed_mods":{"C":57.021464,"ST":-0.5}}
+        \\{"schema":"zpx.definition.v3","rule":"trypsin","mass":{"min":500,"max":4999.999999999},"fixed":["[+57.021464]@C","[-0.5]@S,T"]}
     , null);
     defer masses.deinit();
     const window = masses.mass orelse return error.MissingMass;
     try std.testing.expectEqual(@as(mass.Mass, 500_000_000_000), window.min);
     try std.testing.expectEqual(@as(mass.Mass, 4_999_999_999_999), window.max);
-    // Fixed modifications live in the plan; each job applies them to its window.
+    // Fixed modifications on residues give the residue masses the window weighs by.
     const standard = mass.Residues.standard();
-    const residues = masses.modifications.residues();
+    const residues = masses.residues();
     try std.testing.expectEqual(standard.of('C') + 57_021_464_000, residues.of('C'));
     try std.testing.expectEqual(standard.of('S') - 500_000_000, residues.of('S'));
     try std.testing.expectEqual(standard.of('T') - 500_000_000, residues.of('T'));
     try std.testing.expectEqual(standard.of('K'), residues.of('K'));
 
     var open = try definition.parse(std.testing.allocator,
-        \\{"schema":"zpx.definition.v1","rule":"trypsin","mass":{"max":null}}
+        \\{"schema":"zpx.definition.v3","rule":"trypsin","mass":{"max":null}}
     , null);
     defer open.deinit();
     try std.testing.expectEqual(mass.Window{}, open.mass.?);
+
+    // The peptide-level decoys and the identity policy: stated, stated by their defaults, and
+    // null, which states nothing, as an absent field does.
+    var stated = try definition.parse(std.testing.allocator,
+        \\{"schema":"zpx.definition.v3","rule":"trypsin","decoys":{"method":"none","collisions":"flag"},"identity":"exact"}
+    , null);
+    defer stated.deinit();
+    try std.testing.expectEqual(definition.Decoys{ .method = .none, .collisions = .flag }, stated.decoys.?);
+    try std.testing.expect(stated.identity.? == .exact);
+    var defaulted = try definition.parse(std.testing.allocator,
+        \\{"schema":"zpx.definition.v3","rule":"trypsin","decoys":{},"identity":"il"}
+    , null);
+    defer defaulted.deinit();
+    try std.testing.expectEqual(definition.Decoys{ .method = .@"enzyme-reverse", .collisions = .flag }, defaulted.decoys.?);
+    try std.testing.expect(defaulted.identity.? == .il);
+    var unstated = try definition.parse(std.testing.allocator,
+        \\{"schema":"zpx.definition.v3","rule":"trypsin","decoys":null,"identity":null}
+    , null);
+    defer unstated.deinit();
+    try std.testing.expect(unstated.decoys == null and unstated.identity == null);
 }
 
 test "[failure] - [definition file]: reports the field path of each invalid document" {
     const prefix =
-        \\{"schema":"zpx.definition.v1","rule":"trypsin",
+        \\{"schema":"zpx.definition.v3","rule":"trypsin",
     ;
     const mass_message = "expected a non-negative number of daltons with at most nine decimal places";
-    const fixed_message = "expected residues A-Z with masses, each modified once, staying positive";
+    const schema_message = "expected zpx.definition.v3 or zpx.definition.v2";
     const cases = [_]struct { document: []const u8, field: ?[]const u8, message: ?[]const u8 }{
         .{ .document = "[]", .field = "$", .message = "expected an object" },
         .{ .document = "{}", .field = "schema", .message = "required field" },
-        .{ .document = "{\"schema\":\"zpx.rule.v1\"}", .field = "schema", .message = "expected zpx.definition.v2 or zpx.definition.v1" },
-        .{ .document = "{\"schema\":\"zpx.definition.v1\"}", .field = "rule", .message = "required field" },
-        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":7}", .field = "rule", .message = "expected a profile name or a zpx.rule.v1 object" },
-        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"Trypsin\"}", .field = "rule", .message = "expected a supported profile name" },
-        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":{\"schema\":\"zpx.rule.v1\"}}", .field = "rule.name", .message = "required field" },
-        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":[]}", .field = "rule", .message = "expected a profile name or a zpx.rule.v1 object" },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\"}", .field = "schema", .message = schema_message },
+        .{ .document = "{\"schema\":3}", .field = "schema", .message = schema_message },
+        .{ .document = "{\"schema\":\"zpx.definition.v4\",\"rule\":\"trypsin\"}", .field = "schema", .message = schema_message },
+        // Version 1 is named, so its reader knows what happened to the file.
+        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\"}", .field = "schema", .message = "zpx.definition.v1 is no longer read; write zpx.definition.v3" },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\"}", .field = "rule", .message = "required field" },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":7}", .field = "rule", .message = "expected a profile name or a zpx.rule.v1 object" },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":\"Trypsin\"}", .field = "rule", .message = "expected a supported profile name" },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":{\"schema\":\"zpx.rule.v1\"}}", .field = "rule.name", .message = "required field" },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":[]}", .field = "rule", .message = "expected a profile name or a zpx.rule.v1 object" },
         .{ .document = prefix ++ "\"specificity\":\"partial\"}", .field = "specificity", .message = "expected full, semi, or none" },
         .{ .document = prefix ++ "\"missed\":-1}", .field = "missed", .message = "expected a non-negative integer" },
         .{ .document = prefix ++ "\"missed\":1.5}", .field = "missed", .message = "expected a non-negative integer" },
@@ -634,18 +659,20 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
         .{ .document = prefix ++ "\"mass\":{\"max\":\"5000\"}}", .field = "mass.max", .message = mass_message },
         .{ .document = prefix ++ "\"mass\":{\"min\":500.5,\"max\":500.4}}", .field = "mass.max", .message = "expected null or at least min" },
         .{ .document = prefix ++ "\"mass\":{\"low\":500}}", .field = "mass.low", .message = "unknown field" },
-        .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "requires mass" },
-        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":[]}", .field = "fixed_mods", .message = "expected an object" },
-        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"C\":\"57\"}}", .field = "fixed_mods.C", .message = "expected a number of daltons" },
-        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"C\":57.0000000001}}", .field = "fixed_mods.C", .message = "expected at most nine decimal places" },
-        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"X\":1}}", .field = "fixed_mods", .message = fixed_message },
-        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"ST\":1,\"T\":2}}", .field = "fixed_mods", .message = fixed_message },
-        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"G\":-58}}", .field = "fixed_mods", .message = fixed_message },
-        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"\":1}}", .field = "fixed_mods", .message = fixed_message },
-        .{ .document = prefix ++ "\"mass\":{},\"fixed_mods\":{\"c\":1}}", .field = "fixed_mods", .message = fixed_message },
-        .{ .document = prefix ++ "\"rule\":\"lys-c\"}", .field = null, .message = null },
-        .{ .document = prefix ++ "\"ambiguity\":\"reject\"}", .field = "ambiguity", .message = "unknown field" },
-        .{ .document = "{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",\"ambiguity\":\"keep\"}", .field = "ambiguity", .message = "expected skip or reject" },
+        .{ .document = prefix ++ "\"decoys\":\"none\"}", .field = "decoys", .message = "expected an object or null" },
+        .{ .document = prefix ++ "\"decoys\":{\"method\":\"reverse\"}}", .field = "decoys.method", .message = "expected enzyme-reverse or none" },
+        .{ .document = prefix ++ "\"decoys\":{\"method\":1}}", .field = "decoys.method", .message = "expected enzyme-reverse or none" },
+        .{ .document = prefix ++ "\"decoys\":{\"collisions\":\"drop\"}}", .field = "decoys.collisions", .message = "expected flag" },
+        .{ .document = prefix ++ "\"decoys\":{\"seed\":1}}", .field = "decoys.seed", .message = "unknown field" },
+        .{ .document = prefix ++ "\"identity\":\"IL\"}", .field = "identity", .message = "expected exact, il, or null" },
+        .{ .document = prefix ++ "\"identity\":true}", .field = "identity", .message = "expected exact, il, or null" },
+        // The fields of version 3 are unknown to version 2.
+        .{ .document = "{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",\"decoys\":{}}", .field = "decoys", .message = "unknown field" },
+        .{ .document = "{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",\"identity\":\"il\"}", .field = "identity", .message = "unknown field" },
+        .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "unknown field" },
+        // The whole definition is checked: decoys against the rule, identity against the modifications.
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":\"formic-acid\",\"decoys\":{}}", .field = "decoys.method", .message = "needs a rule whose cleavage residues sit on one side" },
+        .{ .document = prefix ++ "\"fixed\":[\"[+1]@I\"],\"identity\":\"il\"}", .field = "identity", .message = "il needs I and L to weigh the same after fixed modifications" },
     };
     for (cases) |case| {
         var detail: DocumentDiagnostic = .{};
@@ -732,7 +759,29 @@ const DECLARATION_POOL = [_]definition.Declaration{
     .{ .kind = .fixed, .text = "[-60]@G" },
     .{ .kind = .fixed, .text = "[Carbamidomethyl]@W" },
     .{ .kind = .fixed, .text = "[+1]@C" },
+    .{ .kind = .fixed, .text = "[+1]@I" },
 };
+
+/// Fails unless the two definitions have the same digestion settings and modifications.
+fn expectSameDefinition(made: *const definition.Definition, other: *const definition.Definition) !void {
+    try std.testing.expectEqualStrings(made.rule.canonical_id, other.rule.canonical_id);
+    try std.testing.expectEqual(made.specificity, other.specificity);
+    try std.testing.expectEqual(made.missed, other.missed);
+    try std.testing.expectEqual(made.length, other.length);
+    try std.testing.expectEqual(made.initiator_met, other.initiator_met);
+    try std.testing.expectEqual(made.ambiguity, other.ambiguity);
+    try std.testing.expectEqual(made.mass, other.mass);
+    try std.testing.expectEqual(made.residue_masses, other.residue_masses);
+    try std.testing.expectEqual(made.modifications.max_variable, other.modifications.max_variable);
+    try std.testing.expectEqual(made.modifications.strict_sites, other.modifications.strict_sites);
+    var texts: [2][2 * mods.MAX_DECLARATIONS][]const u8 = undefined;
+    for ([_]mods.Kind{ .fixed, .variable }) |kind| {
+        const mine = made.modifications.declarationTexts(kind, &texts[0]);
+        const theirs = other.modifications.declarationTexts(kind, &texts[1]);
+        try std.testing.expectEqual(mine.len, theirs.len);
+        for (mine, theirs) |a, b| try std.testing.expectEqualStrings(a, b);
+    }
+}
 
 test "[property] - [definition]: options, a file, and fields give the same definition or the same refusal" {
     var prng = std.Random.DefaultPrng.init(0xdef1);
@@ -765,8 +814,10 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         }
         const specificity = random.enumValue(cleavage.Specificity);
         const min_len: usize = if (rarely(random)) 0 else 1 + random.uintLessThan(usize, 3);
+        // Formic acid cuts on both sides of D, so it takes no generated decoys.
+        const rule_name = if (rarely(random)) "formic-acid" else "trypsin";
         var fields = definition.Fields{
-            .rule = try rules.resolve("trypsin"),
+            .rule = try rules.resolve(rule_name),
             .specificity = specificity,
             .missed = if ((specificity == .none) == rarely(random)) random.uintLessThan(usize, 4) else null,
             .length = .{ .min = min_len, .max = if (random.boolean()) std.math.maxInt(usize) else if (rarely(random)) 1 else @max(min_len, 1) + random.uintLessThan(usize, 5) },
@@ -785,8 +836,8 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         var args: std.ArrayList([]const u8) = .empty;
         var json: std.Io.Writer.Allocating = .init(allocator);
         const file = &json.writer;
-        try args.appendSlice(allocator, &.{ "--digest", "trypsin", "--specificity", @tagName(fields.specificity), "--ambiguity", @tagName(fields.ambiguity) });
-        try file.print("{{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",\"specificity\":\"{s}\",\"ambiguity\":\"{s}\",\"initiator_met\":{}", .{ @tagName(fields.specificity), @tagName(fields.ambiguity), fields.initiator_met });
+        try args.appendSlice(allocator, &.{ "--digest", rule_name, "--specificity", @tagName(fields.specificity), "--ambiguity", @tagName(fields.ambiguity) });
+        try file.print("{{\"schema\":\"zpx.definition.v3\",\"rule\":\"{s}\",\"specificity\":\"{s}\",\"ambiguity\":\"{s}\",\"initiator_met\":{}", .{ rule_name, @tagName(fields.specificity), @tagName(fields.ambiguity), fields.initiator_met });
         if (fields.initiator_met) try args.append(allocator, "--initiator-met");
         if (fields.missed) |missed| {
             try args.appendSlice(allocator, &.{ "--missed", try std.fmt.allocPrint(allocator, "{d}", .{missed}) });
@@ -824,7 +875,27 @@ test "[property] - [definition]: options, a file, and fields give the same defin
             try file.print(",\"max_variable\":{d}", .{limit});
         }
         if (fields.strict_sites) try args.append(allocator, "--strict-sites");
-        try file.print(",\"strict_sites\":{}}}", .{fields.strict_sites});
+        try file.print(",\"strict_sites\":{}", .{fields.strict_sites});
+        // The shared options state no decoys and no identity policy; a file may state either,
+        // by its values or as null.
+        const without_these = definition.init(fields, null);
+        switch (random.uintLessThan(u8, 4)) {
+            0 => {},
+            1 => try file.writeAll(",\"decoys\":null"),
+            else => {
+                fields.decoys = .{ .method = random.enumValue(definition.Decoys.Method) };
+                try file.print(",\"decoys\":{{\"method\":\"{s}\",\"collisions\":\"flag\"}}", .{@tagName(fields.decoys.?.method)});
+            },
+        }
+        switch (random.uintLessThan(u8, 4)) {
+            0 => {},
+            1 => try file.writeAll(",\"identity\":null"),
+            else => {
+                fields.identity = random.enumValue(@TypeOf(fields.identity.?));
+                try file.print(",\"identity\":\"{s}\"", .{@tagName(fields.identity.?)});
+            },
+        }
+        try file.writeAll("}");
 
         var fault: definition.Fault = .{};
         const expected = definition.init(fields, &fault);
@@ -840,32 +911,22 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         var diagnostic: DocumentDiagnostic = .{};
         const from_file = definition.parse(allocator, json.written(), &diagnostic);
 
+        if (without_these) |made| {
+            const optioned = (try request).definition;
+            try expectSameDefinition(&made, optioned);
+            try std.testing.expect(optioned.decoys == null and optioned.identity == null);
+        } else |err| try std.testing.expectError(err, request);
         if (expected) |made| {
             accepted += 1;
-            const optioned = (try request).definition;
             const parsed = try from_file;
-            inline for (.{ optioned, &parsed }) |other| {
-                try std.testing.expectEqual(made.specificity, other.specificity);
-                try std.testing.expectEqual(made.missed, other.missed);
-                try std.testing.expectEqual(made.length, other.length);
-                try std.testing.expectEqual(made.initiator_met, other.initiator_met);
-                try std.testing.expectEqual(made.ambiguity, other.ambiguity);
-                try std.testing.expectEqual(made.mass, other.mass);
-                try std.testing.expectEqual(made.residue_masses, other.residue_masses);
-                try std.testing.expectEqual(made.modifications.max_variable, other.modifications.max_variable);
-                try std.testing.expectEqual(made.modifications.strict_sites, other.modifications.strict_sites);
-                var texts: [2][2 * mods.MAX_DECLARATIONS][]const u8 = undefined;
-                for ([_]mods.Kind{ .fixed, .variable }) |kind| {
-                    const mine = made.modifications.declarationTexts(kind, &texts[0]);
-                    const theirs = other.modifications.declarationTexts(kind, &texts[1]);
-                    try std.testing.expectEqual(mine.len, theirs.len);
-                    for (mine, theirs) |a, b| try std.testing.expectEqualStrings(a, b);
-                }
-            }
+            try expectSameDefinition(&made, &parsed);
+            try std.testing.expectEqual(made.decoys, parsed.decoys);
+            try std.testing.expectEqual(made.identity, parsed.identity);
         } else |err| {
             refused += 1;
-            try std.testing.expectError(err, request);
             try std.testing.expectError(error.InvalidDefinitionFile, from_file);
+            // A setting the options share is refused by them with the same error.
+            if (without_these) |_| {} else |shared| try std.testing.expectEqual(shared, err);
             var path_buffer: [64]u8 = undefined;
             const path = if (fault.parent) |parent| try std.fmt.bufPrint(&path_buffer, "{s}.{s}", .{ parent, fault.key }) else fault.key;
             try std.testing.expectEqualStrings(path, diagnostic.field().?);
@@ -885,7 +946,7 @@ test "[integration] - [digest]: a definition file reproduces the rows of the equ
     try directory.dir.writeFile(std.testing.io, .{
         .sub_path = "semi.json",
         .data =
-        \\{"schema":"zpx.definition.v1","specificity":"semi","missed":1,"length":{"min":2,"max":5},
+        \\{"schema":"zpx.definition.v3","specificity":"semi","missed":1,"length":{"min":2,"max":5},
         \\ "rule":{"schema":"zpx.rule.v1","name":"after-k","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}}
         ,
     });
@@ -2578,7 +2639,7 @@ test "[integration] - [mass window]: a definition file with masses matches the o
     try directory.dir.writeFile(std.testing.io, .{
         .sub_path = "mass.json",
         .data =
-        \\{"schema":"zpx.definition.v1","rule":"trypsin","missed":2,"mass":{"min":200,"max":900.25},"fixed_mods":{"C":57.021464}}
+        \\{"schema":"zpx.definition.v3","rule":"trypsin","missed":2,"mass":{"min":200,"max":900.25},"fixed":["[+57.021464]@C"]}
         ,
     });
     const definition_path = try directory.dir.realPathFileAlloc(std.testing.io, "mass.json", std.testing.allocator);
@@ -2862,7 +2923,8 @@ test "[fuzz] - [custom rule file]: any document compiles to a rule that cuts as 
 test "[fuzz] - [definition file]: any document parses to a set whose spans keep its bounds, or is refused" {
     try fuzz.run(fuzzDefinition, &.{
         &.{ @embedFile("data/digest-definition.json"), "MAKRPKDDPEKGGR" },
-        &.{ "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed_mods\":{\"C\":57.021464}}", "MCKCR" },
+        &.{ "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"mass\":{\"min\":300},\"fixed\":[\"[+57.021464]@C\"],\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"},\"identity\":\"il\"}", "MCKCR" },
+        &.{ "{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",\"variable\":[\"[Oxidation]@M\"],\"max_variable\":1}", "MCKMR" },
     });
 }
 

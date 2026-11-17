@@ -73,4 +73,4 @@ const HELP_TEXT =
     "Profile names are case-sensitive: trypsin, not Trypsin.\n" ++
     "For --cut-after, --restrict blocks a cut when the next residue is one of its residues; for --cut-before, when the cut residue is.\n" ++
     "--rule-file PATH reads a zpx.rule.v1 JSON rule: residue pockets, or contexts of several positions with exceptions. Regular expressions are not accepted.\n" ++
-    "--definition PATH reads the rule and every digestion setting from one zpx.definition.v2 (or v1) JSON file; only --format may accompany it.\n";
+    "--definition PATH reads the rule and every digestion setting from one zpx.definition.v3 (or v2) JSON file; only --format may accompany it. Its decoys and identity fields, which zpx space reads, are checked against the rule and the modifications here too.\n";

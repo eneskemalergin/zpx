@@ -1,5 +1,5 @@
 {
-  "schema": "zpx.definition.v1",
+  "schema": "zpx.definition.v3",
   "rule": "trypsin",
   "specificity": "semi",
   "missed": 2,

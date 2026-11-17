@@ -704,6 +704,54 @@ test "[integration] - [space command]: writes the reviewed rows, counts, and pla
     try std.testing.expectEqualStrings(from_options, from_file);
 }
 
+test "[integration] - [space command]: a definition file's decoys and identity are those of the same options" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const cases = [_]struct { fields: []const u8, options: []const []const u8, stated: []const []const u8 }{
+        .{ .fields = "\"decoys\":{\"method\":\"none\"},\"identity\":\"exact\"", .options = &.{ "--decoys", "none", "--identity", "exact" }, .stated = &.{ "--decoys", "--identity" } },
+        .{ .fields = "\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"}", .options = &.{ "--identity", "exact" }, .stated = &.{"--decoys"} },
+        .{ .fields = "\"identity\":\"il\",\"decoys\":null", .options = &.{ "--decoys", "none" }, .stated = &.{"--identity"} },
+        .{ .fields = "\"initiator_met\":false", .options = &.{}, .stated = &.{} },
+    };
+    for (cases) |case| {
+        const document = try std.fmt.allocPrint(allocator, "{{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"missed\":1,\"variable\":[\"[Oxidation]@M\"],\"max_variable\":1,{s}}}", .{case.fields});
+        defer allocator.free(document);
+        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "space.json", .data = document });
+        const path = try directory.dir.realPathFileAlloc(std.testing.io, "space.json", allocator);
+        defer allocator.free(path);
+
+        // What the file states, with the options filling what it leaves unstated.
+        var file_args: std.ArrayList([]const u8) = .empty;
+        defer file_args.deinit(allocator);
+        try file_args.appendSlice(allocator, &.{ "tests/data/space.fa", "--definition", path });
+        for (case.options, 0..) |option, index| {
+            if (index % 2 != 0) continue;
+            const states = for (case.stated) |name| {
+                if (std.mem.eql(u8, name, option)) break true;
+            } else false;
+            if (!states) try file_args.appendSlice(allocator, case.options[index .. index + 2]);
+        }
+        const from_file = try runCommand(allocator, file_args.items);
+        defer allocator.free(from_file);
+
+        var option_args: std.ArrayList([]const u8) = .empty;
+        defer option_args.deinit(allocator);
+        try option_args.appendSlice(allocator, &.{ "tests/data/space.fa", "--digest", "trypsin", "--missed", "1", "--variable", "[Oxidation]@M", "--max-variable", "1" });
+        try option_args.appendSlice(allocator, case.options);
+        const from_options = try runCommand(allocator, option_args.items);
+        defer allocator.free(from_options);
+        try std.testing.expectEqualStrings(from_options, from_file);
+        try std.testing.expect(std.mem.count(u8, from_file, "\n") > 10);
+
+        // An option for a setting the file states is refused, whatever its value.
+        for (case.stated) |option| {
+            const value = if (std.mem.eql(u8, option, "--decoys")) "none" else "exact";
+            try std.testing.expectError(error.ConflictingDefinition, runCommand(allocator, &.{ "tests/data/space.fa", "--definition", path, option, value }));
+        }
+    }
+}
+
 test "[integration] - [space command]: the golden fixture's rows match their reviewed goldens" {
     // One peptide in two proteins (AMMLK, SAMPLER), I and L forms (SAMPIER, SAMPLER), decoys
     // equal to targets exactly (DLLGR, GLLDR) and only under I = L (GLIDR), two modification

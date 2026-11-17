@@ -178,7 +178,7 @@ pub fn loadRuleFile(
     return owned.*.?.profile();
 }
 
-/// Reads and parses a definition file (v2 or v1) into `owned`, which the result borrows.
+/// Reads and parses a definition file into `owned`, which the result borrows.
 pub fn loadDefinition(
     allocator: std.mem.Allocator,
     io: std.Io,

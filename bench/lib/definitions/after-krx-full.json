@@ -1,1 +1,1 @@
-{"schema":"zpx.definition.v2","rule":"trypsin-with-x-no-proline","specificity":"full","missed":0,"length":{"min":5}}
+{"schema":"zpx.definition.v3","rule":"trypsin-with-x-no-proline","specificity":"full","missed":0,"length":{"min":5}}

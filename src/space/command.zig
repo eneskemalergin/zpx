@@ -33,7 +33,7 @@ pub fn run(
     while (args.next()) |arg| {
         if (!try request.take(arg, args)) try set.take(arg, args, diagnostic);
     }
-    _ = try set.finish(allocator, io, &owned_definition, .set, diagnostic);
+    const parsed_request = try set.finish(allocator, io, &owned_definition, .set, diagnostic);
 
     if (request.targets == 0) return error.MissingInput;
     if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;
@@ -41,6 +41,18 @@ pub fn run(
     // The space's decoys and identity policy, where the definition states none: the options,
     // else the space's defaults. The definition records what the space uses.
     const parsed = &owned_definition.?;
+    // A definition file that states one leaves no room for the option, as it does for every
+    // digestion option.
+    if (parsed_request.from_file) {
+        const stated = [_]struct { bool, []const u8 }{
+            .{ request.decoys != null and parsed.decoys != null, "--decoys" },
+            .{ request.identity != null and parsed.identity != null, "--identity" },
+        };
+        for (stated) |option| if (option[0]) {
+            if (diagnostic) |detail| detail.value = option[1];
+            return error.ConflictingDefinition;
+        };
+    }
     try parsed.fill(if (request.decoys) |method| .{ .method = method } else space.DEFAULT_DECOYS, request.identity orelse space.DEFAULT_IDENTITY);
 
     var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, request.in_memory));
@@ -83,6 +95,7 @@ const HELP_TEXT =
     "--mass bounds each peptidoform's mass, its modifications included.\n" ++
     "Each INPUT is a target input, read in the order given; --contaminants and --entrapment add target-side inputs, and --decoy-input a database that already holds decoys (it needs --decoys none). Each may repeat. One input may be - for standard input.\n" ++
     "Defaults: --decoys enzyme-reverse --identity il --format tsv\n" ++
+    "With --definition, --decoys and --identity set what the file leaves unstated; for a setting its decoys or identity field states, the option is refused.\n" ++
     "\n" ++
     "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side. --decoys none makes no decoys.\n" ++
     "A decoy whose residues equal a target's is kept and flagged as a collision; modifications are not compared. --identity il reads I as L in that comparison, exact compares the residues as written; entries stay distinct by their residues as written either way.\n" ++
