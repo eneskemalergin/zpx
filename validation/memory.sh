@@ -2,9 +2,9 @@
 # on every input. The limit is the same for the human proteome and for whole
 # Swiss-Prot, 21 times as large: a job that grows with its input fails here.
 stage_memory() {
-    local tier spec name limit args status peak
+    local tier spec name limit args status peak SHAPE_TIER=xsmall
     [[ -x /usr/bin/time ]] || { report skip "peak memory" "needs GNU time at /usr/bin/time"; return 0; }
-    for tier in "${TIERS[@]}"; do
+    for tier in "${INPUTS[@]}"; do
         input "$tier" || continue
         case_begin
         for spec in "${CASES[@]}"; do

@@ -4,7 +4,7 @@
 # the system faults and the oracle's comparisons again, on the build users run.
 stage_release() {
     local tier spec name args
-    for tier in "${TIERS[@]}"; do
+    for tier in "${INPUTS[@]}"; do
         input "$tier" || continue
         for spec in "${CASES[@]}"; do
             IFS='|' read -r name _ _ args <<<"$spec"

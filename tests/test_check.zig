@@ -569,3 +569,27 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
         try std.testing.expectEqual(@as(u64, naiveDuplicates(sequences.items)), report.duplicates.sequences);
     }
 }
+
+test "[failure] - [command]: a scratch directory's path in a diagnostic outlives the scratch" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(parent);
+    var diagnostic: command.Diagnostic = .{};
+    var made: [std.fs.max_path_bytes]u8 = undefined;
+    var made_len: usize = 0;
+    {
+        var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .{ .disk = parent });
+        defer scratch.deinit();
+        var sorter = spill.Sorter.init(std.testing.allocator, &scratch);
+        defer sorter.deinit();
+        sorter.capacity = 1;
+        try sorter.add(&.{"a"}, &.{});
+        try sorter.add(&.{"b"}, &.{});
+        @memcpy(made[0..scratch.path.len], scratch.path);
+        made_len = scratch.path.len;
+        command.describeScratch(&scratch, &diagnostic);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, made[0..made_len], parent));
+    try std.testing.expectEqualStrings(made[0..made_len], diagnostic.source.?);
+}

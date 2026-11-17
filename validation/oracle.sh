@@ -28,12 +28,12 @@ oracle_bytes() { # label zpx-binary oracle-arguments -- zpx-arguments
     same_output "$label" "$ORACLE" "${@:1:at - 1}"
     case_done
 }
-# Peptidoform rows are compared on every tier, or with `first` on the first
-# tier only, where a Debug build would take most of an hour on Swiss-Prot.
+# Peptidoform rows are compared on every input, or with `first` on every input
+# but Swiss-Prot, where a Debug build would take most of an hour.
 oracle_of() { # binary [first]
     local zpx="$1" rows="${2:-every}" tier in limit
     local -a digest forms
-    for tier in "${TIERS[@]}"; do
+    for tier in "${INPUTS[@]}"; do
         input "$tier" || continue
         in="$INPUT"
         digest=("$zpx" digest "$in" --digest trypsin --length 7:50 --format count)
@@ -47,10 +47,24 @@ oracle_of() { # binary [first]
             oracle_text "$tier peptidoforms, at most $limit variable" "$("$ORACLE" formcount "$in" 2 7 50 "$limit")" \
                 "$("${digest[@]}" --missed 2 --variable '[Oxidation]@M' --variable '[Phospho]@S,T,Y' --max-variable "$limit" | grep -o 'peptidoforms=[0-9]*')"
         done
+        oracle_text "$tier occurrences in a mass window" "$("$ORACLE" masscount "$in" 2 7 50 500 5000)" \
+            "$("$zpx" digest "$in" --digest trypsin --missed 2 --length 7:50 --mass 500:5000 --fixed '[Carbamidomethyl]@C' --format count)"
+        # The oracle holds every distinct peptide of these in memory, more than whole Swiss-Prot's
+        # fit in the run's budget.
+        if [[ "$tier" != swissprot ]]; then
+            oracle_text "$tier search space, I read as L" "$("$ORACLE" space "$in" 2 7 50 2 il)" \
+                "$("$zpx" space "$in" --definition "$DEFINITION" --format count)"
+            oracle_text "$tier search space, residues as written" "$("$ORACLE" space "$in" 2 7 50 2 exact)" \
+                "$("$zpx" space "$in" --definition "$DEFINITION" --identity exact --format count)"
+            oracle_text "$tier database census" "$("$ORACLE" check "$in" | jq -S -c .)" \
+                "$("$zpx" check "$in" | jq -S -c '{records: ([.inputs[].records] | add), residues: ([.inputs[].residues] | add), letters: .residues, duplicate_identifiers: .duplicates.identifiers, duplicate_sequences: .duplicates.sequences}')"
+            oracle_text "$tier peptide overlap" "$("$ORACLE" overlap "$in" 2 7 50 | jq -S -c .)" \
+                "$("$zpx" decoy "$in" --overlap "$DEFINITION" --report "$CASE_WORK/report.json" >/dev/null && jq -S -c .peptides "$CASE_WORK/report.json")"
+        fi
         if scratch_left; then report fail "$tier scratch" "left under $TMPDIR"; fi
         case_done
 
-        if [[ "$rows" == every || "$tier" == "${TIERS[0]}" ]]; then
+        if [[ "$rows" == every || "$tier" != swissprot ]]; then
             forms=(digest "$in" --digest trypsin --missed 1 --length 7:30 --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M'
                 --variable '[Phospho]@S,T,Y' --variable '[Acetyl]@Protein-N-term' --variable '[Gln->pyro-Glu]@N-term:Q' --max-variable 2 --format forms)
             oracle_bytes "$tier peptidoforms and masses" "$zpx" forms "$in" 1 7 30 2 -- "${forms[@]}"

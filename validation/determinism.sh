@@ -8,7 +8,7 @@
 stage_determinism() {
     local tier spec name traits args
     local -a base
-    for tier in "${TIERS[@]}"; do
+    for tier in "${INPUTS[@]}"; do
         input "$tier" || continue
         for spec in "${CASES[@]}"; do
             IFS='|' read -r name traits _ args <<<"$spec"

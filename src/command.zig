@@ -14,7 +14,8 @@ const mods = @import("mods");
 const rules = @import("rules");
 const spill = @import("spill");
 
-/// Failure details from a command. Paths and option values borrow the argument slices.
+/// Failure details from a command. Paths and option values borrow the argument slices, except
+/// a scratch directory's path, which the diagnostic copies: the scratch frees its own with the job.
 pub const Diagnostic = struct {
     source: ?[]const u8 = null,
     value: ?[]const u8 = null,
@@ -25,6 +26,7 @@ pub const Diagnostic = struct {
     record: ?usize = null,
     cause: ?anyerror = null,
     rule: document.Diagnostic = .{},
+    scratch_path: [std.fs.max_path_bytes]u8 = undefined,
 };
 
 /// Opens a FASTA input, input `input` of the job, reading strictly; records the path and cause in
@@ -46,7 +48,9 @@ pub fn scratchPlace(parent: []const u8, in_memory: bool) spill.Place {
 /// Fills `diagnostic` from a failed scratch directory: its path and the cause.
 pub fn describeScratch(scratch: *const spill.Scratch, diagnostic: ?*Diagnostic) void {
     const detail = diagnostic orelse return;
-    detail.source = scratch.path;
+    const len = @min(scratch.path.len, detail.scratch_path.len);
+    @memcpy(detail.scratch_path[0..len], scratch.path[0..len]);
+    detail.source = detail.scratch_path[0..len];
     detail.cause = scratch.cause;
 }
 

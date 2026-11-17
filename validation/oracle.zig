@@ -6,6 +6,10 @@
 //!        oracle forms FASTA MISSED MIN MAX MAX_VARIABLE
 //!        oracle formcount FASTA MISSED MIN MAX MAX_VARIABLE
 //!        oracle decoys FASTA [keep]
+//!        oracle masscount FASTA MISSED MIN MAX MIN_DALTONS MAX_DALTONS
+//!        oracle space FASTA MISSED MIN MAX MAX_VARIABLE il|exact
+//!        oracle check FASTA
+//!        oracle overlap FASTA MISSED MIN MAX
 //!
 //! - `count` writes the line of `zpx digest --digest trypsin --format count`.
 //! - `forms` writes the rows of `zpx digest --digest trypsin --format forms` with Carbamidomethyl
@@ -14,6 +18,15 @@
 //! - `formcount` writes the number of peptidoforms with Oxidation on M and Phospho on S, T, and
 //!   Y variable and nothing fixed, the `peptidoforms` of that digest's count line.
 //! - `decoys` writes `zpx decoy --order targets-first`, with `keep` under `--keep-initiator`.
+//! - `masscount` writes the count line of a full digest with Carbamidomethyl fixed on C and a
+//!   mass window in whole daltons, both ends inclusive.
+//! - `space` writes the line of `zpx space --format count` with Carbamidomethyl fixed on C and
+//!   Oxidation variable on M: distinct target peptidoforms, one enzyme-reverse decoy each, and
+//!   the decoys whose residues equal a target's, I read as L under `il`.
+//! - `check` writes records, residues, each letter's count, and the records repeating an
+//!   earlier record's identifier or sequence, as one JSON object.
+//! - `overlap` writes the `peptides` section of `zpx decoy --overlap` for the targets and their
+//!   reversed proteins, as one JSON object.
 //!
 //! The rule is Expasy's trypsin: after K or R unless P follows, and also in WKP and MRP. MIN and
 //! MAX bound the peptide length; MAX 0 means unbounded.
@@ -135,12 +148,31 @@ pub fn main(init: std.process.Init) !void {
         const limits = try Limits.parse(args[3..6]);
         const max_variable = try std.fmt.parseInt(usize, args[6], 10);
         if (mode.len == 5) try forms(arena, out, records, limits, max_variable) else try formCount(arena, out, records, limits, max_variable);
+    } else if (std.mem.eql(u8, mode, "masscount")) {
+        if (args.len != 8) return usage();
+        const limits = try Limits.parse(args[3..6]);
+        const low = try std.fmt.parseInt(i64, args[6], 10) * 1_000_000_000;
+        const high = try std.fmt.parseInt(i64, args[7], 10) * 1_000_000_000;
+        try massCount(arena, out, records, limits, low, high);
+    } else if (std.mem.eql(u8, mode, "space")) {
+        if (args.len != 8) return usage();
+        const limits = try Limits.parse(args[3..6]);
+        const max_variable = try std.fmt.parseInt(usize, args[6], 10);
+        const il = std.mem.eql(u8, args[7], "il");
+        if (!il and !std.mem.eql(u8, args[7], "exact")) return usage();
+        try space(arena, out, records, limits, max_variable, il);
+    } else if (std.mem.eql(u8, mode, "check")) {
+        if (args.len != 3) return usage();
+        try checkCensus(arena, out, records);
+    } else if (std.mem.eql(u8, mode, "overlap")) {
+        if (args.len != 6) return usage();
+        try overlap(arena, out, records, try Limits.parse(args[3..6]));
     } else return usage();
     try out.flush();
 }
 
 fn usage() error{Usage} {
-    std.debug.print("usage: oracle count|forms|formcount|decoys FASTA ...; see the head of oracle.zig\n", .{});
+    std.debug.print("usage: oracle count|forms|formcount|decoys|masscount|space|check|overlap FASTA ...; see the head of oracle.zig\n", .{});
     return error.Usage;
 }
 
@@ -418,4 +450,215 @@ fn writeRecord(out: *std.Io.Writer, tag: []const u8, record: Record, sequence: [
     try out.print(">{s}{s}", .{ tag, record.identifier });
     if (record.description.len > 0) try out.print(" {s}", .{record.description});
     try out.print("\n{s}\n", .{sequence});
+}
+
+fn residueMass(peptide: []const u8) i64 {
+    var mass = nanodaltons(WATER);
+    for (peptide) |letter| {
+        mass += nanodaltons(residue(letter).?);
+        if (letter == 'C') mass += nanodaltons(CARBAMIDOMETHYL);
+    }
+    return mass;
+}
+
+fn massCount(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Record, limits: Limits, low: i64, high: i64) !void {
+    var residues: u64 = 0;
+    var sites: u64 = 0;
+    var occurrences: u64 = 0;
+    var skipped: u64 = 0;
+    for (records) |record| {
+        const bounds = try boundaries(arena, record.sequence);
+        residues += record.sequence.len;
+        sites += bounds.len -| 2;
+        for (bounds, 0..) |start, i| {
+            var j = i + 1;
+            while (j < bounds.len and j <= i + limits.missed + 1) : (j += 1) {
+                const peptide = record.sequence[start..bounds[j]];
+                if (!limits.admits(peptide.len)) continue;
+                if (!hasMass(peptide)) {
+                    skipped += 1;
+                    continue;
+                }
+                const mass = residueMass(peptide);
+                occurrences += @intFromBool(mass >= low and mass <= high);
+            }
+        }
+    }
+    try out.print("records={d}\tresidues={d}\tsites={d}\toccurrences={d}\tskipped={d}\n", .{ records.len, residues, sites, occurrences, skipped });
+}
+
+fn variableForms(peptide: []const u8, max_variable: usize) u64 {
+    var n: u64 = 0;
+    for (peptide) |letter| n += @intFromBool(letter == 'M');
+    var ways: u64 = 1;
+    var sum: u64 = 0;
+    for (0..max_variable + 1) |k| {
+        if (k > n) break;
+        sum += ways;
+        ways = ways * (n - k) / (k + 1);
+    }
+    return sum;
+}
+
+fn folded(arena: std.mem.Allocator, peptide: []const u8) ![]const u8 {
+    const copy = try arena.dupe(u8, peptide);
+    for (copy) |*letter| {
+        if (letter.* == 'I') letter.* = 'L';
+    }
+    return copy;
+}
+
+fn space(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Record, limits: Limits, max_variable: usize, il: bool) !void {
+    var residues: u64 = 0;
+    var occurrences: u64 = 0;
+    var skipped: u64 = 0;
+    var peptidoforms: u64 = 0;
+    var distinct: std.StringHashMapUnmanaged(void) = .empty;
+    for (records) |record| {
+        const bounds = try boundaries(arena, record.sequence);
+        residues += record.sequence.len;
+        for (bounds, 0..) |start, i| {
+            var j = i + 1;
+            while (j < bounds.len and j <= i + limits.missed + 1) : (j += 1) {
+                const peptide = record.sequence[start..bounds[j]];
+                if (!limits.admits(peptide.len)) continue;
+                if (!hasMass(peptide)) {
+                    skipped += 1;
+                    continue;
+                }
+                occurrences += 1;
+                peptidoforms += variableForms(peptide, max_variable);
+                try distinct.put(arena, peptide, {});
+            }
+        }
+    }
+    var compared: std.StringHashMapUnmanaged(void) = .empty;
+    var keys = distinct.keyIterator();
+    while (keys.next()) |key| try compared.put(arena, if (il) try folded(arena, key.*) else key.*, {});
+    var targets: u64 = 0;
+    var collisions: u64 = 0;
+    var decoy: std.ArrayList(u8) = .empty;
+    keys = distinct.keyIterator();
+    while (keys.next()) |key| {
+        const peptide = key.*;
+        const peptide_forms = variableForms(peptide, max_variable);
+        targets += peptide_forms;
+        // Trypsin cuts after its residue, so the decoy keeps the last residue in place.
+        decoy.clearRetainingCapacity();
+        var at = peptide.len - 1;
+        while (at > 0) {
+            at -= 1;
+            try decoy.append(arena, peptide[at]);
+        }
+        try decoy.append(arena, peptide[peptide.len - 1]);
+        const probe = if (il) try folded(arena, decoy.items) else decoy.items;
+        if (compared.contains(probe)) collisions += peptide_forms;
+    }
+    try out.print("records={d}\tresidues={d}\toccurrences={d}\tskipped={d}\tpeptidoforms={d}\ttargets={d}\tdecoys={d}\tcollisions={d}\n", .{
+        records.len, residues, occurrences, skipped, peptidoforms, targets, targets, collisions,
+    });
+}
+
+fn checkCensus(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Record) !void {
+    var residues: u64 = 0;
+    var letters = [_]u64{0} ** 26;
+    var identifiers: std.StringHashMapUnmanaged(void) = .empty;
+    var sequences: std.StringHashMapUnmanaged(void) = .empty;
+    var repeated_identifiers: u64 = 0;
+    var repeated_sequences: u64 = 0;
+    for (records) |record| {
+        residues += record.sequence.len;
+        for (record.sequence) |letter| letters[letter - 'A'] += 1;
+        repeated_identifiers += @intFromBool((try identifiers.getOrPut(arena, record.identifier)).found_existing);
+        repeated_sequences += @intFromBool((try sequences.getOrPut(arena, record.sequence)).found_existing);
+    }
+    try out.print("{{\"records\":{d},\"residues\":{d},\"letters\":{{", .{ records.len, residues });
+    for (letters, 0..) |n, index| try out.print("{s}\"{c}\":{d}", .{ if (index > 0) "," else "", @as(u8, @intCast('A' + index)), n });
+    try out.print("}},\"duplicate_identifiers\":{d},\"duplicate_sequences\":{d}}}\n", .{ repeated_identifiers, repeated_sequences });
+}
+
+const Side = struct {
+    occurrences: u64 = 0,
+    // Each distinct peptide with the number of records holding it.
+    held: std.StringHashMapUnmanaged(u64) = .empty,
+
+    fn add(self: *Side, arena: std.mem.Allocator, sequence: []const u8, limits: Limits) !void {
+        const bounds = try boundaries(arena, sequence);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (bounds, 0..) |start, i| {
+            var j = i + 1;
+            while (j < bounds.len and j <= i + limits.missed + 1) : (j += 1) {
+                const peptide = sequence[start..bounds[j]];
+                if (!limits.admits(peptide.len)) continue;
+                self.occurrences += 1;
+                if ((try seen.getOrPut(arena, peptide)).found_existing) continue;
+                const entry = try self.held.getOrPut(arena, peptide);
+                entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+            }
+        }
+    }
+
+    fn shared(self: *const Side) u64 {
+        var n: u64 = 0;
+        var values = self.held.valueIterator();
+        while (values.next()) |records| n += @intFromBool(records.* > 1);
+        return n;
+    }
+
+    fn lengths(self: *const Side, arena: std.mem.Allocator) ![]u64 {
+        var by_length: std.ArrayList(u64) = .empty;
+        var keys = self.held.keyIterator();
+        while (keys.next()) |key| {
+            while (by_length.items.len <= key.len) try by_length.append(arena, 0);
+            by_length.items[key.len] += 1;
+        }
+        return by_length.items;
+    }
+};
+
+fn overlap(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Record, limits: Limits) !void {
+    var targets: Side = .{};
+    var reversed_side: Side = .{};
+    for (records) |record| {
+        try targets.add(arena, record.sequence, limits);
+        const reversed = try arena.alloc(u8, record.sequence.len);
+        for (record.sequence, 0..) |letter, at| reversed[reversed.len - 1 - at] = letter;
+        try reversed_side.add(arena, reversed, limits);
+    }
+    const t = targets.held.count();
+    const d = reversed_side.held.count();
+    var exact: u64 = 0;
+    var keys = targets.held.keyIterator();
+    while (keys.next()) |key| exact += @intFromBool(reversed_side.held.contains(key.*));
+    var target_classes: std.StringHashMapUnmanaged(void) = .empty;
+    keys = targets.held.keyIterator();
+    while (keys.next()) |key| try target_classes.put(arena, try folded(arena, key.*), {});
+    var both: std.StringHashMapUnmanaged(void) = .empty;
+    keys = reversed_side.held.keyIterator();
+    while (keys.next()) |key| {
+        const class = try folded(arena, key.*);
+        if (target_classes.contains(class)) try both.put(arena, class, {});
+    }
+    const ratio: f64 = if (t == 0) 0 else @as(f64, @floatFromInt(d)) / @as(f64, @floatFromInt(t));
+    const a = try targets.lengths(arena);
+    const b = try reversed_side.lengths(arena);
+    var distance: f64 = 0;
+    if (t > 0 and d > 0) {
+        for (0..@max(a.len, b.len)) |len| {
+            const in_a: f64 = @floatFromInt(if (len < a.len) a[len] else 0);
+            const in_b: f64 = @floatFromInt(if (len < b.len) b[len] else 0);
+            distance += @abs(in_a / @as(f64, @floatFromInt(t)) - in_b / @as(f64, @floatFromInt(d)));
+        }
+        distance /= 2;
+    }
+    const st = targets.shared();
+    const sd = reversed_side.shared();
+    try out.print("{{\"occurrences\":{{\"target\":{d},\"contaminant\":0,\"entrapment\":0,\"decoy\":{d}}}," ++
+        "\"distinct\":{{\"target\":{d},\"contaminant\":0,\"entrapment\":0,\"decoy\":{d}}}," ++
+        "\"shared\":{{\"target\":{d},\"contaminant\":0,\"entrapment\":0,\"decoy\":{d}}}," ++
+        "\"unique\":{{\"target\":{d},\"contaminant\":0,\"entrapment\":0,\"decoy\":{d}}}," ++
+        "\"target_side\":{d},\"decoys\":{d},\"collisions_exact\":{d},\"collisions_il\":{d}," ++
+        "\"distinct_ratio\":{d:.6},\"length_distance\":{d:.6},\"entrapment_known_il\":null,\"entrapment_ratio\":null}}\n", .{
+        targets.occurrences, reversed_side.occurrences, t, d, st, sd, t - st, d - sd, t, d, exact, both.count(), ratio, distance,
+    });
 }

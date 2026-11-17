@@ -5,11 +5,11 @@
 #   validation/run.sh [--full] [--allow-skip] [STAGE...]
 #
 # The run builds zpx from this checkout twice. The Debug build, with its bounds,
-# overflow, and leak checks, runs the in-depth stages: determinism, faults,
-# fuzz, oracle, and rules. The ReleaseFast build, the one that ships, runs the
+# overflow, and leak checks, runs the in-depth stages: determinism, edges,
+# faults, fuzz, oracle, and rules. The ReleaseFast build, the one that ships, runs the
 # stages release and memory, and only when no Debug stage of the run has failed.
 #
-# STAGE is one of those seven; the default is all of them, in that order.
+# STAGE is one of those eight; the default is all of them, in that order.
 # Without --full the inputs are the human proteome and the fuzz targets run
 # 100,000 mutations each; --full adds whole Swiss-Prot and runs 2,000,000. The
 # inputs are the benchmark corpus (bench/lib/corpus/make.sh all), read from
@@ -26,7 +26,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO="$(dirname -- "$HERE")"
 DATA="${VALIDATION_DATA:-$REPO/bench/data}"
 JOBS="${VALIDATION_JOBS:-4}"
-STAGES_ALL=(determinism faults fuzz oracle rules release memory)
+STAGES_ALL=(determinism edges faults fuzz oracle rules release memory)
 # The stages of the build that ships, which wait for the Debug stages.
 STAGES_RELEASE=" release memory "
 
@@ -38,7 +38,7 @@ while (($# > 0)); do
         --full) full=true ;;
         --allow-skip) allow_skip=true ;;
         -h | --help) sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
-        determinism | faults | fuzz | oracle | rules | release | memory) stages+=("$1") ;;
+        determinism | edges | faults | fuzz | oracle | rules | release | memory) stages+=("$1") ;;
         *) printf 'error: unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
     shift
@@ -47,6 +47,15 @@ done
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { printf 'error: VALIDATION_JOBS must be a positive count\n' >&2; exit 2; }
 
 if $full; then TIERS=(human swissprot); else TIERS=(human); fi
+# The synthetic shapes of the corpus (bench/lib/shapes/make.sh): proteins of
+# titin's length, low-complexity repeats whose peptides crowd a few masses,
+# 30-residue proteins, and ambiguity codes. Every stage that runs on the real
+# tiers runs on them too; whatever holds for a proteome must hold for them. What
+# makes a shape hostile does not grow with its size, so the stages take its
+# 1 MB tier, and the memory stage, where size is the point, its 10 MB tier.
+SHAPES=(titin repeats short ambiguous)
+SHAPE_TIER=tiny
+INPUTS=("${TIERS[@]}" "${SHAPES[@]}")
 
 # Every file the run writes goes under WORK. Each case gets a directory there
 # with zpx's scratch parent inside it, so a scratch directory a job leaves
@@ -64,27 +73,41 @@ report() { # pass|fail|skip name [detail]
     printf '%-4s  %-12s  %s%s\n' "$1" "$STAGE" "$2" "${3:+  ($3)}"
 }
 
-# Sets INPUT to the FASTA file of a tier, or reports a skip when the corpus lacks it.
-input() { # tier
-    INPUT="$DATA/real/$1/whole.fasta"
-    [[ -r "$INPUT" ]] || { report skip "$1" "no $INPUT; run bench/lib/corpus/make.sh all"; return 1; }
+# Sets INPUT to the FASTA file of a real tier or a shape, or reports a skip when
+# the corpus lacks it.
+input() { # tier-or-shape
+    if [[ " ${SHAPES[*]} " == *" $1 "* ]]; then
+        INPUT="$DATA/shapes/$1/$SHAPE_TIER.fasta"
+        [[ -r "$INPUT" ]] || { report skip "$1" "no $INPUT; run bench/lib/shapes/make.sh $1"; return 1; }
+    else
+        INPUT="$DATA/real/$1/whole.fasta"
+        [[ -r "$INPUT" ]] || { report skip "$1" "no $INPUT; run bench/lib/corpus/make.sh all"; return 1; }
+    fi
 }
 
 # One job per case, as `name|traits|MiB|arguments`. {in} is the input and
 # {def} the definition file. Traits: `spills` for a job that takes --in-memory,
 # `stdin` for one that reads its input once and so takes `-`. MiB is the peak
-# memory the job's --help states, which holds for every input.
+# memory the job may reach on any input: what its --help states, or for a job
+# that holds one protein at a time and states no figure, 8.
 CASES=(
     "digest-rows|stdin|8|digest {in} --digest trypsin --missed 2 --length 7:50"
     "digest-semi|stdin|8|digest {in} --digest trypsin --missed 2 --length 7:50 --specificity semi --format count"
     "digest-forms|stdin|8|digest {in} --digest trypsin --missed 2 --length 7:50 --fixed [Carbamidomethyl]@C --variable [Oxidation]@M --max-variable 2 --format forms"
+    "digest-mass|stdin|8|digest {in} --digest trypsin --missed 2 --mass 500:5000 --fixed [Carbamidomethyl]@C"
+    "digest-reject|stdin|8|digest {in} --digest trypsin --missed 1 --mass 500: --ambiguity reject --format count"
+    "digest-asp-n|stdin|8|digest {in} --digest asp-n --missed 1 --length 7:30 --specificity semi --format count"
+    "digest-fasta|stdin|8|digest {in} --digest lys-c --missed 1 --format fasta"
     "decoy-reverse|stdin|8|decoy {in}"
     "decoy-switch|stdin|8|decoy {in} --method reverse-switch --digest trypsin"
     "decoy-shuffle|stdin|8|decoy {in} --method shuffle --seed 7"
+    "decoy-pseudo|stdin|8|decoy {in} --method pseudo-reverse --digest trypsin"
+    "decoy-overlap|spills|40|decoy {in} --overlap {def} --report /dev/stdout"
     "decoy-entrap|spills|55|decoy {in} --digest trypsin --entrapment-copies 1"
     "check|spills|6|check {in}"
     "check-peptides|spills|24|check {in} --definition {def}"
     "space|spills,stdin|40|space {in} --definition {def}"
+    "space-semi|spills,stdin|40|space {in} --digest trypsin --specificity semi --missed 1 --length 7:30 --format count"
 )
 
 # Fills ARGV with a case's arguments for one input.
@@ -159,7 +182,7 @@ same_output() {
     for n in "${!VARIANT_NAMES[@]}"; do pipes+=("$CASE_WORK/base.$n"); done
     set +e
     # tee -p keeps feeding the other comparisons after one has seen a difference and left.
-    "${@:2}" 2>"$CASE_WORK/err.base" | tee -p -- "${pipes[@]}" >/dev/null
+    "${@:2}" 2>"$CASE_WORK/err.base" | tee -p -- "${pipes[@]}" | wc -c >"$CASE_WORK/bytes.base"
     base_status="${PIPESTATUS[0]}"
     set -e
     for n in "${!VARIANT_NAMES[@]}"; do
@@ -169,6 +192,8 @@ same_output() {
         status="$(cat -- "$CASE_WORK/status.$n" 2>/dev/null || printf 'none')"
         detail=""
         ((base_status == 0)) || detail="the base exits $base_status: $(head -c 200 -- "$CASE_WORK/err.base")"
+        # Two empty outputs are equal and prove nothing: every case writes something.
+        [[ -n "$detail" || "$(cat -- "$CASE_WORK/bytes.base")" != 0 ]] || detail="the base writes nothing"
         [[ -n "$detail" || "$status" == 0 ]] || detail="exits $status: $(head -c 200 -- "$CASE_WORK/err.$n")"
         [[ -n "$detail" || "$differ" == 0 ]] || detail="its output differs from the base's"
         [[ -n "$detail" || ! -s "$CASE_WORK/err.$n" ]] || detail="writes to stderr: $(head -c 200 -- "$CASE_WORK/err.$n")"

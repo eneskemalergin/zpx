@@ -1,14 +1,26 @@
-# Faults: when the system refuses a job, the job stops with status 1 and a
-# diagnostic, or with 141 and no diagnostic when the reader of its output
-# leaves, and removes its scratch directory either way. The stage runs the
-# Debug build; the release stage runs the same faults on the ReleaseFast build.
-fault_verdict() { # label expected status
-    local detail=""
-    [[ "$3" == "$2" ]] || detail="exits $3, not $2: $(head -c 200 -- "$CASE_WORK/err")"
-    if [[ -z "$detail" && "$2" == 1 ]] && ! grep -q '^error: ' -- "$CASE_WORK/err"; then detail="no diagnostic on stderr"; fi
-    if [[ -z "$detail" && "$2" == 141 && -s "$CASE_WORK/err" ]]; then detail="writes to stderr: $(head -c 200 -- "$CASE_WORK/err")"; fi
+# Faults: when the system refuses a job, the job stops with status 1 and the
+# diagnostic that names the fault, its cause, and the path it concerns, or with
+# 141 and nothing on stderr when the reader of its output leaves, and removes
+# its scratch directory either way. The stage runs the Debug build; the release
+# stage runs the same faults on the ReleaseFast build.
+#
+# The whole of stderr, without its final newline, must match `pattern`, an
+# extended regular expression; a diagnostic that names the wrong cause or
+# prints a garbled path fails.
+fault_verdict() { # label expected-status pattern status
+    local detail="" err
+    err="$(cat -- "$CASE_WORK/err")"
+    [[ "$4" == "$2" ]] || detail="exits $4, not $2: $(head -c 200 -- "$CASE_WORK/err")"
+    [[ -n "$detail" || "$err" =~ ^$3$ ]] || detail="stderr is not as expected: $(head -c 300 -- "$CASE_WORK/err" | tr '\n' '|')"
     if [[ -z "$detail" ]] && scratch_left; then detail="scratch left under $TMPDIR"; fi
     if [[ -z "$detail" ]]; then report pass "$1"; else report fail "$1" "$detail"; fi
+}
+# `text` with every character an extended regular expression gives a meaning
+# taken literally.
+literal() { sed 's/[][\\.*^$+?(){}|]/\\&/g' <<<"$1"; }
+# The diagnostic of a failed scratch directory.
+scratch_failure() { # path-pattern cause
+    printf 'error: scratch directory failed\n  source: "%s"\n  cause: %s\n' "$1" "$2"
 }
 stage_faults() { faults_of "$DEBUG"; }
 faults_of() { # binary
@@ -24,7 +36,7 @@ faults_of() { # binary
         case_argv "${arguments[$name]}" "$INPUT"
         status=0
         (trap '' XFSZ; ulimit -f 64; exec "$zpx" "${ARGV[@]}") >/dev/null 2>"$CASE_WORK/err" || status=$?
-        fault_verdict "$name, scratch disk full" 1 "$status"
+        fault_verdict "$name, scratch disk full" 1 "$(scratch_failure "$(literal "$TMPDIR")/zpx-[0-9a-f]{16}" FileTooBig)" "$status"
         case_done
     done
 
@@ -33,12 +45,12 @@ faults_of() { # binary
     case_argv "${arguments[space]}" "$INPUT"
     status=0
     TMPDIR="$CASE_WORK/absent" "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err" || status=$?
-    fault_verdict "space, scratch parent missing" 1 "$status"
+    fault_verdict "space, scratch parent missing" 1 "$(scratch_failure "$(literal "$CASE_WORK/absent")" FileNotFound)" "$status"
     chmod 555 -- "$TMPDIR"
     status=0
     "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err" || status=$?
     chmod 755 -- "$TMPDIR"
-    fault_verdict "space, scratch parent read-only" 1 "$status"
+    fault_verdict "space, scratch parent read-only" 1 "$(scratch_failure "$(literal "$TMPDIR")" AccessDenied)" "$status"
     case_done
 
     # The reader of the output leaves after its first 64 KiB.
@@ -49,7 +61,7 @@ faults_of() { # binary
         "$zpx" "${ARGV[@]}" 2>"$CASE_WORK/err" | head -c 65536 >/dev/null
         status="${PIPESTATUS[0]}"
         set -e
-        fault_verdict "$name, reader leaves early" 141 "$status"
+        fault_verdict "$name, reader leaves early" 141 "" "$status"
         case_done
     done
 
@@ -63,7 +75,7 @@ faults_of() { # binary
         case_argv "${arguments[$name]}" "$INPUT"
         status=0
         "$zpx" "${ARGV[@]}" >/dev/full 2>"$CASE_WORK/err" || status=$?
-        fault_verdict "$name, output device full" 1 "$status"
+        fault_verdict "$name, output device full" 1 'error: output write failed' "$status"
         case_done
     done
 }
