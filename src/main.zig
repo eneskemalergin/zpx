@@ -97,7 +97,7 @@ fn run(
             try stderr.print("error: unexpected argument: {s}\n{s}", .{ extra, HELP_TEXT });
             return .usage;
         }
-        if (help) try stdout.writeAll(HELP_TEXT) else try stdout.print("{s}\n", .{zpx.PRIVATE_VERSION});
+        if (help) try stdout.writeAll(HELP_TEXT) else try stdout.print("{f}\n", .{zpx.version});
         return .success;
     }
 
@@ -320,8 +320,9 @@ test "[unit] - [zpx]: writes its version to stdout" {
     try std.testing.expectEqual(cli.Status.success, result.exit_code);
     try std.testing.expect(result.stdout.len > 0);
     try std.testing.expectEqual(@as(u8, '\n'), result.stdout[result.stdout.len - 1]);
+    var expected: [64]u8 = undefined;
     try std.testing.expectEqualStrings(
-        zpx.PRIVATE_VERSION,
+        try std.fmt.bufPrint(&expected, "{f}", .{zpx.version}),
         result.stdout[0 .. result.stdout.len - 1],
     );
     try std.testing.expectEqualStrings("", result.stderr);

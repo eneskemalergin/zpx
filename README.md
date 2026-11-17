@@ -20,7 +20,7 @@
 
 ---
 
-zpx turns a protein database into the peptides a proteomics search will look for, and says exactly which ones: the enzyme rule, the specificity, the missed cleavages, the length and mass limits, and where each peptide sits in its protein. I am building it as the peptide side of my Zig mass-spectrometry tools, next to [zmz](https://github.com/eneskemalergin/zmz) and [mzBridge](https://github.com/eneskemalergin/mzBridge): digestion, decoys, and database checks for search engines and for people preparing their databases.
+zpx turns a protein database into the peptides a proteomics search will look for, and says exactly which ones: the enzyme rule, the specificity, the missed cleavages, the length and mass limits, and where each peptide sits in its protein. I am building it as the peptide side of my Zig mass-spectrometry tools, next to [zmz](https://github.com/eneskemalergin/zmz) and mzBridge: digestion, decoys, and database checks for search engines and for people preparing their databases.
 
 It reads one protein at a time, so memory stays bounded by the longest protein. A job whose answer spans the whole database says what it holds: duplicate identifiers and sequences and the peptide comparisons are grouped, and entrapment generation sorted, on scratch disk in fixed memory, and the search space spools its proteins and peptides to that disk and builds in fixed memory too. The same input and settings always give the same bytes.
 

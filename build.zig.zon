@@ -1,6 +1,6 @@
 .{
     .name = .zpx,
-    .version = "0.0.1-dev",
+    .version = "0.2.0-dev",
     .fingerprint = 0xd7c6b46c584d9ecb,
     .minimum_zig_version = "0.16.0",
     .paths = .{

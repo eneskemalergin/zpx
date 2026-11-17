@@ -1063,7 +1063,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             const bits: u4 = @intCast(@min(TALLY_BITS, std.math.log2_int(usize, pool / TALLY_CHUNK) - 1));
             self.top = try Shelf.init(self.allocator, self.scratch, @intCast(64 - @as(u7, bits)), bits, pool);
             try self.spill(&self.top.?);
-            // Adding no longer uses the table: its memory is given back until `finish`.
+            // From here on adding bypasses the table: its memory is given back until `finish`.
             self.release();
             try append(&self.top.?, hash, key, state);
         }

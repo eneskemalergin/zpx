@@ -2,8 +2,11 @@
 //!
 //! The API may change without notice until a release promises it.
 
-/// The version `build.zig.zon` declares.
-pub const PRIVATE_VERSION = @import("build_options").version;
+const std = @import("std");
+
+/// The package version, as `build.zig.zon` declares it.
+pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("build_options").version) catch
+    @compileError("build.zig.zon's version is not a semantic version");
 
 pub const fasta = @import("fasta");
 pub const inputs = @import("inputs");
