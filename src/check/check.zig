@@ -11,7 +11,6 @@ const spill = @import("spill");
 
 const Definition = @import("definition").Definition;
 
-/// A decoy tag: text at the start or the end of a record's identifier.
 pub const Tag = struct {
     text: []const u8,
     position: enum { prefix, suffix } = .prefix,
@@ -24,15 +23,12 @@ pub const Tag = struct {
     }
 };
 
-/// The most tags looked for.
 pub const MAX_TAGS = COMMON_TAGS.len + 16;
 
 comptime {
-    // A bit per tag in `Checker.starting` and `Checker.ending`.
     std.debug.assert(MAX_TAGS <= 64);
 }
 
-/// Letters counted per record: rare residues and ambiguity codes.
 pub const RARE_LETTERS = "BJOUXZ";
 
 pub const InputCounts = struct {
@@ -43,38 +39,26 @@ pub const InputCounts = struct {
     empty_records: usize = 0,
     shortest: ?usize = null,
     longest: usize = 0,
-    /// Whether the input started with a UTF-8 byte-order mark, which reading skipped.
     byte_order_mark: bool = false,
 };
 
-/// One check in progress: what the records read so far add to the report. `readInput` each input in
-/// reading order, then `finish` once.
 pub const Checker = struct {
     allocator: std.mem.Allocator,
     issues: fasta.IssueLog = .{},
     tags: [MAX_TAGS]Tag = undefined,
     tag_count: usize = 0,
     tag_records: [MAX_TAGS]usize = @splat(0),
-    /// Per byte, the tags an identifier could carry when it starts with that byte (prefixes) or
-    /// ends with it (suffixes), a bit per tag: only those are compared.
     starting: [256]u64 = @splat(0),
     ending: [256]u64 = @splat(0),
     residues: [26]u64 = @splat(0),
     records_with: [RARE_LETTERS.len]u64 = @splat(0),
     role_records: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
     role_residues: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
-    /// Duplicate identifiers and sequences, counted exactly: from every record when the inputs
-    /// are read once, or from the candidates `hashed` names when they are read twice.
     duplicates: overlap.Duplicates,
-    /// The first read's hashes, when every input can be read twice.
     hashed: ?Hashed = null,
     analysis: ?*overlap.Analysis,
-    /// The declared decoy tag: records whose identifier starts with it are on the decoy side.
     decoy_tag: ?[]const u8,
 
-    /// `extra_tags` are prefixes to look for besides the common tags, and `decoy_tag` the declared
-    /// one (`inputs.movedByTag`), each a valid decoy tag (`decoy.checkTag`); tags found are reported
-    /// and move no record unless declared. Duplicates spill to `scratch`.
     pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag }!Checker {
         if (decoy_tag) |tag| try decoy.checkTag(tag);
         var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis, .decoy_tag = decoy_tag };
@@ -105,8 +89,6 @@ pub const Checker = struct {
         if (self.hashed) |*hashed| hashed.deinit();
     }
 
-    /// Reads one input to the end. `reader` reads leniently into `issues`, so malformed records
-    /// are logged instead of stopping it.
     pub fn readInput(self: *Checker, reader: *fasta.Reader, counts: *InputCounts) !void {
         const counted = counts.role;
         while (try reader.next()) |record| {
@@ -141,7 +123,6 @@ pub const Checker = struct {
         counts.byte_order_mark = reader.byteOrderMark();
     }
 
-    /// The finished report's contents.
     pub fn finish(self: *Checker, input_counts: []const InputCounts) !Report {
         var report = Report{ .checker = self, .inputs = input_counts, .duplicates = try self.duplicates.finish(MAX_EXAMPLES) };
         errdefer report.deinit(self.allocator);
@@ -150,8 +131,6 @@ pub const Checker = struct {
     }
 };
 
-/// Each letter's count in `sequence`, whose bytes are uppercase letters. Four tables take
-/// consecutive bytes in turn, so a run of one letter does not make each count wait for the last.
 fn census(sequence: []const u8) [26]u32 {
     var tables: [4][26]u32 = @splat(@splat(0));
     var at: usize = 0;
@@ -167,16 +146,9 @@ fn census(sequence: []const u8) [26]u32 {
     return letters;
 }
 
-/// The first of two reads for duplicates. Each identifier and each sequence becomes one pair: its
-/// key, a 63-bit hash of its bytes under the kind's bit (`key`); its value, the record's place,
-/// the input in the top 16 bits and its header's byte offset in the low 48 (`place`), which grows
-/// in reading order. The pairs sort in fixed memory (`spill.PairSorter`); records whose key no
-/// other record shares cannot repeat one, and those that share one are the candidates a second
-/// read counts exactly, by their bytes, so a hash that collides costs a candidate, never a count.
 pub const Hashed = struct {
     pairs: spill.PairSorter,
 
-    /// The exact counts' sort buffer on the second read, which holds only candidates.
     pub const EXACT_BUFFER_BYTES = 2 << 20;
 
     pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Hashed {
@@ -193,25 +165,20 @@ pub const Hashed = struct {
         try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_SEQUENCE, sequence), .value = at });
     }
 
-    /// A record's place: `input` in the top 16 bits, `offset` in the low 48.
     pub fn place(input: u16, offset: u64) error{InputTooLarge}!u64 {
         if (offset >> 48 != 0) return error.InputTooLarge;
         return @as(u64, input) << 48 | offset;
     }
 
-    /// The kind in the top bit, then the top 63 bits of the bytes' Wyhash digest.
     pub fn key(kind: u8, bytes: []const u8) u64 {
         const top: u64 = @intFromBool(kind == overlap.Duplicates.KIND_SEQUENCE);
         return top << 63 | std.hash.Wyhash.hash(0, bytes) >> 1;
     }
 
-    /// The kind a key names.
     pub fn kindOf(of: u64) u8 {
         return if (of >> 63 == 1) overlap.Duplicates.KIND_SEQUENCE else overlap.Duplicates.KIND_IDENTIFIER;
     }
 
-    /// Sorts the pairs and adds every member of a group of two or more equal keys to
-    /// `candidates`, keyed by its place, valued by its key.
     pub fn collect(self: *Hashed, candidates: *spill.PairSorter) spill.Error!void {
         var reader = try self.pairs.finish();
         defer reader.deinit();
@@ -228,13 +195,11 @@ pub const Hashed = struct {
     }
 };
 
-/// One input read positionally: a path, or the copy of standard input on the job's scratch.
 const Source = struct {
     file: ?std.Io.File = null,
     file_reader: std.Io.File.Reader = undefined,
     copy: ?spill.LogReader = null,
 
-    /// Opens input `index`; reads go through `buffer`. Not moved once open: readers point into it.
     fn open(self: *Source, io: std.Io, job_inputs: *const inputs.Inputs, index: u16, copy: ?*const spill.Log, buffer: []u8, failure: *inputs.Failure) !void {
         if (std.mem.eql(u8, job_inputs.items()[index].path, "-")) {
             self.* = .{ .copy = try copy.?.reader(buffer) };
@@ -263,7 +228,6 @@ const Source = struct {
         return self.file_reader.logicalPos();
     }
 
-    /// The cause of a failed read, when the read was from a file.
     fn cause(self: *const Source) ?anyerror {
         return if (self.file != null) self.file_reader.err else null;
     }
@@ -274,8 +238,6 @@ const Source = struct {
     }
 };
 
-/// Copies standard input, input `index` of the job, to `copy` on the job's scratch, so that it
-/// can be read twice like a path.
 fn copyStandardInput(allocator: std.mem.Allocator, io: std.Io, index: u16, copy: *spill.Log, failure: *inputs.Failure) !void {
     const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
     defer allocator.free(buffer);
@@ -286,7 +248,6 @@ fn copyStandardInput(allocator: std.mem.Allocator, io: std.Io, index: u16, copy:
     };
 }
 
-/// Copies everything `source` holds to `copy`, then finishes it.
 pub fn copyInput(source: *std.Io.Reader, copy: *spill.Log) (spill.Error || error{ReadFailed})!void {
     while (true) {
         const bytes = source.peekGreedy(1) catch |err| switch (err) {
@@ -299,11 +260,6 @@ pub fn copyInput(source: *std.Io.Reader, copy: *spill.Log) (spill.Error || error
     try copy.finish();
 }
 
-/// The second read: the candidates' identifiers and sequences, by their bytes, into `checker`'s
-/// exact counts. Each input is read forward once, positionally, parsing only the candidates:
-/// the reader seeks to each, which within the read buffer moves no bytes, so it reads the parts
-/// of the input that hold candidates. Each candidate's bytes must hash as they did on the first read, at
-/// the offset it had: an input that changed between the reads fails the check.
 pub fn confirmCandidates(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -319,7 +275,6 @@ pub fn confirmCandidates(
     if (next == null) return;
     const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
     defer allocator.free(buffer);
-    // The second read logs nothing: the first read reported every malformed record.
     var quiet: fasta.IssueLog = .{};
     var open_input: ?u16 = null;
     var source: Source = .{};
@@ -342,8 +297,6 @@ pub fn confirmCandidates(
             records = fasta.Reader.init(allocator, source.interface(), input, .{ .lenient = &quiet });
             open_input = input;
         }
-        // Take the record the reader holds next when it is the candidate; seek to any other, which
-        // within the read buffer moves no bytes, so the records between are never parsed.
         if (offset != records.nextOffset()) {
             try source.seekTo(offset);
             records.restart(0, offset);
@@ -369,15 +322,8 @@ pub fn confirmCandidates(
     }
 }
 
-/// The second read's buffer, and standard input's copy buffer.
 const SECOND_READ_BYTES = 64 << 10;
 
-/// Reads every input to the end, leniently, and writes the `zpx.check-report.v4` document to
-/// `writer`; returns whether no record is malformed. `extra_tags` are prefixes looked for besides
-/// the common tags, and `decoy_tag` the declared tag that puts records on the decoy side;
-/// `analysis`, when set, takes every record for the peptide section. Duplicates spill to
-/// `scratch`. When the check stops in an input,
-/// `failure` says which and where.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -447,8 +393,6 @@ pub const Report = struct {
     }
 };
 
-/// Writes the `zpx.check-report.v4` document: the set definition the peptides are counted
-/// under, null without one, then the settings, the inputs, and the sections.
 pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     const checker = report.checker;
     const ReportInput = struct { path: []const u8, role: []const u8, byte_order_mark: bool, records: usize, residues: usize, empty_records: usize, shortest: ?usize, longest: usize };
@@ -518,9 +462,6 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
     try writer.writeByte('\n');
 }
 
-/// Decoy tags looked for besides those the caller adds. The suffixes are the long ones decoy
-/// tools append (SearchGUI's `-REVERSED`, OpenMS's affixes): a short one such as `_REV` could be
-/// the species code that ends a UniProt entry name.
 const COMMON_TAGS = [_]Tag{
     .{ .text = "rev_" },
     .{ .text = "REV_" },
@@ -539,10 +480,8 @@ const COMMON_TAGS = [_]Tag{
     .{ .text = "_random", .position = .suffix },
 };
 
-/// The most examples listed per kind of duplicate.
 const MAX_EXAMPLES = 20;
 
-/// Letter counts written as an object keyed by letter.
 fn LetterCounts(comptime letters: []const u8) type {
     return struct {
         counts: *const [letters.len]u64,

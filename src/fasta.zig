@@ -8,36 +8,26 @@
 
 const std = @import("std");
 
-/// A normalized protein record borrowed from a `Reader`. `(input, number)` identifies it in a job.
 pub const Record = struct {
-    /// The input's index in the job's list.
     input: u16,
-    /// The record's zero-based position in its input, counting every record read, empty and
-    /// refused ones included.
     number: u32,
     identifier: []const u8,
     description: []const u8,
     sequence: []const u8,
-    /// The byte offset of the record's header line in its input, counted from where the reader
-    /// started (`restart` sets it).
     offset: u64 = 0,
 };
 
-/// How a reader treats a malformed record: strict reading stops at it, lenient reading logs it
-/// in the caller's log and reads past it.
 pub const Mode = union(enum) {
     strict,
     lenient: *IssueLog,
 };
 
-/// Where reading stopped: a one-based line and byte column, and the byte at fault when one is.
 pub const Location = struct {
     line: usize = 0,
     column: usize = 1,
     byte: ?u8 = null,
 };
 
-/// The failures of `Reader.next`.
 pub const Error = error{
     SequenceBeforeHeader,
     EmptyIdentifier,
@@ -50,33 +40,22 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// What lenient reading logs instead of stopping.
 pub const IssueKind = enum {
-    /// A non-blank line before the first header; the line is skipped.
     sequence_before_header,
-    /// A header with nothing but spaces and tabs after `>`; the record keeps an empty identifier.
     empty_identifier,
-    /// A control byte in the identifier; the record keeps the identifier as read.
     invalid_identifier_byte,
-    /// A control byte other than tab in the description; the record keeps the description as read.
     invalid_description_byte,
-    /// A byte that is not a letter in a sequence line; the byte is dropped.
     invalid_sequence_byte,
 };
 
-/// One fault lenient reading read past, and where.
 pub const Issue = struct {
     kind: IssueKind,
-    /// The input's index in the job's list.
     input: u16,
-    /// One-based line and byte column.
     line: usize,
     column: usize,
     byte: ?u8,
 };
 
-/// Issues found by lenient reading: every one counted by kind, the first `capacity` kept in
-/// reading order. One log may serve several readers.
 pub const IssueLog = struct {
     counts: std.enums.EnumArray(IssueKind, usize) = .initFill(0),
     first: [capacity]Issue = undefined,
@@ -98,41 +77,30 @@ pub const IssueLog = struct {
     }
 };
 
-/// Reads one FASTA input and returns borrowed protein records.
 pub const Reader = struct {
     allocator: std.mem.Allocator,
     reader: *std.Io.Reader,
     line: std.ArrayList(u8) = .empty,
     header: std.ArrayList(u8) = .empty,
     pending_header: std.ArrayList(u8) = .empty,
-    /// Where the identifier and description sit in `header` and `pending_header`, found once
-    /// when each header is validated.
     header_split: HeaderSplit = .{},
     pending_split: HeaderSplit = .{},
     sequence: std.ArrayList(u8) = .empty,
     input: u16,
     mode: Mode,
-    /// The number of the next record.
     number: u32 = 0,
     have_record: bool = false,
     returned_record: bool = false,
     has_pending_header: bool = false,
     finished: bool = false,
-    /// The error `next` failed with; every later call returns it.
     failed: ?Error = null,
-    /// Whether the input started with a byte-order mark.
     byte_order_mark: bool = false,
-    /// The current line, and the column and byte of a fault in it.
     at: Location = .{},
-    /// Bytes read so far, and where the current line, header, and pending header start.
     consumed: u64 = 0,
     line_offset: u64 = 0,
     header_offset: u64 = 0,
     pending_offset: u64 = 0,
 
-    /// Creates a reader of input `input` of a job over a caller-owned stream, which stays
-    /// borrowed, as does a lenient mode's log. Buffered and unbuffered streams are accepted; an
-    /// unbuffered stream is read one byte at a time.
     pub fn init(allocator: std.mem.Allocator, reader: *std.Io.Reader, input: u16, mode: Mode) Reader {
         return .{
             .allocator = allocator,
@@ -142,8 +110,6 @@ pub const Reader = struct {
         };
     }
 
-    /// Starts over at a record's header line, `offset` bytes into the input, numbering that record
-    /// `number`; the caller has moved the stream there. Buffers keep their capacity.
     pub fn restart(self: *Reader, number: u32, offset: u64) void {
         self.line.clearRetainingCapacity();
         self.header.clearRetainingCapacity();
@@ -159,13 +125,10 @@ pub const Reader = struct {
         self.consumed = offset;
     }
 
-    /// The byte offset of the next record's header line: the header read ahead when there is
-    /// one, else where reading stopped, at or before the next header.
     pub fn nextOffset(self: *const Reader) u64 {
         return if (self.has_pending_header) self.pending_offset else self.consumed;
     }
 
-    /// Releases the reader's buffers. It does not close the input.
     pub fn deinit(self: *Reader) void {
         self.line.deinit(self.allocator);
         self.header.deinit(self.allocator);
@@ -173,10 +136,6 @@ pub const Reader = struct {
         self.sequence.deinit(self.allocator);
     }
 
-    /// Returns the next record. The record borrows `self` until the next call.
-    /// Validating the next header can fail before the current record is returned.
-    /// After any error, later calls return that error without reading or returning records.
-    /// Compiled out of line, so the read loop's code does not change with the loop that calls it.
     pub noinline fn next(self: *Reader) Error!?Record {
         if (self.failed) |err| return err;
         errdefer |err| self.failed = err;
@@ -200,8 +159,6 @@ pub const Reader = struct {
         if (self.finished) return null;
 
         while (true) {
-            // Inside a record, whole lines of letters take the fast path; whatever it leaves, a
-            // header, a line with any other byte, or a line the buffer cuts, takes the line path.
             if (self.have_record) try self.letterLines();
             const read = (try self.readLine()) orelse break;
             const line = if (self.at.line == 1) self.skipByteOrderMark(read) else read;
@@ -241,23 +198,19 @@ pub const Reader = struct {
         return try self.currentRecord();
     }
 
-    /// Where reading stopped, after `next` failed; null while it has not.
     pub fn failure(self: *const Reader) ?Location {
         if (self.failed == null) return null;
         return self.at;
     }
 
-    /// How many records `next` has returned.
     pub fn count(self: *const Reader) u32 {
         return self.number;
     }
 
-    /// Whether the input started with a UTF-8 byte-order mark, which reading skipped.
     pub fn byteOrderMark(self: *const Reader) bool {
         return self.byte_order_mark;
     }
 
-    /// The first line without a leading UTF-8 byte-order mark (`EF BB BF`).
     fn skipByteOrderMark(self: *Reader, line: []const u8) []const u8 {
         if (!std.mem.startsWith(u8, line, "\xEF\xBB\xBF")) return line;
         self.byte_order_mark = true;
@@ -352,7 +305,6 @@ pub const Reader = struct {
         destination.items.len = bytes.len;
         var invalid_offset: usize = 0;
         split.* = copySplitHeader(destination.allocatedSlice(), bytes, &invalid_offset) catch |err| {
-            // The column counts the leading `>`.
             self.at.column = invalid_offset + 2;
             if (err != error.EmptyIdentifier) self.at.byte = bytes[invalid_offset];
             const issues = self.log() orelse return err;
@@ -373,12 +325,6 @@ pub const Reader = struct {
         };
     }
 
-    /// Appends the complete sequence lines at the start of the buffered bytes that hold letters
-    /// and newlines alone, uppercased and without their newlines, 32 bytes at a time: a chunk's
-    /// letters are written in runs between newlines, each run as one full-width store. Stops before
-    /// the line that holds a header or any other byte, and at the last newline in the buffer; those
-    /// lines are left to `readLine` and `appendSequenceLine`, which give the same result for
-    /// letters-only lines and handle the rest. Counts the lines and bytes it takes.
     fn letterLines(self: *Reader) Error!void {
         if (self.reader.buffer.len == 0) return;
         const window = self.reader.buffer[self.reader.seek..self.reader.end];
@@ -390,7 +336,6 @@ pub const Reader = struct {
         const out_bytes = self.sequence.allocatedSlice();
         var in: usize = 0;
         var out = start;
-        // Through the last newline taken: input bytes, output length, and lines.
         var taken: usize = 0;
         var taken_out = start;
         var lines: usize = 0;
@@ -403,7 +348,6 @@ pub const Reader = struct {
             const letters: u32 = @bitCast(@as(@Vector(SIMD_CHUNK, u1), @bitCast(upper | lower)));
             const newlines: u32 = @bitCast(@as(@Vector(SIMD_CHUNK, u1), @bitCast(chunk == @as(SimdBytes, @splat('\n')))));
             const other = ~(letters | newlines);
-            // Bytes before the first other byte; the lines ending in them are whole letter lines.
             const usable: u32 = if (other == 0) 0xffff_ffff else (@as(u32, 1) << @intCast(@ctz(other))) - 1;
             const ends = newlines & usable;
             // Each run is one full-width store loaded straight from the input; bytes past the run
@@ -423,11 +367,9 @@ pub const Reader = struct {
                     keep &= ~((@as(u64, 1) << @intCast(run_start + run_len)) - 1);
                 }
             } else if (keep == 0xffff_ffff) {
-                // A chunk of letters: one store.
                 out_bytes[at..][0..SIMD_CHUNK].* = chunk;
                 at += SIMD_CHUNK;
             } else if (other == 0 and @popCount(newlines) == 1) {
-                // Letters around one newline: the chunk, then the letters after the newline.
                 const p = @ctz(newlines);
                 out_bytes[at..][0..SIMD_CHUNK].* = chunk;
                 at += p;
@@ -496,8 +438,6 @@ pub const Reader = struct {
         }
     }
 
-    /// Finishes a sequence line from its first invalid byte at `index`: logs and drops every
-    /// byte that is not a letter, keeps the rest.
     fn finishLineLeniently(self: *Reader, issues: *IssueLog, trimmed: []const u8, first: usize, index: usize, start: usize) void {
         const destination = self.sequence.items[start..];
         var kept = index;
@@ -514,10 +454,6 @@ pub const Reader = struct {
     }
 };
 
-/// Writes one record as `>`, its name (`name_parts`, back to back), a space and the description
-/// when there is one, a newline, then `sequence` on one line. A record read back has the whole
-/// name as its identifier, the same description, and the same sequence, when the name holds no
-/// space, tab, or control byte.
 pub fn writeRecord(writer: *std.Io.Writer, name_parts: []const []const u8, description: []const u8, sequence: []const u8) std.Io.Writer.Error!void {
     try writer.writeByte('>');
     for (name_parts) |part| try writer.writeAll(part);
@@ -533,7 +469,6 @@ pub fn writeRecord(writer: *std.Io.Writer, name_parts: []const []const u8, descr
 const SIMD_CHUNK: usize = 32;
 const SimdBytes = @Vector(SIMD_CHUNK, u8);
 
-/// `chunk` uppercased, or null when it holds a byte that is not an ASCII letter.
 inline fn normalizeChunk(chunk: SimdBytes) ?[SIMD_CHUNK]u8 {
     const upper = (chunk >= @as(SimdBytes, @splat('A'))) & (chunk <= @as(SimdBytes, @splat('Z')));
     const lower = (chunk >= @as(SimdBytes, @splat('a'))) & (chunk <= @as(SimdBytes, @splat('z')));
@@ -541,7 +476,6 @@ inline fn normalizeChunk(chunk: SimdBytes) ?[SIMD_CHUNK]u8 {
     return @select(u8, lower, chunk - @as(SimdBytes, @splat('a' - 'A')), chunk);
 }
 
-/// Index of the first newline in `bytes`, a chunk at a time.
 inline fn findNewline(bytes: []const u8) ?usize {
     const newline: SimdBytes = @splat('\n');
     var pos: usize = 0;
@@ -557,8 +491,6 @@ inline fn findNewline(bytes: []const u8) ?usize {
     return null;
 }
 
-/// Index of the first control byte other than tab (below 0x20, or 0x7f) in `bytes`, a chunk at a
-/// time; past the first chunk, the last overlaps the one before it, and an earlier chunk had none.
 inline fn findControlByte(bytes: []const u8) ?usize {
     if (bytes.len < SIMD_CHUNK) {
         for (bytes, 0..) |byte, index| {
@@ -584,7 +516,6 @@ fn stripTrailingCr(bytes: []const u8) []const u8 {
     return bytes;
 }
 
-/// A header's parts as offsets into its bytes.
 const HeaderSplit = struct {
     identifier_start: usize = 0,
     identifier_end: usize = 0,
@@ -596,8 +527,6 @@ inline fn isBlank(byte: u8) bool {
     return byte == ' ' or byte == '\t';
 }
 
-/// The header's parts as read: the first run of non-blank bytes, control bytes included, and the
-/// rest without surrounding spaces and tabs; an empty identifier when the header is blank.
 fn splitHeaderAsRead(bytes: []const u8) HeaderSplit {
     var begin: usize = 0;
     while (begin < bytes.len and isBlank(bytes[begin])) : (begin += 1) {}
@@ -610,10 +539,6 @@ fn splitHeaderAsRead(bytes: []const u8) HeaderSplit {
     return .{ .identifier_start = begin, .identifier_end = token_end, .description_start = description_start, .description_end = end };
 }
 
-/// Splits a header (without `>`) into its identifier, the first run of non-blank bytes, and its
-/// description, the rest without surrounding spaces and tabs. Neither may hold a control byte (below
-/// 0x20, or 0x7f); a tab inside the description is a blank, not a fault. On failure,
-/// `invalid_offset` is where the identifier starts, or the offending byte.
 fn splitHeader(bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier, InvalidIdentifierByte, InvalidDescriptionByte }!HeaderSplit {
     const split = splitHeaderAsRead(bytes);
     invalid_offset.* = split.identifier_start;
@@ -625,12 +550,6 @@ fn splitHeader(bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier
     return if (at < split.identifier_end) error.InvalidIdentifierByte else error.InvalidDescriptionByte;
 }
 
-/// Copies a header (without `>`) to `out`, which holds a chunk of room past its bytes, and splits
-/// it as `splitHeader` does. Headers of a chunk or more are copied and scanned in one pass of
-/// chunks, the last overlapping the one before it: a chunk's blanks at or past the identifier's
-/// start give the identifier's end, and its control bytes the first fault. Leading and trailing
-/// blanks hold no control byte, so a control byte anywhere is one in the identifier or the
-/// description.
 fn copySplitHeader(out: []u8, bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier, InvalidIdentifierByte, InvalidDescriptionByte }!HeaderSplit {
     if (bytes.len < SIMD_CHUNK) {
         @memcpy(out[0..bytes.len], bytes);
@@ -663,7 +582,6 @@ fn copySplitHeader(out: []u8, bytes: []const u8, invalid_offset: *usize) error{ 
     }
     invalid_offset.* = begin;
     if (begin == end) return error.EmptyIdentifier;
-    // Without a blank past the identifier's start, nothing was trimmed and it runs to the end.
     const identifier_end = token_end orelse end;
     var description_start = identifier_end;
     while (description_start < end and isBlank(bytes[description_start])) : (description_start += 1) {}

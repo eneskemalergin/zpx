@@ -12,14 +12,11 @@ const std = @import("std");
 
 const mass = @import("mass");
 
-/// Decimal masses are compared as integers in units of 1e-10 Da, the finest Unimod prints.
 const SCALE_DIGITS = 10;
 
-/// Unimod's positions, in the order `src/mods/unimod.zig` declares them.
 const POSITIONS = [_][]const u8{ "Anywhere", "Any N-term", "Any C-term", "Protein N-term", "Protein C-term" };
 const POSITION_NAMES = [_][]const u8{ "anywhere", "any_n_term", "any_c_term", "protein_n_term", "protein_c_term" };
 
-/// A residue letter, or 'n' and 'c' for the termini.
 const Site = struct { site: u8, position: u8 };
 
 const Record = struct {
@@ -52,7 +49,6 @@ pub fn main(init: std.process.Init) !void {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(xml, &digest, .{});
 
-    // The file's own element masses, for the check.
     var unimod_masses = std.enums.EnumArray(mass.Element, ?[]const u8).initFill(null);
     var elements_tag = Tags.init(xml, "<umod:elem ");
     while (elements_tag.next()) |tag| {
@@ -78,14 +74,12 @@ pub fn main(init: std.process.Init) !void {
             const symbol = try attribute(arena, element_tag, "symbol");
             const element = std.meta.stringToEnum(mass.Element, symbol) orelse return fail(accession, symbol);
             const count = try std.fmt.parseInt(i32, try attribute(arena, element_tag, "number"), 10);
-            // Substitutions list every element of both residues, some with zero atoms.
             if (count == 0) continue;
             try atoms.append(arena, .{ .element = element, .count = count });
             const element_mass = unimod_masses.get(element) orelse return fail(accession, "element without a mass");
             sum += @as(i128, count) * try scaled(element_mass);
         }
         const tabulated = try attribute(arena, delta_tag, "mono_mass");
-        // The tabulated mass is the sum printed to its decimals: within half its last unit.
         const decimals = if (std.mem.indexOfScalar(u8, tabulated, '.')) |dot| tabulated.len - dot - 1 else 0;
         const half_unit = @divExact(std.math.pow(i128, 10, SCALE_DIGITS - decimals), 2);
         if (@abs(sum - try scaled(tabulated)) > half_unit) return fail(accession, "composition does not give the tabulated mass");
@@ -106,7 +100,6 @@ pub fn main(init: std.process.Init) !void {
                 if (std.mem.eql(u8, known, position_text)) break @intCast(index);
             } else return fail(accession, position_text);
             const entry = Site{ .site = site, .position = position };
-            // Unimod lists a site once per classification; zpx needs it once.
             for (sites.items) |seen| {
                 if (seen.site == entry.site and seen.position == entry.position) break;
             } else try sites.append(arena, entry);
@@ -151,7 +144,6 @@ pub fn main(init: std.process.Init) !void {
     , .{ args[2], records.items.len, digest, args[2] });
     for (records.items) |record| {
         try out.print("    .{{ {d}, \"{f}\", \"{s}\", &.{{", .{ record.accession, std.zig.fmtString(record.name), record.tabulated });
-        // Laid out as `zig fmt` lays it out: one element hugs its braces, several get spaces.
         const spaced = record.atoms.len > 1;
         if (spaced) try out.writeAll(" ");
         for (record.atoms, 0..) |atom, index| {
@@ -159,7 +151,6 @@ pub fn main(init: std.process.Init) !void {
             try out.print(".{{ {f}, {d} }}", .{ enumLiteral(atom.element), atom.count });
         }
         try out.writeAll(if (spaced) " }, &.{" else "}, &.{");
-        // The same layout for the sites.
         const sites_spaced = record.sites.len > 1;
         if (sites_spaced) try out.writeAll(" ");
         for (record.sites, 0..) |site, index| {
@@ -205,7 +196,6 @@ fn enumLiteral(element: mass.Element) EnumLiteral {
     return .{ .element = element };
 }
 
-/// The start tags beginning with `prefix`, in order; `at` is the offset just past the last one.
 const Tags = struct {
     text: []const u8,
     prefix: []const u8,
@@ -223,7 +213,6 @@ const Tags = struct {
     }
 };
 
-/// The value of attribute `key` in `tag`, with XML's five entities decoded.
 fn attribute(allocator: std.mem.Allocator, tag: []const u8, key: []const u8) ![]const u8 {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, tag, from, key)) |at| {
@@ -256,7 +245,6 @@ fn decodeEntities(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
     return decoded.items;
 }
 
-/// A decimal number of daltons in units of 1e-10 Da, exactly.
 fn scaled(text: []const u8) !i128 {
     var rest = text;
     const negative = rest.len > 0 and rest[0] == '-';

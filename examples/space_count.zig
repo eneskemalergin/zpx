@@ -13,8 +13,6 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 3) return error.Usage;
 
-    // The proteins and the slices each pass serves after its first go to a scratch directory
-    // under /var/tmp, removed with the scratch; an engine passes its own.
     var scratch = zpx.spill.Scratch.init(init.gpa, init.io, .{ .disk = "/var/tmp" });
     defer scratch.deinit();
     const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
@@ -24,7 +22,6 @@ pub fn main(init: std.process.Init) !void {
     defer input.deinit();
     try space.add(&input.reader, .target);
 
-    // Entries come in peptide-mass order; each decoy follows the targets of its mass.
     var targets: usize = 0;
     var decoys: usize = 0;
     var lightest: ?u64 = null;
@@ -35,7 +32,6 @@ pub fn main(init: std.process.Init) !void {
         lightest = lightest orelse entry.mass;
     }
 
-    // Streaming writes go where the file's offset stands, after what a shell already wrote there.
     var buffer: [256]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     try stdout.interface.print("targets={d}\tdecoys={d}\tlightest=", .{ targets, decoys });

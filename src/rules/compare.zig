@@ -13,29 +13,22 @@ pub const Format = enum {
     count,
 };
 
-/// Counts from one complete input scan.
 pub const Counts = struct {
     records: usize = 0,
     residues: usize = 0,
     first_sites: usize = 0,
     second_sites: usize = 0,
-    /// Bonds only the first rule cuts.
     first_only: usize = 0,
-    /// Bonds only the second rule cuts.
     second_only: usize = 0,
 };
 
-/// Residues shown on each side of a differing bond.
 const CONTEXT_WIDTH = 4;
 
-/// A bond where exactly one rule cuts.
 const Difference = struct {
     bond: usize,
-    /// True when the first rule cuts it, false when the second does.
     first: bool,
 };
 
-/// The differing bonds of one protein in increasing order, from both rules' sorted sites.
 const Differences = struct {
     first: []const usize,
     second: []const usize,
@@ -62,9 +55,6 @@ const Differences = struct {
     }
 };
 
-/// Scans records from a caller-owned FASTA reader and writes the differing bonds or their counts.
-/// Memory holds one protein's sites for each rule. On failure, `writer` may hold partial output,
-/// which the caller must discard.
 pub fn compareReader(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
@@ -73,7 +63,6 @@ pub fn compareReader(
     format: Format,
     writer: *std.Io.Writer,
 ) !Counts {
-    // Each differing bond names the rule that cuts it.
     if (std.mem.eql(u8, first.canonical_id, second.canonical_id)) return error.SameRuleNames;
     var first_sites: std.ArrayList(usize) = .empty;
     defer first_sites.deinit(allocator);
@@ -120,8 +109,6 @@ pub fn compareReader(
     }
     return counts;
 }
-
-// --- Tests ---
 
 test "[unit] - [rule comparison]: yields the bonds in one site list only, in order" {
     var differences = Differences{ .first = &.{ 2, 5, 9, 12 }, .second = &.{ 3, 5, 12, 14 } };

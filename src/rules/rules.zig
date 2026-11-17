@@ -5,62 +5,46 @@ const std = @import("std");
 
 const document = @import("document");
 const residue = @import("residue");
-/// The `zpx.rule.v1` rule file.
 pub const file = @import("file.zig");
 const catalog = @import("catalog.zig");
 
-/// The side of a residue on which a cleavage bond occurs.
 pub const Direction = enum {
     after,
     before,
 };
 
-/// A pocket rule: a cut after (or before) each residue in `cut`, unless the residue after the
-/// bond is in `restrict`.
 pub const PocketRule = struct {
     direction: Direction,
     cut: residue.Set,
     restrict: residue.Set = .{},
 };
 
-/// Boundary anchor applied to a fixed-width context pattern.
 pub const PatternAnchor = enum {
     none,
     start,
 };
 
-/// A fixed-width predicate around a candidate cleavage bond.
 pub const Pattern = struct {
-    /// Membership sets nearest-to-farthest on the left side of the bond.
     before: []const residue.Set = &.{},
-    /// Membership sets nearest-to-farthest on the right side of the bond.
     after: []const residue.Set = &.{},
-    /// Requires the left context to begin at the sequence start.
     anchor: PatternAnchor = .none,
 };
 
-/// One accepted context alternative and its local exclusions.
 pub const ContextAlternative = struct {
     match: Pattern,
     reject: []const Pattern = &.{},
 };
 
-/// A fixed-width context rule: a cut where some alternative matches and no rejection does.
 pub const ContextRule = struct {
     alternatives: []const ContextAlternative,
     reject: []const Pattern = &.{},
 };
 
-/// A cleavage rule, independent of profile identity and provenance. Its tag is the rule's kind,
-/// as a `zpx.rule.v1` file names it. `cleavage.SiteFinder` chooses how to find its sites.
 pub const Rule = union(enum) {
     pockets: PocketRule,
     context: ContextRule,
     no_cleavage,
 
-    /// Calls `visit(context, set)` for every residue set the rule names: its cut and restrict
-    /// sets; each accepted alternative's positions, then its rejections' positions; then the
-    /// global rejections' positions, each pattern's `before` sets before its `after` sets.
     pub fn forEachSet(self: Rule, context: anytype, comptime visit: fn (@TypeOf(context), residue.Set) void) void {
         switch (self) {
             .no_cleavage => {},
@@ -84,7 +68,6 @@ pub const Rule = union(enum) {
     }
 };
 
-/// Identifies why a source or peer record is attached to a rule.
 pub const EvidenceClass = enum {
     primary_semantic,
     implementation_exact,
@@ -92,14 +75,12 @@ pub const EvidenceClass = enum {
     peer_comparator,
 };
 
-/// Describes how the evidence relates to the canonical semantic rule.
 pub const EvidenceRelation = enum {
     exact,
     equivalent,
     variant,
 };
 
-/// A source or peer mapping attached to one canonical semantic rule.
 pub const Evidence = struct {
     class: EvidenceClass,
     relation: EvidenceRelation,
@@ -110,42 +91,33 @@ pub const Evidence = struct {
     note: []const u8 = "",
 };
 
-/// One catalogued source rule; different definitions may produce the same internal sites.
 pub const RuleDefinition = struct {
     canonical_id: []const u8,
     summary: []const u8,
-    /// Null only for the custom definition: a custom rule lives in its `OwnedRule`.
     rule: ?Rule,
     evidence: []const Evidence,
 };
 
-/// A resolved rule view. Catalog profiles borrow static storage; custom profiles
-/// borrow their owning `OwnedRule` and remain valid only while that owner lives.
 pub const Profile = struct {
     canonical_id: []const u8,
     definition: *const RuleDefinition,
     rule: Rule,
 
-    /// The catalog's one-line summary; null for a flag rule or a rule file, which has none.
     pub fn summary(self: Profile) ?[]const u8 {
         return if (self.definition == &catalog.CUSTOM) null else self.definition.summary;
     }
 
-    /// The rule as a definition file names it: a catalog profile by its name, any other rule
-    /// as an inline `zpx.rule.v1` object (`file.write`).
     pub fn jsonStringify(self: Profile, jw: anytype) !void {
         if (self.summary() != null) return jw.write(self.canonical_id);
         try file.write(jw, self);
     }
 };
 
-/// Owns one parsed custom rule file and its rule.
 pub const OwnedRule = struct {
     arena: std.heap.ArenaAllocator,
     label: []const u8,
     rule: Rule,
 
-    /// Returns a borrowed profile valid until `deinit` is called.
     pub fn profile(self: *const OwnedRule) Profile {
         return .{
             .canonical_id = self.label,
@@ -154,16 +126,12 @@ pub const OwnedRule = struct {
         };
     }
 
-    /// Releases the parsed rule and all compiled rule storage.
     pub fn deinit(self: *OwnedRule) void {
         self.arena.deinit();
         self.* = undefined;
     }
 };
 
-/// Why a rule could not be resolved or compiled: a name no profile has, flag rules that give no
-/// residues or both directions, residues outside A to Z or more than 26 of them, or a rule file
-/// that `rules.file` refuses (its diagnostic says where).
 pub const ResolveError = error{
     UnknownProfile,
     EmptyCustomRule,
@@ -173,22 +141,18 @@ pub const ResolveError = error{
     InvalidRuleFile,
 };
 
-/// Every built-in profile's canonical name, in catalog order.
 pub fn catalogIds() []const []const u8 {
     return &CATALOG_IDS;
 }
 
-/// The name every rule given by residue flags has.
 pub const FLAG_RULE_NAME = catalog.CUSTOM.canonical_id;
 
-/// Whether `name` is taken: a catalog profile's canonical name, or `custom`, the name of flag rules.
 pub fn reservedName(name: []const u8) bool {
     if (std.mem.eql(u8, name, FLAG_RULE_NAME)) return true;
     _ = resolve(name) catch return false;
     return true;
 }
 
-/// Resolves one canonical rule name exactly as listed by the catalog.
 pub fn resolve(name: []const u8) ResolveError!Profile {
     for (catalog.DEFINITIONS[0..]) |*definition| {
         if (!std.mem.eql(u8, name, definition.canonical_id)) continue;
@@ -201,7 +165,6 @@ pub fn resolve(name: []const u8) ResolveError!Profile {
     return error.UnknownProfile;
 }
 
-/// Compiles a bounded after- or before-residue rule once before digestion.
 pub fn compileCustom(
     cut_after: []const u8,
     cut_before: []const u8,
@@ -227,15 +190,12 @@ const CATALOG_IDS = ids: {
     break :ids ids;
 };
 
-/// Refuses residue text that is longer than 26 bytes or holds a byte outside A to Z.
 pub fn validateResidues(bytes: []const u8) ResolveError!void {
     if (bytes.len > 26) return error.RuleTooLong;
     for (bytes) |byte| {
         if (byte < 'A' or byte > 'Z') return error.InvalidRuleResidue;
     }
 }
-
-// --- Tests ---
 
 test {
     _ = file;

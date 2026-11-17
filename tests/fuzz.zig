@@ -6,14 +6,10 @@ const std = @import("std");
 
 const options = @import("fuzz_options");
 
-/// The most bytes one part of a mutated input holds.
 pub const MAX_PART = 4096;
 
-/// A target: it reads each part of its input with one `Smith.slice`.
 pub const Target = fn (void, *std.testing.Smith) anyerror!void;
 
-/// Runs `target` on every corpus entry, then on `fuzz-rounds` mutations of them. A failing
-/// mutation prints its parts before the error returns.
 pub fn run(comptime target: Target, comptime corpus: []const []const []const u8) !void {
     const encoded = comptime blk: {
         var entries: [corpus.len][]const u8 = undefined;
@@ -44,23 +40,16 @@ pub fn run(comptime target: Target, comptime corpus: []const []const []const u8)
     }
 }
 
-/// The corpus form of one input: each part's length as a little-endian `u32`, then its bytes.
 fn encode(comptime parts: []const []const u8) []const u8 {
     var bytes: []const u8 = "";
     for (parts) |part| bytes = bytes ++ std.mem.toBytes(std.mem.nativeToLittle(u32, part.len)) ++ part;
     return bytes;
 }
 
-/// Letters a swap puts in: residues, ambiguity codes, and lowercase.
 const LETTERS = "ACDEFGHIKLMNPQRSTVWYBJOUXZacdkmnrst";
 
-/// Bytes that carry meaning in FASTA, JSON, and declarations, so mutations reach past syntax.
 const TOKENS = "\n\r\t >[]{}\":,@^-+.0123456789eEAKRPCMNQGXBJZUOakr\x00\x01\x7f\xff";
 
-/// Copies `part` into `out` and changes it in one place, or in a few with falling odds: a letter
-/// replaced by a letter, a byte replaced by any byte or a token, a byte inserted, a range
-/// removed, or a range copied over another place. Letter swaps keep most documents well formed,
-/// so mutations reach past the syntax into what the parsers accept.
 fn mutate(random: std.Random, part: []const u8, out: *[MAX_PART]u8) usize {
     var len: usize = @min(part.len, out.len);
     @memcpy(out[0..len], part[0..len]);

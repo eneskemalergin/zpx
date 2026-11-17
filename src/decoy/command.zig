@@ -12,7 +12,6 @@ const overlap = @import("overlap");
 const spill = @import("spill");
 const rules = @import("rules");
 
-/// Runs one `zpx decoy` request. Resets `diagnostic` and fills it on failure.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -39,7 +38,6 @@ pub fn run(
         analysis = overlap.Analysis.init(allocator, parsed, &scratch, .{ .duplicates = true });
     }
 
-    // The job checks its tags too; here a bad one is named in the diagnostic.
     const tags = [_][]const u8{ request.options.tag, request.options.entrapment_tag };
     for (tags[0..if (request.options.entrapment_copies > 0) 2 else 1]) |tag| {
         decoy.checkTag(tag) catch |err| {
@@ -105,9 +103,7 @@ const Request = struct {
     options: decoy.Options,
     order: decoy.Order,
     report: ?[]const u8,
-    /// A definition file path for the overlap sections.
     overlap: ?[]const u8 = null,
-    /// Spill to memory instead of the scratch directory.
     in_memory: bool = false,
 };
 
@@ -228,7 +224,6 @@ fn parse(
 
     if (overlap_path != null and report == null) return error.OverlapWithoutReport;
     var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = job_inputs, .in_memory = in_memory };
-    // Standard input can be read once, and only by a single pass.
     const stdin_inputs = job_inputs.standardInputs();
     if (stdin_inputs > 0 and chosen_order == .@"targets-first") return error.TargetsFirstFromStdin;
     if (stdin_inputs > 0 and generates_entrapment) return error.EntrapmentFromStdin;
@@ -236,7 +231,6 @@ fn parse(
 
     const profile = try rule.resolve(allocator, io, owned_rule, diagnostic);
 
-    // The library's defaults stand for every option not given.
     var options: decoy.Options = .{ .method = chosen, .profile = profile, .keep_initiator = keep_initiator };
     if (seed) |value| options.seed = value;
     if (tag) |value| options.tag = value;

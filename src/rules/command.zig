@@ -10,7 +10,6 @@ const definition = @import("definition");
 const job = @import("rules_job");
 const rules = @import("rules");
 
-/// Runs one `zpx rules` request. Resets `diagnostic` and fills it on failure.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,

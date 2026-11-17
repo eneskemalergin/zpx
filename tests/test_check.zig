@@ -24,7 +24,6 @@ fn naiveCount(items: []const []const u8, item: []const u8) usize {
     return count;
 }
 
-/// Distinct items minus duplicates: the number equal to an earlier one.
 fn naiveDuplicates(items: []const []const u8) usize {
     var duplicates: usize = 0;
     for (items, 0..) |item, index| {
@@ -47,7 +46,6 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        // Records over few letters and few names, so duplicates, tags, and shared peptides occur.
         var records: std.ArrayList(Record) = .empty;
         const count: usize = @intCast(1 + generator.below(25));
         for (0..count) |_| {
@@ -84,7 +82,6 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         var report = try checker.finish(&input_counts);
         defer report.deinit(allocator);
 
-        // Records are read role by role, so recount in that order.
         var ordered: std.ArrayList(Record) = .empty;
         for (std.enums.values(inputs.Role)) |role| {
             for (records.items) |record| {
@@ -113,15 +110,12 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         try std.testing.expectEqual(naiveDuplicates(sequences.items), report.duplicates.sequences);
         for (report.duplicates.identifier_examples) |example| try std.testing.expectEqual(naiveCount(names.items, example.identifier), example.records);
         for (report.duplicates.sequence_examples) |example| {
-            // The label is an identifier of a record holding the duplicated sequence.
             const record = for (ordered.items) |item| {
                 if (std.mem.eql(u8, item.identifier, example.identifier)) break item;
             } else unreachable;
             try std.testing.expectEqual(naiveCount(sequences.items, record.sequence), example.records);
         }
 
-        // Peptides per group: decoy inputs and records carrying the declared tag, `rev_`, are on the
-        // decoy side; the other tags found (`DECOY_`, `_REVERSED`) move nothing.
         var spans = digest.Spans.init(allocator, &set, .all);
         defer spans.deinit();
         for (0..4) |group| {
@@ -161,7 +155,6 @@ test "[property] - [check]: every count equals a naive recount of the records" {
     }
 }
 
-/// Every count `check` reports for `records`, read role by role in the order given.
 const Summary = struct {
     residues: [26]u64,
     records_with: [check.RARE_LETTERS.len]u64,
@@ -228,7 +221,6 @@ test "[property] - [check]: record order leaves every count unchanged" {
             record.* = .{ .identifier = identifier, .sequence = sequence, .role = @enumFromInt(generator.below(4)) };
         }
         const before = try summarize(allocator, &set, records);
-        // Fisher-Yates over the records: every role's records move among themselves and the others.
         var index = records.len;
         while (index > 1) {
             index -= 1;
@@ -261,7 +253,6 @@ test "[integration] - [check command]: clean and malformed databases match their
     try std.testing.expectEqualStrings(@embedFile("golden/check/malformed.json"), malformed.output);
 }
 
-/// The report's top-level `peptides` section, from its key to its closing brace.
 fn peptideSection(report: []const u8) []const u8 {
     const start = std.mem.indexOf(u8, report, "\n  \"peptides\": {").?;
     const end = std.mem.indexOfPos(u8, report, start, "\n  }").?;
@@ -314,7 +305,6 @@ test "[integration] - [check command]: the report names the declared tag, each i
     defer parsed.deinit();
     const report = parsed.value.object;
     try std.testing.expectEqualStrings("zpx.check-report.v4", report.get("schema").?.string);
-    // The definition the peptides are counted under, every field written out.
     const stated = report.get("definition").?.object;
     try std.testing.expectEqualStrings("zpx.definition.v3", stated.get("schema").?.string);
     try std.testing.expectEqualStrings("trypsin-low", stated.get("rule").?.string);
@@ -327,12 +317,10 @@ test "[integration] - [check command]: the report names the declared tag, each i
     try std.testing.expect(listed[0].object.get("byte_order_mark").?.bool);
     try std.testing.expect(!listed[1].object.get("byte_order_mark").?.bool);
     try std.testing.expectEqual(@as(i64, 1), report.get("malformed").?.object.get("count").?.object.get("invalid_description_byte").?.integer);
-    // The declared tag moves rev_b to the decoy side.
     try std.testing.expect(report.get("peptides").?.object.get("distinct").?.object.get("decoy").?.integer > 0);
 }
 
 test "[integration] - [check command]: a definition's fixed modifications move peptides into its mass window" {
-    // ACK weighs 320.15 Da, and 377.17 Da with carbamidomethyl on C; the window starts at 350.
     var buffer: [16384]u8 = undefined;
     const found = try runCheck(&.{ "tests/data/check-fixed.fa", "--definition", "tests/data/check-fixed.json" }, &buffer);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
@@ -370,7 +358,6 @@ test "[failure] - [check]: refuses an invalid extra tag and standard input twice
     var writer = std.Io.Writer.fixed(&buffer);
     var failure: inputs.Failure = .{};
     const input = inputs.Input{ .path = "tests/data/decoy.fa", .role = .target };
-    // An empty prefix would make every record a tagged one, extra or declared.
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{}, "", null, &spill_area, &writer, &failure));
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{""}, null, null, &spill_area, &writer, &failure));
     const stdin = inputs.Input{ .path = "-", .role = .target };
@@ -394,8 +381,6 @@ test "[failure] - [check command]: rejects incomplete and repeated requests" {
     }
 }
 
-/// Writes two target files and their concatenation to `directory`; returns their paths, owned by
-/// `allocator`: the first, the second, and the concatenation.
 fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
     const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
     const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
@@ -425,7 +410,6 @@ test "[integration] - [check command]: two target inputs give what their concate
     try std.testing.expectEqualStrings(whole.output[whole_roles..], split.output[split_roles..]);
 }
 
-/// The `duplicates` counts of a check report.
 fn duplicateCounts(report: []const u8) !struct { identifiers: u64, sequences: u64 } {
     const Parsed = struct { duplicates: struct { identifiers: u64, sequences: u64 } };
     const parsed = try std.json.parseFromSlice(Parsed, std.testing.allocator, report, .{ .ignore_unknown_fields = true });
@@ -442,8 +426,6 @@ test "[property] - [check]: two reads of path inputs count the duplicates a naiv
         const scratch = arena.allocator();
         var directory = std.testing.tmpDir(.{});
         defer directory.cleanup();
-        // Records over few letters and names repeat; a padding record between some of them puts
-        // the next candidate past the second read's buffer, so it seeks as well as parses on.
         const files: usize = @intCast(1 + generator.below(3));
         var names: std.ArrayList([]const u8) = .empty;
         var sequences: std.ArrayList([]const u8) = .empty;
@@ -503,7 +485,6 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
         var counts: check.InputCounts = .{ .path = path, .role = .target };
         try checker.readInput(&opened.reader, &counts);
     }
-    // Same lengths and offsets, a different duplicated sequence.
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "db.fa", .data = ">a\nMKRA\n>b\nMKRW\n>c\nGGGG\n" });
     var candidates = spill.PairSorter.init(allocator, &spill_area);
     defer candidates.deinit();

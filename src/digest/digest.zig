@@ -15,72 +15,45 @@ pub const Format = enum {
     tsv,
     fasta,
     count,
-    /// One row per peptidoform: ProForma 2.1 text and mass.
     forms,
 };
 
 const Definition = definition.Definition;
 
-/// Counts from one complete input scan.
 pub const Counts = struct {
     records: usize = 0,
     residues: usize = 0,
     sites: usize = 0,
-    /// Spans written, one per record and span.
     occurrences: usize = 0,
-    /// With a mass window: spans of the set left out because they hold a residue without a
-    /// mass (B, J, X, or Z). They pass every other condition; having no mass, they are in no window.
     skipped: usize = 0,
-    /// Under the `reject` ambiguity policy: records left out because they hold B, J, X, or Z.
     rejected: usize = 0,
-    /// With modifications: peptidoforms, spans with a slot a variable modification may take, and
-    /// the most peptidoforms of one span.
     peptidoforms: usize = 0,
     modifiable: usize = 0,
     most_forms: usize = 0,
 };
 
-// --- Record processing ---
-
-/// The spans of one protein at a time, as coordinates into its sequence: no text, and no
-/// allocation per protein once the site buffer has grown to the longest protein.
-/// One `Spans` serves a whole input; it is not shared between threads.
 pub const Spans = struct {
     allocator: std.mem.Allocator,
-    /// The set whose spans these are; it must outlive the engine.
     definition: *const Definition,
-    /// The mass window spans are held to: the definition's, or the one `initWindow` was given.
     window: ?mass.Window,
     sites_found: Sites,
     finder: cleavage.SiteFinder,
-    /// Per protein: 0, its sites, then its length.
     boundaries_buffer: std.ArrayList(usize) = .empty,
-    /// A rule without sites needs only the two ends, so it allocates nothing.
     end_boundaries: [2]usize = undefined,
     boundaries: []const usize = &.{},
     options: cleavage.SpanOptions = undefined,
-    /// With a mass window: per protein, the residue mass before each position.
     running_buffer: std.ArrayList(mass.Mass) = .empty,
-    /// With a mass window: per protein, the positions of residues without a mass.
     unknown_buffer: std.ArrayList(usize) = .empty,
-    /// With a mass window: residue masses by byte, 0 for every byte without one.
     residue_masses: [256]mass.Mass = @splat(0),
     residue_min: mass.Mass = 0,
     residue_max: mass.Mass = 0,
 
-    /// Which sites `prepare` finds: `all`, or only the `bounding` ones, which delimit spans: none
-    /// for a non-specific set, whose spans then report no missed cleavages. Missed counts and the
-    /// site count need `all`.
     pub const Sites = enum { all, bounding };
 
-    /// The spans of `set`, in its mass window. Allocates nothing until `prepare`.
     pub fn init(allocator: std.mem.Allocator, set: *const Definition, sites_found: Sites) Spans {
         return initWindow(allocator, set, sites_found, set.mass);
     }
 
-    /// The spans of `set` whose peptide mass is in `window` instead of the set's own, for a
-    /// stage that widens the window by what modifications add or takes it a slice at a time;
-    /// null weighs nothing.
     pub fn initWindow(allocator: std.mem.Allocator, set: *const Definition, sites_found: Sites, window: ?mass.Window) Spans {
         var self = Spans{ .allocator = allocator, .definition = set, .window = window, .sites_found = sites_found, .finder = .init(set.rule.rule) };
         if (window) |bounds| {
@@ -100,8 +73,6 @@ pub const Spans = struct {
         self.unknown_buffer.deinit(self.allocator);
     }
 
-    /// Finds the sites of `sequence`, a normalized protein. The other calls read this protein
-    /// until the next `prepare`, and borrow `sequence` as long.
     pub fn prepare(self: *Spans, sequence: []const u8) !void {
         const set = self.definition;
         const without_sites = set.rule.rule == .no_cleavage or (set.specificity == .none and self.sites_found == .bounding);
@@ -121,8 +92,6 @@ pub const Spans = struct {
         if (self.window != null) try self.prepareMasses(sequence);
     }
 
-    /// Sums the residue masses once per protein. A protein's mass plus water must stay below
-    /// 2^64 nDa (about 1.8e10 Da, some 80 million residues), so every span's mass is exact.
     fn prepareMasses(self: *Spans, sequence: []const u8) !void {
         try self.running_buffer.resize(self.allocator, sequence.len + 1);
         self.unknown_buffer.clearRetainingCapacity();
@@ -142,13 +111,11 @@ pub const Spans = struct {
         self.options.mass = .{ .running = running, .unknown = self.unknown_buffer.items, .min = self.residue_min, .max = self.residue_max };
     }
 
-    /// The neutral mass of a span of this protein, residues plus water. Valid only with a mass window.
     pub fn peptideMass(self: *const Spans, window: cleavage.Window) mass.Mass {
         const running = self.options.mass.?.running;
         return running[window.end] - running[window.start] + mass.WATER;
     }
 
-    /// The protein's internal sites, increasing.
     pub fn sites(self: *const Spans) []const usize {
         return self.boundaries[1 .. self.boundaries.len - 1];
     }
@@ -157,13 +124,10 @@ pub const Spans = struct {
         return self.boundaries[self.boundaries.len - 1];
     }
 
-    /// Full spans come from the window kernels, which step from boundary to boundary; semi and
-    /// non-specific spans from the span cursors, which step through the starts.
     fn fullWindows(self: *const Spans) bool {
         return self.options.specificity == .full;
     }
 
-    /// The number of spans, without building them.
     pub fn count(self: *const Spans) !usize {
         if (self.sequenceLen() == 0) return 0;
         const set = self.options;
@@ -175,12 +139,9 @@ pub const Spans = struct {
         return cleavage.countSpans(self.sites(), self.sequenceLen(), self.options);
     }
 
-    /// With a mass window, the spans of the set left out because they hold a residue without a
-    /// mass; 0 without a window. Costs two counts for a protein with such a residue, none otherwise.
     pub fn skipped(self: *const Spans) !usize {
         const bounds = self.options.mass orelse return 0;
         if (bounds.unknown.len == 0) return 0;
-        // Every span of the set, less those that hold only residues with masses.
         var any_mass = bounds;
         any_mass.min = 0;
         any_mass.max = std.math.maxInt(u64);
@@ -197,47 +158,39 @@ pub const Spans = struct {
         return all - try cleavage.countMassSpans(self.boundaries, known_options);
     }
 
-    /// Valid only when `fullWindows()`, without a mass window or the initiator start.
     fn windowCursor(self: *const Spans) !cleavage.WindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass == null and !self.options.initiator_start);
         return cleavage.WindowCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
     }
 
-    /// Valid only when `fullWindows()`, without a mass window and with the initiator start.
     fn initiatorWindowCursor(self: *const Spans) !cleavage.InitiatorWindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass == null and self.options.initiator_start);
         return cleavage.InitiatorWindowCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
     }
 
-    /// Valid only when `fullWindows()` and with a mass window.
     pub fn massWindowCursor(self: *const Spans) !cleavage.MassWindowCursor {
         std.debug.assert(self.fullWindows() and self.options.mass != null);
         return cleavage.MassWindowCursor.init(self.boundaries, self.options.missed, self.options.min_len, self.options.max_len, self.options.initiator_start, self.options.mass.?);
     }
 
-    /// Valid for every set without a mass window; `windowCursor` is faster for full spans.
     fn spanCursor(self: *const Spans) !cleavage.SpanCursor {
         return cleavage.SpanCursor.init(self.sites(), self.sequenceLen(), self.options);
     }
 
-    /// Valid for every set with a mass window; `massWindowCursor` is faster for full spans.
     fn massSpanCursor(self: *const Spans) !cleavage.MassSpanCursor {
         return cleavage.MassSpanCursor.init(self.boundaries, self.options);
     }
 
-    /// Valid for non-specific sets with a mass window: each end's starts at once, ends increasing.
     pub fn massEndCursor(self: *const Spans) !cleavage.MassEndCursor {
         std.debug.assert(self.options.specificity == .none);
         return cleavage.MassEndCursor.init(self.boundaries, self.options);
     }
 
-    /// Valid for semi-specific sets with a mass window: spans sharing a site, in runs.
     pub fn massSiteCursor(self: *const Spans) !cleavage.MassSiteCursor {
         std.debug.assert(self.options.specificity == .semi);
         return cleavage.MassSiteCursor.init(self.boundaries, self.options);
     }
 
-    /// The protein's spans in output order: increasing start, then increasing end.
     pub fn cursor(self: *const Spans) !Cursor {
         if (self.options.mass != null) {
             return if (self.fullWindows()) .{ .mass_windows = try self.massWindowCursor() } else .{ .mass_spans = try self.massSpanCursor() };
@@ -248,7 +201,6 @@ pub const Spans = struct {
     }
 };
 
-/// Either cursor behind one `next`; callers that loop over many spans can switch once instead.
 pub const Cursor = union(enum) {
     windows: cleavage.WindowCursor,
     initiator_windows: cleavage.InitiatorWindowCursor,
@@ -263,8 +215,6 @@ pub const Cursor = union(enum) {
     }
 };
 
-/// Span output (TSV, FASTA) carries no modifications: it takes fixed ones on residues anywhere,
-/// which matter only to a mass window.
 pub fn checkFormat(set: *const Definition, format: Format) error{ ModificationsNeedForms, FixedModsWithoutMass }!void {
     const plan = &set.modifications;
     if (plan.isEmpty() or format == .forms or format == .count) return;
@@ -272,9 +222,6 @@ pub fn checkFormat(set: *const Definition, format: Format) error{ ModificationsN
     if (set.mass == null) return error.FixedModsWithoutMass;
 }
 
-/// Digests the records of a caller-owned FASTA reader under `set` and writes them as `format`.
-/// `checkFormat` errors come before any record is read.
-/// On failure, `writer` may contain partial output, which the caller must discard.
 pub fn runReader(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
@@ -283,7 +230,6 @@ pub fn runReader(
     writer: *std.Io.Writer,
 ) !Counts {
     try checkFormat(set, format);
-    // Fixed modifications on residues anywhere need only the residue table the spans use.
     const modified = !set.modifications.onlyResidueFixed();
     if (format == .forms or (format == .count and modified)) return runForms(allocator, reader, set, format, writer);
     var spans = Spans.init(allocator, set, .all);
@@ -313,9 +259,6 @@ pub fn runReader(
     return counts;
 }
 
-/// Peptidoforms: each span's modifications placed, each form's mass computed, and the forms in the
-/// window written or counted. Spans come from the mass cursors with the window widened by how far
-/// modifications can move a mass, so a span none of whose forms can be in the window costs nothing.
 fn runForms(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
@@ -324,9 +267,6 @@ fn runForms(
     writer: *std.Io.Writer,
 ) !Counts {
     const plan = &set.modifications;
-    // Without a window, and when no form can weigh zero or less, every form counts, so counting
-    // needs neither masses nor forms. Caps need the forms themselves; every other plan counts
-    // from prefix sums.
     if (format == .count and set.mass == null and !plan.capped and plan.formsHaveMass(set.length.min)) return countForms(allocator, reader, set, writer);
     const unbounded = std.math.maxInt(mass.Mass);
     const window = set.mass orelse mass.Window{};
@@ -371,9 +311,6 @@ fn runForms(
     return counts;
 }
 
-/// Counts every peptidoform without a window: the plain span cursors, and each span's count in
-/// constant time from per-protein prefix sums. A span holding a residue without a mass has no
-/// forms and is counted as skipped.
 fn countForms(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
@@ -389,7 +326,6 @@ fn countForms(
         if (!try prepareRecord(&counts, &spans, record)) continue;
         try counter.prepare(record.sequence);
         var cursor = try spans.cursor();
-        // One loop per cursor kind, each with its step inlined.
         const forms = switch (cursor) {
             inline else => |*inner| try countRecordForms(&counter, inner, spans.options.initiator_start, record.sequence.len, &counts),
         };
@@ -399,8 +335,6 @@ fn countForms(
     return counts;
 }
 
-/// Counts `record` and its residues, then prepares its spans and counts its sites; false when it
-/// gives no spans: empty, or left out whole by the ambiguity policy (counted as rejected).
 fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.Record) !bool {
     try addCounter(&counts.records, 1);
     try addCounter(&counts.residues, record.sequence.len);
@@ -437,13 +371,11 @@ noinline fn countRecordForms(counter: *mods.Counter, cursor: anytype, after_init
     return forms;
 }
 
-/// Writes or counts the forms of one span that fall in the window.
 const FormWriter = struct {
     writer: *std.Io.Writer,
     min: mass.Mass,
     max: mass.Mass,
     write: bool,
-    /// The set the rows are of, which the line above the header records.
     set: *const Definition,
     wrote_header: bool = false,
     ordinal: output.NumberField = .{},
@@ -451,8 +383,6 @@ const FormWriter = struct {
     span: cleavage.Window = undefined,
     base: mass.Mass = 0,
     rows: usize = 0,
-    /// What every row of the span starts with: record, identifier, start, end, and missed, each
-    /// followed by a tab.
     head_buffer: [256]u8 = undefined,
     head_len: usize = 0,
 
@@ -471,7 +401,6 @@ const FormWriter = struct {
         self.head_len = 0;
     }
 
-    /// Writes the span's shared fields, formatting them on its first row in the window only.
     inline fn writeHead(self: *FormWriter) !void {
         const numbers = [_]usize{ self.span.start, self.span.end, self.span.missed };
         var needed = self.ordinal.len + self.identifier.len + 1;
@@ -520,17 +449,12 @@ const FormWriter = struct {
     }
 };
 
-// --- Digest output ---
-
-/// Adds `amount` to a count, failing instead of wrapping.
 pub fn addCounter(target: *usize, amount: usize) error{CounterOverflow}!void {
     target.* = std.math.add(usize, target.*, amount) catch return error.CounterOverflow;
 }
 
 const TSV_HEADER = "record\tidentifier\tstart\tend\tmissed\tpeptide\n";
 
-/// Writes what comes before the first row of a table: the line recording its set definition,
-/// then the column header. Out of line, since it runs once and the row loops call it.
 noinline fn writeTableHead(writer: *std.Io.Writer, set: *const Definition, header: []const u8) std.Io.Writer.Error!void {
     try definition.writeLine(set, writer);
     try writer.writeAll(header);
@@ -540,21 +464,16 @@ const Emitter = struct {
     format: Format,
     writer: *std.Io.Writer,
     counts: *Counts,
-    /// The set the rows are of, which the line above the header records.
     set: *const Definition,
-    /// The current record's ordinal and a tab, formatted once for all of its TSV rows.
     ordinal: output.NumberField = .{},
     wrote_header: bool = false,
 
-    /// Checks and formats what every row of `record` shares, once per record.
     fn beginRecord(self: *Emitter, record: fasta.Record) !void {
         if (self.format != .tsv) return;
         try output.checkField(record.identifier);
         self.ordinal.set(record.number);
     }
 
-    /// Writes every span `cursor` yields for the record passed to the last `beginRecord`.
-    /// Compiled out of line, so the row loop keeps its own registers whatever the record loop holds.
     noinline fn writeRecord(self: *Emitter, record: fasta.Record, cursor: anytype) !void {
         switch (self.format) {
             inline .tsv, .fasta => |format| try self.writeRows(format, record, cursor),
@@ -562,8 +481,6 @@ const Emitter = struct {
         }
     }
 
-    /// One loop per format, with the row writer inlined: the format is decided once per record.
-    /// Sequences hold only letters (the reader guarantees it), so peptides need no field check.
     fn writeRows(self: *Emitter, comptime format: Format, record: fasta.Record, cursor: anytype) !void {
         var rows: usize = 0;
         // The cursor's step is inlined into each row loop: a call per row costs more than the step.
@@ -589,8 +506,6 @@ const Emitter = struct {
     }
 };
 
-/// The count line: `skipped` with a mass window or forms, `rejected` under `reject`, and the
-/// form counts with forms.
 fn writeCount(writer: *std.Io.Writer, counts: Counts, set: *const Definition, with_forms: bool) !void {
     var buffer: [160]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\toccurrences={d}", .{

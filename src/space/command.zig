@@ -14,7 +14,6 @@ const rules = @import("rules");
 const space = @import("space");
 const spill = @import("spill");
 
-/// Runs one `zpx space` request. Resets `diagnostic` and fills it on failure.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -38,11 +37,7 @@ pub fn run(
     if (request.targets == 0) return error.MissingInput;
     if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
-    // The space's decoys and identity policy, where the definition states none: the options,
-    // else the space's defaults. The definition records what the space uses.
     const parsed = &owned_definition.?;
-    // A definition file that states one leaves no room for the option, as it does for every
-    // digestion option.
     if (parsed_request.from_file) {
         const stated = [_]struct { bool, []const u8 }{
             .{ request.decoys != null and parsed.decoys != null, "--decoys" },
@@ -112,8 +107,6 @@ const HELP_TEXT =
 
 const Format = enum { tsv, count, plan };
 
-/// Names the scratch directory that failed, or the record the build stopped in, in the
-/// diagnostic, then returns `err`.
 fn describe(built: *space.Space, scratch: *const spill.Scratch, job_inputs: *const inputs.Inputs, err: anyerror, diagnostic: ?*command.Diagnostic) anyerror {
     if (err == error.ScratchFailed) {
         command.describeScratch(scratch, diagnostic);
@@ -127,7 +120,6 @@ fn describe(built: *space.Space, scratch: *const spill.Scratch, job_inputs: *con
     return err;
 }
 
-/// The options only `zpx space` takes; every other argument goes to the shared set options.
 const Request = struct {
     inputs: inputs.Inputs = .{},
     decoys: ?definition.Decoys.Method = null,
@@ -136,7 +128,6 @@ const Request = struct {
     targets: usize = 0,
     in_memory: bool = false,
 
-    /// Takes `arg` and its value when `arg` is one of these options; false when it is not.
     fn take(self: *Request, arg: []const u8, args: *cli.Args) !bool {
         if (try command.takeRoleInput(&self.inputs, arg, args)) return true;
         if (std.mem.eql(u8, arg, "--decoys")) {
@@ -152,7 +143,6 @@ const Request = struct {
             if (self.in_memory) return error.RepeatedOption;
             self.in_memory = true;
         } else if (arg.len == 0 or arg[0] != '-' or std.mem.eql(u8, arg, "-")) {
-            // Every positional input is a target.
             try self.inputs.add(.{ .path = arg, .role = .target });
             self.targets += 1;
         } else return false;
@@ -160,7 +150,6 @@ const Request = struct {
     }
 };
 
-/// Writes a plan's counts as one line, or a build's, which adds its targets, decoys, and collisions.
 fn writeCounts(writer: *std.Io.Writer, counts: anytype, set: *const definition.Definition) !void {
     try writer.print("records={d}\tresidues={d}\toccurrences={d}\tskipped={d}\tpeptidoforms={d}", .{
         counts.records, counts.residues, counts.occurrences, counts.skipped, counts.peptidoforms,
@@ -170,20 +159,13 @@ fn writeCounts(writer: *std.Io.Writer, counts: anytype, set: *const definition.D
     try writer.writeByte('\n');
 }
 
-/// The header of `writeTable`.
 const TABLE_HEADER = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
 
-/// Writes `value` in decimal straight into the writer's buffer.
 fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
     const digits = output.decimalLength(value);
     output.writeDecimal(try writer.writableSlice(digits), value);
 }
 
-/// Writes the entries `entries` hands out as the `zpx space` table: one row per entry, its
-/// id, role, peptidoform, mass, pair, collision flag, records, occurrences, source roles, and
-/// representative occurrence (input, record, identifier, start, end). The header waits for the
-/// first entry, so a build failing early writes nothing; an empty space writes the header
-/// alone. On failure the writer may hold part of the table, which the caller discards.
 fn writeTable(entries: *space.Iterator, writer: *std.Io.Writer) !void {
     const built = entries.space;
     var wrote_header = false;
@@ -194,13 +176,11 @@ fn writeTable(entries: *space.Iterator, writer: *std.Io.Writer) !void {
             try writeTableHead(built, writer);
             wrote_header = true;
         }
-        // A decoy shares its target's occurrences: the spread is reused, not walked again.
         const occurrences = entry.occurrences;
         if (last == null or !last.?.same(occurrences)) {
             spread = occurrences.spread();
             last = occurrences;
         }
-        // A row whose bound fits the buffer is written there in one piece.
         const bound = ROW_FIELDS_BYTES + built.peptidoformBound(entry) + spread.holder.identifier.len;
         if (bound <= writer.buffer.len) {
             writer.advance(renderRow(built, entry, spread, try writer.writableSliceGreedy(bound)));
@@ -212,18 +192,13 @@ fn writeTable(entries: *space.Iterator, writer: *std.Io.Writer) !void {
     if (!wrote_header) try writeTableHead(built, writer);
 }
 
-/// Writes the line recording the space's set definition, then the column header.
 fn writeTableHead(built: *const space.Space, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try definition.writeLine(built.definition, writer);
     try writer.writeAll(TABLE_HEADER);
 }
 
-/// The most bytes of a row besides its peptidoform and identifier: nine numbers of at most
-/// twenty digits, the mass, the role, the collision flag, the source roles, and the separators.
 const ROW_FIELDS_BYTES = 9 * output.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t1".len + "target,contaminant,entrapment,decoy".len + 16;
 
-/// Writes one row of the table at the start of `out`, which holds at least its bound, and
-/// returns its length.
 fn renderRow(built: *const space.Space, entry: space.Entry, spread: space.Spread, out: []u8) usize {
     var at = putDecimal(out, 0, entry.id);
     at = put(out, at, if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
@@ -257,8 +232,6 @@ fn renderRow(built: *const space.Space, entry: space.Entry, spread: space.Spread
     return at + 1;
 }
 
-/// The source roles field of each set of roles, by the set's bits: the roles' names in their
-/// order, joined by commas.
 const SOURCE_TEXT = blk: {
     const roles = std.enums.values(inputs.Role);
     var texts: [1 << roles.len][]const u8 = undefined;
@@ -275,22 +248,17 @@ const SOURCE_TEXT = blk: {
     break :blk texts;
 };
 
-/// Writes `bytes` into `out` at `at` and returns the end; a field is short, so it is copied in a
-/// few moves rather than a library call.
 inline fn put(out: []u8, at: usize, bytes: []const u8) usize {
     output.copyShort(out[at..][0..bytes.len], bytes);
     return at + bytes.len;
 }
 
-/// Writes `value` in decimal into `out` at `at` and returns the end.
 inline fn putDecimal(out: []u8, at: usize, value: usize) usize {
     const len = output.decimalLength(value);
     output.writeDecimal(out[at..][0..len], value);
     return at + len;
 }
 
-/// Writes one row of the table a field at a time, for a writer whose buffer is shorter than the
-/// row's bound.
 fn writeRow(built: *const space.Space, entry: space.Entry, spread: space.Spread, writer: *std.Io.Writer) !void {
     try writeDecimal(writer, entry.id);
     try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
@@ -333,7 +301,6 @@ test "[property] - [space command]: a row renders the same into one slice as a f
     defer scratch.deinit();
     var built = try space.Space.init(allocator, &set, &scratch);
     defer built.deinit();
-    // Every input role, a peptide shared by two records, and a long identifier.
     const roles = [_]struct { inputs.Role, []const u8 }{
         .{ .target, ">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>beta\nAAMKLLCGRPEPTIDEK\n" },
         .{ .contaminant, ">contaminant_with_a_long_identifier_that_runs_on_and_on_and_on\nMKCLLAGEPK\n" },

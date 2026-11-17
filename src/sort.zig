@@ -3,10 +3,6 @@
 
 const std = @import("std");
 
-/// Sorts `items` ascending by `keyOf(item)`, stably: a least-significant-digit radix sort over
-/// the key's `digit_bits`-bit digits, skipping each digit every key shares. `scratch` holds at
-/// least `items.len` values and `counts` exactly `1 << digit_bits`; neither is read before it is
-/// written.
 pub fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, scratch: []T, counts: []u32, comptime keyOf: anytype) void {
     if (items.len == 0) return;
     const Key = @typeInfo(@TypeOf(keyOf)).@"fn".return_type.?;
@@ -18,7 +14,6 @@ pub fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, sc
     inline while (shift < @bitSizeOf(Key)) : (shift += digit_bits) {
         @memset(counts, 0);
         for (from) |item| counts[@as(Digit, @truncate(keyOf(item) >> shift))] += 1;
-        // A digit every key shares leaves the order as it is.
         if (counts[@as(Digit, @truncate(keyOf(from[0]) >> shift))] != from.len) {
             var total: u32 = 0;
             for (counts) |*count| {
@@ -37,12 +32,6 @@ pub fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, sc
     if (from.ptr != items.ptr) @memcpy(items, from);
 }
 
-/// Sorts `items` ascending by `keyOf(item)`, stably, for keys of any spread: insertion below
-/// `SMALL_RADIX` items, else a least-significant-digit radix sort over 11-bit digits that finds
-/// the bits where keys differ first and skips each digit outside them, so it neither counts nor
-/// moves for a digit every key shares. Its 2,048 counts live on the stack and stay in L1, unlike
-/// 16-bit digits' 65,536, whose sweep costs more than a buffer of tens of thousands of items.
-/// `scratch` holds at least `items.len` values and is not read before it is written.
 pub fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: anytype) void {
     std.debug.assert(scratch.len >= items.len and items.len <= std.math.maxInt(u32));
     const Key = @typeInfo(@TypeOf(keyOf)).@"fn".return_type.?;
@@ -85,10 +74,8 @@ pub fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: a
     if (from.ptr != items.ptr) @memcpy(items, from);
 }
 
-/// Below this many items, `radixSpread` inserts.
 pub const SMALL_RADIX = 32;
 
-/// `radix` with its scratch and counts allocated for the one call.
 pub fn radixAlloc(allocator: std.mem.Allocator, comptime T: type, comptime digit_bits: comptime_int, items: []T, comptime keyOf: anytype) error{OutOfMemory}!void {
     const scratch = try allocator.alloc(T, items.len);
     defer allocator.free(scratch);
@@ -97,19 +84,13 @@ pub fn radixAlloc(allocator: std.mem.Allocator, comptime T: type, comptime digit
     radix(T, digit_bits, items, scratch, counts, keyOf);
 }
 
-/// Sorts `items` by `order.lessThan`: an introsort that moves whole values and inserts by
-/// shifting. Values here are wide, and `std.sort` swaps them byte by byte.
 pub fn introsort(comptime T: type, items: []T, order: anytype) void {
     if (items.len < 2) return;
     introsortDepth(T, items, order, 2 * std.math.log2_int(usize, items.len));
 }
 
-/// The most parts `distribute` takes.
 pub const MAX_PARTS = 2048;
 
-/// Moves every item to its part, `digit.of(item)`, in place, the parts in increasing order: each
-/// item goes straight to its part, the one it displaces taking its turn. `ends` comes back with
-/// where each part ends.
 pub fn distribute(comptime T: type, items: []T, ends: []u32, digit: anytype) void {
     std.debug.assert(ends.len <= MAX_PARTS);
     @memset(ends, 0);
@@ -160,7 +141,6 @@ fn introsortDepth(comptime T: type, all: []T, order: anytype, depth_limit: usize
             return;
         }
         depth -= 1;
-        // Median of three to the front as the pivot, then a Hoare partition around it.
         const middle = items.len / 2;
         const last = items.len - 1;
         if (order.lessThan(&items[middle], &items[0])) swapValues(T, items, middle, 0);
@@ -205,8 +185,6 @@ fn swapValues(comptime T: type, items: []T, a: usize, b: usize) void {
     items[b] = value;
 }
 
-// --- Tests ---
-
 test "[property] - [radix sort]: sorts as a stable comparison sort does" {
     const Pair = struct { key: u32, index: u32 };
     const Keys = struct {
@@ -250,7 +228,6 @@ test "[property] - [radix sort]: radixSpread sorts as a stable comparison sort d
     var items: [3000]Pair = undefined;
     var expected: [3000]Pair = undefined;
     var scratch: [3000]Pair = undefined;
-    // Keys equal in every bit, in low bits only, in high bits only, spread everywhere.
     for ([_]u64{ 0, 7, 0xffff_0000_0000_0000, std.math.maxInt(u64) }) |spread| {
         for ([_]usize{ 0, 1, 2, SMALL_RADIX, SMALL_RADIX + 1, 100, 2047, 3000 }) |len| {
             for (items[0..len], 0..) |*item, index| item.* = .{ .key = random.int(u64) & spread | 0x0101, .index = index };
@@ -286,7 +263,6 @@ test "[unit] - [introsort]: sorts any input, duplicates and runs included" {
         introsort(u32, values[0..len], Order{});
         try std.testing.expectEqualSlices(u32, expected[0..len], values[0..len]);
     }
-    // The depth limit sends a hostile input to the heap sort; it still sorts.
     for (values[0..64], 0..) |*value, index| value.* = @intCast(64 - index);
     introsortDepth(u32, values[0..64], Order{}, 0);
     for (values[0..64], 1..) |value, want| try std.testing.expectEqual(@as(u32, @intCast(want)), value);

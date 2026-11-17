@@ -6,7 +6,6 @@ const std = @import("std");
 const residue = @import("residue");
 const rules = @import("rules.zig");
 
-/// The definition of flag rules, named `CUSTOM`.
 pub const CUSTOM = RuleDefinition{
     .canonical_id = "custom",
     .summary = "user-supplied bounded rule",
@@ -123,7 +122,6 @@ const PROLINE_ENDOPEPTIDASE_SEMANTIC = Rule{ .context = .{
     .alternatives = PROLINE_ENDOPEPTIDASE_ALTERNATIVES[0..],
 } };
 
-/// A trypsin and Lys-C mix: Lys-C cuts after every K, trypsin after every R not followed by P.
 const TRYPSIN_LYS_C_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{ .before = &.{residue.Set.init("K")} } },
@@ -491,9 +489,6 @@ const CASPASE_10_SEMANTIC = contextSemantic(
 
 const OPENMS_REVISION = "v3.6.0@5d5cbff";
 
-// --- Rule catalog ---
-
-/// Every catalog profile, in listing order.
 pub const DEFINITIONS = [_]RuleDefinition{
     define(
         "trypsin",
@@ -1083,8 +1078,6 @@ pub const DEFINITIONS = [_]RuleDefinition{
         &.{openmsEvidence("staphylococcal protease/D", "(?<=[EZX])", .exact, "")},
     ),
 };
-
-// --- Rule construction ---
 
 pub fn residueSemantic(direction: Direction, cut: []const u8, restrict: []const u8) Rule {
     return .{ .pockets = .{

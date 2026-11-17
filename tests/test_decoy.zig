@@ -21,15 +21,11 @@ const transform = @import("transform");
 
 const FIXTURE_PATH = "tests/data/decoy.fa";
 
-// --- Oracles, written from each method's definition without the transforms' code ---
-
 fn oracleReverse(out: []u8, sequence: []const u8, keep_initiator: bool) void {
     const kept: usize = if (keep_initiator and sequence.len > 0 and sequence[0] == 'M') 1 else 0;
     for (0..sequence.len) |i| out[i] = if (i < kept) sequence[i] else sequence[sequence.len - 1 - (i - kept)];
 }
 
-/// Reverse, then for `after`: each maximal run of cleavage residues with a residue before it
-/// trades places with that residue; for `before`: with the residue after it.
 fn oracleReverseSwitch(out: []u8, sequence: []const u8, cut: []const u8, side: rules.Direction) void {
     const n = sequence.len;
     for (0..n) |i| out[i] = sequence[n - 1 - i];
@@ -47,13 +43,11 @@ fn oracleReverseSwitch(out: []u8, sequence: []const u8, cut: []const u8, side: r
         var end = i;
         while (end < n and isCut(cut, out[end])) end += 1;
         switch (side) {
-            // Run [i, end) moves before out[i - 1].
             .after => if (i > 0) {
                 const moved = out[i - 1];
                 std.mem.copyForwards(u8, out[i - 1 .. end - 1], out[i..end]);
                 out[end - 1] = moved;
             },
-            // Run [i, end) moves after out[end].
             .before => if (end < n) {
                 const moved = out[end];
                 std.mem.copyBackwards(u8, out[i + 1 .. end + 1], out[i..end]);
@@ -65,7 +59,6 @@ fn oracleReverseSwitch(out: []u8, sequence: []const u8, cut: []const u8, side: r
     }
 }
 
-/// The positions that move are reversed among themselves; the residue at each site stays.
 fn oraclePseudoReverse(out: []u8, sequence: []const u8, sites: []const usize, side: rules.Direction) void {
     const n = sequence.len;
     var fixed: [1024]bool = @splat(false);
@@ -110,8 +103,6 @@ fn sortedCopy(buffer: []u8, bytes: []const u8) []u8 {
     return buffer[0..bytes.len];
 }
 
-// --- Transforms ---
-
 test "[property] - [decoy transforms]: every rule-free and residue-set method equals its oracle on every short sequence" {
     const alphabet = "AKRDM";
     const max_len = 7;
@@ -150,7 +141,6 @@ test "[property] - [decoy transforms]: every rule-free and residue-set method eq
                 oraclePseudoReverse(&want, s, sites[0..count], case.side);
                 try std.testing.expectEqualStrings(want[0..len], got[0..len]);
             }
-            // Next sequence over the alphabet, as an odometer.
             var digit: usize = 0;
             while (digit < len) : (digit += 1) {
                 index[digit] += 1;
@@ -178,7 +168,6 @@ test "[property] - [decoy transforms]: random proteins keep length and compositi
         if (len > 0 and generator.below(2) == 0) sequence[0] = 'M';
         const s = sequence[0..len];
 
-        // Keeping the initiator undoes itself when the target starts with M.
         for ([_]bool{ false, true }) |keep| {
             transform.reverse(&decoy_bytes, s, keep);
             transform.reverse(&again, decoy_bytes[0..len], keep);
@@ -208,8 +197,6 @@ test "[property] - [decoy transforms]: random proteins keep length and compositi
 }
 
 test "[property] - [decoy transforms]: long random proteins equal the oracles on the 32-at-a-time paths" {
-    // Proteins over few letters, so cleavage residues come in runs and segments are short and long;
-    // the output has room past the decoy, as the job gives it. Nine cut letters take the table path.
     var generator = random.Generator.init(77);
     var sequence: [900]u8 = undefined;
     var got: [900 + transform.ROOM]u8 = undefined;
@@ -247,12 +234,10 @@ test "[property] - [decoy transforms]: long random proteins equal the oracles on
 }
 
 test "[property] - [decoy transforms]: a shuffle reaches every permutation of a short protein evenly" {
-    // 4! = 24 orders of distinct residues, 24,000 draws: each order within 30% of 1,000.
     var seen: [24]usize = @splat(0);
     var out: [4]u8 = undefined;
     for (0..24_000) |draw| {
         transform.shuffle(&out, "ACDE", false, random.contentSeed(draw, &.{"ACDE"}));
-        // Lehmer code of the permutation as its index.
         var code: usize = 0;
         for (0..4) |i| {
             var smaller: usize = 0;
@@ -263,8 +248,6 @@ test "[property] - [decoy transforms]: a shuffle reaches every permutation of a 
     }
     for (seen) |count| try std.testing.expect(count > 700 and count < 1300);
 }
-
-// --- Rules ---
 
 test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narrower side of contexts" {
     const Expect = struct { name: []const u8, side: rules.Direction, residues: []const u8 };
@@ -282,8 +265,6 @@ test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narr
         try std.testing.expect(found.residues.eql(residue.Set.init(expected.residues)));
     }
 
-    // Context rules take the narrower side: chymotrypsin after F, W, or Y; thermolysin before a
-    // hydrophobic residue; trypsin's W-K|P and M-R|P alternatives constrain both sides and abstain.
     for ([_]Expect{
         .{ .name = "chymotrypsin-high", .side = .after, .residues = "FWY" },
         .{ .name = "thermolysin", .side = .before, .residues = "AFILMV" },
@@ -295,7 +276,6 @@ test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narr
         try std.testing.expect(found.residues.eql(residue.Set.init(expected.residues)));
     }
 
-    // Only rules whose every alternative is two-sided, or whose alternatives disagree, have none.
     var without_side: std.ArrayList([]const u8) = .empty;
     defer without_side.deinit(std.testing.allocator);
     for (rules.catalogIds()) |name| {
@@ -307,8 +287,6 @@ test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narr
     for (expected_without, without_side.items) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
-// --- Entrapment ---
-
 test "[property] - [entrapment]: entrapment proteins keep every rule's sites, piece lengths, and composition" {
     var generator = random.Generator.init(15);
     var rule_count: usize = 0;
@@ -318,7 +296,6 @@ test "[property] - [entrapment]: entrapment proteins keep every rule's sites, pi
         try expectEntrapmentKeepsSites(profile.rule, &generator);
     }
     try std.testing.expect(rule_count > 60);
-    // A letter named only by a local reject: P after a K.
     const k_set = [_]residue.Set{residue.Set.init("K")};
     const p_set = [_]residue.Set{residue.Set.init("P")};
     const local = rules.Rule{ .context = .{ .alternatives = &.{.{ .match = .{ .before = &k_set }, .reject = &.{.{ .after = &p_set }} }} } };
@@ -330,8 +307,6 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !v
     var sequence: [400]u8 = undefined;
     var target_sites: [400]usize = undefined;
     var entrapment_sites: [400]usize = undefined;
-    // Proteins over the letters the rule names, plus two it does not, so its contexts, its
-    // exceptions, and its rejects all occur.
     var named: [28]u8 = undefined;
     const alphabets = [_][]const u8{ residue.LETTERS, namedLetters(rule, &named) };
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
@@ -360,7 +335,6 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !v
         const a = if (len == 0) 0 else finder.find(sequence[0..len], &target_sites);
         const b = if (len == 0) 0 else finder.find(made, &entrapment_sites);
         try std.testing.expectEqualSlices(usize, target_sites[0..a], entrapment_sites[0..b]);
-        // Each piece holds the same residues.
         var start: usize = 0;
         for (0..a + 1) |index| {
             const end = if (index < a) target_sites[index] else len;
@@ -374,8 +348,6 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !v
     }
 }
 
-/// The letters a rule's sets single out: members of sets with at most 13 letters, and the letters
-/// missing from larger ones; then G and A.
 fn namedLetters(rule: rules.Rule, buffer: *[28]u8) []const u8 {
     var seen: [26]bool = @splat(false);
     rule.forEachSet(&seen, struct {
@@ -404,8 +376,6 @@ test "[unit] - [entrapment]: a piece whose every arrangement is a target piece s
     defer scratch.deinit();
     var entrapper = try decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4, 1, &scratch, decoy.Entrapper.BLOOM_MAX_BITS);
     defer entrapper.deinit();
-    // All ten arrangements of AAGGG before the K, and all five of AAAAG alone: the longer pieces
-    // are joined on sorted keys, the five-letter ones read from a bitmap.
     for ([_][]const u8{ "AAGGGK", "AGAGGK", "AGGAGK", "AGGGAK", "GAAGGK", "GAGAGK", "GAGGAK", "GGAAGK", "GGAGAK", "GGGAAK", "AAAAG", "AAAGA", "AAGAA", "AGAAA", "GAAAA" }) |piece| {
         try entrapper.addTargetSide(piece);
     }
@@ -442,8 +412,6 @@ test "[property] - [entrapment]: the Bloom filter's size changes no protein and 
     const allocator = std.testing.allocator;
     var generator = random.Generator.init(91);
     const rule = (try rules.resolve("trypsin-low")).rule;
-    // Short pieces over few letters, so attempts land on target-side pieces; a filter of one
-    // block holds every piece and joins every attempt it does not settle otherwise.
     var sequences: [60][80]u8 = undefined;
     var lens: [60]usize = undefined;
     for (&sequences, &lens) |*protein, *len| {
@@ -480,8 +448,6 @@ test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies 
     defer scratch.deinit();
     var entrapper = try decoy.Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 3, 2, &scratch, decoy.Entrapper.BLOOM_MAX_BITS);
     defer entrapper.deinit();
-    // The second target holds PEPTIDEK's I/L twin, so a shuffle landing on either is drawn again;
-    // AAAAAK cannot change and stays the target's piece.
     try entrapper.addTargetSide("PEPTIDEKAAAAAKGLLR");
     try entrapper.addTargetSide("PEPTLDEK");
     const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEKAAAAAKGLLR" };
@@ -497,14 +463,11 @@ test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies 
     try std.testing.expectEqual(@as(usize, 6), entrapper.counts.pieces);
     try std.testing.expectEqual(@as(usize, 2), entrapper.counts.pieces_kept);
 
-    // A second pass makes the same proteins.
     try entrapper.begin();
     try std.testing.expectEqualStrings(&first, try entrapper.make(record, 1));
     try std.testing.expectEqualStrings(&second, try entrapper.make(record, 2));
 }
 
-/// Fisher-Yates within each class from the definition: classes in increasing order, each over its
-/// positions from the last down, each drawing from `generator`.
 fn shuffleWithinClassesWith(piece: []u8, classes: *const transform.Classes, generator: *random.Generator, positions: []u32) void {
     for (0..26) |class| {
         var len: usize = 0;
@@ -522,9 +485,6 @@ fn shuffleWithinClassesWith(piece: []u8, classes: *const transform.Classes, gene
     }
 }
 
-/// The sequential reference of entrapment generation: piece `k`'s attempts drawn in turn from
-/// their own seeds, each checked against a plain list of the target side's pieces of five or more
-/// residues under I = L, until one is absent or every attempt is taken.
 fn referenceEntrapment(rule: rules.Rule, seed: u64, target_side: *const NaiveSet, record: fasta.Record, copy: u8, out: []u8, counts: *decoy.EntrapmentCounts) !void {
     const finder = cleavage.SiteFinder.init(rule);
     const classes = transform.Classes.init(rule);
@@ -543,7 +503,6 @@ fn referenceEntrapment(rule: rules.Rule, seed: u64, target_side: *const NaiveSet
         var attempt: u8 = 1;
         while (attempt <= decoy.Entrapper.attempts) : (attempt += 1) {
             @memcpy(piece, sequence[start..end]);
-            // Each attempt's own generator, made whether or not the piece draws.
             var generator = random.Generator.init(random.pieceSeed(protein_seed, k, attempt));
             shuffleWithinClassesWith(piece, &classes, &generator, &positions);
             var folded: [200]u8 = undefined;
@@ -573,8 +532,6 @@ test "[property] - [entrapment]: every generated protein and count equals the se
     const profile = try rules.resolve("trypsin-low");
     var generator = random.Generator.init(77);
     for (0..12) |round| {
-        // Short pieces over few letters, so shuffles land on target-side pieces, are drawn
-        // again, and some are kept.
         var files: [2]std.Io.Writer.Allocating = .{ .init(allocator), .init(allocator) };
         defer for (&files) |*file| file.deinit();
         var target_side: NaiveSet = .{};
@@ -606,7 +563,6 @@ test "[property] - [entrapment]: every generated protein and count equals the se
         var output: std.Io.Writer.Allocating = .init(allocator);
         defer output.deinit();
         var failure: inputs.Failure = .{};
-        // On disk, so the sorted pieces go through runs and the scratch directory's lifetime.
         var scratch = spill.Scratch.init(allocator, io, .{ .disk = parent });
         defer scratch.deinit();
         const result = try decoy.run(allocator, io, .{ .options = .{ .profile = profile, .entrapment_copies = copies, .seed = seed }, .inputs = &job_inputs, .scratch = &scratch }, &output.writer, &failure);
@@ -619,7 +575,6 @@ test "[property] - [entrapment]: every generated protein and count equals the se
         var written_reader = fasta.Reader.init(allocator, &written, 0, .strict);
         defer written_reader.deinit();
         while (try target_reader.next()) |record| {
-            // The target, then its decoy, then each copy and its decoy.
             _ = (try written_reader.next()).?;
             _ = (try written_reader.next()).?;
             for (1..@as(usize, copies) + 1) |copy| {
@@ -634,8 +589,6 @@ test "[property] - [entrapment]: every generated protein and count equals the se
     }
 }
 
-// --- Overlap ---
-
 const NaiveSet = struct {
     items: std.ArrayList([]const u8) = .empty,
 
@@ -644,7 +597,6 @@ const NaiveSet = struct {
         self.items.deinit(allocator);
     }
 
-    /// Adds a copy, folded when `il`; `finish` sorts and removes repeats.
     fn add(self: *NaiveSet, allocator: std.mem.Allocator, bytes: []const u8, il: bool) !void {
         const copy = try allocator.dupe(u8, bytes);
         if (il) for (copy) |*byte| {
@@ -695,8 +647,6 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         defer spill_area.deinit();
         var analysis = overlap.Analysis.init(allocator, &set, &spill_area, .{ .duplicates = true });
         defer analysis.deinit();
-        // Every other round, tables of a few dozen entries, so that peptides, identifiers, and
-        // sequences go to partitions and are split again.
         if (round % 2 == 1) {
             analysis.peptides.budget = 24 << 10;
             analysis.duplicates.?.names.budget = 24 << 10;
@@ -704,7 +654,6 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         }
         var naive: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
         var naive_il: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
-        // Per role, the peptides seen in one record so far, and those seen in a second.
         var once: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
         var twice: [4]NaiveSet = .{ .{}, .{}, .{}, .{} };
         var occurrences: [4]usize = @splat(0);
@@ -722,7 +671,6 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         for (0..records) |_| {
             var sequence: [40]u8 = undefined;
             const len: usize = @intCast(generator.below(sequence.len));
-            // Few letters, so groups share peptides, I/L pairs, and whole sequences; X has no mass.
             for (sequence[0..len]) |*byte| byte.* = "AKRILGX"[@intCast(generator.below(7))];
             const group: inputs.Role = @enumFromInt(generator.below(4));
             var name: [3]u8 = .{ 'P', 'A' + @as(u8, @intCast(generator.below(4))), 'A' + @as(u8, @intCast(generator.below(4))) };
@@ -791,7 +739,6 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         const ratio = if (target_side.items.items.len == 0) 0 else @as(f64, @floatFromInt(naive[3].items.items.len)) / @as(f64, @floatFromInt(target_side.items.items.len));
         try std.testing.expectApproxEqAbs(ratio, found.distinct_ratio.value, 1e-12);
 
-        // Length distance, by direct sums over every length.
         var tvd: f64 = 0;
         if (target_side.items.items.len > 0 and naive[3].items.items.len > 0) {
             for (0..13) |len| {
@@ -818,9 +765,6 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
 
 test "[edge] - [decoy overlap]: a group under I = L larger than the peptide table counts as with room for it" {
     const allocator = std.testing.allocator;
-    // Proteins of I and L alone, read without cleavage: every span of one length is the same
-    // peptide under I = L, so each length's group holds hundreds of distinct peptides, far more
-    // than a table of a few dozen entries; decoys and a contaminant join the groups.
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .specificity = .none, .length = .{ .min = 6, .max = 14 } }, null);
     var generator = random.Generator.init(77);
     var sequences: [6][120]u8 = undefined;
@@ -848,8 +792,6 @@ test "[edge] - [decoy overlap]: a group under I = L larger than the peptide tabl
     try std.testing.expectEqualDeep(results[0], results[1]);
     try std.testing.expect(results[0].collisions_il > 0);
 }
-
-// --- Job ---
 
 const JobRun = struct {
     counts: decoy.Counts,
@@ -950,7 +892,6 @@ test "[integration] - [decoy job]: roles decide decoys and where records are cou
     try std.testing.expectEqualStrings(">rev_C1 keratin\nRKA\n", entrapment.output);
     try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 1 }, entrapment.counts.read.get(.entrapment));
 
-    // Decoy inputs are written as decoys: tagged when they lack the tag, never transformed.
     const decoys = try runRole(input, .decoy, .{}, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">rev_C1 keratin\nAKR\n>rev_D0\nKA\n", decoys.output);
     try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5 }, decoys.counts.read.get(.decoy));
@@ -972,7 +913,6 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
     var analysis = overlap.Analysis.init(allocator, &set, &spill_area, .{});
     defer analysis.deinit();
     try std.testing.expectError(error.AnalysisWithoutDuplicates, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &(try inputs.Inputs.init(&.{input})), .analysis = &analysis, .scratch = &spill_area }, &writer, &failure));
-    // Standard input is read once, by one pass.
     const stdin = inputs.Input{ .path = "-", .role = .target };
     try std.testing.expectError(error.RepeatedStandardInput, decoy.run(allocator, std.testing.io, .{ .options = .{}, .inputs = &(try inputs.Inputs.init(&.{ stdin, stdin })), .scratch = &spill_area }, &writer, &failure));
     try std.testing.expectError(error.TargetsFirstFromStdin, decoy.run(allocator, std.testing.io, .{ .options = .{}, .order = .@"targets-first", .inputs = &(try inputs.Inputs.init(&.{stdin})), .scratch = &spill_area }, &writer, &failure));
@@ -1004,7 +944,6 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
         }
     }.lessThan);
     for (names.items[1..], names.items[0 .. names.items.len - 1]) |name, previous| try std.testing.expect(!std.mem.eql(u8, name, previous));
-    // The last copy's decoy: the tag, then the copy's own name.
     const last = "t" ** decoy.MAX_TAG_LEN ++ "e" ** decoy.MAX_TAG_LEN ++ "16_";
     var found = false;
     for (names.items) |name| found = found or std.mem.startsWith(u8, name, last);
@@ -1016,7 +955,6 @@ test "[unit] - [decoy job]: rejects unusable tags and rule-dependent methods wit
         try std.testing.expectError(error.InvalidTag, decoy.Decoyer.init(std.testing.allocator, .{ .tag = tag }));
     }
     try std.testing.expectError(error.MissingDecoyRule, decoy.Decoyer.init(std.testing.allocator, .{ .method = .@"pseudo-reverse" }));
-    // Entrapment generation keeps each rule's sites, so it needs a rule too.
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     var failure: inputs.Failure = .{};
@@ -1108,8 +1046,6 @@ test "[unit] - [decoy job]: the report names every setting and count" {
         \\
     , writer.buffered());
 }
-
-// --- Command ---
 
 fn runCommand(args: []const []const u8, buffer: []u8, diagnostic: *command.Diagnostic) ![]const u8 {
     var cursor = cli.Args.init(args);
@@ -1236,7 +1172,6 @@ test "[integration] - [decoy command]: the peptide section counts every role's p
     ;
     try std.testing.expect(std.mem.endsWith(u8, report, expected));
     try std.testing.expect(std.mem.indexOf(u8, report, "\"overlap\": \"tests/data/decoy-overlap.json\"") != null);
-    // The report holds the definition the overlap was counted under, not only its path.
     try std.testing.expect(std.mem.startsWith(u8, report, "{\n  \"schema\": \"zpx.decoy-report.v4\",\n  \"definition\": {\n    \"schema\": \"zpx.definition.v3\",\n    \"rule\": \"trypsin-low\",\n    \"specificity\": \"full\",\n    \"missed\": 1,\n    \"length\": {\n      \"min\": 3,\n      \"max\": 30\n    },\n"));
 }
 
@@ -1256,8 +1191,6 @@ test "[integration] - [decoy command]: writes the report next to the records" {
     try std.testing.expect(std.mem.indexOf(u8, report, "\"target\": {\n      \"records\": 5,\n      \"residues\": 115,\n      \"decoys\": 5\n    },") != null);
 }
 
-/// Writes two target files and their concatenation to `directory`; returns their paths, owned by
-/// `allocator`: the first, the second, and the concatenation.
 fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
     const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
     const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
@@ -1293,7 +1226,6 @@ test "[integration] - [decoy command]: two target inputs give what their concate
     var whole_text: [8192]u8 = undefined;
     const split_json = try directory.dir.readFile(std.testing.io, "split.json", &split_text);
     const whole_json = try directory.dir.readFile(std.testing.io, "whole.json", &whole_text);
-    // Each input is listed with its path and role; every count after the list is the same.
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, split_json, "\"role\": \"target\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, whole_json, "\"role\": \"target\""));
     const split_roles = std.mem.indexOf(u8, split_json, "\"roles\"").?;

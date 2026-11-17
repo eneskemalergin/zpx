@@ -8,7 +8,6 @@ const command = @import("command");
 const mass = @import("mass");
 const mods = @import("mods");
 
-/// Runs one `zpx mods` request; it reads no files, so `io` goes unused.
 pub fn run(
     allocator: std.mem.Allocator,
     _: std.Io,
@@ -145,13 +144,10 @@ fn writeMatches(allocator: std.mem.Allocator, target: mass.Delta, tolerance: mas
     }
 }
 
-/// Writes a signed number of daltons with nine decimals, `-` for negatives.
 fn writeSigned(value: mass.Delta, writer: *std.Io.Writer) !void {
     if (value < 0) try writer.writeByte('-');
     try mass.formatDaltons(@abs(value), writer);
 }
-
-// --- Tests ---
 
 test "[unit] - [mods command]: signed daltons keep nine decimals" {
     var buffer: [64]u8 = undefined;

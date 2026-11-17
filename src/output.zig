@@ -3,14 +3,12 @@
 
 const std = @import("std");
 
-/// Rejects bytes that would change row structure: control bytes and DEL.
 pub fn checkField(bytes: []const u8) error{InvalidField}!void {
     for (bytes) |byte| {
         if (byte < 0x20 or byte == 0x7f) return error.InvalidField;
     }
 }
 
-/// Returns the number of decimal digits in `value`.
 pub inline fn decimalLength(value: usize) usize {
     // Protein coordinates are almost always below 100,000. Below it, the length is a sum of
     // comparisons, with no branch to mispredict when neighbouring rows differ in digits.
@@ -25,7 +23,6 @@ pub inline fn decimalLength(value: usize) usize {
     return if (rest >= 10) len + 1 else len;
 }
 
-/// Writes `value` in decimal; `destination.len` must equal `decimalLength(value)`.
 pub inline fn writeDecimal(destination: []u8, value: usize) void {
     std.debug.assert(destination.len == decimalLength(value));
     var end = destination.len;
@@ -41,7 +38,6 @@ pub inline fn writeDecimal(destination: []u8, value: usize) void {
     }
 }
 
-/// A decimal number and a tab, formatted once for every row that starts with it.
 pub const NumberField = struct {
     bytes: [MAX_DECIMAL_DIGITS + 1]u8 = undefined,
     len: usize = 0,
@@ -58,10 +54,6 @@ pub const NumberField = struct {
     }
 };
 
-/// Writes one row: each of `head`, then each of `numbers` in decimal followed by a tab,
-/// then `text` and a newline. The caller checks `head` and `text`.
-/// A row that fits the writer's buffer is built in place with one reservation;
-/// a longer row is written piece by piece. Either way the bytes are the same.
 pub inline fn writeRow(
     writer: *std.Io.Writer,
     comptime head_count: usize,
@@ -108,12 +100,8 @@ pub inline fn writeRow(
     row[at + text.len] = '\n';
 }
 
-/// The most decimal digits a `usize` can need.
 pub const MAX_DECIMAL_DIGITS = std.fmt.count("{d}", .{std.math.maxInt(usize)});
 
-/// Copies `source` into `destination`, which has the same length and does not overlap it.
-/// Uses fixed-width moves that stay inside both slices, the last one overlapping the one before,
-/// so a short field costs a few loads and stores instead of a library call.
 pub inline fn copyShort(destination: []u8, source: []const u8) void {
     std.debug.assert(destination.len == source.len);
     const len = source.len;
@@ -143,8 +131,6 @@ pub inline fn copyShort(destination: []u8, source: []const u8) void {
         to[len - 1] = from[len - 1];
     }
 }
-
-// --- Tests ---
 
 test "[failure] - [tsv]: rejects control bytes and DEL in fields" {
     try checkField("sp|P12345|NAME desc");
@@ -177,7 +163,6 @@ test "[property] - [decimal]: matches std formatting at every digit boundary" {
     }
 }
 
-/// Collects everything written, through a buffer of any size.
 const Collector = struct {
     bytes: std.ArrayList(u8) = .empty,
     writer: std.Io.Writer,
@@ -247,7 +232,6 @@ test "[property] - [copy]: short copies equal a byte copy at every length" {
             var destination: [202]u8 = @splat(0xEE);
             copyShort(destination[1..][0..len], source[offset..][0..len]);
             try std.testing.expectEqualSlices(u8, source[offset..][0..len], destination[1..][0..len]);
-            // Nothing outside the destination is written.
             try std.testing.expectEqual(@as(u8, 0xEE), destination[0]);
             try std.testing.expectEqual(@as(u8, 0xEE), destination[1 + len]);
         }

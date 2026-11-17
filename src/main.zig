@@ -69,10 +69,6 @@ const HELP_TEXT =
     "Run zpx COMMAND --help for its options.\n" ++
     "Exit status: 0 success, 1 failure, 2 usage error, 3 when check finds malformed records, 141 when the reader closes the output early.\n";
 
-// --- Command dispatch ---
-
-/// The parent of every job's scratch directory: `TMPDIR` when it is set and nonempty, else
-/// `/var/tmp`, never `/tmp`, which many systems hold in memory.
 fn scratchParent(tmpdir: ?[]const u8) []const u8 {
     const directory = tmpdir orelse return "/var/tmp";
     return if (directory.len > 0) directory else "/var/tmp";
@@ -104,14 +100,12 @@ fn run(
     inline for (COMMANDS) |entry| {
         if (std.mem.eql(u8, first, entry[0])) {
             var diagnostic: command.Diagnostic = .{};
-            // The commands whose jobs spill take the scratch parent.
             const spills = @typeInfo(@TypeOf(entry[1])).@"fn".params.len == 6;
             const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &diagnostic) else entry[1](allocator, io, args, stdout, &diagnostic)) catch |err| {
                 if (diagnostic.value == null and cli.namesArgument(err)) diagnostic.value = args.last;
                 try writeDiagnostic(stderr, err, diagnostic);
                 return if (isUsageError(err)) .usage else .failure;
             };
-            // `check` tells whether the database is free of malformed records.
             return if (@TypeOf(outcome) == bool and !outcome) .findings else .success;
         }
     }
@@ -121,8 +115,6 @@ fn run(
     return .usage;
 }
 
-/// The commands by name. Each takes the allocator, I/O, its arguments, the scratch parent when its
-/// job spills, standard output, and a diagnostic to fill on failure.
 const COMMANDS = .{
     .{ "digest", digest_command.run },
     .{ "rules", rules_command.run },
@@ -131,8 +123,6 @@ const COMMANDS = .{
     .{ "mods", mods_command.run },
     .{ "space", space_command.run },
 };
-
-// --- Diagnostics ---
 
 fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: command.Diagnostic) !void {
     try writer.print("error: {s}", .{errorText(err)});
@@ -152,8 +142,6 @@ fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: command.Diagno
     if (detail.cause) |cause| try writer.print("  cause: {s}\n", .{@errorName(cause)});
 }
 
-/// What each error says, and whether it is a usage error (status 2) or the job's failure
-/// (status 1). An error not listed fails with its name.
 const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.MissingInput, .usage, "missing FASTA input" },
     .{ error.MissingDigest, .usage, "missing rule: --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES" },
@@ -283,8 +271,6 @@ fn runForTest(args: []const []const u8, stdout_buffer: []u8, stderr_buffer: []u8
         .stderr = stderr.buffered(),
     };
 }
-
-// --- Tests ---
 
 test "[unit] - [zpx]: the scratch parent is TMPDIR when set and nonempty, else /var/tmp" {
     try std.testing.expectEqualStrings("/scratch/fast", scratchParent("/scratch/fast"));
@@ -905,7 +891,6 @@ test "[cli] - [rule comparison]: reports the bonds only one rule cuts, with cont
     try std.testing.expectEqual(cli.Status.success, counts.exit_code);
     try std.testing.expectEqualStrings("records=3\tresidues=23\tfirst_sites=4\tsecond_sites=5\tfirst_only=0\tsecond_only=1\n", counts.stdout);
 
-    // A rule file stands in for a profile when its path has a slash.
     const file = try runForTest(&.{ "rules", "--compare", "tests/data/digest-rule-pockets.json", "trypsin-no-proline", "tests/data/digest-profiles.fa", "--format", "count" }, &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, file.exit_code);
     try std.testing.expectEqualStrings("records=3\tresidues=23\tfirst_sites=2\tsecond_sites=5\tfirst_only=0\tsecond_only=3\n", file.stdout);

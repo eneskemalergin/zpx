@@ -10,20 +10,11 @@ const random = @import("random");
 const residue = @import("residue");
 const rules = @import("rules");
 
-/// Where a rule's cleavage residues sit and which residues they are: what `reverse-switch` and
-/// `pseudo-reverse` need from a rule.
 pub const Cleavage = struct {
     side: rules.Direction,
     residues: residue.Set,
 };
 
-/// A residue-set rule's direction and cut residues, without its restriction. For a context rule,
-/// an accepted alternative points to the side of the bond it constrains more narrowly next to the
-/// bond (an unconstrained side is the widest): chymotrypsin's F, W, or Y before the bond rather
-/// than any residue but P after it. Alternatives that constrain both sides equally (trypsin's
-/// W-K|P) do not point. Every other alternative must point to the same side, at least one must,
-/// and every alternative must constrain that side; the residues are the union of those sets. A
-/// rule that never cuts has no residues.
 pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
     return switch (rule) {
         .pockets => |pocket_rule| .{ .side = pocket_rule.direction, .residues = pocket_rule.cut },
@@ -50,16 +41,12 @@ pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
     };
 }
 
-/// Bytes past `sequence.len` in `out` that let transforms write 32 bytes at a time.
 pub const ROOM = 32;
 
-/// Cleavage residues: a byte-indexed table, and the letters themselves when there are at most
-/// `max_letters`, which `reverseSwitch` compares 32 residues at a time.
 pub const Cut = struct {
     table: [256]bool,
     letters: [max_letters]u8,
     letter_count: u8,
-    /// Whether `letters` holds every cleavage residue.
     vector: bool,
 
     const max_letters = 8;
@@ -79,7 +66,6 @@ pub const Cut = struct {
         return cut;
     }
 
-    /// Bit `k` is set when `chunk[k]` is a cleavage residue. Requires `vector`.
     inline fn mask(self: *const Cut, chunk: *const [32]u8) u32 {
         const bytes: Chunk = chunk.*;
         var hits: @Vector(32, u1) = @splat(0);
@@ -90,16 +76,12 @@ pub const Cut = struct {
     }
 };
 
-/// The protein read backwards; with `keep_initiator`, a leading M stays first.
 pub fn reverse(out: []u8, sequence: []const u8, keep_initiator: bool) void {
     const kept = initiatorKept(sequence, keep_initiator);
     if (kept == 1) out[0] = 'M';
     reverseInto(out[kept..sequence.len], sequence[kept..]);
 }
 
-/// A Fisher-Yates shuffle of the protein with `random.Generator.init(seed)`: from the last position
-/// down to the second, position `i` swaps with position `below(i + 1)`. With `keep_initiator`, a
-/// leading M stays first and the rest is shuffled.
 pub fn shuffle(out: []u8, sequence: []const u8, keep_initiator: bool, seed: u64) void {
     var generator = random.Generator.init(seed);
     @memcpy(out[0..sequence.len], sequence);
@@ -111,10 +93,6 @@ pub fn shuffle(out: []u8, sequence: []const u8, keep_initiator: bool, seed: u64)
     }
 }
 
-/// The protein reversed, then each run of cleavage residues moved past the one residue next to it
-/// on its rule's side (Wright and Choudhary 2016, extended to rules that cut before): for `after`,
-/// past the residue before the run; for `before`, past the residue after it. A run at the protein
-/// end it would move past stays, so the decoy's cleavage residues again end (or start) peptides.
 pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: rules.Direction) void {
     const n = sequence.len;
     reverseInto(out[0..n], sequence);
@@ -122,8 +100,6 @@ pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: rul
     // later positions hold cleavage residues can be read 32 at a time before swapping.
     switch (side) {
         .after => {
-            // Skip a leading run; from then on each cleavage residue swaps with the residue
-            // carried along before it, which moves a whole run as a block.
             var i: usize = 0;
             while (i < n and cut.table[out[i]]) i += 1;
             i += 1;
@@ -144,7 +120,6 @@ pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: rul
             var i = n;
             while (i > 0 and cut.table[out[i - 1]]) i -= 1;
             if (i < 2) return;
-            // Positions below `i - 1` may swap with the one after them, from the end down.
             i -= 1;
             if (cut.vector) {
                 while (i >= 32) {
@@ -166,10 +141,6 @@ pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: rul
     }
 }
 
-/// Each segment between cleavage sites reversed except the residue at its site, so every
-/// cleavage residue stays where it was ("pseudo-reverse"). For `after`, a segment keeps its last
-/// residue unless it ends the protein; for `before`, its first unless it starts the protein.
-/// `boundaries` is 0, the sites in increasing order, then `sequence.len`.
 pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize, side: rules.Direction) void {
     std.debug.assert(boundaries.len >= 2 and boundaries[0] == 0 and boundaries[boundaries.len - 1] == sequence.len);
     const has_room = out.len >= sequence.len + ROOM;
@@ -184,23 +155,17 @@ pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize,
         } else {
             reverseInto(out[first..last], sequence[first..last]);
         }
-        // The residue at the site, written after the block that may cover it.
         if (last < end) out[last] = sequence[last];
         if (first > start) out[start] = sequence[start];
     }
 }
 
-/// Letters grouped by a rule: two letters share a class when every residue set the rule names
-/// holds both or neither. Moving residues only within their class keeps every set membership at
-/// every position, so every site of the rule, and every bond it does not cut, stays as it was.
-/// Bytes that are not letters are `fixed`.
 pub const Classes = struct {
     of: [256]u8,
 
     const fixed: u8 = 0xff;
 
     pub fn init(rule: rules.Rule) Classes {
-        // Each letter's signature: one bit per set the rule names, set where the letter is a member.
         const Signatures = struct {
             of: [26]u128 = @splat(0),
             bit: u8 = 0,
@@ -224,7 +189,6 @@ pub const Classes = struct {
         var classes: Classes = .{ .of = @splat(fixed) };
         var count: u8 = 0;
         for (0..26) |letter| {
-            // With more than 128 sets, each letter keeps a class of its own: nothing moves.
             const class = if (!exact) null else for (0..letter) |earlier| {
                 if (signatures[earlier] == signatures[letter]) break classes.of['A' + earlier];
             } else null;
@@ -237,13 +201,7 @@ pub const Classes = struct {
     }
 };
 
-/// Shuffles `piece` in place within each class: for each class, Fisher-Yates over the positions
-/// holding it, from the last down, each swapping with a draw among the positions before it, from
-/// `random.Generator.init(seed)`. `positions` must hold at least `piece.len` entries.
 pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, seed: u64, positions: []u32) void {
-    // The classes present, then, class by class in increasing order, one scan collecting that
-    // class's positions: pieces hold few classes, and scans carry no chains of counters.
-    // Shuffling within a class keeps every position's class, so later scans see the same classes.
     var present: u32 = 0;
     for (piece) |byte| {
         const class = classes.of[byte];
@@ -268,7 +226,6 @@ pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, seed: u64, pos
     }
 }
 
-/// How many letters the set next to the bond admits; more than any set when there is none.
 fn nearestWidth(sets: []const residue.Set) usize {
     if (sets.len == 0) return residue.LETTERS.len + 1;
     var width: usize = 0;
@@ -287,7 +244,6 @@ const REVERSED_LANES: @Vector(32, i32) = blk: {
     break :blk lanes;
 };
 
-/// `out` is `source` backwards, 32 bytes at a time.
 fn reverseInto(out: []u8, source: []const u8) void {
     std.debug.assert(out.len == source.len);
     const n = source.len;
@@ -298,8 +254,6 @@ fn reverseInto(out: []u8, source: []const u8) void {
     }
     while (i < n) : (i += 1) out[i] = source[n - 1 - i];
 }
-
-// --- Tests ---
 
 test "[unit] - [transform]: reverse keeps the initiator only when asked and present" {
     var out: [8]u8 = undefined;
@@ -315,12 +269,10 @@ test "[unit] - [transform]: reverse keeps the initiator only when asked and pres
 test "[unit] - [transform]: reverse-switch moves cleavage residues to their rule's side" {
     var out: [10]u8 = undefined;
     const kr = Cut.init(residue.Set.init("KR"));
-    // Reversed: KEDDRCCKAA. The leading K has nothing before it; R and K swap back by one.
     reverseSwitch(&out, "AAKCCRDDEK", &kr, .after);
     try std.testing.expectEqualStrings("KEDRDCKCAA", &out);
 
     const d = Cut.init(residue.Set.init("D"));
-    // Reversed: GEEDCAAD. The trailing D has nothing after it; the other D swaps forward by one.
     reverseSwitch(out[0..8], "DAACDEEG", &d, .before);
     try std.testing.expectEqualStrings("GEECDAAD", out[0..8]);
 }

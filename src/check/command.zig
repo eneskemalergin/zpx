@@ -12,8 +12,6 @@ const inputs = @import("inputs");
 const overlap = @import("overlap");
 const spill = @import("spill");
 
-/// Runs one `zpx check` request and writes its report; returns whether no record is malformed.
-/// Resets `diagnostic` and fills it on failure.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -26,7 +24,6 @@ pub fn run(
     if (try args.help(writer, HELP_TEXT)) return true;
 
     var job_inputs: inputs.Inputs = .{};
-    // `Checker.init` refuses more extra tags than it has room for.
     var tags: std.ArrayList([]const u8) = .empty;
     defer tags.deinit(allocator);
     var definition_path: ?[]const u8 = null;

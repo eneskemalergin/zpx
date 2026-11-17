@@ -11,22 +11,15 @@
 const std = @import("std");
 
 const mass = @import("mass");
-/// The Unimod catalog.
 pub const catalog = @import("catalog.zig");
 
-/// The most modifications of each kind one plan holds.
 pub const MAX_DECLARATIONS = 32;
-/// The most variable modifications one peptidoform carries, as MSFragger and Comet allow.
 pub const MAX_VARIABLE_LIMIT = 5;
 
 const Delta = mass.Delta;
 
-/// The most positions one declaration lists.
 const MAX_TARGETS = 32;
 
-// --- Declarations ---
-
-/// Where a declaration may place its modification.
 pub const Where = enum(u3) {
     anywhere,
     n_term,
@@ -38,14 +31,11 @@ pub const Where = enum(u3) {
         return self == .n_term or self == .protein_n_term;
     }
 
-    /// The terminus positions of this one's side: the protein's terminus is also the peptide's.
     fn sameEnd(self: Where) [2]Where {
         return if (self.isN()) .{ .n_term, .protein_n_term } else .{ .c_term, .protein_c_term };
     }
 };
 
-/// One position: a residue anywhere, or a terminus: its group when `residue` is 0, else that
-/// residue when it sits at the terminus (ProForma 2.1, section 6.2.1.4: the side chain).
 pub const Target = struct {
     where: Where,
     residue: u8 = 0,
@@ -53,17 +43,13 @@ pub const Target = struct {
 
 pub const DeclarationError = error{ InvalidModification, UnknownModification };
 
-/// A parsed `[TERM]@POSITIONS^N`. `term` and `positions` borrow the declaration's text: inside
-/// the brackets, and between `@` and the cap.
 pub const Declaration = struct {
     term: []const u8,
     delta: Delta,
-    /// The Unimod record when the term names one.
     record: ?usize = null,
     positions: []const u8 = "",
     targets: [MAX_TARGETS]Target = undefined,
     target_count: usize = 0,
-    /// The most of this modification one peptidoform carries; 0 for no cap of its own.
     cap: u8 = 0,
 
     pub fn targetSlice(self: *const Declaration) []const Target {
@@ -74,8 +60,6 @@ pub const Declaration = struct {
         return if (self.record) |index| catalog.accession(index) else null;
     }
 
-    /// Whether Unimod's specificities cover every position; null when the term names no Unimod
-    /// record.
     pub fn withinUnimodSites(self: *const Declaration) ?bool {
         const record = self.record orelse return null;
         for (self.targetSlice()) |target| {
@@ -85,10 +69,8 @@ pub const Declaration = struct {
     }
 };
 
-/// Parses one declaration. Residue positions must have a mass: B, J, X, and Z cannot carry one.
 pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     if (text.len < 4 or text[0] != '[') return error.InvalidModification;
-    // The term ends at the bracket that closes the first; names and formulas may nest brackets.
     var depth: usize = 0;
     const close = for (text, 0..) |byte, index| {
         if (byte == '[') depth += 1;
@@ -122,8 +104,6 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     return declaration;
 }
 
-/// Resolves a bare term (`Oxidation`, `UNIMOD:35`, `Formula:C2H3NO`, `+15.994915`) to its delta
-/// and Unimod record.
 pub fn parseTerm(term: []const u8) DeclarationError!Declaration {
     var declaration = Declaration{ .term = term, .delta = 0 };
     try resolveTerm(&declaration);
@@ -152,8 +132,6 @@ fn resolveTerm(declaration: *Declaration) DeclarationError!void {
     }
 }
 
-/// `text` as a decimal number: digits alone, no sign or separator; null otherwise or when it does
-/// not fit `T`.
 fn decimal(comptime T: type, text: []const u8) ?T {
     if (text.len == 0) return null;
     for (text) |byte| if (byte < '0' or byte > '9') return null;
@@ -185,11 +163,8 @@ fn hasMass(letter: u8) bool {
     return letter >= 'A' and letter <= 'Z' and mass.Residues.standard().of(letter) != 0;
 }
 
-/// Whether one of Unimod's specificities of `record` covers `target`: the same residue or
-/// terminus at the same or a wider position.
 fn siteCovers(record: usize, target: Target) bool {
     for (catalog.sites(record)) |listed| {
-        // A terminal group listed at position Anywhere is at any terminus.
         var site = listed;
         if (site.position == .anywhere and site.site == 'n') site.position = .any_n_term;
         if (site.position == .anywhere and site.site == 'c') site.position = .any_c_term;
@@ -213,46 +188,33 @@ fn siteCovers(record: usize, target: Target) bool {
     return false;
 }
 
-// --- Plans ---
-
 pub const Kind = enum { fixed, variable };
 
 pub const PlanError = DeclarationError || error{
-    /// Two fixed modifications could take one slot.
     ConflictingFixedModifications,
     RepeatedModification,
     TooManyModifications,
     InvalidVariableLimit,
-    /// A cap on a fixed modification.
     CappedFixedModification,
 };
 
-/// The modifications of one set definition, compiled into per-slot rules. Plain data: copy it
-/// freely; it owns the text of its terms.
 pub const Plan = struct {
     max_variable: u8 = 0,
-    /// Whether `finish` held every Unimod modification to its Unimod sites.
     strict_sites: bool = false,
     fixed: [MAX_DECLARATIONS]Entry = undefined,
     fixed_count: u8 = 0,
     variable: [MAX_DECLARATIONS]Entry = undefined,
     variable_count: u8 = 0,
-    /// Whether some variable modification has a cap of its own below `max_variable`.
     capped: bool = false,
-    /// Every declaration's text, for rendering and explaining.
     text: [4096]u8 = undefined,
     text_len: u16 = 0,
     declarations: [2 * MAX_DECLARATIONS]struct { kind: Kind, start: u16, len: u16, outside_unimod_sites: bool } = undefined,
     declaration_count: u8 = 0,
-    /// Per `Where` and residue letter: the fixed modification's index plus one, or 0.
     fixed_residue: [5][26]u8 = @splat(@splat(0)),
-    /// Per `Where` and residue letter: a bit per variable modification that may sit there.
     variable_residue: [5][26]u32 = @splat(@splat(0)),
-    /// Per terminal `Where` (index `where - 1`): the fixed group modification's index plus one, or 0.
     fixed_group: [4]u8 = @splat(0),
     variable_group: [4]u32 = @splat(0),
 
-    /// Adds one declaration of `kind`. Fails without changing the plan.
     pub fn add(self: *Plan, kind: Kind, text: []const u8) PlanError!void {
         const declaration = try parseDeclaration(text);
         if (kind == .fixed and declaration.cap != 0) return error.CappedFixedModification;
@@ -284,13 +246,11 @@ pub const Plan = struct {
                 next.fixed_count += 1;
                 for (declaration.targetSlice()) |target| {
                     if (target.residue == 0) {
-                        // One group modification per terminus: the protein's terminus is also the peptide's.
                         for (target.where.sameEnd()) |where| {
                             if (next.fixed_group[@intFromEnum(where) - 1] != 0) return error.ConflictingFixedModifications;
                         }
                         next.fixed_group[@intFromEnum(target.where) - 1] = id + 1;
                     } else {
-                        // A residue takes one fixed modification whatever its context.
                         for (next.fixed_residue) |row| {
                             if (row[target.residue - 'A'] != 0) return error.ConflictingFixedModifications;
                         }
@@ -316,10 +276,6 @@ pub const Plan = struct {
         self.* = next;
     }
 
-    /// Whether the modification with Unimod record `record`, else term `term`, is already declared
-    /// on a slot `target` can share: on the same residue in any position (one residue is both
-    /// termini of a one-residue peptide), or on the same terminus. Declaring it there again would
-    /// give one peptidoform twice.
     fn alreadyOn(self: *const Plan, record: ?usize, term: []const u8, target: Target) bool {
         for (self.fixed[0..self.fixed_count], 1..) |entry, mark| {
             if (!self.sameModification(entry, record, term)) continue;
@@ -345,8 +301,6 @@ pub const Plan = struct {
         return false;
     }
 
-    /// One modification: the same Unimod record, or the same term when neither has one. Equal
-    /// masses alone do not make two modifications one.
     fn sameModification(self: *const Plan, entry: Entry, record: ?usize, term: []const u8) bool {
         if (entry.record) |known| return record == known;
         return record == null and std.mem.eql(u8, self.text[entry.term_start..][0..entry.term_len], term);
@@ -361,10 +315,6 @@ pub const Plan = struct {
 
     pub const FinishError = error{ LimitWithoutVariable, VariableWithoutLimit, InvalidVariableLimit, ResidueWithoutMass, OutsideUnimodSites };
 
-    /// Completes a plan after its declarations, for every front end that builds one: sets the
-    /// variable limit, required with variable modifications and refused without them; refuses a
-    /// fixed modification that leaves a residue weighing zero or less; and, with `strict_sites`, a
-    /// Unimod modification declared outside its Unimod sites.
     pub fn finish(self: *Plan, max_variable: ?usize, strict_sites: bool) FinishError!void {
         self.strict_sites = strict_sites;
         if (max_variable) |limit| {
@@ -377,19 +327,14 @@ pub const Plan = struct {
         if (strict_sites and self.outsideUnimodSites() != null) return error.OutsideUnimodSites;
     }
 
-    /// The variable modifications a span's N-terminal group slot may take: the peptide's, and the
-    /// protein's when the span starts the protein.
     inline fn variableAtN(self: *const Plan, protein_n: bool) u32 {
         return self.variable_group[0] | (if (protein_n) self.variable_group[2] else 0);
     }
 
-    /// As `variableAtN`, for the C-terminal group slot.
     inline fn variableAtC(self: *const Plan, protein_c: bool) u32 {
         return self.variable_group[1] | (if (protein_c) self.variable_group[3] else 0);
     }
 
-    /// The variable modifications residue `index` ('A' is 0) may take: anywhere, and at the
-    /// peptide's or the protein's terminus when it sits there.
     inline fn variableOn(self: *const Plan, index: usize, at_n: bool, at_c: bool, protein_n: bool, protein_c: bool) u32 {
         var mask = self.variable_residue[0][index];
         if (at_n) mask |= self.variable_residue[1][index] | (if (protein_n) self.variable_residue[3][index] else 0);
@@ -397,8 +342,6 @@ pub const Plan = struct {
         return mask;
     }
 
-    /// The candidate at `slot` of residue `index` ('A' is 0) from the modifications on residues
-    /// anywhere: their variable choices and the delta of the fixed one they would replace.
     pub inline fn anywhereCandidate(self: *const Plan, index: usize, slot: u32) Candidate {
         const mask = self.variable_residue[0][index];
         if (mask == 0) return .{ .slot = slot, .mask = 0 };
@@ -412,8 +355,6 @@ pub const Plan = struct {
         self.updateCapped();
     }
 
-    /// The first declaration with a Unimod term and a position none of the record's
-    /// specificities covers, or null.
     pub fn outsideUnimodSites(self: *const Plan) ?[]const u8 {
         for (self.declarations[0..self.declaration_count]) |entry| {
             if (entry.outside_unimod_sites) return self.text[entry.start..][0..entry.len];
@@ -429,8 +370,6 @@ pub const Plan = struct {
         return self.variable_count > 0;
     }
 
-    /// Whether every fixed modification sits on a residue anywhere: then a residue table alone
-    /// gives every span's mass, and span output (TSV, FASTA) can use it.
     pub fn onlyResidueFixed(self: *const Plan) bool {
         if (self.variable_count > 0) return false;
         for (self.fixed_group) |id| if (id != 0) return false;
@@ -440,8 +379,6 @@ pub const Plan = struct {
         return true;
     }
 
-    /// Whether every rule, fixed or variable, is a residue anywhere: no terminus, and no residue
-    /// restricted to one.
     pub fn anywhereOnly(self: *const Plan) bool {
         for (self.fixed_group) |id| if (id != 0) return false;
         for (self.variable_group) |mask| if (mask != 0) return false;
@@ -451,25 +388,20 @@ pub const Plan = struct {
         return true;
     }
 
-    /// Residue masses with every fixed modification that applies anywhere.
     pub fn residues(self: *const Plan) mass.Residues {
         var table = mass.Residues.standard();
         for (self.fixed_residue[0], 0..) |id, letter| {
             if (id == 0) continue;
             const shifted = @as(i128, table.masses[letter]) + self.fixed[id - 1].delta;
-            // A residue's mass must stay positive; `checkResidues` reports the failure first.
             table.masses[letter] = if (shifted > 0) @intCast(shifted) else 1;
         }
         return table;
     }
 
-    /// Fails when a fixed modification would leave a residue without a positive mass.
     pub fn checkResidues(self: *const Plan) error{ResidueWithoutMass}!void {
         if (self.residueWithoutMass() != null) return error.ResidueWithoutMass;
     }
 
-    /// The declaration of a fixed modification that leaves a residue weighing zero or less, or
-    /// null when every modified residue keeps a positive mass.
     pub fn residueWithoutMass(self: *const Plan) ?[]const u8 {
         const standard = mass.Residues.standard();
         for (self.fixed_residue) |row| {
@@ -481,7 +413,6 @@ pub const Plan = struct {
         return null;
     }
 
-    /// The declaration text of fixed modification `id`: fixed ids follow the order added.
     fn fixedDeclaration(self: *const Plan, id: usize) []const u8 {
         var seen: usize = 0;
         for (self.declarations[0..self.declaration_count]) |entry| {
@@ -492,7 +423,6 @@ pub const Plan = struct {
         unreachable;
     }
 
-    /// The term of fixed modification `id`, as declared.
     pub fn fixedTerm(self: *const Plan, id: usize) []const u8 {
         const entry = self.fixed[id];
         return self.text[entry.term_start..][0..entry.term_len];
@@ -503,7 +433,6 @@ pub const Plan = struct {
         return self.text[entry.term_start..][0..entry.term_len];
     }
 
-    /// The declarations of `kind`, in the order added.
     pub fn declarationTexts(self: *const Plan, kind: Kind, out: [][]const u8) [][]const u8 {
         var len: usize = 0;
         for (self.declarations[0..self.declaration_count]) |declaration| {
@@ -514,9 +443,6 @@ pub const Plan = struct {
         return out[0..len];
     }
 
-    /// How far modifications can move a span's mass from its residues plus water: the
-    /// conditional fixed modifications on the span's end positions, and up to `max_variable`
-    /// variable ones, each of which may also take a fixed one's place.
     pub fn deltaBounds(self: *const Plan) struct { up: u64, down: u64 } {
         var up: u64 = 0;
         var down: u64 = 0;
@@ -529,23 +455,16 @@ pub const Plan = struct {
         up +|= ends.up;
         down +|= ends.down;
         const variable = self.variableBounds();
-        // A variable modification replacing a fixed one also removes the fixed one's delta.
         up +|= (variable.up +| smallest_fixed) *| self.max_variable;
         down +|= (variable.down +| largest_fixed) *| self.max_variable;
         return .{ .up = up, .down = down };
     }
 
-    /// Whether every form of a span of at least `min_len` residues weighs more than zero. Each
-    /// residue weighs at least the lightest residue, with or without its fixed modification on
-    /// residues anywhere, and a variable modification there replaces that one; so a form weighs
-    /// at least water and `min_len` lightest residues, less what the fixed modifications on the
-    /// end positions and `max_variable` variable ones can take away.
     pub fn formsHaveMass(self: *const Plan, min_len: usize) bool {
         const standard = mass.Residues.standard();
         const modified = self.residues();
         var lightest: u64 = std.math.maxInt(u64);
         for (standard.masses, modified.masses) |plain, fixed| {
-            // Letters without a mass give no span.
             if (plain == 0) continue;
             lightest = @min(lightest, plain, fixed);
         }
@@ -554,9 +473,6 @@ pub const Plan = struct {
         return least > lowered;
     }
 
-    /// The most the fixed modifications on a span's end positions add and take away. They sit on
-    /// four positions, at most one on each: the N-terminal group and residue, the C-terminal
-    /// residue and group. One declaration may take several of them.
     fn endBounds(self: *const Plan) struct { up: u64, down: u64 } {
         const group = self.fixed_group;
         const residue = self.fixed_residue;
@@ -579,7 +495,6 @@ pub const Plan = struct {
         return .{ .up = up, .down = down };
     }
 
-    /// The largest delta of one variable modification up, and down.
     fn variableBounds(self: *const Plan) struct { up: u64, down: u64 } {
         var up: u64 = 0;
         var down: u64 = 0;
@@ -598,46 +513,28 @@ const Entry = struct {
     cap: u8 = 0,
 };
 
-// --- Peptidoforms of one span ---
-
-/// A slot a variable modification may take, with a bit per allowed variable modification, and
-/// the delta of the fixed modification a variable one would replace there.
 pub const Candidate = struct {
     slot: u32,
     mask: u32,
     displaced: Delta = 0,
 };
 
-/// What a span is: its coordinates in the protein and whether it touches the protein's ends.
 pub const SpanContext = struct {
     start: usize,
     end: usize,
-    /// The span starts the protein: at its first residue, or after its initiator methionine.
     protein_n: bool,
     protein_c: bool,
 };
 
-/// Counts the peptidoforms of spans in constant time from per-protein prefix sums, for plans
-/// without caps. One `Counter` serves a whole input.
 pub const Counter = struct {
     allocator: std.mem.Allocator,
     plan: *const Plan,
     sequence: []const u8 = &.{},
-    /// Per protein, with `single_choice`: the residues a variable modification may take
-    /// anywhere before each position.
     prefix: std.ArrayList(u32) = .empty,
-    /// Per protein, otherwise: prefix sums of the choices at each such residue and of their
-    /// powers up to the fifth.
     sums: std.ArrayList([MAX_VARIABLE_LIMIT]u64) = .empty,
-    /// Per protein: the residues without a mass before each position.
     unknown: std.ArrayList(u32) = .empty,
-    /// Every rule is a residue anywhere: a span's count needs only its prefix sums.
     anywhere_only: bool,
-    /// Every residue has at most one variable modification: a span's count needs only how many
-    /// candidates it holds, `prefix` alone.
     single_choice: bool,
-    /// Per byte: 1 for a residue a variable modification may take anywhere, 2 for one without a
-    /// mass.
     classes: [256]u8,
 
     pub fn init(allocator: std.mem.Allocator, plan: *const Plan) Counter {
@@ -659,7 +556,6 @@ pub const Counter = struct {
         self.unknown.deinit(self.allocator);
     }
 
-    /// Prepares `sequence`: the prefix sums its spans' counts read.
     pub fn prepare(self: *Counter, sequence: []const u8) !void {
         if (self.single_choice) return self.prepareSingle(sequence);
         self.sequence = sequence;
@@ -688,12 +584,10 @@ pub const Counter = struct {
         self.unknown.items[sequence.len] = unknown;
     }
 
-    /// The prefix counts of candidates and of residues without a mass, nothing else.
     fn prepareSingle(self: *Counter, sequence: []const u8) !void {
         self.sequence = sequence;
         try self.prefix.resize(self.allocator, sequence.len + 1);
         try self.unknown.resize(self.allocator, sequence.len + 1);
-        // A byte table: 1 for a candidate, 2 for a residue without a mass.
         const classes = &self.classes;
         var candidates: u32 = 0;
         var unknown: u32 = 0;
@@ -708,22 +602,14 @@ pub const Counter = struct {
         self.unknown.items[sequence.len] = unknown;
     }
 
-    /// Whether the span holds a residue without a mass.
     pub fn holdsUnknown(self: *const Counter, start: usize, end: usize) bool {
         return self.unknown.items[end] != self.unknown.items[start];
     }
 
-    /// The number of peptidoforms of a span, in constant time, and
-    /// whether some slot of it may take a variable modification. The interior residues' count of
-    /// ways to choose k candidates, each with one of its modifications, is the k-th elementary
-    /// symmetric sum of their choices, which Newton's identities give from the power sums; the
-    /// ends and the termini join it by convolution. Valid only for plans without caps.
-    /// `CounterOverflow`: the span has more than 2^64 - 1 forms.
     pub inline fn countSpan(self: *Counter, span: SpanContext) error{CounterOverflow}!SpanCount {
         std.debug.assert(!self.plan.capped);
         const len = span.end - span.start;
         if (self.anywhere_only and self.single_choice and len <= SHORT_SPAN) {
-            // Each candidate has one choice: k of n candidates in C(n, k) ways.
             const n: u64 = self.prefix.items[span.end] - self.prefix.items[span.start];
             return .{ .forms = binomialSum(u64, n, self.plan.max_variable), .modifiable = n > 0 };
         }
@@ -741,13 +627,10 @@ pub const Counter = struct {
         return self.countSpanIn(u64, span);
     }
 
-    /// Spans longer than `SHORT_SPAN` residues, which digestion rarely makes: in u128, out of
-    /// line, so the common path stays small.
     noinline fn countLongSpan(self: *Counter, span: SpanContext) error{CounterOverflow}!SpanCount {
         return self.countSpanIn(u128, span);
     }
 
-    /// The count in integers of type `T`: u64 is exact for spans up to `SHORT_SPAN` residues.
     inline fn countSpanIn(self: *const Counter, comptime T: type, span: SpanContext) error{CounterOverflow}!SpanCount {
         switch (self.plan.max_variable) {
             inline 0...MAX_VARIABLE_LIMIT => |limit| return self.countSpanUpTo(T, limit, span),
@@ -755,7 +638,6 @@ pub const Counter = struct {
         }
     }
 
-    /// The count for a limit known at compile time, so every convolution unrolls to its length.
     inline fn countSpanUpTo(self: *const Counter, comptime T: type, comptime limit: usize, span: SpanContext) error{CounterOverflow}!SpanCount {
         const plan = self.plan;
         const len = span.end - span.start;
@@ -763,7 +645,6 @@ pub const Counter = struct {
         var interior: [limit + 1]T = undefined;
         interior[0] = 1;
         inline for (1..limit + 1) |k| interior[k] = 0;
-        // With anywhere rules only, every residue is interior.
         const ends_have_rules = !self.anywhere_only;
         const interior_start = if (ends_have_rules) span.start + 1 else span.start;
         const interior_end = if (ends_have_rules) span.end - 1 else span.end;
@@ -771,7 +652,6 @@ pub const Counter = struct {
             if (self.single_choice) {
                 const n: T = self.prefix.items[interior_end] - self.prefix.items[interior_start];
                 if (n > 0) modifiable = true;
-                // C(n, k), each divisor known at compile time.
                 var term: T = 1;
                 inline for (1..limit + 1) |k| {
                     term = term *% (n -% (k - 1)) / k;
@@ -818,38 +698,26 @@ pub const Counter = struct {
         return .{ .forms = std.math.cast(u64, total) orelse return error.CounterOverflow, .modifiable = modifiable };
     }
 
-    /// The choices of variable modifications on residue `offset` of a span.
     inline fn residueChoices(self: *const Counter, span: SpanContext, offset: usize, len: usize) u32 {
         const index = self.sequence[span.start + offset] - 'A';
         return @popCount(self.plan.variableOn(index, offset == 0, offset == len - 1, span.protein_n, span.protein_c));
     }
 };
 
-/// Enumerates the peptidoforms of one span at a time, and counts those in a mass window. One
-/// `Placer` serves a whole input.
 pub const Placer = struct {
     allocator: std.mem.Allocator,
     plan: *const Plan,
     sequence: []const u8 = &.{},
-    /// Per protein: the residues a variable modification may take anywhere (a fixed one there
-    /// or not), and how many come before each position.
     prefix: std.ArrayList(u32) = .empty,
     positions: std.ArrayList(u32) = .empty,
-    /// Per span: the variable candidates in canonical slot order.
     candidates: std.ArrayList(Candidate) = .empty,
-    /// Per protein: the residues a fixed modification takes anywhere, and how many come before
-    /// each position. Per span: every fixed modification's slot and term, in slot order.
     fixed_positions: std.ArrayList(u32) = .empty,
     fixed_prefix: std.ArrayList(u32) = .empty,
     marks: std.ArrayList(Mark) = .empty,
-    /// Per span: the sum of the fixed modifications that depend on its ends.
     conditional_delta: Delta = 0,
-    /// Per span, after `select`: those fixed modifications as (slot, fixed index), in slot order.
-    /// A variable modification chosen on one of these slots replaces it there.
     conditional: [4]Conditional = undefined,
     conditional_count: u8 = 0,
     span: SpanContext = undefined,
-    /// Enumeration state: the chosen modifications, and how many of each so far.
     chosen: [MAX_VARIABLE_LIMIT]Choice = undefined,
     used: [MAX_DECLARATIONS]u8 = @splat(0),
 
@@ -857,7 +725,6 @@ pub const Placer = struct {
     pub const Conditional = struct { slot: u32, id: u8 };
     const Mark = struct { slot: u32, term: []const u8 };
 
-    /// Borrows `plan` for the placer's lifetime; allocates nothing until `prepare`.
     pub fn init(allocator: std.mem.Allocator, plan: *const Plan) Placer {
         return .{ .allocator = allocator, .plan = plan };
     }
@@ -871,7 +738,6 @@ pub const Placer = struct {
         self.marks.deinit(self.allocator);
     }
 
-    /// Finds the residues of `sequence` that modifications may take anywhere.
     pub fn prepare(self: *Placer, sequence: []const u8) !void {
         self.sequence = sequence;
         try self.prefix.resize(self.allocator, sequence.len + 1);
@@ -900,7 +766,6 @@ pub const Placer = struct {
         self.fixed_prefix.items[sequence.len] = fixed_found;
     }
 
-    /// Collects the span's candidates and conditional fixed modifications.
     pub fn select(self: *Placer, span: SpanContext) !void {
         self.span = span;
         const plan = self.plan;
@@ -910,7 +775,6 @@ pub const Placer = struct {
         self.conditional_count = 0;
         const len = span.end - span.start;
 
-        // The N-terminal group.
         const n_fixed = if (plan.fixed_group[0] != 0) plan.fixed_group[0] else if (span.protein_n) plan.fixed_group[2] else 0;
         var displaced: Delta = 0;
         if (n_fixed != 0) {
@@ -922,10 +786,7 @@ pub const Placer = struct {
         const n_mask = plan.variableAtN(span.protein_n);
         if (n_mask != 0) try self.candidates.append(self.allocator, .{ .slot = 0, .mask = n_mask, .displaced = displaced });
 
-        // Residues: the first and the last get their terminal rules; the interior ones only the
-        // anywhere rules, whose positions `prepare` found.
         try self.selectResidue(0, len);
-        // Residues a fixed modification takes anywhere, after a conditional one on the first.
         for (self.fixed_positions.items[self.fixed_prefix.items[span.start]..self.fixed_prefix.items[span.end]]) |position| {
             const index = self.sequence[position] - 'A';
             try self.marks.append(self.allocator, .{ .slot = @intCast(position - span.start + 1), .term = plan.fixedTerm(plan.fixed_residue[0][index] - 1) });
@@ -937,7 +798,6 @@ pub const Placer = struct {
         }
         if (len > 1) try self.selectResidue(len - 1, len);
 
-        // The C-terminal group.
         const c_fixed = if (plan.fixed_group[1] != 0) plan.fixed_group[1] else if (span.protein_c) plan.fixed_group[3] else 0;
         displaced = 0;
         if (c_fixed != 0) {
@@ -950,8 +810,6 @@ pub const Placer = struct {
         if (c_mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(len + 1), .mask = c_mask, .displaced = displaced });
     }
 
-    /// Adds residue `offset` of a span of `len` residues, with its terminal rules, as a
-    /// candidate, and its conditional fixed modification to the span's delta.
     inline fn selectResidue(self: *Placer, offset: usize, len: usize) !void {
         const plan = self.plan;
         const index = self.sequence[self.span.start + offset] - 'A';
@@ -973,7 +831,6 @@ pub const Placer = struct {
         self.conditional_count += 1;
     }
 
-    /// The fixed modification (index plus one) on a residue of the selected span, or 0.
     fn residueFixed(self: *const Placer, index: usize, at_n: bool, at_c: bool) u8 {
         const rows = &self.plan.fixed_residue;
         const span = self.span;
@@ -985,11 +842,6 @@ pub const Placer = struct {
         return 0;
     }
 
-    /// The number of forms of the selected span whose mass, `base` plus their modifications, lies
-    /// in `[min, max]` and is positive. When each candidate has one choice, a form's mass depends
-    /// only on how many of each (modification, displaced fixed delta) group it carries, so the walk
-    /// is over count vectors weighted by binomial coefficients instead of over forms.
-    /// `CounterOverflow`: more than 2^64 - 1 forms lie in the window.
     pub fn countWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
         var groups: [2 * MAX_DECLARATIONS]Group = undefined;
         var len: usize = 0;
@@ -1009,8 +861,6 @@ pub const Placer = struct {
             }
         }
         const start = @as(i128, base) + self.conditional_delta;
-        // When even the extremes of the span's forms lie in the window, every form does: without
-        // caps that is the sum of C(n, k) over the candidates, with no walk at all.
         if (!self.plan.capped) {
             var lowest: i128 = 0;
             var highest: i128 = 0;
@@ -1038,7 +888,6 @@ pub const Placer = struct {
         var limit: u64 = @min(remaining, group.n);
         if (cap != 0) limit = @min(limit, cap - self.used[group.id]);
         var sum: u64 = 0;
-        // C(n, c), or null past 2^64 - 1: an overflow only if some form with c of them is counted.
         var ways: ?u64 = 1;
         var c: u64 = 0;
         while (true) {
@@ -1074,12 +923,7 @@ pub const Placer = struct {
         }
     };
 
-    /// Calls `visitor.form(placer, depth, delta)` for each peptidoform of the selected span in
-    /// canonical order: the unmodified form first, then by the slots of the variable
-    /// modifications, leftmost first, then by declaration order at each slot. `delta` is the sum
-    /// of every modification on the span; `choices(depth)` names the variable ones.
     pub fn forEach(self: *Placer, visitor: anytype) !void {
-        // Plans without caps never look at the counts of each modification.
         if (self.plan.capped) {
             try self.visit(true, visitor, 0, 0, self.conditional_delta);
         } else {
@@ -1106,25 +950,19 @@ pub const Placer = struct {
         }
     }
 
-    /// The variable modifications of the form being visited, in slot order.
     pub fn choices(self: *const Placer, depth: usize) []const Choice {
         return self.chosen[0..depth];
     }
 
-    /// The slot of a chosen modification.
     pub fn choiceSlot(self: *const Placer, choice: Choice) u32 {
         return self.candidates.items[choice.candidate].slot;
     }
 
-    /// Writes the visited form in ProForma 2.1: `[TERM]-` for the N-terminal group, `X[TERM]` for
-    /// a residue, `-[TERM]` for the C-terminal group, every modification inline.
     pub inline fn writeForm(self: *const Placer, depth: usize, writer: *std.Io.Writer) !void {
         const span = self.span;
         const peptide = self.sequence[span.start..span.end];
         const marks = self.marks.items;
         const chosen = self.chosen[0..depth];
-        // Fixed marks and chosen variable ones, merged by slot; a chosen one replaces a fixed
-        // one on its slot.
         var chosen_slots: [MAX_VARIABLE_LIMIT + 1]u32 = undefined;
         for (chosen, chosen_slots[0..depth]) |choice, *slot| slot.* = self.candidates.items[choice.candidate].slot;
         chosen_slots[depth] = std.math.maxInt(u32);
@@ -1151,10 +989,6 @@ pub const Placer = struct {
     }
 };
 
-/// Writes `peptide`'s residues from `written.*` up to `slot`, then the ProForma 2.1 mark of `term`
-/// on that slot: `[term]-` on the N-terminus (slot 0), `-[term]` on the C-terminus (slot
-/// `peptide.len + 1`), else `[term]` after the residue. Marks come in increasing slot order, and
-/// the caller writes the residues left after the last.
 pub inline fn writeMark(writer: *std.Io.Writer, peptide: []const u8, written: *usize, slot: usize, term: []const u8) std.Io.Writer.Error!void {
     if (slot == 0) {
         try writer.writeByte('[');
@@ -1169,7 +1003,6 @@ pub inline fn writeMark(writer: *std.Io.Writer, peptide: []const u8, written: *u
     try writer.writeByte(']');
 }
 
-/// The sum of C(n, k) for k from 0 to `limit`, with every divisor known at compile time.
 inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
     switch (limit) {
         inline 0...MAX_VARIABLE_LIMIT => |top| {
@@ -1187,9 +1020,6 @@ inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
     }
 }
 
-/// The elementary symmetric sums e0 to e5 from the power sums p1 to p5 (Newton's identities):
-/// k e_k = sum over i of (-1)^(i-1) e_(k-i) p_i, exact in signed integers.
-/// Null when a sum does not fit in `T`.
 inline fn elementary(comptime T: type, power: [MAX_VARIABLE_LIMIT]u64) ?[MAX_VARIABLE_LIMIT + 1]T {
     const S = if (T == u64) i128 else i256;
     var e: [MAX_VARIABLE_LIMIT + 1]S = undefined;
@@ -1207,11 +1037,7 @@ inline fn elementary(comptime T: type, power: [MAX_VARIABLE_LIMIT]u64) ?[MAX_VAR
     return result;
 }
 
-/// Spans up to this length count in u64: their power sums stay below 2^37, so Newton's identities
-/// are exact in i128, and C(4096, 5) is below 2^54.
 const SHORT_SPAN = 4096;
-
-// --- Tests ---
 
 test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failures" {
     const oxidation = try parseDeclaration("[Oxidation]@M");
@@ -1240,7 +1066,6 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     try std.testing.expectEqual(@as(Delta, 57_021_463_719), (try parseDeclaration("[Formula:C2H3NO]@C")).delta);
     try std.testing.expectEqual(@as(Delta, 18_025_433_739), (try parseDeclaration("[Formula:[13C2][12C-2]H2N]@K")).delta);
     try std.testing.expectEqual(@as(Delta, -18_010_565_000), (try parseDeclaration("[-18.010565]@C-term")).delta);
-    // A name holding brackets is still one term.
     try std.testing.expectEqualStrings("Xlink:DTSSP[88]", (try parseDeclaration("[Xlink:DTSSP[88]]@K")).term);
 
     const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:x]@M", "[UNIMOD:99999]@M", "[UNIMOD:3_5]@M", "[UNIMOD:+35]@M", "[UNIMOD:]@M" };
@@ -1263,7 +1088,6 @@ test "[failure] - [plans]: one modification is refused on slots it already takes
     try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Oxidation]@N-term:M^1"));
     try plan.add(.variable, "[Acetyl]@N-term");
     try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Acetyl]@Protein-N-term"));
-    // Another residue, the other terminus, and modifications of equal mass under other terms.
     try plan.add(.variable, "[Oxidation]@W");
     try plan.add(.variable, "[Acetyl]@C-term");
     try plan.add(.variable, "[+15.994915]@M");
@@ -1278,19 +1102,15 @@ test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications
     try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Acetyl]@N-term:C"));
     try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Carbamidomethyl]@C"));
     try std.testing.expectError(error.CappedFixedModification, plan.add(.fixed, "[Oxidation]@M^1"));
-    // One modification under another name, or on a position sharing slots, gives forms twice.
     try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[UNIMOD:4]@C"));
     try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Carbamidomethyl]@C-term:C"));
-    // A variable modification may take a fixed one's slot: it replaces it there.
     try plan.add(.variable, "[Oxidation]@C,M");
     try plan.add(.fixed, "[TMT6plex]@N-term");
     try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Acetyl]@Protein-N-term"));
     try plan.add(.variable, "[Acetyl]@Protein-N-term^1");
     try std.testing.expectError(error.InvalidVariableLimit, plan.setMaxVariable(6));
-    // A failed add leaves the plan as it was.
     try std.testing.expectEqual(@as(u8, 2), plan.fixed_count);
     try std.testing.expectEqual(@as(u8, 2), plan.variable_count);
-    // A cap counts only when it is below the limit.
     try plan.setMaxVariable(1);
     try std.testing.expect(!plan.capped);
     try plan.setMaxVariable(2);
@@ -1308,11 +1128,9 @@ test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications
 test "[unit] - [declarations]: forms have a mass unless the modifications can take it all away" {
     const cases = [_]struct { declarations: []const struct { Kind, []const u8 }, max_variable: u8, min_len: usize, has_mass: bool }{
         .{ .declarations = &.{.{ .variable, "[Oxidation]@M" }}, .max_variable = 3, .min_len = 1, .has_mass = true },
-        // Water and glycine are 75 Da; two pyro-Glu forms take 34 Da.
         .{ .declarations = &.{.{ .variable, "[Gln->pyro-Glu]@N-term:Q" }}, .max_variable = 2, .min_len = 1, .has_mass = true },
         .{ .declarations = &.{.{ .variable, "[-150]@C-term" }}, .max_variable = 1, .min_len = 1, .has_mass = false },
         .{ .declarations = &.{.{ .variable, "[-150]@C-term" }}, .max_variable = 1, .min_len = 3, .has_mass = true },
-        // A fixed modification on four end positions takes 4 x 40 Da; two residues weigh at least 114.
         .{ .declarations = &.{.{ .fixed, "[-40]@N-term,N-term:G,C-term,C-term:A" }}, .max_variable = 0, .min_len = 2, .has_mass = false },
         .{ .declarations = &.{.{ .fixed, "[-40]@N-term,N-term:G,C-term,C-term:A" }}, .max_variable = 0, .min_len = 3, .has_mass = true },
     };
@@ -1331,7 +1149,6 @@ test "[unit] - [unimod]: sites cover the positions Unimod lists, and the narrowe
     try std.testing.expect(siteCovers(oxidation, .{ .where = .protein_c_term, .residue = 'M' }));
     try std.testing.expect(!siteCovers(oxidation, .{ .where = .anywhere, .residue = 'A' }));
     try std.testing.expect(!siteCovers(oxidation, .{ .where = .n_term }));
-    // Oxidation of G only at a C-terminus: covered there, not anywhere.
     try std.testing.expect(siteCovers(oxidation, .{ .where = .c_term, .residue = 'G' }));
     try std.testing.expect(siteCovers(oxidation, .{ .where = .protein_c_term, .residue = 'G' }));
     try std.testing.expect(!siteCovers(oxidation, .{ .where = .anywhere, .residue = 'G' }));
@@ -1340,7 +1157,6 @@ test "[unit] - [unimod]: sites cover the positions Unimod lists, and the narrowe
     try std.testing.expect(siteCovers(acetyl, .{ .where = .n_term }));
     try std.testing.expect(siteCovers(acetyl, .{ .where = .protein_n_term }));
     try std.testing.expect(!siteCovers(acetyl, .{ .where = .c_term }));
-    // Gln->pyro-Glu: Q at any N-terminus, and so at the protein's.
     const pyro = catalog.byName("Gln->pyro-Glu").?;
     try std.testing.expect(siteCovers(pyro, .{ .where = .n_term, .residue = 'Q' }));
     try std.testing.expect(siteCovers(pyro, .{ .where = .protein_n_term, .residue = 'Q' }));
@@ -1360,18 +1176,15 @@ test "[unit] - [unimod]: formulas and sites are written so they parse back" {
     var writer = std.Io.Writer.fixed(&buffer);
     try catalog.writeFormula(catalog.byName("TMTpro").?, &writer);
     try std.testing.expectEqualStrings("H25C8[13C7]N[15N2]O3", writer.buffered());
-    // The written formula gives the record's delta again, for every record.
     for (0..catalog.COUNT) |index| {
         writer = std.Io.Writer.fixed(&buffer);
         try catalog.writeFormula(index, &writer);
         var atoms: [64]mass.Atoms = undefined;
         const parsed = mass.parseFormula(writer.buffered(), &atoms) catch {
-            // Only records without atoms have an empty formula.
             try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
             continue;
         };
         try std.testing.expectEqual(catalog.delta(index), try mass.deltaOf(parsed));
-        // Every site, written, parses as the position it names.
         for (catalog.sites(index)) |site| {
             writer = std.Io.Writer.fixed(&buffer);
             try catalog.writeSite(site, &writer);
@@ -1403,7 +1216,6 @@ test "[edge] - [placements]: counting within a window includes forms exactly at 
     try placer.select(.{ .start = 0, .end = 2, .protein_n = true, .protein_c = true });
     const base = mass.WATER + mass.Residues.standard().of('M') + mass.Residues.standard().of('K');
     const oxidized = base + @as(mass.Mass, @intCast(catalog.delta(catalog.byName("Oxidation").?)));
-    // The heaviest form exactly at the lower bound, the lightest exactly at the upper bound.
     try std.testing.expectEqual(@as(u64, 1), placer.countWithin(base, oxidized, oxidized + 1));
     try std.testing.expectEqual(@as(u64, 1), placer.countWithin(base, base - 1, base));
     try std.testing.expectEqual(@as(u64, 2), placer.countWithin(base, base, oxidized));
@@ -1411,8 +1223,6 @@ test "[edge] - [placements]: counting within a window includes forms exactly at 
     try std.testing.expectEqual(@as(u64, 0), placer.countWithin(base, 0, base - 1));
 }
 
-/// The forms of the selected span of an uncapped plan, from its candidates alone: the ways to
-/// choose up to `max_variable` of them, each in any of its modifications.
 fn countByChoices(placer: *const Placer) u64 {
     std.debug.assert(!placer.plan.capped);
     var ways: [MAX_VARIABLE_LIMIT + 1]u64 = @splat(0);

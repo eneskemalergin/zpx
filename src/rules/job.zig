@@ -9,8 +9,6 @@ const mods = @import("mods");
 const residue = @import("residue");
 const rules = @import("rules");
 
-/// Writes the catalog as TSV, one profile per row in catalog order: its name, the kind of its rule
-/// as a rule file names it, its summary, and the names of its sources joined by `,`.
 pub fn writeCatalog(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll("name\tkind\tsummary\tsources\n");
     for (rules.catalogIds()) |name| {
@@ -19,7 +17,6 @@ pub fn writeCatalog(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const evidence = profile.definition.evidence;
         var written: usize = 0;
         for (evidence, 0..) |record, index| {
-            // A source with several records for one profile is named once.
             for (evidence[0..index]) |earlier| {
                 if (std.mem.eql(u8, earlier.source, record.source)) break;
             } else {
@@ -32,9 +29,6 @@ pub fn writeCatalog(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     }
 }
 
-/// Writes one rule as `key: value` lines: its name, its summary when it is a catalog profile, the
-/// compiled rule, and one block per source it was checked against. With `settings`, the digestion
-/// settings of a definition follow, every default written out.
 pub fn writeExplanation(writer: *std.Io.Writer, profile: rules.Profile, settings: ?*const Definition) std.Io.Writer.Error!void {
     try writer.print("profile: {s}\n", .{profile.canonical_id});
     if (profile.summary()) |summary| try writer.print("summary: {s}\n", .{summary});
@@ -54,7 +48,6 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: rules.Profile, settings
     if (settings) |set| try writeSettings(writer, set);
 }
 
-/// Writes the digestion settings of a definition, every default made explicit.
 fn writeSettings(writer: *std.Io.Writer, set: *const Definition) !void {
     try writer.writeAll("settings:\n");
     try writer.print("  specificity: {s}\n", .{@tagName(set.specificity)});
@@ -153,9 +146,6 @@ fn writeByteSet(writer: *std.Io.Writer, set: residue.Set) !void {
     try writer.writeByte(']');
 }
 
-// --- Tests ---
-
-/// The seven sources the catalog's evidence comes from.
 const SOURCES = [_][]const u8{
     "Bioconductor cleaver",  "ExPASy PeptideCutter", "OpenMS Enzymes.xml", "Pyteomics expasy_rules",
     "Pyteomics psims_rules", "Sage adapter",         "project",
@@ -189,7 +179,6 @@ test "[unit] - [profile listing]: one row per profile, its sources split into th
                 if (std.mem.eql(u8, known, source)) break i;
             } else return error.TestUnexpectedResult;
             seen[index] = true;
-            // The profile has a record from the source, and the row names it once.
             var records: usize = 0;
             for (profile.definition.evidence) |record| records += @intFromBool(std.mem.eql(u8, record.source, source));
             try std.testing.expect(records > 0);

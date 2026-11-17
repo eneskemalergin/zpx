@@ -16,15 +16,11 @@ const mods = @import("mods");
 const mods_command = @import("mods_command");
 const rules = @import("rules");
 
-/// `output` from its column header on: without the line above it that records the set definition.
 fn rowsOf(output: []const u8) []const u8 {
     if (output.len == 0 or output[0] != '#') return output;
     return output[std.mem.indexOfScalar(u8, output, '\n').? + 1 ..];
 }
 
-/// The peptidoforms of one peptide from its declarations: each slot's fixed modification, else
-/// any one of the variable ones that match it, every combination within the limit, sorted by
-/// (slot, declaration) lists with the unmodified form first.
 const Reference = struct {
     const Form = struct { text: []const u8, mass: i128, key: []const u32 };
 
@@ -62,7 +58,6 @@ const Reference = struct {
                     if (matches(target, slot, peptide, protein_n, protein_c)) fixed_at[slot] = id;
                 }
             }
-            // A variable modification may replace a fixed one on its slot.
             for (variable, 0..) |declaration, id| {
                 for (declaration.targetSlice()) |target| {
                     if (matches(target, slot, peptide, protein_n, protein_c)) {
@@ -76,7 +71,6 @@ const Reference = struct {
         const choice = try allocator.alloc(?usize, slots);
         @memset(choice, null);
         try enumerate(allocator, &result, fixed, variable, limit, peptide, fixed_at, options, choice, 0, 0);
-        // Caps: drop the forms with more of a modification than its cap.
         var kept: usize = 0;
         for (result.items) |form| {
             var counts: [mods.MAX_DECLARATIONS]usize = @splat(0);
@@ -155,7 +149,6 @@ fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u
     return output.toOwnedSlice();
 }
 
-/// Records the forms `mods.Placer.forEach` visits, as `Reference` gives them.
 const Recorder = struct {
     allocator: std.mem.Allocator,
     base: mass.Mass,
@@ -180,9 +173,7 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
         .{ .variable, "[Deamidated]@N,Q^1" },
         .{ .variable, "[Amidated]@C-term" },
         .{ .variable, "[Methyl]@Protein-C-term:K,C-term,E" },
-        // A second choice on K and S, so residues offer several modifications.
         .{ .variable, "[Formyl]@K,S" },
-        // Variable modifications on fixed ones' slots, which they replace.
         .{ .variable, "[Methylthio]@C" },
         .{ .variable, "[Propionyl]@N-term" },
         .{ .fixed, "[Carbamidomethyl]@C" },
@@ -193,7 +184,6 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
     var seed: u64 = 0x9e3779b97f4a7c15;
     var trials: usize = 0;
     while (trials < 3000) : (trials += 1) {
-        // Each trial's forms and placers are its own.
         defer _ = arena.reset(.retain_capacity);
         seed = seed *% 6364136223846793005 +% 1442695040888963407;
         var plan = mods.Plan{};
@@ -240,7 +230,6 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                     try std.testing.expectEqualStrings(want.text, got.text);
                     try std.testing.expectEqual(want.mass, got.mass);
                 }
-                // Counting within a window, from count vectors, equals the forms in it.
                 const low: mass.Mass = (state >> 7) % 2_000 * mass.PER_DALTON;
                 const high = low + (state >> 19) % 1_500 * mass.PER_DALTON;
                 var within: u64 = 0;
@@ -257,8 +246,6 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and 
     const protein = try allocator.alloc(u8, 100_000);
     defer allocator.free(protein);
     @memset(protein, 'A');
-    // Choices per residue, span length, and a peptide N-terminal choice: spans of up to 4,096
-    // residues count in u64, longer ones in u128.
     const cases = [_]struct { usize, usize, bool }{
         .{ 4, 4096, false }, .{ 5, 4096, false }, .{ 4, 4096, true },     .{ 5, 4096, true },
         .{ 1, 5000, false }, .{ 3, 5000, true },  .{ 1, 100_000, false }, .{ 2, 100_000, true },
@@ -269,8 +256,6 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and 
         for (choices[0..per_residue]) |text| try plan.add(.variable, text);
         if (terminal) try plan.add(.variable, "[+7]@N-term");
         try plan.setMaxVariable(5);
-        // The forms with at most five modifications: the coefficients up to x^5 of
-        // (1 + x)^terminal (1 + per_residue x)^len.
         var ways = [_]u128{ 1, 0, 0, 0, 0, 0 };
         for (0..len + @intFromBool(terminal)) |index| {
             const options: u128 = if (index < len) per_residue else 1;
@@ -288,7 +273,6 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and 
             try std.testing.expectEqual(forms, (try counter.countSpan(span)).forms);
         } else try std.testing.expectError(error.CounterOverflow, counter.countSpan(span));
 
-        // Counting in a window that holds every form gives the same answer.
         if (per_residue != 1) continue;
         var placer = mods.Placer.init(allocator, &plan);
         defer placer.deinit();
@@ -315,20 +299,16 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
         .{ .variable, "[Deamidated]@N,Q^1" },
         .{ .variable, "[Amidated]@Protein-C-term" },
         .{ .variable, "[Formyl]@K,S" },
-        // On a fixed modification's slot, a variable one replaces it.
         .{ .variable, "[Propionyl]@K" },
-        // Takes a lone K below zero: such a form has no mass and is no peptidoform.
         .{ .variable, "[-150]@C-term" },
         .{ .fixed, "[Carbamidomethyl]@C" },
         .{ .fixed, "[TMT6plex]@K,N-term" },
         .{ .fixed, "[Formula:C2H2O]@Protein-N-term:M" },
-        // One declaration on three end positions of a span.
         .{ .fixed, "[Dimethyl]@N-term:Q,C-term,C-term:R" },
     };
     var prng = std.Random.DefaultPrng.init(17);
     const random = prng.random();
     for (0..60) |_| {
-        // A small database over letters the declarations use, with one ambiguous residue now and then.
         var text: std.ArrayList(u8) = .empty;
         const records = random.intRangeAtMost(usize, 1, 4);
         for (0..records) |index| {
@@ -368,7 +348,6 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             try args.appendSlice(allocator, &.{ "--mass", try std.fmt.allocPrint(allocator, "{d}:{d}", .{ window.min / mass.PER_DALTON, window.max / mass.PER_DALTON }) });
         }
 
-        // The spans, from plain TSV output of the same rule and options.
         const spans_tsv = try runCommand(allocator, args.items[0..span_arg_count]);
         const sequences = blk: {
             var list: std.ArrayList([]const u8) = .empty;
@@ -418,7 +397,6 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             try std.testing.expectEqualStrings(expected.written(), got[header.len..]);
         }
 
-        // Counting, with or without the window, agrees.
         args.items[args.items.len - 1] = "count";
         const count_line = try runCommand(allocator, args.items);
         if (!plan.onlyResidueFixed()) {
@@ -438,7 +416,6 @@ test "[edge] - [forms]: a declaration on several end positions keeps its forms i
     defer directory.cleanup();
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">q\nQAK\n" });
     const path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", allocator);
-    // QAK weighs 345.2 Da; the declaration sits on all four end positions, 745.2 Da in all.
     const declaration = "[+100]@N-term,N-term:Q,C-term,C-term:K";
     const forms = try runCommand(allocator, &.{ path, "--digest", "trypsin", "--fixed", declaration, "--mass", "740:750", "--format", "forms" });
     try std.testing.expectEqualStrings("record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n0\tq\t0\t3\t0\t[+100]-Q[+100]AK[+100]-[+100]\t745.201218979\n", rowsOf(forms));
@@ -507,7 +484,6 @@ test "[integration] - [forms]: the fixture's peptidoforms and counts equal their
     });
     defer std.testing.allocator.free(forms);
     try std.testing.expectEqualStrings(@embedFile("golden/mods/forms.tsv"), rowsOf(forms));
-    // Above the header, the definition: the declarations by kind in the order given, the limit.
     try std.testing.expect(std.mem.startsWith(u8, forms, "#{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"specificity\":\"full\",\"missed\":1,\"length\":{\"min\":1,\"max\":null},\"initiator_met\":false,\"ambiguity\":\"skip\",\"mass\":null," ++
         "\"fixed\":[\"[Carbamidomethyl]@C\"],\"variable\":[\"[Oxidation]@M\",\"[Phospho]@S,T,Y\",\"[Acetyl]@Protein-N-term\",\"[Gln->pyro-Glu]@N-term:Q\"],\"max_variable\":2,\"strict_sites\":false,\"decoys\":null,\"identity\":null}\nrecord\t"));
 }
@@ -548,7 +524,6 @@ test "[integration] - [mods command]: the table, an explanation, and a mass look
     defer allocator.free(custom);
     try std.testing.expectEqualStrings("term: -18.010565\ndelta: -18.010565000\n", custom);
 
-    // Phospho and Oxidation within a microdalton: alone, and as a pair.
     const single = try runMods(allocator, &.{ "--mass", "79.966331", "--tolerance", "0.000001" });
     defer allocator.free(single);
     try std.testing.expectEqualStrings("error\tdelta\taccessions\tnames\n-0.000000113\t79.966330887\t21\tPhospho\n", single);
@@ -591,12 +566,8 @@ test "[fuzz] - [declarations]: any text is a declaration placed as the reference
     });
 }
 
-/// The longest protein a declaration fuzz input places on: every span is checked.
 const MAX_FUZZ_PROTEIN = 12;
 
-/// A fixed and a variable declaration, then a protein: the forms of every span equal the
-/// reference enumeration's; the plan refuses only with its named errors, and never refuses as a
-/// parse error what the parser accepted.
 fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

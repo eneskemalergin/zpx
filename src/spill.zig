@@ -1,57 +1,35 @@
-//! Sorting in fixed memory: records fill a buffer of `BUFFER_BYTES`; a full buffer is sorted and
-//! written out as one run; reading merges the runs, at most `FAN_IN` at a time. Runs go to a
-//! scratch directory on disk, or, in memory mode, to memory: the same algorithm, holding in memory
-//! what disk mode writes. Records that fit one buffer never leave it, and then no scratch
-//! directory is made.
+//! Sorting, spooling, and grouping in fixed memory: what outgrows a buffer goes to a scratch
+//! directory, or to memory in memory mode, and records that fit one buffer never leave it.
 //!
-//! A record is a key and a value, each framed by its length as a LEB128 varint. Records come out
-//! by key bytes, then value bytes: one total order, so the output never depends on the buffer
-//! size, the fan-in, or the place. A spool keeps records in the order written instead, on the same
-//! scratch place, and a log keeps plain bytes, read back whole, for callers that lay out their own.
-//! A tally groups equal keys in a hash table instead of sorting them, partitioning by hash on the
-//! same scratch place what outgrows the table.
+//! Sorted records come out by key bytes, then value bytes: one total order, so output never
+//! depends on the buffer size, the fan-in, or the place.
 
 const std = @import("std");
 
 const sort = @import("sort");
 
-/// The sort buffer: 16 MiB sorted faster than 64 or 256 MiB in every measured case, its pieces
-/// staying in the CPU caches.
 pub const BUFFER_BYTES = 16 << 20;
-/// Runs merged at once, 8 GiB of records: each holds one read buffer of `READ_BYTES` while
-/// merging, 16 MiB in all, and up to that many runs need no merge round.
 pub const FAN_IN = 512;
 
-/// Where runs go: a new directory under `disk`, a parent directory, or memory.
 pub const Place = union(enum) {
     disk: []const u8,
     memory,
 };
 
-/// `ScratchFailed`: the scratch directory or a run in it could not be made, written, or read;
-/// `Scratch.path` and `Scratch.cause` say which and why.
 pub const Error = std.mem.Allocator.Error || error{ ScratchFailed, InputTooLarge };
 
-/// The runs of one job. On disk, a directory `zpx-` and 16 random hex digits under the parent,
-/// made with the first run and removed with every run in it by `deinit`.
 pub const Scratch = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     place: Place,
-    /// The directory, once a run on disk has been made.
     dir: ?std.Io.Dir = null,
     parent: ?std.Io.Dir = null,
     name: [20]u8 = undefined,
-    /// The directory's path, or the parent's while there is none.
     path: []const u8 = &.{},
     owned_path: ?[]u8 = null,
-    /// In memory mode, the bytes of each run, by id; freed runs are empty.
     memory_runs: std.ArrayList(std.ArrayList(u8)) = .empty,
-    /// On disk, whether each run's file exists, by id.
     files: std.ArrayList(bool) = .empty,
-    /// Bytes written to runs, in total, merge rounds included.
     written: u64 = 0,
-    /// Why the scratch directory failed, when it did: `NoSpaceLeft`, `AccessDenied`, and the like.
     cause: ?anyerror = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, place: Place) Scratch {
@@ -79,7 +57,6 @@ pub const Scratch = struct {
         self.* = undefined;
     }
 
-    /// Records `err` as the cause and returns `ScratchFailed`.
     fn fail(self: *Scratch, err: anyerror) error{ScratchFailed} {
         if (self.cause == null) self.cause = err;
         return error.ScratchFailed;
@@ -134,34 +111,24 @@ pub const Scratch = struct {
     }
 };
 
-/// A key and its value, borrowed from the sorted data until the next read.
 pub const Record = struct {
     key: []const u8,
     value: []const u8,
 };
 
-/// Sorts records in fixed memory. `capacity` and `merge_width` are `BUFFER_BYTES` and `FAN_IN`
-/// except in tests, which lower them so that every path spills and merges in rounds.
 pub const Sorter = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
     capacity: usize = BUFFER_BYTES,
     merge_width: usize = FAN_IN,
-    /// Each record's key and value, packed in the order added.
     bytes: std.ArrayList(u8) = .empty,
     entries: std.ArrayList(Entry) = .empty,
-    /// Runs written, in the order of the records they hold.
     runs: std.ArrayList(u32) = .empty,
     write_buffer: []u8 = &.{},
-    /// The radix sort's second array and digit counts, kept between sorts.
     radix_scratch: std.ArrayList(Entry) = .empty,
     radix_counts: []u32 = &.{},
 
-    /// `prefix` is the key's first 8 bytes, big-endian, padded with zero bytes: integer order is
-    /// byte order on those bytes. The value follows the key in `bytes`.
     const Entry = struct { prefix: u64, start: u32, key_len: u32, value_len: u32 };
-    /// Buffer bytes one record costs besides its key and value: its entry and the radix sort's
-    /// copy.
     const entry_cost = 2 * @sizeOf(Entry);
 
     pub fn init(allocator: std.mem.Allocator, scratch: *Scratch) Sorter {
@@ -178,8 +145,6 @@ pub const Sorter = struct {
         self.allocator.free(self.radix_counts);
     }
 
-    /// Adds a record whose key is `key` joined and whose value is `value` joined, without joining
-    /// them first.
     pub fn add(self: *Sorter, key: []const []const u8, value: []const []const u8) Error!void {
         const key_len = joinedLen(key);
         const value_len = joinedLen(value);
@@ -196,8 +161,6 @@ pub const Sorter = struct {
         try self.commit(key_len, value_len);
     }
 
-    /// Room for one record of at most `len` bytes, for a caller that writes its key and then its
-    /// value in place, and then calls `commit` with their lengths before any other call.
     pub fn reserve(self: *Sorter, len: usize) Error![]u8 {
         const used = self.bytes.items.len + self.entries.items.len * entry_cost;
         if (self.entries.items.len > 0 and used + len + entry_cost > self.capacity) try self.spill();
@@ -206,8 +169,6 @@ pub const Sorter = struct {
         return self.bytes.unusedCapacitySlice()[0..len];
     }
 
-    /// Adds the record `reserve` gave room for: its first `key_len` bytes are the key, the next
-    /// `value_len` the value.
     pub fn commit(self: *Sorter, key_len: usize, value_len: usize) Error!void {
         const start = self.bytes.items.len;
         self.bytes.items.len += key_len + value_len;
@@ -232,11 +193,8 @@ pub const Sorter = struct {
         return entry.prefix;
     }
 
-    /// A radix sort by the 8-byte prefix, then, within each run of equal prefixes, a sort by the
-    /// whole key and value; below `SMALL_SORT` entries, a sort by comparison, in the same order.
     fn sortBuffer(self: *Sorter) Error!void {
         const entries = self.entries.items;
-        // Each radix pass sweeps its 65,536 digit counts however few the entries.
         if (entries.len < SMALL_SORT) return std.sort.pdq(Entry, entries, self, lessThan);
         if (self.radix_counts.len == 0) self.radix_counts = try self.allocator.alloc(u32, 1 << 16);
         try self.radix_scratch.resize(self.allocator, entries.len);
@@ -244,15 +202,9 @@ pub const Sorter = struct {
         self.sortTies(entries, 1);
     }
 
-    /// The most key words a tie is sorted by before the whole record decides it.
     const TIE_WORDS = 4;
-    /// Buffers of fewer entries are sorted by comparison, not by radix.
     const SMALL_SORT = 1024;
 
-    /// Sorts each run of entries with equal prefixes, whose first `8 * depth` key bytes are equal:
-    /// by the next 8 key bytes, loaded once each into the prefix, then each tie in turn one word
-    /// further. Small runs, runs whose keys all end within the word, and runs past `TIE_WORDS`
-    /// are sorted by the whole record.
     fn sortTies(self: *const Sorter, entries: []Entry, depth: usize) void {
         var at: usize = 0;
         while (at < entries.len) {
@@ -281,7 +233,6 @@ pub const Sorter = struct {
         }
     }
 
-    /// The key's bytes from `start` on, none when it is shorter.
     fn keyFrom(bytes: []const u8, entry: Entry, start: usize) []const u8 {
         if (entry.key_len <= start) return &.{};
         return bytes[entry.start + start ..][0 .. entry.key_len - start];
@@ -310,8 +261,6 @@ pub const Sorter = struct {
         self.entries.clearRetainingCapacity();
     }
 
-    /// Ends adding and returns the records in order, which the sorted data takes over: the sorter
-    /// is empty again. Merges runs in rounds of `merge_width` until at most that many remain.
     pub fn finish(self: *Sorter) Error!Sorted {
         var sorted = Sorted{ .allocator = self.allocator, .scratch = self.scratch };
         if (self.runs.items.len == 0) {
@@ -356,17 +305,13 @@ pub const Sorter = struct {
     }
 };
 
-/// Records in order, from `Sorter.finish`: the sorted buffer, or runs to merge. They can be read
-/// any number of times, one reader at a time.
 pub const Sorted = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
-    /// Without runs: the sorted buffer.
     bytes: std.ArrayList(u8) = .empty,
     entries: std.ArrayList(Sorter.Entry) = .empty,
     runs: std.ArrayList(u32) = .empty,
 
-    /// Frees the buffer and removes the runs.
     pub fn deinit(self: *Sorted) void {
         self.bytes.deinit(self.allocator);
         self.entries.deinit(self.allocator);
@@ -374,28 +319,22 @@ pub const Sorted = struct {
         self.runs.deinit(self.allocator);
     }
 
-    /// A reader from the first record; it borrows the sorted data.
     pub fn reader(self: *const Sorted) Error!Reader {
         if (self.runs.items.len > 0) return Reader.open(self.allocator, self.scratch, self.runs.items);
         return .{ .allocator = self.allocator, .scratch = self.scratch, .bytes = self.bytes.items, .entries = self.entries.items };
     }
 };
 
-/// Reads sorted records: the entries of a sorted buffer, or a merge of runs.
 pub const Reader = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
-    /// Without runs: the sorted buffer and its next entry.
     bytes: []const u8 = &.{},
     entries: []const Sorter.Entry = &.{},
     index: usize = 0,
     cursors: []Cursor = &.{},
-    /// Each cursor's record's first 8 key bytes, as `Sorter.Entry.prefix`, kept apart from the
-    /// cursors so the merge's comparisons read one small array.
     prefixes: []u64 = &.{},
     heap: []u32 = &.{},
     size: usize = 0,
-    /// The cursor whose record `next` returned last, to advance on the next call.
     pending: ?u32 = null,
 
     fn open(allocator: std.mem.Allocator, scratch: *Scratch, runs: []const u32) Error!Reader {
@@ -437,7 +376,6 @@ pub const Reader = struct {
         self.allocator.free(self.heap);
     }
 
-    /// The next record, valid until the next call.
     pub fn next(self: *Reader) Error!?Record {
         if (self.cursors.len == 0) {
             if (self.index == self.entries.len) return null;
@@ -494,27 +432,18 @@ pub const Reader = struct {
     }
 };
 
-/// Two 64-bit words: a key and its value.
 pub const Pair = struct {
     key: u64,
     value: u64,
 };
 
-/// Sorts pairs in fixed memory, for callers whose records are two words: by key, equal keys in
-/// the order added. Pairs fill a chunk of at most `capacity`, grown as pairs arrive, so a few
-/// pairs hold a few bytes; a full chunk is sorted in cache (`sort.radixSpread`) and written out
-/// whole as one run of raw pairs. Reading merges the runs, at most `merge_width` at a time, each
-/// through a read buffer of `PAIR_READ_BYTES`; more runs are first merged in rounds. Pairs that
-/// fit one chunk never leave it, and then no scratch directory is made.
 pub const PairSorter = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
     capacity: usize = PAIR_CHUNK,
     merge_width: usize = PAIR_FAN_IN,
     pairs: std.ArrayList(Pair) = .empty,
-    /// The radix sort's second array.
     spare: std.ArrayList(Pair) = .empty,
-    /// Runs written, in the order of the pairs they hold.
     runs: std.ArrayList(u32) = .empty,
     write_buffer: []u8 = &.{},
 
@@ -533,7 +462,6 @@ pub const PairSorter = struct {
     pub fn add(self: *PairSorter, pair: Pair) Error!void {
         const pairs = &self.pairs;
         if (pairs.items.len == self.capacity) try self.spill();
-        // Doubling up to the chunk, never past it.
         if (pairs.items.len == pairs.capacity) try pairs.ensureTotalCapacityPrecise(self.allocator, @min(self.capacity, @max(64, 2 * pairs.capacity)));
         pairs.appendAssumeCapacity(pair);
     }
@@ -561,8 +489,6 @@ pub const PairSorter = struct {
         self.pairs.clearRetainingCapacity();
     }
 
-    /// Ends adding and returns a reader of the pairs in order, which borrows the sorter: read it
-    /// before `deinit`. Merges runs in rounds of `merge_width` until at most that many remain.
     pub fn finish(self: *PairSorter) Error!PairReader {
         if (self.runs.items.len == 0) {
             try self.sortChunk();
@@ -603,12 +529,9 @@ pub const PairSorter = struct {
     }
 };
 
-/// Reads sorted pairs: a sorted chunk, or a merge of runs. A merge keeps, for each run, a read
-/// buffer and its next pair, and a heap of runs by that pair's key, ties to the earlier run.
 pub const PairReader = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
-    /// Without runs: the sorted chunk, borrowed from the sorter, and the next index.
     pairs: []const Pair = &.{},
     index: usize = 0,
     cursors: []PairCursor = &.{},
@@ -672,10 +595,8 @@ pub const PairReader = struct {
         }
         self.allocator.free(self.cursors);
         self.allocator.free(self.heap);
-        // A sorted chunk is the sorter's own, freed with it.
     }
 
-    /// The next pair, or null after the last.
     pub fn next(self: *PairReader) Error!?Pair {
         if (self.cursors.len == 0) {
             if (self.index == self.pairs.len) return null;
@@ -725,33 +646,22 @@ pub const PairReader = struct {
     }
 };
 
-/// A pair chunk: 65,536 pairs, 1 MiB, with as much again for the radix sort; both stay in the
-/// CPU's L2 and L3 caches while sorted.
 pub const PAIR_CHUNK = 1 << 16;
-/// Pair runs merged at once: 64 read buffers of `PAIR_READ_BYTES`, 1 MiB in all.
 pub const PAIR_FAN_IN = 64;
 const PAIR_READ_BYTES = 16 << 10;
 
-/// Records written once and read back in the order written, any number of times, from the first
-/// record or from the offset `add` returned for one. Records that fit the write buffer stay in it,
-/// and then nothing is written; past that, on disk a spool holds its write buffer alone, and in
-/// memory mode, its records.
 pub const Spool = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
     buffer: []u8,
-    /// The run, once the records outgrow the buffer; until then they are its first `len` bytes.
     run: ?RunWriter = null,
-    /// Bytes written: the offset of the next record.
     len: u64 = 0,
     writing: bool = true,
 
-    /// A spool with a write buffer of `buffer_bytes`.
     pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, buffer_bytes: usize) Error!Spool {
         return .{ .allocator = allocator, .scratch = scratch, .buffer = try allocator.alloc(u8, buffer_bytes) };
     }
 
-    /// Removes the records.
     pub fn deinit(self: *Spool) void {
         if (self.run) |*run| {
             if (self.writing) run.close() catch {};
@@ -760,8 +670,6 @@ pub const Spool = struct {
         self.allocator.free(self.buffer);
     }
 
-    /// Appends a record whose key is `key` joined and whose value is `value` joined, and returns
-    /// its offset.
     pub fn add(self: *Spool, key: []const []const u8, value: []const []const u8) Error!u64 {
         std.debug.assert(self.writing);
         const offset = self.len;
@@ -795,12 +703,10 @@ pub const Spool = struct {
         return offset;
     }
 
-    /// Moves the records out of the buffer into a new run, which writes through the buffer.
     fn openRun(self: *Spool) Error!void {
         const used: usize = @intCast(self.len);
         var run = try RunWriter.open(self.scratch, self.buffer);
         if (run.file != null) {
-            // The buffered records are the file writer's first bytes.
             run.writer().advance(used);
         } else {
             run.writer().writeAll(self.buffer[0..used]) catch {
@@ -812,15 +718,12 @@ pub const Spool = struct {
         self.run = run;
     }
 
-    /// Ends writing; reading starts after it.
     pub fn finish(self: *Spool) Error!void {
         std.debug.assert(self.writing);
         self.writing = false;
         if (self.run) |*run| try run.close();
     }
 
-    /// Reads the records from the one at `offset` on, with a read buffer of `buffer`, which must
-    /// outlive the reader.
     pub fn reader(self: *const Spool, offset: u64, buffer: []u8) Error!SpoolReader {
         std.debug.assert(!self.writing and offset <= self.len);
         const scratch = self.scratch;
@@ -845,26 +748,18 @@ pub const Spool = struct {
     }
 };
 
-/// Bytes written once and read back whole, in the order written: a spool without record framing,
-/// for callers that lay out their own records. Bytes that fit the write buffer stay in it, and
-/// then nothing is written; past that, on disk a log holds its write buffer alone, and in memory
-/// mode, its bytes.
 pub const Log = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
     buffer: []u8,
-    /// The run, once the bytes outgrow the buffer; until then they are its first `len` bytes.
     run: ?RunWriter = null,
-    /// Bytes written.
     len: u64 = 0,
     writing: bool = true,
 
-    /// A log with a write buffer of `buffer_bytes`.
     pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, buffer_bytes: usize) Error!Log {
         return .{ .allocator = allocator, .scratch = scratch, .buffer = try allocator.alloc(u8, buffer_bytes) };
     }
 
-    /// Removes the bytes.
     pub fn deinit(self: *Log) void {
         if (self.run) |*run| {
             if (self.writing) run.close() catch {};
@@ -873,8 +768,6 @@ pub const Log = struct {
         self.allocator.free(self.buffer);
     }
 
-    /// Room for the next `len` bytes, at most the write buffer's size, which the caller fills
-    /// before the next call.
     pub fn writable(self: *Log, len: usize) Error![]u8 {
         std.debug.assert(self.writing and len <= self.buffer.len);
         if (self.run == null) {
@@ -892,7 +785,6 @@ pub const Log = struct {
         return room;
     }
 
-    /// Appends `bytes`, of any length.
     pub fn append(self: *Log, bytes: []const u8) Error!void {
         if (bytes.len <= self.buffer.len) return @memcpy(try self.writable(bytes.len), bytes);
         if (self.run == null) try self.openRun();
@@ -902,12 +794,10 @@ pub const Log = struct {
         self.scratch.written += bytes.len;
     }
 
-    /// Moves the bytes out of the buffer into a new run, which writes through the buffer.
     fn openRun(self: *Log) Error!void {
         const used: usize = @intCast(self.len);
         var run = try RunWriter.open(self.scratch, self.buffer);
         if (run.file != null) {
-            // The buffered bytes are the file writer's first bytes.
             run.writer().advance(used);
         } else {
             run.writer().writeAll(self.buffer[0..used]) catch {
@@ -919,14 +809,12 @@ pub const Log = struct {
         self.run = run;
     }
 
-    /// Ends writing; reading starts after it.
     pub fn finish(self: *Log) Error!void {
         std.debug.assert(self.writing);
         self.writing = false;
         if (self.run) |*run| try run.close();
     }
 
-    /// A reader of the bytes written from any offset, through `buffer` when they are on disk.
     pub fn reader(self: *const Log, buffer: []u8) Error!LogReader {
         std.debug.assert(!self.writing);
         const scratch = self.scratch;
@@ -937,7 +825,6 @@ pub const Log = struct {
         return .{ .scratch = scratch, .file = file, .file_reader = std.Io.File.reader(file, scratch.io, buffer) };
     }
 
-    /// Reads every byte written into `out`, which holds exactly `len` bytes.
     pub fn read(self: *const Log, out: []u8) Error!void {
         std.debug.assert(!self.writing and out.len == self.len);
         const scratch = self.scratch;
@@ -951,8 +838,6 @@ pub const Log = struct {
     }
 };
 
-/// Reads a finished log's bytes from any offset: its run file positionally, or its bytes in
-/// memory, through `interface`.
 pub const LogReader = struct {
     scratch: *Scratch,
     file: ?std.Io.File = null,
@@ -963,7 +848,6 @@ pub const LogReader = struct {
         return if (self.file != null) &self.file_reader.interface else &self.fixed;
     }
 
-    /// Moves the next read to `offset`, at most the log's length.
     pub fn seekTo(self: *LogReader, offset: u64) Error!void {
         if (self.file != null) {
             self.file_reader.seekTo(offset) catch |err| return self.scratch.fail(err);
@@ -973,7 +857,6 @@ pub const LogReader = struct {
         self.fixed.seek = @intCast(offset);
     }
 
-    /// The offset of the next byte read.
     pub fn logicalPos(self: *const LogReader) u64 {
         return if (self.file != null) self.file_reader.logicalPos() else self.fixed.seek;
     }
@@ -983,38 +866,19 @@ pub const LogReader = struct {
     }
 };
 
-/// Groups byte keys exactly and merges a small state per key, in fixed memory: a hash table that
-/// compares key bytes, starting small and doubling up to `budget` bytes, combines each key's
-/// states in the order added. When the table first outgrows its budget, its entries, and every
-/// state added after them, go to the partitions of a `Shelf`, chosen by the top bits of the key's
-/// hash; each partition is later aggregated alone, and one that outgrows the table again is split
-/// by the next bits. The hash decides only where a key goes, never whether two keys are equal.
-/// States reach each partition in the order added, so a key's states always merge in that order.
-///
-/// `State` provides `merge(self: *State, later: State)`, `encodedLen(self) usize` (at most
-/// `TALLY_STATE_MAX`), `encode(self, out: []u8)`, and `decode(bytes: []const u8) State`. `hashOf`
-/// is the key's hash; keys with one hash share a partition, so a caller may hash a coarser key
-/// whose groups `finish` then hands out together.
 pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) type {
     return struct {
         const Self = @This();
 
         allocator: std.mem.Allocator,
         scratch: *Scratch,
-        /// The table's memory: slots, entries, and key bytes.
         budget: usize,
-        /// Each slot is empty (zero) or an entry's index plus one in its low 32 bits, under the
-        /// entry hash's top 32 bits.
         slots: []u64 = &.{},
         entries: std.ArrayList(Entry) = .empty,
         keys: std.ArrayList(u8) = .empty,
-        /// The partitions of the first split, once the table first outgrows its budget.
         top: ?Shelf = null,
-        /// Partitions split again because they outgrew the table.
         splits: usize = 0,
-        /// A record longer than the read buffer, copied whole.
         long: std.ArrayList(u8) = .empty,
-        /// Which entries `visitTable` has handed out, a bit each, and the entries of one hash.
         handed: std.ArrayList(u64) = .empty,
         group: std.ArrayList(Entry) = .empty,
 
@@ -1023,7 +887,6 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             key_start: u32,
             key_len: u32,
             state: State,
-            /// Whether another key in the table has this hash.
             siblings: bool = false,
 
             pub fn key(self: Entry, keys: []const u8) []const u8 {
@@ -1031,7 +894,6 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             }
         };
 
-        /// 256 logs, one per value of the hash byte at `shift`.
         pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, budget: usize) Self {
             return .{ .allocator = allocator, .scratch = scratch, .budget = budget };
         }
@@ -1046,32 +908,21 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             if (self.top) |*partitions| partitions.deinit();
         }
 
-        /// Adds `state` to `key`'s, after every state added before it.
         pub fn add(self: *Self, key: []const u8, state: State) Error!void {
             return self.addHashed(hashOf(key), key, state);
         }
 
-        /// `add`, with `hash` equal to `hashOf(key)`, which the caller had at hand.
         pub fn addHashed(self: *Self, hash: u64, key: []const u8, state: State) Error!void {
-            // Once the table has overflowed, states go straight to their partitions: a state
-            // merges with those of its key in input order wherever they meet.
             if (self.top) |*partitions| return append(partitions, hash, key, state);
             if (try self.put(hash, key, state)) return;
-            // The pool is a quarter of the table's budget, within its bounds.
             const pool = std.math.clamp(self.budget / 4, TALLY_SUB_POOL_BYTES, TALLY_POOL_BYTES);
-            // Two chunks of the pool per partition, at most `TALLY_BITS` bits of them.
             const bits: u4 = @intCast(@min(TALLY_BITS, std.math.log2_int(usize, pool / TALLY_CHUNK) - 1));
             self.top = try Shelf.init(self.allocator, self.scratch, @intCast(64 - @as(u7, bits)), bits, pool);
             try self.spill(&self.top.?);
-            // From here on adding bypasses the table: its memory is given back until `finish`.
             self.release();
             try append(&self.top.?, hash, key, state);
         }
 
-        /// Hands every key and its merged state to `visit`, a hash at a time, in no particular
-        /// order: each call holds every key with one hash, and says so with `whole`, unless more
-        /// keys share a hash than the table holds; those come in calls of their own, `whole`
-        /// false. The entries and `keys` are borrowed until `visit` returns. Adding ends.
         pub fn finish(self: *Self, context: anytype, comptime visit: fn (@TypeOf(context), entries: []const Entry, keys: []const u8, whole: bool) Error!void) Error!void {
             if (self.top) |*partitions| {
                 try self.spill(partitions);
@@ -1080,8 +931,6 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             try self.visitTable(context, visit, true);
         }
 
-        /// Merges into the table, or returns false when a new key does not fit its budget, which
-        /// only an empty table ignores.
         fn put(self: *Self, hash: u64, key: []const u8, state: State) Error!bool {
             const tag = hash >> 32;
             var siblings = false;
@@ -1114,9 +963,6 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             return true;
         }
 
-        /// Room for one more entry and `key_len` key bytes, growing each part to twice its size or
-        /// what it needs, within the budget; false when that does not fit and the table holds
-        /// entries. Slots are kept at most half full.
         fn reserve(self: *Self, key_len: usize) Error!bool {
             const entries_need = self.entries.items.len + 1;
             const keys_need = self.keys.items.len + key_len;
@@ -1143,7 +989,6 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             return true;
         }
 
-        /// Gives back the table's memory.
         fn release(self: *Self) void {
             self.allocator.free(self.slots);
             self.slots = &.{};
@@ -1151,11 +996,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             self.keys.clearAndFree(self.allocator);
         }
 
-        /// Empties the table. Room a key longer than the budget took is given back, so that it
-        /// does not count against the entries that follow.
         fn clear(self: *Self) void {
-            // Slots far larger than the entries just held, as after a full table, are freed, so
-            // that a small partition does not clear them all; the next insert sizes them again.
             if (self.slots.len > TALLY_MIN_SLOTS and self.entries.items.len * 8 < self.slots.len) {
                 self.allocator.free(self.slots);
                 self.slots = &.{};
@@ -1170,14 +1011,11 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             }
         }
 
-        /// Writes every entry to its partition and empties the table.
         fn spill(self: *Self, partitions: *Shelf) Error!void {
             for (self.entries.items) |entry| try append(partitions, entry.hash, entry.key(self.keys.items), entry.state);
             self.clear();
         }
 
-        /// Writes one record to its partition: the key's length as a LEB128 varint, the
-        /// state's length (1 byte), the key, and the state.
         fn append(partitions: *Shelf, hash: u64, key: []const u8, state: State) Error!void {
             const part = partitions.of(if (partitions.exact) exactHash(key) else hash);
             const state_len = state.encodedLen();
@@ -1197,8 +1035,6 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             try partitions.append(part, head[0..state_len]);
         }
 
-        /// Aggregates each partition alone, splitting one that outgrows the table by the next
-        /// hash bits. The shelf's run is removed once every partition is read.
         fn drain(self: *Self, partitions: *Shelf, context: anytype, comptime visit: anytype) Error!void {
             try partitions.finish();
             const buffer = try self.allocator.alloc(u8, TALLY_READ_BYTES);
@@ -1240,11 +1076,6 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             }
         }
 
-        /// Puts one record of a partition of `bytes` into the table, or into `sub` once the
-        /// partition has been split. The first record that does not fit splits it into as many
-        /// parts as its bytes suggest, a few, so that each part fits the table: a table entry
-        /// takes about three times a record's bytes. With every hash bit used, more distinct keys
-        /// with one hash than the budget holds cannot be split.
         fn feed(self: *Self, sub: *?Shelf, partitions: *const Shelf, bytes: u64, hash: u64, key: []const u8, state: State) Error!void {
             if (sub.*) |*split| return append(split, hash, key, state);
             if (try self.put(hash, key, state)) return;
@@ -1264,16 +1095,11 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             try append(&sub.*.?, hash, key, state);
         }
 
-        /// Whether every entry of the table has `hash`.
         fn oneHash(self: *const Self, hash: u64) bool {
             for (self.entries.items) |entry| if (entry.hash != hash) return false;
             return true;
         }
 
-        /// Hands the table to `visit` a hash at a time: each entry alone with its hash, and each
-        /// entry with siblings not yet handed out with every other entry of its hash, which the
-        /// probe from the hash's slot finds. `whole` tells `visit` whether those are all the keys
-        /// of their hash.
         fn visitTable(self: *Self, context: anytype, comptime visit: anytype, whole: bool) Error!void {
             const entries = self.entries.items;
             if (entries.len == 0) return;
@@ -1283,7 +1109,6 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             const handed = self.handed.items;
             const mask = self.slots.len - 1;
             for (entries, 0..) |*entry, index| {
-                // A key alone with its hash, as nearly every key is, needs no probe.
                 if (!entry.siblings) {
                     try visit(context, entry[0..1], self.keys.items, whole);
                     continue;
@@ -1305,20 +1130,14 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
     };
 }
 
-/// The most hash bits of a tally's first split, 512 partitions, and of any later split.
 const TALLY_BITS = 9;
-/// The most pool of a tally's first split, and the pool of a later one, in chunks of
-/// `TALLY_CHUNK`; the first split's pool is a quarter of the table's budget, at least the later
-/// one's.
 const TALLY_POOL_BYTES = 4 << 20;
 const TALLY_SUB_POOL_BYTES = 1 << 20;
 const TALLY_CHUNK = 4 << 10;
 const TALLY_READ_BYTES = 64 << 10;
 const TALLY_MIN_SLOTS = 1024;
-/// Records up to this length are written to a partition in one piece.
 const TALLY_SHORT_RECORD = 256;
 
-/// A key's hash of its bytes alone, for keys a tally's hash does not tell apart.
 fn exactHash(key: []const u8) u64 {
     return std.hash.Wyhash.hash(0x6578616374, key);
 }
@@ -1342,37 +1161,24 @@ fn readTallyVarint(source: *ShelfReader) Error!u32 {
     }
 }
 
-/// The records of many partitions, written through one pool of chunks to one run: each
-/// partition fills chunks of the pool as its bytes arrive, and when the pool is used up, every
-/// partition's chunks are written in one gathered write, partition after partition, each
-/// partition's bytes of that write one segment of the run. A partition reads back as its
-/// segments in order. The pool's memory is fixed whatever the number of partitions, and the run
-/// is written in large writes.
 const Shelf = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
-    /// The partition of a hash: its `parts` values of the bits below `shift`.
     shift: u6,
     parts: usize,
-    /// Whether partitions go by each key's exact hash rather than the tally's hash.
     exact: bool = false,
     pool: []u8,
-    /// Per chunk, the next chunk of its partition; per partition, its first and last chunk and
-    /// the bytes in the last.
     next: []u32,
     heads: []u32,
     tails: []u32,
     fills: []u32,
-    /// Chunks handed out since the last write.
     used: u32 = 0,
-    /// Bytes per partition, and where each partition's bytes lie in the run.
     bytes: []u64,
     segments: []std.ArrayList(Segment),
     gathered: [][]const u8,
     run: ?RunWriter = null,
     run_id: ?u32 = null,
     written: u64 = 0,
-    /// Bytes counted in `Scratch.written` so far.
     scratch_written: u64 = 0,
     writing: bool = true,
 
@@ -1455,7 +1261,6 @@ const Shelf = struct {
         }
     }
 
-    /// Writes every partition's chunks in one gathered write and empties the pool.
     fn flush(self: *Shelf) Error!void {
         if (self.used == 0) return;
         if (self.run == null) {
@@ -1484,7 +1289,6 @@ const Shelf = struct {
         self.used = 0;
     }
 
-    /// Ends writing; partitions read back after it.
     fn finish(self: *Shelf) Error!void {
         if (!self.writing) return;
         self.writing = false;
@@ -1498,7 +1302,6 @@ const Shelf = struct {
         self.pool = &.{};
     }
 
-    /// A reader of partition `part`'s bytes, through `buffer`.
     fn reader(self: *const Shelf, part: usize, buffer: []u8) Error!ShelfReader {
         var result = ShelfReader{ .shelf = self, .segments = self.segments[part].items, .buffer = buffer };
         const id = self.run_id orelse return result;
@@ -1512,7 +1315,6 @@ const Shelf = struct {
     }
 };
 
-/// Reads one partition of a shelf: its segments in order, through a buffer.
 const ShelfReader = struct {
     shelf: *const Shelf,
     segments: []const Shelf.Segment,
@@ -1520,7 +1322,6 @@ const ShelfReader = struct {
     file: ?std.Io.File = null,
     memory: []const u8 = &.{},
     segment: usize = 0,
-    /// Bytes of the current segment read into the buffer so far.
     within: u64 = 0,
     start: usize = 0,
     end: usize = 0,
@@ -1529,7 +1330,6 @@ const ShelfReader = struct {
         if (self.file) |file| file.close(self.shelf.scratch.io);
     }
 
-    /// The next `len` bytes, at most the buffer's length, valid until the next call.
     fn take(self: *ShelfReader, len: usize) Error![]const u8 {
         if (self.end - self.start < len) try self.fill(len);
         const bytes = self.buffer[self.start..][0..len];
@@ -1537,7 +1337,6 @@ const ShelfReader = struct {
         return bytes;
     }
 
-    /// Reads the next `out.len` bytes into `out`, of any length.
     fn readAll(self: *ShelfReader, out: []u8) Error!void {
         var at: usize = 0;
         while (at < out.len) {
@@ -1553,7 +1352,6 @@ const ShelfReader = struct {
         }
     }
 
-    /// Moves the unread bytes to the buffer's start and reads until it holds `len` bytes.
     fn fill(self: *ShelfReader, len: usize) Error!void {
         const left = self.end - self.start;
         std.mem.copyForwards(u8, self.buffer[0..left], self.buffer[self.start..self.end]);
@@ -1562,7 +1360,6 @@ const ShelfReader = struct {
         while (self.end < len) try self.load();
     }
 
-    /// Reads more of the current segment into the buffer's free room.
     fn load(self: *ShelfReader) Error!void {
         const scratch = self.shelf.scratch;
         if (self.segment == self.segments.len) return scratch.fail(error.EndOfStream);
@@ -1584,10 +1381,8 @@ const ShelfReader = struct {
         }
     }
 };
-/// The longest encoded state.
 pub const TALLY_STATE_MAX = 64;
 
-/// Reads a spool's records in order.
 pub const SpoolReader = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
@@ -1598,7 +1393,6 @@ pub const SpoolReader = struct {
         self.cursor.long.deinit(self.allocator);
     }
 
-    /// The next record, valid until the next call, or null after the last.
     pub fn next(self: *SpoolReader) Error!?Record {
         try self.cursor.advance(self.allocator, self.scratch);
         if (self.cursor.done) return null;
@@ -1606,17 +1400,12 @@ pub const SpoolReader = struct {
     }
 };
 
-/// Hands out sorted records a group at a time: a group is the records whose keys agree on their
-/// first `compared(key)` bytes, which must be one length for every key of a group. The group's
-/// compared bytes stay readable in `key` until the next group starts.
 pub fn Groups(comptime compared: fn (key: []const u8) usize) type {
     return struct {
         allocator: std.mem.Allocator,
         reader: *Reader,
         key: std.ArrayList(u8) = .empty,
-        /// The current group's first record, not yet handed out.
         first: ?Record = null,
-        /// The next group's first record, read past the current group's end.
         ahead: ?Record = null,
         started: bool = false,
         done: bool = false,
@@ -1631,8 +1420,6 @@ pub fn Groups(comptime compared: fn (key: []const u8) usize) type {
             self.key.deinit(self.allocator);
         }
 
-        /// Starts the next group, passing over what the current one has left; false when no
-        /// records remain.
         pub fn nextGroup(self: *Self) Error!bool {
             if (self.started) {
                 while (try self.next()) |_| {}
@@ -1646,8 +1433,6 @@ pub fn Groups(comptime compared: fn (key: []const u8) usize) type {
             return true;
         }
 
-        /// The current group's next record, valid until the next call, or null at the group's
-        /// end.
         pub fn next(self: *Self) Error!?Record {
             if (self.first) |record| {
                 self.first = null;
@@ -1665,7 +1450,6 @@ pub fn Groups(comptime compared: fn (key: []const u8) usize) type {
     };
 }
 
-/// Groups by the whole key.
 pub fn wholeKey(key: []const u8) usize {
     return key.len;
 }
@@ -1676,14 +1460,10 @@ fn joinedLen(parts: []const []const u8) usize {
     return len;
 }
 
-/// How many entries ahead a pass over sorted entries fetches its record.
 const PREFETCH_AHEAD = 8;
 
-/// Records up to this length are written in place, a word at a time.
 const SHORT_RECORD = 64;
 
-/// Copies `source` into `dest`, which has its length: eight bytes at a time, the last word
-/// overlapping the one before; a short record's parts do not repay a call to `memcpy`.
 fn copy(dest: []u8, source: []const u8) void {
     if (source.len < 8) {
         for (dest, source) |*into, byte| into.* = byte;
@@ -1694,7 +1474,6 @@ fn copy(dest: []u8, source: []const u8) void {
     if (at < source.len) dest[source.len - 8 ..][0..8].* = source[source.len - 8 ..][0..8].*;
 }
 
-/// A key's first 8 bytes, big-endian, padded with zero bytes.
 fn prefixOf(key: []const u8) u64 {
     if (key.len >= 8) return std.mem.readInt(u64, key[0..8], .big);
     var prefix: [8]u8 = @splat(0);
@@ -1702,13 +1481,11 @@ fn prefixOf(key: []const u8) u64 {
     return std.mem.readInt(u64, &prefix, .big);
 }
 
-/// Record order: by key bytes, then value bytes.
 fn order(a: Record, b: Record) std.math.Order {
     const by_key = orderBytes(a.key, b.key);
     return if (by_key != .eq) by_key else orderBytes(a.value, b.value);
 }
 
-/// Byte order, eight bytes at a time as big-endian words.
 fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
     const n = @min(a.len, b.len);
     var at: usize = 0;
@@ -1726,7 +1503,6 @@ fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
 const READ_BYTES = 32 << 10;
 const WRITE_BYTES = 128 << 10;
 
-/// Writes one run's records, to its file or its memory.
 const RunWriter = struct {
     scratch: *Scratch,
     file: ?std.Io.File = null,
@@ -1750,14 +1526,11 @@ const RunWriter = struct {
         return if (self.file != null) &self.file_writer.interface else &self.allocating.writer;
     }
 
-    /// The error of a failed write: the file's cause, or memory.
     fn failed(self: *RunWriter) Error {
         if (self.file == null) return error.OutOfMemory;
         return self.scratch.fail(self.file_writer.err orelse error.WriteFailed);
     }
 
-    /// Ends a run left unfinished by a failure: closes its file, or hands what memory holds of it
-    /// back to `Scratch`, which frees it.
     fn abandon(self: *RunWriter) void {
         if (self.file) |file| file.close(self.scratch.io) else self.scratch.memory_runs.items[self.id] = self.allocating.toArrayList();
     }
@@ -1772,8 +1545,6 @@ const RunWriter = struct {
         }
     }
 
-    /// Writes a record whose key and value are `key` and `value` joined, as `record` frames it,
-    /// and returns its length.
     fn parts(self: *RunWriter, key: []const []const u8, value: []const []const u8) Error!usize {
         const out = self.writer();
         const key_len = joinedLen(key);
@@ -1790,7 +1561,6 @@ const RunWriter = struct {
         return len;
     }
 
-    /// Writes the key's length and the value's as LEB128 varints, then the key and the value.
     fn record(self: *RunWriter, found: Record) Error!void {
         const out = self.writer();
         var lengths: [10]u8 = undefined;
@@ -1811,8 +1581,6 @@ const RunWriter = struct {
     }
 };
 
-/// Writes `value` as a LEB128 varint at the start of `out`, which holds at least 5 bytes, and
-/// returns its length.
 fn putVarint(out: []u8, value: u32) usize {
     var rest = value;
     var len: usize = 0;
@@ -1824,7 +1592,6 @@ fn putVarint(out: []u8, value: u32) usize {
     return len + 1;
 }
 
-/// Reads a LEB128 varint of at most 32 bits, from the buffered bytes when they hold it.
 fn takeVarint(in: *std.Io.Reader) std.Io.Reader.TakeLeb128Error!u32 {
     const buffered = in.buffered();
     if (buffered.len >= 5) {
@@ -1841,8 +1608,6 @@ fn takeVarint(in: *std.Io.Reader) std.Io.Reader.TakeLeb128Error!u32 {
     return in.takeLeb128(u32);
 }
 
-/// Reads one run back, a record at a time. A record that fits the read buffer is borrowed from
-/// it until the next `advance`; a longer one is copied into `long`.
 const Cursor = struct {
     file: ?std.Io.File = null,
     file_reader: std.Io.File.Reader = undefined,
@@ -1881,10 +1646,6 @@ const Cursor = struct {
     }
 };
 
-// --- Tests ---
-
-/// Sorts records in a sorter of 64 bytes, so that it spills runs and merges them in rounds of
-/// two, then writes them to a spool past its buffer and reads both back, all in memory.
 fn sortInMemory(allocator: std.mem.Allocator) !void {
     var scratch = Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
@@ -1937,7 +1698,6 @@ test "[property] - [spill]: records come out by key, then value, at every buffer
     for (0..30) |round| {
         const count = random.uintAtMost(usize, records.len);
         for (records[0..count], key_bytes[0..count], value_bytes[0..count]) |*record, *key, *value| {
-            // Few letters, so equal keys, equal records, and shared prefixes occur.
             const key_len = random.uintAtMost(usize, key.len);
             for (key[0..key_len]) |*byte| byte.* = "ABC"[random.uintLessThan(usize, 3)];
             const value_len = random.uintAtMost(usize, value.len);
@@ -1999,7 +1759,6 @@ test "[property] - [spill]: pairs come out by key, equal keys in the order added
     var expected: [700]Pair = undefined;
     for (0..24) |round| {
         const count = random.uintAtMost(usize, pairs.len);
-        // Keys from a few values, so equal keys run across chunks, or spread over every bit.
         const narrow = round % 2 == 0;
         for (pairs[0..count], 0..) |*pair, index| pair.* = .{ .key = if (narrow) random.uintLessThan(u64, 5) << 40 else random.int(u64), .value = index };
         @memcpy(expected[0..count], pairs[0..count]);
@@ -2101,12 +1860,10 @@ test "[property] - [spill]: a spool reads back its records in order, twice and f
     for (records[0..], key_bytes[0..], value_bytes[0..]) |*record, *key, *value| {
         const key_len = random.uintAtMost(usize, key.len);
         random.bytes(key[0..key_len]);
-        // Some values pass the varint's one-byte lengths and the small read buffer below.
         const value_len = random.uintAtMost(usize, value.len);
         random.bytes(value[0..value_len]);
         record.* = .{ .key = key[0..key_len], .value = value[0..value_len] };
     }
-    // A 64-byte buffer opens a run at once; 1 MiB holds every record, and writes nothing.
     for ([_]Place{ .memory, .{ .disk = parent } }) |place| for ([_]usize{ 64, 1 << 20 }) |buffer_bytes| {
         var scratch = Scratch.init(allocator, io, place);
         defer scratch.deinit();
@@ -2157,13 +1914,11 @@ test "[property] - [spill]: a log reads back its bytes whole, written in pieces 
     const random = prng.random();
     var bytes: [20000]u8 = undefined;
     random.bytes(&bytes);
-    // A 64-byte buffer opens a run at once; 1 MiB holds every byte, and writes nothing.
     for ([_]Place{ .memory, .{ .disk = parent } }) |place| for ([_]usize{ 64, 1 << 20 }) |buffer_bytes| {
         var scratch = Scratch.init(allocator, io, place);
         defer scratch.deinit();
         var log = try Log.init(allocator, &scratch, buffer_bytes);
         defer log.deinit();
-        // Pieces filled in place, and some appended whole, longer than the small buffer.
         var at: usize = 0;
         while (at < bytes.len) {
             const len = @min(bytes.len - at, random.uintAtMost(usize, 200));
@@ -2242,7 +1997,6 @@ test "[unit] - [spill]: 256 spools written in turn each read back their own reco
         spool.* = try Spool.init(allocator, &scratch, 512);
         made += 1;
     }
-    // By round 20 every spool has outgrown its buffer and opened its run.
     var held: usize = 0;
     for (0..40) |round| {
         if (round == 20) held = counting.allocated_bytes - counting.freed_bytes;
@@ -2349,8 +2103,6 @@ test "[failure] - [spill]: an unusable scratch parent fails with its path and ca
     try std.testing.expectEqual(error.FileNotFound, scratch.cause.?);
 }
 
-/// A tally state that records the order of its merges: the first and last numbers added, how
-/// many, and whether every merge came after the one before.
 const OrderState = struct {
     first: u32,
     last: u32,
@@ -2384,8 +2136,6 @@ const OrderState = struct {
     }
 };
 
-/// A coarse hash: short keys sharing their first two bytes share it, so `finish` must hand them
-/// out in one call; a group must fit the table, so long keys hash whole.
 fn firstTwoHash(key: []const u8) u64 {
     return std.hash.Wyhash.hash(0, if (key.len > 40) key else key[0..@min(2, key.len)]);
 }
@@ -2394,8 +2144,6 @@ const TallyCheck = struct {
     const Expected = struct { first: u32, last: u32, count: u32 };
     expected: *std.StringHashMap(Expected),
     seen: *std.StringHashMap(void),
-    /// The call in which each hash was handed out: every key of a hash comes in one call, and
-    /// each call holds one hash.
     calls: *std.AutoHashMap(u64, usize),
     call: usize = 0,
 
@@ -2410,7 +2158,6 @@ const TallyCheck = struct {
             std.debug.assert(entry.hash == firstTwoHash(key));
             const got = try self.calls.getOrPut(entry.hash);
             if (got.found_existing) std.debug.assert(got.value_ptr.* == self.call) else got.value_ptr.* = self.call;
-            // The tally's keys are borrowed for this call; the expected map's outlive it.
             const fresh = try self.seen.getOrPut(self.expected.getKey(key).?);
             std.debug.assert(!fresh.found_existing);
         }
@@ -2434,9 +2181,6 @@ test "[property] - [spill]: a tally merges each key's states in the order added,
     for (0..4) |round| {
         key_bytes.clearRetainingCapacity();
         key_ends.clearRetainingCapacity();
-        // Skewed keys: a few repeat often, most rarely; some are long, past the read buffer.
-        // The first round is small enough to stay in the table; the others hold two keys longer
-        // than the read buffer.
         const count = if (round == 0) 50 else 2_000 + random.uintAtMost(usize, 1_000);
         for (0..count) |index| {
             const len: usize = if (round > 0 and index % 1000 == 999)
@@ -2445,7 +2189,6 @@ test "[property] - [spill]: a tally merges each key's states in the order added,
                 random.uintAtMost(usize, 3)
             else
                 2 + random.uintAtMost(usize, 30);
-            // Two bytes of 16 letters, then a few letters or many, so keys repeat and share prefixes.
             const alphabet: []const u8 = if (random.boolean()) "AB" else "ABCDEFGHIJKLMNOP";
             for (0..len) |at| {
                 const letters = if (at < 2) "ABCDEFGHIJKLMNOP" else alphabet;
@@ -2480,8 +2223,6 @@ test "[property] - [spill]: a tally merges each key's states in the order added,
                 var check = TallyCheck{ .expected = &expected, .seen = &seen, .calls = &calls };
                 try tally.finish(&check, TallyCheck.visit);
                 try std.testing.expectEqual(expected.count(), seen.count());
-                // Keys that fit the table well never leave it; past the smallest table, partitions
-                // are split again.
                 if (2 * key_bytes.items.len + 128 * key_ends.items.len < budget) try std.testing.expect(tally.top == null);
                 if (budget == 1 << 14 and round > 0) try std.testing.expect(tally.splits > 0);
             }

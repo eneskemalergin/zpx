@@ -14,23 +14,18 @@ const mods = @import("mods");
 const rules = @import("rules");
 const spill = @import("spill");
 
-/// Failure details from a command. Paths and option values borrow the argument slices, except
-/// a scratch directory's path, which the diagnostic copies: the scratch frees its own with the job.
 pub const Diagnostic = struct {
     source: ?[]const u8 = null,
     value: ?[]const u8 = null,
     line: u64 = 0,
     column: u64 = 0,
     byte: ?u8 = null,
-    /// The zero-based number of the input record that stopped the job.
     record: ?usize = null,
     cause: ?anyerror = null,
     rule: document.Diagnostic = .{},
     scratch_path: [std.fs.max_path_bytes]u8 = undefined,
 };
 
-/// Opens a FASTA input, input `input` of the job, reading strictly; records the path and cause in
-/// `diagnostic` when it cannot.
 pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, input: u16, diagnostic: ?*Diagnostic) !inputs.Opened {
     return inputs.openPath(allocator, io, path, input, .strict) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -39,13 +34,10 @@ pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, inp
     };
 }
 
-/// Where a job spills: memory with `--in-memory`, else a directory under `parent`, the scratch
-/// parent `main` resolves.
 pub fn scratchPlace(parent: []const u8, in_memory: bool) spill.Place {
     return if (in_memory) .memory else .{ .disk = parent };
 }
 
-/// Fills `diagnostic` from a failed scratch directory: its path and the cause.
 pub fn describeScratch(scratch: *const spill.Scratch, diagnostic: ?*Diagnostic) void {
     const detail = diagnostic orelse return;
     const len = @min(scratch.path.len, detail.scratch_path.len);
@@ -54,14 +46,11 @@ pub fn describeScratch(scratch: *const spill.Scratch, diagnostic: ?*Diagnostic) 
     detail.cause = scratch.cause;
 }
 
-/// Fills `diagnostic` from where a job stopped in `job_inputs`, when it stopped in one.
 pub fn describeFailure(failure: inputs.Failure, job_inputs: []const inputs.Input, diagnostic: ?*Diagnostic) void {
     const index = failure.input orelse return;
     describeInput(failure, job_inputs[index].path, diagnostic);
 }
 
-/// Records where `opened` failed, when the failure was in the input. `InputTooLarge` from a
-/// record the reader returned (a protein whose mass sum overflows) names that record.
 pub fn recordInputFailure(opened: *const inputs.Opened, path: []const u8, err: anyerror, diagnostic: ?*Diagnostic) void {
     var failure: inputs.Failure = opened.failure(0) orelse .{};
     if (failure.input == null and err == error.InputTooLarge and opened.reader.count() > 0) {
@@ -70,8 +59,6 @@ pub fn recordInputFailure(opened: *const inputs.Opened, path: []const u8, err: a
     describeInput(failure, path, diagnostic);
 }
 
-/// Parses the rule options that `zpx rules --explain` takes: one rule (residue flags or a rule
-/// file) or a definition file, and nothing else. `owned` holds the definition the request borrows.
 pub fn parseInspection(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -84,7 +71,6 @@ pub fn parseInspection(
     return options.finish(allocator, io, owned, .inspection, diagnostic);
 }
 
-/// The options that name a cleavage rule: a profile, a rule file, or a custom residue rule.
 pub const RuleOptions = struct {
     profile_name: ?[]const u8 = null,
     rule_file: ?[]const u8 = null,
@@ -92,7 +78,6 @@ pub const RuleOptions = struct {
     cut_before: ?[]const u8 = null,
     restrict: ?[]const u8 = null,
 
-    /// Takes `arg` and its value when `arg` is one of these options; false when it is not.
     pub fn take(self: *RuleOptions, arg: []const u8, args: *cli.Args) !bool {
         const options = [_]struct { []const u8, *?[]const u8 }{
             .{ "--digest", &self.profile_name },
@@ -110,7 +95,6 @@ pub const RuleOptions = struct {
         return false;
     }
 
-    /// Whether any rule option was given.
     pub fn given(self: RuleOptions) bool {
         return self.profile_name != null or self.rule_file != null or self.custom();
     }
@@ -119,8 +103,6 @@ pub const RuleOptions = struct {
         return self.cut_after != null or self.cut_before != null or self.restrict != null;
     }
 
-    /// The rule the options name, or null when none was given. One rule file, one custom rule,
-    /// or one profile; `owned` holds a rule file's rule, which the profile borrows.
     pub fn resolve(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, owned: *?rules.OwnedRule, diagnostic: ?*Diagnostic) !?rules.Profile {
         if (self.rule_file) |path| {
             if (self.profile_name != null or self.custom()) return error.ConflictingProfileRule;
@@ -138,8 +120,6 @@ pub const RuleOptions = struct {
     }
 };
 
-/// Takes `arg` and its path into `list` when `arg` is one of the role options: `--contaminants`,
-/// `--entrapment`, or `--decoy-input`, each repeatable; false when it is not.
 pub fn takeRoleInput(list: *inputs.Inputs, arg: []const u8, args: *cli.Args) !bool {
     const role: inputs.Role = if (std.mem.eql(u8, arg, "--contaminants"))
         .contaminant
@@ -153,16 +133,13 @@ pub fn takeRoleInput(list: *inputs.Inputs, arg: []const u8, args: *cli.Args) !bo
     return true;
 }
 
-/// A job's FASTA input, as given, its set definition, and the digest output format.
 pub const Request = struct {
     input: []const u8,
     definition: *const definition.Definition,
     format: digest.Format,
-    /// Whether the definition came from a definition file, not from options.
     from_file: bool,
 };
 
-/// Reads and compiles a `zpx.rule.v1` file; `owned` holds the rule the profile borrows.
 pub fn loadRuleFile(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -182,7 +159,6 @@ pub fn loadRuleFile(
     return owned.*.?.profile();
 }
 
-/// Reads and parses a definition file into `owned`, which the result borrows.
 pub fn loadDefinition(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -202,7 +178,6 @@ pub fn loadDefinition(
     return &owned.*.?;
 }
 
-/// Fills `diagnostic` from where a job stopped in the input at `path`, when it stopped in one.
 fn describeInput(failure: inputs.Failure, path: []const u8, diagnostic: ?*Diagnostic) void {
     if (failure.input == null) return;
     const detail = diagnostic orelse return;
@@ -214,15 +189,8 @@ fn describeInput(failure: inputs.Failure, path: []const u8, diagnostic: ?*Diagno
     detail.record = failure.record;
 }
 
-// --- Option parsing ---
-
-/// What a request is for: `digest` output, `inspection` of a rule (`zpx rules --explain`), or a
-/// whole `set` with no digest output format (`zpx space`).
 pub const Mode = enum { digest, inspection, set };
 
-/// The rule, digestion, and modification options of a set and the input they apply to, read one
-/// argument at a time, so a command can take its own options in the same pass. The values are
-/// collected as given; `finish` hands them to the one validator.
 pub const SetOptions = struct {
     input: ?[]const u8 = null,
     rule: RuleOptions = .{},
@@ -236,12 +204,9 @@ pub const SetOptions = struct {
     max_variable: ?usize = null,
     strict_sites: bool = false,
     ambiguity: ?definition.Ambiguity = null,
-    /// The modifications in the order given: one more than a definition holds, so the validator
-    /// refuses the one too many.
     declarations: [2 * mods.MAX_DECLARATIONS + 1]definition.Declaration = undefined,
     declaration_count: usize = 0,
 
-    /// Takes `arg`, and its value from `args` when it has one: a set option or the input.
     pub fn take(self: *SetOptions, arg: []const u8, args: *cli.Args, diagnostic: ?*Diagnostic) !void {
         if (try self.rule.take(arg, args)) return;
         if (std.mem.eql(u8, arg, "--missed")) {
@@ -293,15 +258,11 @@ pub const SetOptions = struct {
         }
     }
 
-    /// Whether an option that states a setting of the set was given, the rule aside.
     fn settingsGiven(self: *const SetOptions) bool {
         return self.missed != null or self.length != null or self.specificity != null or self.initiator_met or self.ambiguity != null or
             self.mass_window != null or self.declaration_count > 0 or self.max_variable != null or self.strict_sites;
     }
 
-    /// The request, once every argument is taken: the options checked against `mode`, and the
-    /// definition made by the validator from them, or read from the definition file. `owned`
-    /// holds the definition, which the request borrows.
     pub fn finish(
         self: *const SetOptions,
         allocator: std.mem.Allocator,
@@ -311,7 +272,6 @@ pub const SetOptions = struct {
         diagnostic: ?*Diagnostic,
     ) !Request {
         if (mode == .inspection and (self.input != null or self.format != null or self.settingsGiven())) return error.SettingsWithExplain;
-        // `zpx digest` reads one input; `zpx space` takes its own.
         const input_value = if (mode == .digest) self.input orelse return error.MissingInput else "";
         const format = self.format orelse .tsv;
         if (self.definition_path) |path| {
@@ -337,7 +297,6 @@ pub const SetOptions = struct {
             .max_variable = self.max_variable,
             .strict_sites = self.strict_sites,
         }, &fault) catch |err| {
-            // A modification at fault is named, with what is wrong with it when it is its own text.
             if (diagnostic) |detail| {
                 detail.value = fault.declaration;
                 if (err == error.InvalidModification or err == error.UnknownModification) detail.rule.message = fault.message;
@@ -352,7 +311,6 @@ pub const SetOptions = struct {
     }
 };
 
-/// `text` as a decimal number: digits alone, no sign or separator, and fitting `T`.
 pub fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
     if (text.len == 0) return error.InvalidValue;
     for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidValue;
@@ -361,11 +319,8 @@ pub fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
 
 const MAX_RULE_FILE_BYTES: usize = 1 << 20;
 
-/// The JSON documents a job reads: a `zpx.rule.v1` rule and a set definition.
 const Document = enum { rule_file, definition };
 
-/// Reads a whole document of `kind`, failing with that kind's error when it cannot be opened or
-/// read or is larger than the kind allows.
 fn readDocument(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -407,7 +362,6 @@ fn readDocument(
     return bytes;
 }
 
-/// Copies where a document's parse failed, and why, from the rule diagnostic to the job's.
 fn notePosition(diagnostic: ?*Diagnostic) void {
     const detail = diagnostic orelse return;
     detail.line = detail.rule.line;
@@ -415,7 +369,6 @@ fn notePosition(diagnostic: ?*Diagnostic) void {
     detail.cause = detail.rule.cause;
 }
 
-/// `MIN:MAX` in daltons, `MAX` optional. The validator checks their order.
 fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
     const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidMass;
     const min = try mass.parseDaltons(text[0..colon]);
@@ -423,7 +376,6 @@ fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
     return .{ .min = min, .max = max };
 }
 
-/// `MIN:MAX` in residues, `MAX` optional. The validator checks their values.
 fn parseLength(text: []const u8) error{InvalidLength}!definition.Length {
     const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidLength;
     if (colon == 0) return error.InvalidLength;

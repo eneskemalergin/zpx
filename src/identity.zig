@@ -6,28 +6,17 @@ const std = @import("std");
 
 const residue = @import("residue");
 
-/// How two peptides compare. Both policies order peptides by their bytes with I read as L.
 pub const Policy = enum {
-    /// Equal bytes. Peptides equal under I = L are neighbors, ordered by their bytes, so one sorted
-    /// stream answers exact and I = L questions.
     exact,
-    /// Equal after mapping I to L, which mass cannot tell apart.
     il,
 };
 
-/// The most bytes `writeKey` writes for a peptide of `len` residues.
 pub fn keyBytes(len: usize) usize {
     return len + 1 + (len + 7) / 8;
 }
 
-/// Writes the key of `peptide` to the start of `out`, which holds at least
-/// `keyBytes(peptide.len)` bytes, and returns it: the residues with I written as L, a zero byte,
-/// then one bit per I or L in order (0 for I, 1 for L), packed from the high bit and padded with
-/// zero bits. Byte order on keys is the canonical order of peptides, by residues with I read as L
-/// and then as written; `comparedLen` says how much of a key each policy compares.
 pub fn writeKey(out: []u8, peptide: []const u8) []const u8 {
     var bits = KeyBits{ .out = out, .at = peptide.len + 1 };
-    // Eight residues at a time, visiting only the I and L among them.
     var at: usize = 0;
     while (at + 8 <= peptide.len) : (at += 8) {
         const folded = residue.foldWord(std.mem.readInt(u64, peptide[at..][0..8], .little));
@@ -45,7 +34,6 @@ pub fn writeKey(out: []u8, peptide: []const u8) []const u8 {
     return out[0..bits.finish()];
 }
 
-/// The I/L bits of a key, packed from the high bit as they come.
 const KeyBits = struct {
     out: []u8,
     at: usize,
@@ -63,7 +51,6 @@ const KeyBits = struct {
         }
     }
 
-    /// Writes the last partial byte and returns the key's length.
     fn finish(self: *KeyBits) usize {
         if (self.bit != 0x80) {
             self.out[self.at] = self.bits;
@@ -73,11 +60,8 @@ const KeyBits = struct {
     }
 };
 
-/// How many leading bytes of a key decide equality under `policy`: under `il` the folded
-/// residues and their zero byte, under `exact` the whole key.
 pub fn comparedLen(key: []const u8, policy: Policy) usize {
     if (policy == .exact) return key.len;
-    // The first zero byte, eight bytes at a time.
     var at: usize = 0;
     while (at + 8 <= key.len) : (at += 8) {
         const word = std.mem.readInt(u64, key[at..][0..8], .little);
@@ -89,7 +73,6 @@ pub fn comparedLen(key: []const u8, policy: Policy) usize {
     return at + 1;
 }
 
-/// Byte order of two residue strings, I read as L; eight residues at a time.
 pub fn orderFolded(a: []const u8, b: []const u8) std.math.Order {
     const n = @min(a.len, b.len);
     var at: usize = 0;
@@ -106,9 +89,6 @@ pub fn orderFolded(a: []const u8, b: []const u8) std.math.Order {
     return std.math.order(a.len, b.len);
 }
 
-/// `orderFolded`, and between strings equal under it, `orderBytes`: equal peptides and their I/L
-/// variants side by side. One pass, eight residues at a time: equal words need no folding, and
-/// the first difference that folding removes decides between variants.
 pub fn orderFoldedThenBytes(a: []const u8, b: []const u8) std.math.Order {
     const n = @min(a.len, b.len);
     var variant: std.math.Order = .eq;
@@ -133,7 +113,6 @@ pub fn orderFoldedThenBytes(a: []const u8, b: []const u8) std.math.Order {
     return variant;
 }
 
-/// Byte order of two strings, eight bytes at a time.
 pub fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
     const n = @min(a.len, b.len);
     var at: usize = 0;
@@ -148,8 +127,6 @@ pub fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
     return std.math.order(a.len, b.len);
 }
 
-// --- Tests ---
-
 test "[property] - [identity]: key order is the canonical order, and each policy's compared bytes decide its equality" {
     var prng = std.Random.DefaultPrng.init(0x1d3);
     const random = prng.random();
@@ -158,7 +135,6 @@ test "[property] - [identity]: key order is the canonical order, and each policy
     var keys: [300][keyBytes(12)]u8 = undefined;
     var key_lens: [300]usize = undefined;
     for (&peptides, &lens, &keys, &key_lens) |*peptide, *len, *key, *key_len| {
-        // Rich in I and L, with letters on both sides of them, so folded ties and short prefixes occur.
         len.* = random.uintAtMost(usize, 12);
         for (peptide[0..len.*]) |*letter| letter.* = "IILLAKY"[random.uintLessThan(usize, 7)];
         key_len.* = writeKey(key, peptide[0..len.*]).len;
@@ -216,7 +192,6 @@ test "[property] - [identity]: the one-pass order is the folded order, then the 
     for (0..20_000) |_| {
         const a_len = random.uintAtMost(usize, a.len);
         const b_len = random.uintAtMost(usize, b.len);
-        // Few letters, I and L among them, and b mostly a copy of a, so prefixes and variants meet.
         for (a[0..a_len]) |*letter| letter.* = "ILKA"[random.uintLessThan(usize, 4)];
         for (b[0..b_len], 0..) |*letter, at| {
             letter.* = if (at < a_len and random.uintLessThan(u8, 8) != 0) a[at] else "ILKA"[random.uintLessThan(usize, 4)];

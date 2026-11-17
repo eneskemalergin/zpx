@@ -35,7 +35,6 @@ const std = @import("std");
 
 const Record = struct { identifier: []const u8, description: []const u8, sequence: []const u8 };
 
-/// Counts of each element in a composition; a modification's may be negative.
 const Formula = struct { c: i64 = 0, h: i64 = 0, n: i64 = 0, o: i64 = 0, s: i64 = 0, p: i64 = 0, se: i64 = 0 };
 
 // AME2020 monoisotopic masses in picodaltons.
@@ -47,13 +46,11 @@ const S = 31_972_071_173_540;
 const P = 30_973_761_997_680;
 const SE = 79_916_521_761_000;
 
-/// A composition's mass in nanodaltons, rounded once, halves away from zero.
 fn nanodaltons(f: Formula) i64 {
     const pico = f.c * C + f.h * H + f.n * N + f.o * O + f.s * S + f.p * P + f.se * SE;
     return if (pico >= 0) @divTrunc(pico + 500, 1000) else -@divTrunc(-pico + 500, 1000);
 }
 
-/// A residue's composition, or null for a letter without one: B, J, X, and Z.
 fn residue(letter: u8) ?Formula {
     return switch (letter) {
         'G' => .{ .c = 2, .h = 3, .n = 1, .o = 1 },
@@ -84,7 +81,6 @@ fn residue(letter: u8) ?Formula {
 const WATER: Formula = .{ .h = 2, .o = 1 };
 const CARBAMIDOMETHYL: Formula = .{ .c = 2, .h = 3, .n = 1, .o = 1 };
 
-/// A variable modification of `forms`, in declaration order.
 const Variable = enum(u8) {
     oxidation,
     phospho,
@@ -109,8 +105,6 @@ const Variable = enum(u8) {
         };
     }
 
-    /// Whether the modification may sit on `slot` of `peptide`: slot 0 is the N-terminal group
-    /// and slot `i + 1` residue `i`.
     fn fits(self: Variable, slot: usize, peptide: []const u8, protein_start: bool) bool {
         const on_residue = slot >= 1 and slot <= peptide.len;
         return switch (self) {
@@ -122,7 +116,6 @@ const Variable = enum(u8) {
     }
 };
 
-/// One modification placed on one slot.
 const Mark = struct { slot: usize, variable: Variable };
 
 pub fn main(init: std.process.Init) !void {
@@ -195,8 +188,6 @@ const Limits = struct {
     }
 };
 
-/// Every record of a FASTA file: the identifier up to the first blank of its header, the rest of
-/// the header as its description, and the letters of its sequence lines in uppercase.
 fn read(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![]const Record {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
@@ -235,7 +226,6 @@ fn read(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![]const Record 
     return records;
 }
 
-/// The boundaries of a protein: 0, each internal cleavage site, and its length.
 fn boundaries(arena: std.mem.Allocator, sequence: []const u8) ![]const usize {
     var bounds: std.ArrayList(usize) = .empty;
     try bounds.append(arena, 0);
@@ -265,8 +255,6 @@ fn countFull(bounds: []const usize, limits: Limits) u64 {
     return total;
 }
 
-/// Spans with one end at a boundary and at most `missed` sites inside: those starting at each
-/// boundary, plus those ending at each, minus the full spans, which both count.
 fn countSemi(bounds: []const usize, limits: Limits) u64 {
     if (bounds.len < 2) return 0;
     const last = bounds.len - 1;
@@ -291,8 +279,6 @@ fn countNone(length: usize, limits: Limits) u64 {
     return total;
 }
 
-/// The spans the initiator variant adds: from residue 1 of a protein starting with M to a site or
-/// the protein's end, with at most `missed` sites inside, unless residue 1 is already a boundary.
 fn countInitiator(sequence: []const u8, bounds: []const usize, limits: Limits) u64 {
     if (sequence.len < 2 or sequence[0] != 'M' or bounds[1] == 1) return 0;
     var total: u64 = 0;
@@ -339,7 +325,6 @@ fn forms(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Record,
             while (j < bounds.len and j <= i + limits.missed + 1) : (j += 1) {
                 const peptide = record.sequence[start..bounds[j]];
                 if (!limits.admits(peptide.len) or !hasMass(peptide)) continue;
-                // Every slot a variable modification may take, by slot, then by declaration.
                 candidates.clearRetainingCapacity();
                 for (0..peptide.len + 1) |slot| {
                     if (slot >= 1 and peptide[slot - 1] == 'C') continue;
@@ -364,8 +349,6 @@ const Row = struct {
     missed: usize,
     peptide: []const u8,
 
-    /// Writes the peptidoform with `chosen`, which is in slot order, and its mass: water, each
-    /// residue, and each modification rounded to the nanodalton once, then summed.
     fn write(self: Row, chosen: []const Mark) !void {
         try self.out.print("{d}\t{s}\t{d}\t{d}\t{d}\t", .{ self.record, self.identifier, self.start, self.end, self.missed });
         var mass = nanodaltons(WATER);
@@ -393,8 +376,6 @@ const Row = struct {
     }
 };
 
-/// Writes the form with `chosen`, then every form that adds later candidates to it, a slot at
-/// most once: the forms come in the order of their marks, a form before the forms it starts.
 fn placements(arena: std.mem.Allocator, row: Row, candidates: []const Mark, chosen: *std.ArrayList(Mark), from: usize, max_variable: usize) !void {
     try row.write(chosen.items);
     if (chosen.items.len == max_variable) return;
@@ -406,8 +387,6 @@ fn placements(arena: std.mem.Allocator, row: Row, candidates: []const Mark, chos
     }
 }
 
-/// The peptidoforms with Oxidation on M and Phospho on S, T, and Y: for a peptide with `n` such
-/// residues, the ways to choose at most `max_variable` of them.
 fn formCount(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Record, limits: Limits, max_variable: usize) !void {
     var total: u64 = 0;
     for (records) |record| {
@@ -419,7 +398,6 @@ fn formCount(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Rec
                 if (!limits.admits(peptide.len) or !hasMass(peptide)) continue;
                 var n: u64 = 0;
                 for (peptide) |letter| n += @intFromBool(letter == 'M' or letter == 'S' or letter == 'T' or letter == 'Y');
-                // C(n, 0) + C(n, 1) + ... + C(n, max_variable).
                 var ways: u64 = 1;
                 var sum: u64 = 0;
                 for (0..max_variable + 1) |k| {

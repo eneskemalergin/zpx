@@ -104,7 +104,6 @@ test "[edge] - [protein reader]: a byte-order mark at the start is skipped in bo
     }
     try std.testing.expectEqual(@as(usize, 0), log.total());
 
-    // A mark alone is an empty input; before a sequence line, columns count from after it.
     var alone_input = std.Io.Reader.fixed("\xEF\xBB\xBF");
     var alone = fasta.Reader.init(std.testing.allocator, &alone_input, 0, .strict);
     defer alone.deinit();
@@ -116,7 +115,6 @@ test "[edge] - [protein reader]: a byte-order mark at the start is skipped in bo
     try std.testing.expectError(error.SequenceBeforeHeader, before.next());
     try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 2, .byte = null }, before.failure().?);
 
-    // Anywhere else its bytes are bytes: here, in a sequence line.
     var later_input = std.Io.Reader.fixed(">a\nK\n\xEF\xBB\xBFK\n");
     var later = fasta.Reader.init(std.testing.allocator, &later_input, 0, .strict);
     defer later.deinit();
@@ -155,7 +153,6 @@ test "[failure] - [protein reader]: a control byte anywhere in a long descriptio
     var text: [90]u8 = undefined;
     for ([_]u8{ 0x01, 0x1f, 0x7f }) |byte| {
         for (0..80) |position| {
-            // `>a ` then 80 description bytes, letters and tabs, one of them the control byte.
             @memcpy(text[0..3], ">a ");
             for (text[3..83], 0..) |*slot, at| slot.* = if (at == position) byte else if (at % 7 == 3) '\t' else 'a' + @as(u8, @intCast(at % 26));
             @memcpy(text[83..90], "\nKAAAK\n");
@@ -166,7 +163,6 @@ test "[failure] - [protein reader]: a control byte anywhere in a long descriptio
             try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 4 + position, .byte = byte }, reader.failure().?);
         }
     }
-    // Tabs alone are blanks, however long the description.
     for (text[3..83], 0..) |*slot, at| slot.* = if (at % 2 == 0) '\t' else 'x';
     var input = std.Io.Reader.fixed(&text);
     var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
@@ -244,14 +240,12 @@ test "[property] - [protein reader]: random line layouts read like a direct pars
         const newline: []const u8 = if (crlf) "\r\n" else "\n";
         try text.appendSlice(allocator, ">protein description");
         try text.appendSlice(allocator, newline);
-        // One round in three puts a single invalid byte somewhere in one line.
         const bad_line = if (round % 3 == 0) random.uintLessThan(usize, 6) else std.math.maxInt(usize);
         var bad_column: usize = 0;
         for (0..6) |line_index| {
             const len = random.uintLessThan(usize, 100);
             const pad_front = random.uintLessThan(usize, 3);
             const bad_at = if (line_index == bad_line and len > 0) random.uintLessThan(usize, len) else std.math.maxInt(usize);
-            // Lowercase sends a line down the normalizing path; most lines stay uppercase to test the fast one.
             const mixed_case = random.uintLessThan(usize, 10) < 3;
             for (0..pad_front) |_| try text.append(allocator, if (random.boolean()) ' ' else '\t');
             for (0..len) |index| {
@@ -299,11 +293,8 @@ test "[property] - [protein reader]: buffered reads, which take whole letter lin
     for (0..400) |round| {
         text.clearRetainingCapacity();
         const crlf = round % 4 == 0;
-        // One round in four is clean apart from case; the rest carry rare faults and blanks.
         const faults = round % 4 != 1;
         for (0..1 + random.uintLessThan(usize, 6)) |record| {
-            // Headers of every length around a chunk, with blanks around and inside, and now and
-            // then a control byte.
             try text.append(allocator, '>');
             if (faults and random.uintLessThan(usize, 8) == 0) try text.append(allocator, ' ');
             const header_len = random.uintLessThan(usize, 150);
@@ -319,8 +310,6 @@ test "[property] - [protein reader]: buffered reads, which take whole letter lin
             }
             if (header_len == 0) try text.print(allocator, "r{d}", .{record});
             try text.appendSlice(allocator, if (crlf) "\r\n" else "\n");
-            // Sequence lines of every length around one and two chunks; most all capitals, some
-            // with lowercase, a few with blanks, a blank line, or an invalid byte.
             for (0..random.uintLessThan(usize, 12)) |_| {
                 const len = if (random.boolean()) 60 else random.uintLessThan(usize, 130);
                 const lower = random.uintLessThan(usize, 4) == 0;
@@ -385,7 +374,6 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
         residues.clearRetainingCapacity();
         bounds.clearRetainingCapacity();
         var line: usize = 0;
-        // Lines before the first header: blank ones are fine, others are faults.
         for (0..random.uintLessThan(usize, 3)) |_| {
             line += 1;
             if (random.boolean()) {
@@ -409,7 +397,6 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
                     try issues.append(allocator, .{ .kind = .invalid_identifier_byte, .input = 0, .line = line, .column = 4, .byte = 0x01 });
                 },
                 2 => {
-                    // A control byte in the description; the tab before it is a blank.
                     try text.print(allocator, ">p{d} de\tx\x7fsc\n", .{record});
                     try names.print(allocator, "p{d}", .{record});
                     const column = std.fmt.count(">p{d} de\tx", .{record}) + 1;
@@ -589,7 +576,6 @@ test "[edge] - [protein reader]: preserves long headers across buffers and subse
 test "[property] - [protein reader]: accepts exactly the alphabet, in either case" {
     for (0..256) |value| {
         const byte: u8 = @intCast(value);
-        // Line breaks, a header mark, and blanks that the reader trims are not residues.
         if (byte == '\n' or byte == '\r' or byte == '>' or byte == ' ' or byte == '\t') continue;
         const text = [_]u8{ '>', 'p', '\n', 'A', byte, 'A', '\n' };
         var input = std.Io.Reader.fixed(&text);
@@ -623,7 +609,6 @@ fn fuzzReader(_: void, smith: *std.testing.Smith) !void {
     var strict = try readEverything(allocator, &whole, null);
     defer strict.records.deinit(allocator);
 
-    // Where reads end changes neither the records nor where reading fails.
     var buffer: [64]u8 = undefined;
     var pieces = std.testing.Reader.init(&buffer, &.{.{ .buffer = bytes }});
     var short = try readEverything(allocator, &pieces.interface, null);
@@ -633,8 +618,6 @@ fn fuzzReader(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(strict.line, short.line);
     try std.testing.expectEqual(strict.column, short.column);
 
-    // Lenient reading never fails: it returns what strict reading returned, and more only past
-    // a logged fault.
     var log: fasta.IssueLog = .{};
     var again = std.Io.Reader.fixed(bytes);
     var lenient = try readEverything(allocator, &again, &log);
@@ -649,8 +632,6 @@ fn fuzzReader(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-/// Every record of one input, each as its identifier and sequence with their lengths, then the
-/// error that ended reading, if any, and where.
 const ReadOutcome = struct {
     records: std.ArrayList(u8) = .empty,
     failure: ?anyerror = null,

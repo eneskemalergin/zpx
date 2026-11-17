@@ -2,8 +2,6 @@
 
 const std = @import("std");
 
-/// A module: the name others import it by, its root file, the modules it imports, and whether its
-/// own tests run under `zig build test`.
 const Module = struct {
     name: []const u8,
     path: []const u8,
@@ -11,7 +9,6 @@ const Module = struct {
     tests: bool = false,
 };
 
-/// The product's modules, each after every module it imports.
 const MODULES = [_]Module{
     .{ .name = "cli", .path = "src/cli.zig" },
     .{ .name = "fasta", .path = "src/fasta.zig", .tests = true },
@@ -46,13 +43,10 @@ const MODULES = [_]Module{
     .{ .name = "mods_command", .path = "src/mods/command.zig", .imports = &.{ "cli", "command", "mass", "mods" }, .tests = true },
 };
 
-/// The modules `src/root.zig` gathers into the package.
 const PACKAGE_IMPORTS = [_][]const u8{ "check", "cleavage", "compare", "decoy", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "overlap", "random", "residue", "rules", "rules_job", "space", "spill", "transform" };
 
-/// The modules `src/main.zig` dispatches to, besides the package.
 const COMMAND_IMPORTS = [_][]const u8{ "check_command", "cli", "command", "decoy_command", "digest_command", "mods_command", "rules_command", "space_command" };
 
-/// The cross-module contracts under `tests/`.
 const TEST_FILES = [_]Module{
     .{ .name = "test_fasta", .path = "tests/test_fasta.zig", .imports = &.{ "fasta", "fuzz", "inputs", "residue" } },
     .{ .name = "test_digest", .path = "tests/test_digest.zig", .imports = &.{ "cleavage", "cli", "command", "compare", "definition", "digest", "digest_command", "document", "fasta", "fuzz", "mass", "mods", "residue", "rules", "rules_command", "rules_job" } },
@@ -78,14 +72,12 @@ pub fn build(b: *std.Build) void {
         if (module.tests) addTests(b, test_step, made);
     }
 
-    // The package's module: other Zig packages import it as `zpx`.
     const package_module = b.addModule("zpx", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
     for (PACKAGE_IMPORTS) |name| package_module.addImport(name, built.get(name).?);
-    // The version the package declares, so it is written once.
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
     package_module.addOptions("build_options", build_options);
@@ -96,7 +88,6 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(b.addExecutable(.{ .name = "zpx", .root_module = executable_module }));
     addTests(b, test_step, createModule(b, &built, "src/main.zig", &(COMMAND_IMPORTS ++ .{"zpx"}), target, optimize));
 
-    // The fuzz driver the test files share, and how many mutations each target runs.
     const fuzz_options = b.addOptions();
     fuzz_options.addOption(usize, "rounds", b.option(usize, "fuzz-rounds", "Mutations each fuzz target runs (default 2000)") orelse 2000);
     const fuzz_module = createModule(b, &built, "tests/fuzz.zig", &.{}, target, optimize);
@@ -105,7 +96,6 @@ pub fn build(b: *std.Build) void {
 
     for (TEST_FILES) |file| addTests(b, test_step, createModule(b, &built, file.path, file.imports, target, optimize));
 
-    // Regenerates `src/mods/unimod.zig` from a Unimod snapshot: zig build unimod -- UNIMOD_XML DATE
     const unimod_generator = b.addExecutable(.{
         .name = "unimod-generate",
         .root_module = b.createModule(.{
@@ -120,10 +110,8 @@ pub fn build(b: *std.Build) void {
     run_unimod_generator.addArg(b.pathFromRoot("src/mods/unimod.zig"));
     const unimod_step = b.step("unimod", "Regenerate src/mods/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
     unimod_step.dependOn(&run_unimod_generator.step);
-    // The generator imports `mass`, so it compiles with every test run.
     test_step.dependOn(&unimod_generator.step);
 
-    // Each example runs on the digest fixture with trypsin and must print what it states.
     const examples = [_]struct { []const u8, []const u8 }{
         .{ "digest_count", "records=4\tresidues=19\tsites=4\toccurrences=7\n" },
         .{ "space_count", "targets=5\tdecoys=5\tlightest=271.164439549\n" },
@@ -141,7 +129,6 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// A module rooted at `path` that imports the already built modules `imports`.
 fn createModule(
     b: *std.Build,
     built: *const std.StringHashMap(*std.Build.Module),

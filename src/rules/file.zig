@@ -7,8 +7,6 @@ const document = @import("document");
 const residue = @import("residue");
 const rules = @import("rules.zig");
 
-/// Parses and compiles one bounded `zpx.rule.v1` JSON rule.
-/// Resets `diagnostic` and fills it on invalid input when supplied.
 pub fn compile(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -47,9 +45,6 @@ pub fn compile(
     };
 }
 
-/// Compiles one `zpx.rule.v1` rule from an already parsed JSON value, such as a rule
-/// embedded in another document. The result owns copies of everything it keeps; `value`
-/// stays borrowed only for the call. Resets `diagnostic` and fills it on invalid input.
 pub fn compileValue(
     allocator: std.mem.Allocator,
     value: *const std.json.Value,
@@ -68,11 +63,6 @@ pub fn compileValue(
     };
 }
 
-/// Writes a rule as one `zpx.rule.v1` object through the JSON writer `jw`, every field written
-/// out, residue sets as their letters in order. `compileValue` reads it back to the same rule.
-/// A rule file keeps its name; a flag rule, named `custom` like every other, is written under a
-/// name made from its residues (`custom-after-KR-restrict-P`), since a rule object needs a name
-/// of its own.
 pub fn write(jw: anytype, profile: rules.Profile) !void {
     try jw.beginObject();
     try jw.objectField("schema");
@@ -141,7 +131,6 @@ fn writePatternFields(jw: anytype, pattern: Pattern) !void {
         try jw.objectField(key);
         try jw.beginArray();
         for (sets) |set| {
-            // A position no residue matches has no letters to write: it is one residue less itself.
             if (set.bits == 0) try jw.write(.{ .include = "A", .exclude = "A" }) else try writeSet(jw, set);
         }
         try jw.endArray();
@@ -150,7 +139,6 @@ fn writePatternFields(jw: anytype, pattern: Pattern) !void {
     try jw.write(@tagName(pattern.anchor));
 }
 
-/// Writes the set's letters, A to Z, as a JSON string.
 fn writeSet(jw: anytype, set: residue.Set) !void {
     var buffer: [26]u8 = undefined;
     var letters = std.Io.Writer.fixed(&buffer);
@@ -225,7 +213,6 @@ fn compileRuleDocument(
 
     const label = try ruleFileString(&object, "name", diagnostic);
     validateRuleLabel(label) catch return invalidRuleField(diagnostic, "name", "expected 1 through 128 bytes without ASCII whitespace or control bytes");
-    // A profile's name promises its behavior, and flag rules are named `custom`.
     if (rules.reservedName(label)) return invalidRuleField(diagnostic, "name", "names a catalog profile or custom; a rule file takes a name of its own");
 
     const alphabet = try ruleFileString(&object, "alphabet", diagnostic);
@@ -449,7 +436,6 @@ fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*document.Diagnostic)
     };
 }
 
-/// Counts one more pattern of the rule; the whole rule holds at most `MAX_RULE_FILE_PATTERNS`.
 fn addRulePattern(pattern_count: *usize, diagnostic: ?*document.Diagnostic) ResolveError!void {
     pattern_count.* += 1;
     if (pattern_count.* > MAX_RULE_FILE_PATTERNS) return invalidRuleField(diagnostic, null, "expected at most 128 patterns in the whole rule");
@@ -466,9 +452,6 @@ fn validateRuleLabel(label: []const u8) ResolveError!void {
     }
 }
 
-// --- Tests ---
-
-/// Writes `profile` as a rule object and compiles the text back; the caller releases the rule.
 fn writtenAndRead(allocator: std.mem.Allocator, profile: rules.Profile, text: *std.Io.Writer.Allocating) !OwnedRule {
     var jw: std.json.Stringify = .{ .writer = &text.writer };
     try write(&jw, profile);
@@ -479,14 +462,12 @@ test "[property] - [custom rule file]: every catalog rule, written as a rule obj
     const allocator = std.testing.allocator;
     for (rules.catalogIds()) |name| {
         const profile = try rules.resolve(name);
-        // Under another name: a rule object may not take a profile's.
         var text: std.Io.Writer.Allocating = .init(allocator);
         defer text.deinit();
         var read = try writtenAndRead(allocator, .{ .canonical_id = "copy", .definition = profile.definition, .rule = profile.rule }, &text);
         defer read.deinit();
         try std.testing.expectEqualStrings("copy", read.label);
         try std.testing.expectEqualDeep(profile.rule, read.rule);
-        // One line, and the same text again from the rule read back.
         try std.testing.expect(std.mem.indexOfScalar(u8, text.written(), '\n') == null);
         var again: std.Io.Writer.Allocating = .init(allocator);
         defer again.deinit();
@@ -517,7 +498,6 @@ test "[unit] - [custom rule file]: a flag rule is written under a name made from
         try std.testing.expectEqualDeep(case.profile.rule, read.rule);
     }
 
-    // A position whose exclusions leave no residue matches nothing, and is written so it reads back.
     var empty = try compile(allocator,
         \\{"schema":"zpx.rule.v1","name":"never","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
         \\ "accept":[{"before":[{"include":"KR","exclude":"RK"}],"after":["A"],"anchor":"start"}]}

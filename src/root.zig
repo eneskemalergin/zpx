@@ -4,7 +4,6 @@
 
 const std = @import("std");
 
-/// The package version, as `build.zig.zon` declares it.
 pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("build_options").version) catch
     @compileError("build.zig.zon's version is not a semantic version");
 

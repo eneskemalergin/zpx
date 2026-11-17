@@ -6,19 +6,13 @@
 
 const std = @import("std");
 
-/// A mass in nanodaltons. The largest value is about 1.8e10 Da.
 pub const Mass = u64;
-/// A mass difference in nanodaltons, such as a modification that removes atoms.
 pub const Delta = i64;
 
-/// Nanodaltons per dalton: masses are whole nanodaltons.
 pub const PER_DALTON: Mass = 1_000_000_000;
 
 pub const ParseError = error{InvalidMass};
 
-/// The nuclides compositions are written in: a plain symbol names the element's most abundant
-/// isotope, which is what a monoisotopic mass uses; the four stable isotopes labels use are named
-/// with their mass number. Unimod's compositions use 31 of these 39.
 pub const Element = enum(u8) {
     H,
     @"2H",
@@ -61,14 +55,10 @@ pub const Element = enum(u8) {
     Hg,
 };
 
-/// A signed number of atoms of one nuclide; a composition is a list of them, repeats allowed.
 pub const Atoms = struct { element: Element, count: i32 };
 
 pub const CompositionError = error{InvalidComposition};
 
-/// The mass of `composition` in nanodaltons: summed exactly in picodaltons and rounded once,
-/// halves away from zero, so a composition and its negation give opposite deltas.
-/// Fails when nothing is left or the result does not fit.
 pub fn deltaOf(composition: []const Atoms) CompositionError!Delta {
     var total: i128 = 0;
     for (composition) |atoms| {
@@ -82,11 +72,6 @@ pub fn deltaOf(composition: []const Atoms) CompositionError!Delta {
     return if (total < 0) -rounded else rounded;
 }
 
-/// Parses an elemental formula with ProForma 2.1's rules (section 7.4): element symbols in
-/// conventional case, each followed by an optional nonzero signed count (1 when absent), spaces
-/// allowed between them, and isotopes in brackets with their mass number first, as `[13C2]`.
-/// A bracketed mass number that is the plain symbol's names that nuclide (`[12C-2]` is `C-2`).
-/// Writes into `buffer` and returns the atoms in the order written.
 pub fn parseFormula(text: []const u8, buffer: []Atoms) CompositionError![]Atoms {
     var len: usize = 0;
     var at: usize = 0;
@@ -127,48 +112,37 @@ pub fn parseFormula(text: []const u8, buffer: []Atoms) CompositionError![]Atoms 
     return buffer[0..len];
 }
 
-/// H2O, added once to every peptide.
 pub const WATER: Mass = fromComposition(&.{ .{ .element = .H, .count = 2 }, .{ .element = .O, .count = 1 } });
 
-/// Neutral monoisotopic peptide masses, residues plus one water, inclusive.
-/// A peptide with a residue that has no mass (B, J, X, Z) is outside every window.
 pub const Window = struct {
     min: Mass = 0,
-    /// `maxInt` sets no upper bound.
     max: Mass = std.math.maxInt(Mass),
 };
 
-/// Residue masses for 'A' to 'Z', fixed modifications included; 0 means the residue has no mass.
 pub const Residues = struct {
     masses: [26]Mass,
 
-    /// The standard residues, without modifications.
     pub fn standard() Residues {
         return standard_residues;
     }
 
-    /// Summed once, at compile time.
     const standard_residues: Residues = blk: {
         var table = Residues{ .masses = @splat(0) };
         for (RESIDUE_COMPOSITIONS) |entry| table.masses[entry[0] - 'A'] = fromComposition(entry[1]);
         break :blk table;
     };
 
-    /// The mass of a normalized residue ('A' to 'Z'), or 0 when it has none.
     pub inline fn of(self: *const Residues, letter: u8) Mass {
         return self.masses[letter -% 'A'];
     }
 };
 
-/// Parses a non-negative decimal number of daltons exactly. At most nine decimal places are
-/// accepted: more cannot be represented, and they are rejected rather than rounded.
 pub fn parseDaltons(text: []const u8) ParseError!Mass {
     const value = try parseSignedDaltons(text);
     if (value < 0 or (text.len > 0 and text[0] == '-')) return error.InvalidMass;
     return @intCast(value);
 }
 
-/// Parses a decimal number of daltons, optionally signed, exactly (see `parseDaltons`).
 pub fn parseSignedDaltons(text: []const u8) ParseError!Delta {
     var rest = text;
     var negative = false;
@@ -199,18 +173,13 @@ pub fn parseSignedDaltons(text: []const u8) ParseError!Delta {
     return if (negative) -magnitude else magnitude;
 }
 
-/// Writes `value` in daltons with nine decimal places.
 pub fn formatDaltons(value: Mass, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     var text: [MAX_DALTONS_TEXT]u8 = undefined;
     try writer.writeAll(text[0..renderDaltons(value, &text)]);
 }
 
-/// The longest text of a mass in daltons: eleven whole digits (2^64 nDa is about 1.8e10 Da), a
-/// point, and nine decimals.
 pub const MAX_DALTONS_TEXT = 21;
 
-/// Writes `value` as `formatDaltons` does at the start of `out`, which holds at least
-/// `MAX_DALTONS_TEXT` bytes, and returns its length.
 pub fn renderDaltons(value: Mass, out: []u8) usize {
     var text: [MAX_DALTONS_TEXT]u8 = undefined;
     var fraction = value % PER_DALTON;
@@ -236,9 +205,6 @@ pub fn renderDaltons(value: Mass, out: []u8) usize {
     return len;
 }
 
-/// Atomic masses in picodaltons (1e-12 Da), from the 2020 Atomic Mass Evaluation (AME2020: Wang et
-/// al., Chinese Physics C 45, 030003, 2021): 1H, 14N, and 16O from its table of the most precise
-/// masses, every other nuclide from its main table (`mass_1.mas20`) exactly as printed.
 const ELEMENT_PICODALTONS = std.enums.EnumArray(Element, u64).init(.{
     .H = 1_007_825_031_898,
     .@"2H" = 2_014_101_777_844,
@@ -281,7 +247,6 @@ const ELEMENT_PICODALTONS = std.enums.EnumArray(Element, u64).init(.{
     .Hg = 201_970_643_604_000,
 });
 
-/// Each element's symbol and the mass number of the nuclide its plain symbol names.
 const SYMBOLS = std.enums.EnumArray(Element, struct { []const u8, u16 }).init(.{
     .H = .{ "H", 1 },
     .@"2H" = .{ "H", 2 },
@@ -324,8 +289,6 @@ const SYMBOLS = std.enums.EnumArray(Element, struct { []const u8, u16 }).init(.{
     .Hg = .{ "Hg", 202 },
 });
 
-/// The nuclide `symbol` names, with `mass_number` when given: the plain symbol's nuclide, or a
-/// named isotope.
 fn nuclide(symbol: []const u8, mass_number: ?u16) ?Element {
     for (std.enums.values(Element)) |element| {
         const entry = SYMBOLS.get(element);
@@ -352,8 +315,6 @@ fn residueAtoms(comptime c: i32, comptime h: i32, comptime n: i32, comptime o: i
     }
 }
 
-/// Residue compositions (the amino acid minus H2O): C, H, N, O, S, Se. B, J, X, and Z are
-/// ambiguous and have none.
 const RESIDUE_COMPOSITIONS = [_]struct { u8, []const Atoms }{
     .{ 'G', residueAtoms(2, 3, 1, 1, 0, 0) },
     .{ 'A', residueAtoms(3, 5, 1, 1, 0, 0) },
@@ -379,10 +340,7 @@ const RESIDUE_COMPOSITIONS = [_]struct { u8, []const Atoms }{
     .{ 'O', residueAtoms(12, 19, 3, 2, 0, 0) },
 };
 
-// --- Tests ---
-
 test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to nanodaltons" {
-    // Exact decimal sums of the AME2020 element masses over each composition, rounded half up.
     const expected = [_]struct { u8, Mass }{
         .{ 'G', 57_021_463_719 },  .{ 'A', 71_037_113_783 },  .{ 'S', 87_032_028_402 },  .{ 'P', 97_052_763_847 },
         .{ 'V', 99_068_413_911 },  .{ 'T', 101_047_678_466 }, .{ 'C', 103_009_184_957 }, .{ 'L', 113_084_063_974 },
@@ -394,13 +352,10 @@ test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to na
     const table = Residues.standard();
     for (expected) |entry| try std.testing.expectEqual(entry[1], table.of(entry[0]));
     try std.testing.expectEqual(@as(Mass, 18_010_564_683), WATER);
-    // The ambiguity codes, and only they, have no mass.
     for ('A'..'Z' + 1) |letter| try std.testing.expectEqual(std.mem.indexOfScalar(u8, "BJXZ", @intCast(letter)) != null, table.of(@intCast(letter)) == 0);
 }
 
 test "[unit] - [mass]: residues stay within 6 nanodaltons of Pyteomics' older element table, apart from S and Se" {
-    // std_aa_mass from Pyteomics, whose element masses come from an earlier evaluation. Its
-    // sulfur is about 172 nDa and its selenium about 459 nDa below AME2020's, which moves C, M, and U.
     const pyteomics = [_]struct { u8, f64 }{
         .{ 'G', 57.02146372057 },  .{ 'A', 71.03711378471 },  .{ 'S', 87.03202840427 },  .{ 'P', 97.05276384885 },
         .{ 'V', 99.06841391299 },  .{ 'T', 101.04767846841 }, .{ 'C', 103.00918478471 }, .{ 'L', 113.08406397713 },
@@ -439,7 +394,6 @@ test "[unit] - [mass]: daltons format with nine decimals" {
     var writer = std.Io.Writer.fixed(&buffer);
     try formatDaltons(18_010_564_684, &writer);
     try std.testing.expectEqualStrings("18.010564684", writer.buffered());
-    // Zero, a whole number, leading zeros in the fraction, and the largest value.
     for ([_]struct { Mass, []const u8 }{
         .{ 0, "0.000000000" },
         .{ 5_000_000_000, "5.000000000" },
@@ -454,7 +408,6 @@ test "[unit] - [mass]: daltons format with nine decimals" {
 
 test "[unit] - [mass]: compositions sum exactly and round halves away from zero" {
     const cases = [_]struct { []const Atoms, Delta }{
-        // Exact decimal sums of the AME2020 masses, computed independently.
         .{ &.{ .{ .element = .H, .count = 3 }, .{ .element = .C, .count = 2 }, .{ .element = .N, .count = 1 }, .{ .element = .O, .count = 1 } }, 57_021_463_719 },
         .{ &.{ .{ .element = .H, .count = 1 }, .{ .element = .O, .count = 3 }, .{ .element = .P, .count = 1 } }, 79_966_330_887 },
         .{ &.{ .{ .element = .H, .count = -2 }, .{ .element = .O, .count = -1 } }, -18_010_564_683 },
@@ -463,7 +416,6 @@ test "[unit] - [mass]: compositions sum exactly and round halves away from zero"
     for (cases) |case| try std.testing.expectEqual(case[1], try deltaOf(case[0]));
     try std.testing.expectError(error.InvalidComposition, deltaOf(&.{}));
     try std.testing.expectError(error.InvalidComposition, deltaOf(&.{.{ .element = .C, .count = 0 }}));
-    // Every nuclide's plain symbol or mass number finds it again.
     for (std.enums.values(Element)) |element| {
         const entry = SYMBOLS.get(element);
         try std.testing.expectEqual(element, nuclide(entry[0], entry[1]).?);
@@ -473,7 +425,6 @@ test "[unit] - [mass]: compositions sum exactly and round halves away from zero"
 test "[unit] - [mass]: formulas follow ProForma's rules, isotopes included" {
     var buffer: [16]Atoms = undefined;
     const cases = [_]struct { []const u8, Delta }{
-        // ProForma 2.1, section 7.4, and the same counts written other ways.
         .{ "C12H20O2", 196_146_329_876 },
         .{ "C12 H20 O2", 196_146_329_876 },
         .{ "O2C12H20", 196_146_329_876 },
