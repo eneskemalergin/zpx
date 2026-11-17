@@ -1901,6 +1901,8 @@ bench/$SUITE/run.sh MODE: ${JOB:-no job declared}
           zpx at REV against the working tree (or REV2) on the picks: same
           rows first, then A, A again, and B in three batches; the acceptance
           check of a zpx change (results/ab.txt)
+  summary the page across every suite, bench/README.md, and its figures, from
+          each suite's stored report tables; times nothing
   help    this text
 
 CASES=REGEX keeps only the cases whose FAMILY:ID it matches. ZPX=PATH uses
@@ -1914,6 +1916,7 @@ bench_main() {
     mapfile -t LANES < <(for n in "${LANES[@]}"; do printf '%s %s\n' "${REG_ORDER[$n]:-9999}" "$n"; done | sort -n | cut -d' ' -f2)
     case "$mode" in
         "" | help | -h | --help) usage; return 0 ;;
+        summary) bash "$BENCH/lib/summary.sh"; return 0 ;;
         init | list | check | release | report | ab) validate ;;
         *) usage >&2; exit 2 ;;
     esac

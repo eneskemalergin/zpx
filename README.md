@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="#commands">Commands</a> | <a href="#quick-start">Quick start</a> | <a href="#definition-files">Definition files</a> | <a href="#rule-files">Rule files</a> | <a href="#zig-api">Zig API</a> | <a href="#status">Status</a>
+  <a href="#commands">Commands</a> | <a href="#quick-start">Quick start</a> | <a href="#definition-files">Definition files</a> | <a href="#rule-files">Rule files</a> | <a href="#zig-api">Zig API</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#status">Status</a>
 </p>
 
 ---
@@ -93,6 +93,20 @@ Requires **Zig 0.16.0** exactly and nothing else. Only x86_64 Linux is tested.
 ## Zig API
 
 The same jobs are available as the `zpx` package module, exported by `build.zig`; [`src/root.zig`](src/root.zig) lists its modules, and [`examples/`](examples/) has programs, built and run by `zig build test`, that count a digest and build a search space through it.
+
+## Benchmarks
+
+<p align="center">
+  <a href="bench/README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="bench/summary/01-jobs-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="bench/summary/01-jobs-light.png">
+      <img src="bench/summary/01-jobs-light.png" alt="Each zpx job against the fastest other tools, as multiples of zpx's wall time and peak memory" width="100%">
+    </picture>
+  </a>
+</p>
+
+Every tool on one CPU and the same inputs, timed only where its output passed the check against zpx's. [bench/](bench/README.md) has time against memory for every tool, memory against database size, what each tool does with a malformed file, and a report per job.
 
 ## Status
 
