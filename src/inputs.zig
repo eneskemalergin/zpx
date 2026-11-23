@@ -1,6 +1,6 @@
 //! A job's inputs: FASTA paths, or `-` for standard input, each with the role it is declared
-//! with, kept in reading order; and opening one as a FASTA reader. The library and the command
-//! line order inputs here alike, and only here does zpx open an input file.
+//! with, kept in reading order; and opening one as a FASTA reader. Commands open their inputs
+//! here, except `check`, which opens its own for its two reads, and `decoy`, which sizes them.
 
 const std = @import("std");
 

@@ -35,6 +35,7 @@ pub const Error = error{
     InvalidDescriptionByte,
     InvalidSequenceByte,
     InputTooLarge,
+    TooManyRecords,
     CounterOverflow,
     ReadFailed,
     OutOfMemory,
@@ -225,7 +226,7 @@ pub const Reader = struct {
     }
 
     fn currentRecord(self: *Reader) Error!Record {
-        if (self.number == std.math.maxInt(u32)) return error.CounterOverflow;
+        if (self.number == std.math.maxInt(u32)) return error.TooManyRecords;
         const header = self.header.items;
         const split = self.header_split;
         const record = Record{

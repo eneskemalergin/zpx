@@ -1,11 +1,12 @@
-# Edges, in the Debug build: every job on every file of the corpus's edge set
-# (bench/lib/corpus/make.sh): FASTA that is empty, malformed, oddly laid out,
-# or holds bytes a reader must refuse. On none may a job crash or trap. It
-# either succeeds, `check` also with status 3 for malformed records, and then
-# leaves stderr empty, so nothing leaked; or it refuses with status 1 or 2 and
-# one diagnostic. A diagnostic holding the bytes the Debug allocator writes
-# over freed memory (0xaa) read something already freed. No run may leave its
-# scratch directory behind.
+# Edges, in the Debug build: every job on every file of the edge set, which a
+# benchmark suite's check mode writes (bench/lib/bench.sh make_edges): FASTA
+# that is empty, malformed, oddly laid out, or holds bytes a reader must
+# refuse. On none may a job crash or trap. It either succeeds, `check` also
+# with status 3 for malformed records, and then leaves stderr empty, so
+# nothing leaked; or it refuses with status 1 or 2 and one diagnostic. A
+# diagnostic holding the bytes the Debug allocator writes over freed memory
+# (0xaa) read something already freed. No run may leave its scratch
+# directory behind.
 edge_verdict() { # job status
     local first
     first="$(head -n 1 -- "$CASE_WORK/err")"
@@ -22,7 +23,7 @@ edge_verdict() { # job status
 stage_edges() {
     local file spec name args detail refused failures n status
     local -a files=("$DATA"/edges/*.fasta) works=() names=()
-    [[ -r "${files[0]}" ]] || { report skip "edge files" "no $DATA/edges; run bench/lib/corpus/make.sh all"; return 0; }
+    [[ -r "${files[0]}" ]] || { report skip "edge files" "no $DATA/edges; run a benchmark suite in check mode, which writes them"; return 0; }
     for file in "${files[@]}"; do
         works=() names=()
         # Every job on the file at once, up to JOBS, each in a case directory of its own. The

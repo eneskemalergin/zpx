@@ -27,7 +27,7 @@ The rows that say "the definition below" use this set definition, which `--defin
 
 - The limit is the figure `--help` states for the job. `digest`, and `decoy` without `--entrapment-copies` or `--overlap`, state none, so the memory stage uses 8 MiB for them. `space --help` says 40 MB; the stage compares with 40 MiB, which is 41.9 MB. The stage fails a job whose peak is over its limit.
 - Of the figures `--help` states, only the K example of `space` names an input, Swiss-Prot. The others name none, and a long protein goes past them ([The longest protein](#the-longest-protein)).
-- `decoy --entrapment-copies N` writes N shuffled copies of each target protein after it. Each piece between cleavage sites is shuffled among letters the rule treats alike. A piece of five or more residues that equals a target piece is shuffled again, up to 20 times, and otherwise kept as the target's, so a copy can keep some pieces unchanged ([Decoys](Decoys#entrapment) explains entrapment). `decoy --overlap` adds a peptide section to its report: the distinct peptides on each side, and how many the two sides share ([The report](Decoys#the-report)). The row writes its report.
+- `decoy --entrapment-copies N` writes N shuffled copies of each target protein after it. Each piece between cleavage sites is shuffled among letters the rule treats alike. A piece of five or more residues that equals a target piece is shuffled again, up to 20 draws in all, and otherwise kept as the target's, so a copy can keep some pieces unchanged ([Decoys](Decoys#entrapment) explains entrapment). `decoy --overlap` adds a peptide section to its report: the distinct peptides on each side, and how many the two sides share ([The report](Decoys#the-report)). The row writes its report.
 - On whole Swiss-Prot, `space` with `validation/definition.json`, the definition below, peaks at 35.4 MiB writing its table, and at 25.9 MiB with `--format count`. zpx 0.2.0-dev, ReleaseFast, GNU `time`. The other rows are not given for whole Swiss-Prot.
 - On the human proteome, the largest row is `decoy --entrapment-copies 1` at 23.6 MiB, then `space` at 22.5 to 22.9 MiB.
 
@@ -108,7 +108,7 @@ Bytes written to scratch per residue of the human proteome (11,456,418 residues)
 | `decoy --entrapment-copies` | 2.0           | n/a           |
 
 - Scratch is about the bytes per residue times the residues of the input. `space` on the human proteome writes about 103 MB. `decoy --overlap` with semi-specific peptides wrote 5.35 GB.
-- The help gives 8 and 150 for `space` (`space --help`), 6 and 55 for `check` (`check --help`), and 13 and 110 for the peptide part of `decoy --overlap`, plus about 2.4 bytes per residue for its duplicate counts (`decoy --help`). Only the `space` help names its settings. The figures above are the ones measured here.
+- The help gives 9 and 160 for `space` (`space --help`), 6.4 and 118 for `check` (`check --help`), and 15 and 470 for the peptide part of `decoy --overlap`, plus about 2.4 bytes per residue for its duplicate counts (`decoy --help`). Only the `space` help names its settings. The figures above are the ones measured here.
 - The help gives about 1 byte per target-side residue, and 1 to 1.6 bytes per residue for each entrapment copy. The measured 2.0 is for one copy.
 - One pass over the proteins serves up to 128 slices of `space`'s build; the constant is in `space.zig`.
 

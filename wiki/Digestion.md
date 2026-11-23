@@ -87,7 +87,7 @@ residues=31
 sites=4
 occurrences=12
 $ zpx digest example.fasta --definition peptides.json --missed 1; echo $?
-error: definition file and digest options are both specified
+error: definition file and digestion options are both specified
 2
 ```
 

@@ -22,7 +22,7 @@
 
 zpx turns a protein database into the peptides a proteomics search will look for, and says exactly which ones: the enzyme rule, the specificity, the missed cleavages, the length and mass limits, and where each peptide sits in its protein. I am building it as the peptide side of my Zig mass-spectrometry tools, next to [zmz](https://github.com/eneskemalergin/zmz) and mzBridge: digestion, decoys, and database checks for search engines and for people preparing their databases.
 
-It reads one protein at a time, so memory stays bounded by the longest protein. A job whose answer spans the whole database says what it holds: duplicate identifiers and sequences and the peptide comparisons are grouped, and entrapment generation sorted, on scratch disk in fixed memory, and the search space spools its proteins and peptides to that disk and builds in fixed memory too. The same input and settings always give the same bytes.
+It reads one protein at a time, so memory stays bounded by the longest protein. A job whose answer spans the whole database says what it holds: duplicate identifiers and sequences and the peptide comparisons are grouped, and entrapment generation sorted, on scratch disk in buffers of fixed size, and the search space spools its proteins and peptides to that disk and builds in slices of fixed size too. The same input and settings always give the same bytes.
 
 ## Commands
 
@@ -60,11 +60,11 @@ zpx space human.fasta --definition peptides.json --format count
 
 A modification is written as in ProForma 2.1's global modifications, `[TERM]@POSITIONS`: a Unimod name (`Oxidation`) or accession (`UNIMOD:35`), a formula (`Formula:C2H3NO`), or a signed mass, then residues and termini (`M`, `S,T,Y`, `N-term:Q`, `Protein-N-term`), and for a variable one an optional cap (`[Phospho]@S,T,Y^2`). A variable modification may replace a fixed one on its position, as with fixed TMT and a variable protein N-terminal acetyl. Masses come from elemental compositions and the AME2020 atomic masses, as exact integers.
 
-Every command exits 0 on success, 1 when it fails, 2 for a usage error, and 141 when the reader closes its output early (`zpx digest ... | head`); `zpx check` also exits 3 when its report is complete but some record is malformed. `zpx --help` lists the commands, and each command's `--help` its options.
+Every command exits 0 on success, 1 when it fails, 2 for a usage error, and 141 when the reader closes its output early (`zpx digest ... | head`); `zpx check` also exits 3 when its report is complete but a problem is logged. `zpx --help` lists the commands, and each command's `--help` its options.
 
 ## Definition files
 
-A `zpx.definition.v3` JSON object. Unknown fields and repeated keys are refused, and errors name the field path. Every command checks the whole definition, also the fields it does not use.
+A `zpx.definition.v3` JSON object. Unknown fields and repeated keys are refused. Errors name the field path, except a repeated key's, which gives its line, column, and the cause `DuplicateField`. Every command checks the whole definition, also the fields it does not use.
 
 Every output records the definition it was made under. The TSV and forms tables of `zpx digest` and the table of `zpx space` start with one line above the column header, `#` and the whole definition with every default written out; without the `#`, that line is a definition file that gives the same peptides. The `check` and `decoy` reports hold it as their `definition` field. A reader of a table skips lines that start with `#`.
 

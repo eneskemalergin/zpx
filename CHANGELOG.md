@@ -6,7 +6,7 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
-The first public release of zpx, a streaming Zig library and command line that turns protein FASTA into exactly defined peptide sets. Every job runs in memory set by constants, whatever the input, and the same input and settings always give the same bytes.
+The first public release of zpx, a streaming Zig library and command line that turns protein FASTA into exactly defined peptide sets. Every job's memory is set by constants, except that it grows with the longest protein, and `space` with a peptide mass that occurs very often; the same input and settings always give the same bytes.
 
 ### Added
 
@@ -18,4 +18,4 @@ The first public release of zpx, a streaming Zig library and command line that t
 - **Search space** (`zpx space`): every distinct target peptidoform of a definition with its exact mass, the proteins that hold it, its peptide-level decoy, and whether that decoy equals a target; counts before the build.
 - **Definition files**: one `zpx.definition.v3` JSON document holds the settings that define a peptide set, the search space's decoys and identity policy included, so the commands that take one agree on it. Every table starts with a `#` line that records its definition, and both reports hold it as `definition`.
 - **Library**: the same jobs as the `zpx` Zig package module, with example programs under `examples/`.
-- **Flat memory**: a job whose answer spans the whole database groups and sorts on scratch disk in fixed memory; `--in-memory` keeps that data in memory instead.
+- **Bounded buffers**: a job whose answer spans the whole database groups and sorts on scratch disk in buffers of fixed size; `--in-memory` keeps that data in memory instead.

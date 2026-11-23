@@ -269,7 +269,7 @@ expect_error 2 'repeated option: "--digest"' digest tests/data/digest.fa --diges
 expect_error 2 'repeated option: "--length"' digest tests/data/digest.fa --digest trypsin --length 1: --length 2:
 expect_error 2 'repeated option: "--format"' digest tests/data/digest.fa --digest trypsin --format count --format tsv
 expect_error 2 'repeated option: "--initiator-met"' digest tests/data/digest.fa --digest trypsin --initiator-met --initiator-met
-expect_error 2 'definition file and digest options are both specified' digest tests/data/digest.fa --definition tests/data/digest-definition.json --digest trypsin
+expect_error 2 'definition file and digestion options are both specified' digest tests/data/digest.fa --definition tests/data/digest-definition.json --digest trypsin
 expect_error 1 "cannot open definition file
   source: \"$check_dir/missing.json\"
   cause: FileNotFound" digest tests/data/digest.fa --definition "$check_dir/missing.json"

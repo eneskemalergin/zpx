@@ -1,5 +1,6 @@
-//! Sorting, spooling, and grouping in fixed memory: what outgrows a buffer goes to a scratch
-//! directory, or to memory in memory mode, and records that fit one buffer never leave it.
+//! Sorting, spooling, and grouping in buffers of fixed size: what outgrows a buffer goes to a
+//! scratch directory, or in memory mode to a run held in memory, and records that fit one buffer
+//! never leave it.
 //!
 //! Sorted records come out by key bytes, then value bytes: one total order, so output never
 //! depends on the buffer size, the fan-in, or the place.

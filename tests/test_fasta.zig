@@ -490,6 +490,14 @@ test "[failure] - [protein reader]: repeats the first error without consuming mo
     }
 }
 
+test "[failure] - [protein reader]: refuses a record past the 2^32 - 1 records of one input" {
+    var input = std.Io.Reader.fixed(">first\nAK\n");
+    var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
+    defer reader.deinit();
+    reader.restart(std.math.maxInt(u32), 0);
+    try std.testing.expectError(error.TooManyRecords, reader.next());
+}
+
 test "[edge] - [protein reader]: preserves sequence bytes across line and buffer boundaries" {
     const pattern = "ACDEFGHIKLMNPQRSTVWYBXZ";
     const expected = pattern ** ((64 * 1024 + 1) / pattern.len + 1);

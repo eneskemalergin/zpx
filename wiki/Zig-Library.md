@@ -110,7 +110,7 @@ occurrences=5
 
 ## Build a search space
 
-A program that builds a search space adds its inputs, then reads the entries. A peptidoform is a peptide with its modifications, in ProForma 2.1 notation ([Modifications and masses](Modifications-and-Masses)). `src/space_count.zig` builds the space of the same profile, using `/var/tmp` for its temporary files ([Memory and disk](Memory-and-Disk)), and prints the number of targets, the number of decoys, and the mass of the lightest entry. Decoys count as entries here; an enzyme-reverse decoy has the mass of its target, so the lightest entry is the lightest target or decoy. The defaults are those of `zpx space`: one enzyme-reverse decoy for each target peptidoform (the target's residues reversed, with its cleavage residue kept in place; see [Decoys](Decoys)). A collision is a decoy whose residues equal a target's, with I read as L.
+A program that builds a search space adds its inputs, then reads the entries. A peptidoform is a peptide with its modifications, in ProForma 2.1 notation ([Modifications and masses](Modifications-and-Masses)). `examples/space_count.zig` builds the space of the same profile, using `/var/tmp` for its temporary files ([Memory and disk](Memory-and-Disk)), and prints the number of targets, the number of decoys, and the mass of the lightest entry. Decoys count as entries here; an enzyme-reverse decoy has the mass of its target, so the lightest entry is the lightest target or decoy. The defaults are those of `zpx space`: one enzyme-reverse decoy for each target peptidoform (the target's residues reversed, with its cleavage residue kept in place; see [Decoys](Decoys)). A collision is a decoy whose residues equal a target's, with I read as L.
 
 ```zig
 const std = @import("std");

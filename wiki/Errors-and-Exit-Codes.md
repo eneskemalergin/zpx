@@ -84,7 +84,7 @@ error: invalid definition file
 
 ## Every message
 
-The table lists the 84 messages of the error table in `src/main.zig`, with the status each one exits with, and `unknown command`, which the program prints itself. Three messages come from the program's argument check rather than from a command: `unknown command`, `unknown option` when no command name comes first, and `unexpected argument` after `--help` or `--version`. `output write failed` is printed when a write to standard output fails, during the run or at its final flush. Unimod, named in some messages, is the modification database that the names and accessions come from ([Modifications and masses](Modifications-and-Masses#look-modifications-up)).
+The table lists the 86 messages of the error table in `src/main.zig`, with the status each one exits with, and `unknown command`, which the program prints itself. Three messages come from the program's argument check rather than from a command: `unknown command`, `unknown option` when no command name comes first, and `unexpected argument` after `--help` or `--version`. `output write failed` is printed when a write to standard output fails, during the run or at its final flush. Unimod, named in some messages, is the modification database that the names and accessions come from ([Modifications and masses](Modifications-and-Masses#look-modifications-up)).
 
 | Message | Status | Group |
 | ------- | ------ | ----- |
@@ -112,7 +112,8 @@ The table lists the 84 messages of the error table in `src/main.zig`, with the s
 | `unknown command` | 2 | command line |
 | `unknown digest profile` | 2 | settings |
 | `profile and custom rule are both specified` | 2 | settings |
-| `definition file and digest options are both specified` | 2 | settings |
+| `definition file and digestion options are both specified` | 2 | settings |
+| `the definition file gives this setting` | 2 | settings |
 | `empty custom rule` | 2 | settings |
 | `custom rule has conflicting directions` | 2 | settings |
 | `custom rule has invalid residue set` | 2 | settings |
@@ -140,7 +141,7 @@ The table lists the 84 messages of the error table in `src/main.zig`, with the s
 | `invalid tagged-record policy` | 2 | settings |
 | `invalid decoy tag` | 2 | settings |
 | `invalid identity policy` | 2 | settings |
-| `--identity il needs I and L to carry the same fixed modifications` | 2 | settings |
+| `identity il needs I and L to weigh the same after fixed modifications` | 2 | settings |
 | `the compared rules share a name` | 2 | settings |
 | `too many inputs` | 2 | limits |
 | `too many tags` | 2 | limits |
@@ -151,6 +152,7 @@ The table lists the 84 messages of the error table in `src/main.zig`, with the s
 | `rule file is too large` | 2 | limits |
 | `definition file is too large` | 2 | limits |
 | `input too large` | 1 | limits |
+| `an input holds more than 2^32 - 1 records` | 1 | limits |
 | `a count passed 2^64 - 1` | 1 | limits |
 | `a peptide of the space is longer than 65,534 residues` | 1 | limits |
 | `cannot open rule file` | 1 | rule and definition files |
@@ -329,7 +331,7 @@ error: unknown digest profile: "Trypsin"
 $ zpx digest example.fasta --digest trypsin --cut-after K
 error: profile and custom rule are both specified
 $ zpx digest example.fasta --definition bad-definition.json --missed 1
-error: definition file and digest options are both specified
+error: definition file and digestion options are both specified
 $ zpx digest example.fasta --restrict P
 error: empty custom rule
 $ zpx digest example.fasta --cut-after KR --cut-before K
@@ -391,7 +393,7 @@ error: invalid decoy tag: "rev "
 $ zpx space example.fasta --digest trypsin --identity loose
 error: invalid identity policy
 $ zpx space example.fasta --digest trypsin --fixed "[+1]@I"
-error: --identity il needs I and L to carry the same fixed modifications
+error: identity il needs I and L to weigh the same after fixed modifications
 $ zpx space example.fasta --digest trypsin --decoys reverse
 error: invalid decoy method
 $ zpx rules --compare trypsin trypsin example.fasta
@@ -406,9 +408,13 @@ Status 2. The quoted name is not a profile. Names are lowercase and case-sensiti
 
 Status 2. A profile was named together with `--cut-after`, `--cut-before`, or `--restrict`, or `--rule-file` was given with one of them. Give the rule one way.
 
-### `definition file and digest options are both specified`
+### `definition file and digestion options are both specified`
 
-Status 2. With `--definition`, any rule or digestion setting is refused, even one the file already states. Put the setting in the file instead.
+Status 2. With `--definition`, `digest` and `space` refuse any rule or digestion setting, even one the file already states. Put the setting in the file instead.
+
+### `the definition file gives this setting`
+
+Status 2. `zpx space --definition` refuses `--decoys` or `--identity` when the file states that field; the message names the option. When the file leaves the field out, the option is accepted.
 
 ### `empty custom rule`
 
@@ -518,9 +524,9 @@ Status 2. A tag is 1 to 64 bytes, with no space, control byte, or DEL. The empty
 
 Status 2. `--identity` is `il` or `exact`.
 
-### `--identity il needs I and L to carry the same fixed modifications`
+### `identity il needs I and L to weigh the same after fixed modifications`
 
-Status 2. Under the default `--identity il`, the collision check reads I as L ([Search space](Search-Space#decoys-and-collisions)), so I and L must carry the same fixed modifications. Give the same modification to both, or use `--identity exact`, which compares residues as written. The message is printed as it is when the only fixed modification is on I, as in the transcript above.
+Status 2. Under the identity policy `il`, which is the default, the collision check reads I as L ([Search space](Search-Space#decoys-and-collisions)), so I and L must weigh the same after the fixed modifications. Give the same modification to both, or use `--identity exact`, which compares residues as written. The message is the same whether or not `--identity` is given, as in the transcript above.
 
 ### `the compared rules share a name`
 
@@ -566,7 +572,7 @@ $ zpx digest big.fasta --cut-after K | sed 1,2d | cut -f 6 | wc -c
 <!-- run: skip needs 4,294,967,296 records, about 13 GB of text; it takes about three minutes on one core, so the page check does not repeat it -->
 ```console
 $ yes '>a' | head -n 4294967296 | zpx digest - --digest trypsin --format count
-error: a count passed 2^64 - 1
+error: an input holds more than 2^32 - 1 records
   source: "-":4294967297:1
 ```
 
@@ -606,16 +612,20 @@ Status 2. A definition file has the same 1 MiB limit.
 
 Status 1. The job reached a limit inside its own data. The checks are:
 
-- one record's key or value longer than 2^32 - 1 bytes, or the sorter's buffer past that size (the sort buffer normally holds 16 MiB, see [Scratch](#scratch-output-and-the-system)): `src/spill.zig` lines 167, 679, and 1552, and `src/space/space.zig` lines 552 and 553 for one protein's residues or identifier;
-- a total past 2^32 - 1: sort keys in one table (`src/spill.zig` line 969), stored proteins (`src/space/space.zig` line 548), residues and identifier bytes held by `space` (`src/space/space.zig` lines 552 and 553);
-- a position past its field: a check offset past 2^48 (`src/check/check.zig` line 169), a decoy overlap record past 2^40 (`src/overlap.zig` line 48), a peptide tally with no partition bits left (`src/spill.zig` line 1088);
-- an integer sum or length past its type: residue masses (`src/digest/digest.zig` lines 107 and 110), and lengths plus buffer room in `src/fasta.zig` (lines 302, 334, 411, and 601), `src/decoy/decoy.zig` (line 132), and `src/digest/cleavage.zig` (lines 81 and 156).
+- one record's key or value longer than 2^32 - 1 bytes, or the sorter's buffer past that size (the sort buffer normally holds 16 MiB, see [Scratch](#scratch-output-and-the-system)): `src/spill.zig` lines 168, 680, and 1553, and `src/space/space.zig` lines 552 and 553 for one protein's residues or identifier;
+- a total past 2^32 - 1: sort keys in one table (`src/spill.zig` line 970), stored proteins (`src/space/space.zig` line 548), residues and identifier bytes held by `space` (`src/space/space.zig` lines 552 and 553);
+- a position past its field: a check offset past 2^48 (`src/check/check.zig` line 174), a decoy overlap record past 2^40 (`src/overlap.zig` line 48), a peptide tally with no partition bits left (`src/spill.zig` line 1089);
+- an integer sum or length past its type: residue masses (`src/digest/digest.zig` lines 107 and 110), and lengths plus buffer room in `src/fasta.zig` (lines 303, 335, 412, and 602), `src/decoy/decoy.zig` (line 132), and `src/digest/cleavage.zig` (lines 81 and 156).
 
 A FASTA record of 4 GiB is not a protein. Look for a missing `>` line, since sequence lines after a missing header join the previous record. For the other checks, split the input. No command is shown for the 4 GiB case, since none of the inputs on this page reaches it.
 
+### `an input holds more than 2^32 - 1 records`
+
+Status 1. Record numbers start at 0, so the record numbered 2^32 - 1, the 4,294,967,296th record, is refused (`src/fasta.zig`, line 229). Split the input so that no file holds that many records. The block above was run by hand, with 4,294,967,296 header lines on standard input. It stopped at line 4,294,967,297, column 1, and took 161 seconds.
+
 ### `a count passed 2^64 - 1`
 
-Status 1. The text says 2^64 - 1, but the limit that fires first is the record number of one input. Record numbers start at 0, so the record numbered 2^32 - 1, the 4,294,967,296th record, is refused (`src/fasta.zig`, line 228). Line counters in the same file (lines 244 and 399) fail the same way at 2^64 - 1. Split the input so that no file holds that many records. The block above was run by hand, with 4,294,967,296 header lines on standard input. It stopped at line 4,294,967,297, column 1, and took 161 seconds.
+Status 1. A line counter of one input passed 2^64 - 1 (`src/fasta.zig`, lines 245 and 400). No input reaches it, since the record limit above comes first.
 
 ### `a peptide of the space is longer than 65,534 residues`
 
@@ -816,7 +826,7 @@ Status 1. `decoy` refuses a record from a target or contaminant input whose iden
 
 ### `an input changed between the check's two reads`
 
-Status 1. `check` reads each input a second time to confirm it, and refuses an input whose bytes differ between the two reads (`src/check/check.zig`, lines 223 and 308 to 317). Do not write to an input while `check` runs. No command is shown: the message needs an input that another process changes during the check, and this page cannot produce that.
+Status 1. `check` reads each input a second time to confirm it, and refuses an input whose bytes differ between the two reads (`src/check/check.zig`, lines 228 and 313 to 322). Do not write to an input while `check` runs. No command is shown: the message needs an input that another process changes during the check, and this page cannot produce that.
 
 ## Scratch, output, and the system
 

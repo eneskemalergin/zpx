@@ -381,4 +381,4 @@ $ jq '.peptides | {target_side, decoys, collisions_exact, collisions_il, distinc
 - `distinct_ratio`: `decoys` over `target_side`: 11 over 8 here, written 1.375000.
 - `length_distance`: the total variation distance between the two length distributions, as in [Which to use](#which-to-use).
 
-The peptide section holds peptides in a table of 16 MiB, and duplicate names and sequences in tables of 2 MiB each. Past those tables, the data goes to scratch disk. The command's help gives about 40 MiB for `--overlap` and 55 MiB for `--entrapment-copies`, whatever the input; a single protein of 10 million residues peaks above that. [Memory and disk](Memory-and-Disk) gives the measured peaks and where scratch goes.
+The peptide section holds peptides in a table of 16 MiB, and duplicate names and sequences in tables of 2 MiB each. Past those tables, the data goes to scratch disk. The command's help gives about 40 MiB for `--overlap` and 55 MiB for `--entrapment-copies` on a typical proteome; a single protein of 10 million residues peaks above that. [Memory and disk](Memory-and-Disk) gives the measured peaks and where scratch goes.

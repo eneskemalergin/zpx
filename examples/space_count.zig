@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
     defer entries.deinit();
     while (try entries.next()) |entry| {
         if (entry.role == .target) targets += 1 else decoys += 1;
-        lightest = lightest orelse entry.mass;
+        lightest = if (lightest) |least| @min(least, entry.mass) else entry.mass;
     }
 
     var buffer: [256]u8 = undefined;

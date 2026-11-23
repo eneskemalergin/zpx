@@ -19,7 +19,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Peptide length in `space`              | 65,534 residues             |
 | Rule file, definition file             | 1 MiB                       |
 
-- Passing the record limit of one input prints `a count passed 2^64 - 1`, though the limit is 2^32 - 1.
+- A record past the 2^32 - 1 of one input stops the job with `an input holds more than 2^32 - 1 records`.
 - `space` refuses a peptide longer than 65,534 residues only among the peptides `--length` and `--mass` admit, so a bound such as `--length 7:50` or `--mass 0:1000` avoids it.
 - A `space` job counts the records it keeps: those `--ambiguity reject` leaves out do not count.
 - A peptide section is what `decoy --overlap` and `check --definition` count; its records include the decoys and entrapment proteins `decoy` writes.

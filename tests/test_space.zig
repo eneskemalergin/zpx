@@ -703,7 +703,7 @@ test "[integration] - [space command]: a definition file's decoys and identity a
 
         for (case.stated) |option| {
             const value = if (std.mem.eql(u8, option, "--decoys")) "none" else "exact";
-            try std.testing.expectError(error.ConflictingDefinition, runCommand(allocator, &.{ "tests/data/space.fa", "--definition", path, option, value }));
+            try std.testing.expectError(error.StatedInDefinition, runCommand(allocator, &.{ "tests/data/space.fa", "--definition", path, option, value }));
         }
     }
 }

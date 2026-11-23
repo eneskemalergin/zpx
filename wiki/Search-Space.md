@@ -194,11 +194,11 @@ decoys=2
 collisions=1
 ```
 
-Under `il` a fixed modification has to sit on I and L alike. One on L alone is refused, and one on both is accepted:
+Under `il` a fixed modification has to leave I and L weighing the same. One on L alone is refused, and one on both is accepted:
 
 ```console
 $ zpx space two.fasta --digest trypsin --length 3: --fixed '[Methyl]@L' --format count; echo $?
-error: --identity il needs I and L to carry the same fixed modifications
+error: identity il needs I and L to weigh the same after fixed modifications
 2
 $ zpx space two.fasta --digest trypsin --length 3: --fixed '[Methyl]@I,L' --format count > /dev/null; echo $?
 0

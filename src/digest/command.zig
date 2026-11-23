@@ -43,7 +43,7 @@ const HELP_TEXT =
     "Defaults: --specificity full --missed 0 --length 1: --ambiguity skip --format tsv\n" ++
     "\n" ++
     "--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring.\n" ++
-    "--missed N includes peptides with 0 through N internal cleavage sites; it does not apply to --specificity none.\n" ++
+    "--missed N includes peptides with 0 through N internal cleavage sites; it is refused with --specificity none.\n" ++
     "--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.\n" ++
     "--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.\n" ++
     "--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded. Peptides holding B, J, X, or Z have no mass and are left out.\n" ++
@@ -72,6 +72,6 @@ const HELP_TEXT =
     "Output from a failed command may be partial and must be discarded.\n" ++
     "\n" ++
     "Profile names are case-sensitive: trypsin, not Trypsin.\n" ++
-    "For --cut-after, --restrict blocks a cut when the next residue is one of its residues; for --cut-before, when the cut residue is.\n" ++
+    "For --cut-after, --restrict blocks a cut when the residue after the bond is one of its residues; for --cut-before, when the cut residue itself, the one after the bond, is.\n" ++
     "--rule-file PATH reads a zpx.rule.v1 JSON rule: residue pockets, or contexts of several positions with exceptions. Regular expressions are not accepted.\n" ++
-    "--definition PATH reads the rule and every digestion setting from one zpx.definition.v3 (or v2) JSON file; only --format may accompany it. Its decoys and identity fields, which zpx space reads, are checked against the rule and the modifications here too.\n";
+    "--definition PATH reads the rule and every digestion setting from one zpx.definition.v3 (or v2) JSON file; only --format may accompany it. Its decoys and identity fields, which zpx space reads, are checked against the rule and the modifications here too. A definition with variable or terminal modifications needs --format forms or count, and one with fixed modifications on residues needs a mass window for tsv or fasta.\n";

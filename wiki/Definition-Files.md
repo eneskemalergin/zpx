@@ -83,7 +83,7 @@ A definition is one JSON object.
 
 - In a `zpx.definition.v3` file, `null` in place of `missed`, `mass`, `max_variable`, `decoys`, or `identity` is the same as leaving the field out. A `zpx.definition.v2` file refuses those nulls. In `length` and `mass`, a `null` maximum means no maximum.
 - `rule` is a catalog profile name, such as `"trypsin"`. `zpx rules --list` prints the names, and [Enzyme rules](Enzyme-Rules) explains them. A rule the catalog lacks is a whole [rule object](Enzyme-Rules#rule-files).
-- `specificity` sets how many ends of a peptide must be cleavage sites or protein ends. `full` needs both, `semi` one, and `none` keeps every substring, so `missed` does not apply to it. [Digestion](Digestion#specificity) has the rule.
+- `specificity` sets how many ends of a peptide must be cleavage sites or protein ends. `full` needs both, `semi` one, and `none` keeps every substring, so `missed` is refused with it. [Digestion](Digestion#specificity) has the rule.
 - `ambiguity` sets what happens to a peptide that holds B, J, X, or Z, which has no mass. A peptide needs a mass when the output writes one: `forms` always does, `count` does when the file declares a variable modification or a fixed one that is not on residues, such as `[Acetyl]@N-term`, and `tsv` and `fasta` do when the file sets `mass`. `skip` leaves out the peptides that need a mass and keeps the others. `reject` leaves out every record that holds one of those letters, whether or not a mass is needed. A record is one FASTA entry. [Digestion](Digestion#ambiguity-codes) has the codes.
 - `initiator_met` also starts a peptide after the first residue of a protein, when that residue is M: `MSGK` also gives `SGK`. An M elsewhere in a protein has no effect. Under `trypsin`, that bond is not a cleavage site, and the peptide it starts counts no missed cleavage. A rule that cuts after M already cuts that bond, so the flag adds nothing there.
 - `strict_sites` refuses a Unimod modification on a residue or terminus that Unimod does not list for it, such as `[Acetyl]@W`. [Modifications and masses](Modifications-and-Masses) explains the sites.
@@ -178,7 +178,7 @@ With `--definition`, `digest` accepts only `--format` beside it. The settings be
 
 ```console
 $ zpx digest example.fasta --definition peptides.json --missed 1 --format count
-error: definition file and digest options are both specified
+error: definition file and digestion options are both specified
 ```
 
 `space` also takes its input roles (`--contaminants`, `--entrapment`, `--decoy-input`), `--format`, and `--in-memory`. The INPUT is the `target` role; each `--contaminants`, `--entrapment`, and `--decoy-input` file has the role of its option: `contaminant`, `entrapment`, or `decoy`. It takes `--decoys` and `--identity` only for a field the file leaves unstated. For a field the file states, the option is refused, and the error names the option.

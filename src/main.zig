@@ -199,7 +199,7 @@ const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.TooManyTags, .usage, "too many tags" },
     .{ error.InvalidIdentity, .usage, "invalid identity policy" },
     .{ error.DecoyInputWithDecoys, .usage, "--decoy-input needs --decoys none" },
-    .{ error.IlMassMismatch, .usage, "--identity il needs I and L to carry the same fixed modifications" },
+    .{ error.IlMassMismatch, .usage, "identity il needs I and L to weigh the same after fixed modifications" },
     .{ error.PeptideTooLong, .failure, "a peptide of the space is longer than 65,534 residues" },
     .{ error.PlanMismatch, .failure, "internal error: the build differs from its plan" },
     .{ error.TaggedInput, .failure, "input record already carries the decoy tag" },
@@ -215,7 +215,8 @@ const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.DefinitionFileOpenFailed, .failure, "cannot open definition file" },
     .{ error.DefinitionFileReadFailed, .failure, "definition file read failed" },
     .{ error.DefinitionFileTooLarge, .usage, "definition file is too large" },
-    .{ error.ConflictingDefinition, .usage, "definition file and digest options are both specified" },
+    .{ error.ConflictingDefinition, .usage, "definition file and digestion options are both specified" },
+    .{ error.StatedInDefinition, .usage, "the definition file gives this setting" },
     .{ error.ReadFailed, .failure, "FASTA read failed" },
     .{ error.SequenceBeforeHeader, .failure, "sequence before FASTA header" },
     .{ error.EmptyIdentifier, .failure, "empty FASTA identifier" },
@@ -224,6 +225,7 @@ const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.DecoyTagWithoutDefinition, .usage, "--decoy-tag needs --definition" },
     .{ error.InvalidSequenceByte, .failure, "invalid FASTA sequence byte" },
     .{ error.InputTooLarge, .failure, "input too large" },
+    .{ error.TooManyRecords, .failure, "an input holds more than 2^32 - 1 records" },
     .{ error.CounterOverflow, .failure, "a count passed 2^64 - 1" },
     .{ error.InvalidField, .failure, "invalid tabular output field" },
     .{ error.WriteFailed, .failure, "output write failed" },
@@ -388,7 +390,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--missed", "1" },
-            .message = "error: definition file and digest options are both specified\n",
+            .message = "error: definition file and digestion options are both specified\n",
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "partial" },
@@ -513,8 +515,10 @@ test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--identity", "loose" }, .message = "error: invalid identity policy\n" },
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy-decoys.fa" }, .message = "error: --decoy-input needs --decoys none\n" },
-        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--fixed", "[+1]@L" }, .message = "error: --identity il needs I and L to carry the same fixed modifications\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--fixed", "[+1]@L" }, .message = "error: identity il needs I and L to weigh the same after fixed modifications\n" },
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "formic-acid" }, .message = "error: rule has no single cleavage side\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--definition", "tests/data/space-definition-decoys.json", "--decoys", "none" }, .message = "error: the definition file gives this setting: \"--decoys\"\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--definition", "tests/data/digest-definition.json", "--digest", "trypsin" }, .message = "error: definition file and digestion options are both specified\n" },
     };
     for (cases) |case| {
         const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
