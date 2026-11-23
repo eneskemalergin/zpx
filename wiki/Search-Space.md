@@ -1,6 +1,6 @@
 # The search space
 
-A search engine does not search proteins. It searches a list: every distinct peptide the settings allow, each with its mass, the proteins it could have come from, and a decoy to measure errors with. Engines build that list themselves, each a little differently. `zpx space` builds it as a job of its own, so two engines can start from the same list.
+`zpx space` builds the target-decoy search space an engine indexes: the distinct peptides the settings allow, each with its mass, the proteins it could have come from, and, by default, a decoy to measure errors with. It writes that list as a table of its own, built from one set definition; [Definition files](Definition-Files) explains the settings a set definition holds.
 
 <p align="center">
   <picture>
@@ -9,7 +9,7 @@ A search engine does not search proteins. It searches a list: every distinct pep
     <img alt="Two proteins of twelve residues, each cut by trypsin into three peptides. Both hold the peptide TLDER. Their search space has ten entries in order of mass: five distinct targets, each joined by a bracket to its own decoy. The decoys of AGK and GAK are GAK and AGK, each of which equals a target and is flagged. TLDER appears once and is marked as held by two proteins." src="assets/search-space-light.png" width="760">
   </picture>
 </p>
-<p align="center"><sub><b>Figure 1.</b> Two proteins and their search space. Six peptide occurrences become five distinct targets, because both proteins hold <code>TLDER</code>. Each target gets one decoy, joined to it by a bracket. Two decoys happen to equal a target: they are kept and flagged, so every target still has its decoy.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> Two proteins and their search space. Across both proteins, six peptide occurrences become five distinct targets, because both hold <code>TLDER</code>. Each target gets one decoy, joined to it by a bracket. Two decoys happen to equal a target: they are kept and flagged, so every target still has its decoy.</sub></p>
 
 [Build one](#build-one) | [What a row holds](#what-a-row-holds) | [Decoys and collisions](#decoys-and-collisions) | [Count before you build](#count-before-you-build) | [More inputs](#more-inputs) | [Memory](#memory)
 
@@ -17,6 +17,7 @@ A search engine does not search proteins. It searches a list: every distinct pep
 
 Save the two proteins of Figure 1 as `two.fasta`:
 
+<!-- file: two.fasta -->
 ```text
 >P1 first protein
 AGKTLDERSIEK
@@ -24,109 +25,280 @@ AGKTLDERSIEK
 GAKTLDERSLEK
 ```
 
-```bash
-zpx space two.fasta --digest trypsin --length 3:
+`--length 3:` keeps peptides of at least three residues, and an empty maximum is no bound. Without `--length` the peptides are those of `--length 1:`, as for [`digest`](Digestion). The table has fourteen columns separated by tabs, one row per entry. It is shown in two parts for width. `sed 1d` drops the definition line that comes first, and `column` aligns the columns. `pair` is the entry of the row's partner, a target's decoy or a decoy's target, and `collision` is 1 for a decoy whose residues match a target's under `--identity` ([Decoys and collisions](#decoys-and-collisions)); [Output reference](Output-Reference#space) defines every column. The first part is the first nine columns:
+
+```console
+$ zpx space two.fasta --digest trypsin --length 3: | cut -f 1-9 | sed 1d | column -t -s $'\t'
+entry  role    peptidoform  mass           pair  collision  records  occurrences  sources
+0      target  AGK          274.164105196  3                1        1            target
+1      target  GAK          274.164105196  2                1        1            target
+2      decoy   AGK          274.164105196  1     1          1        1            target
+3      decoy   GAK          274.164105196  0     1          1        1            target
+4      target  SIEK         475.264213155  6                1        1            target
+5      target  SLEK         475.264213155  7                1        1            target
+6      decoy   EISK         475.264213155  4     0          1        1            target
+7      decoy   ELSK         475.264213155  5     0          1        1            target
+8      target  TLDER        632.312954249  9                2        2            target
+9      decoy   EDLTR        632.312954249  8     0          2        2            target
 ```
 
-| `entry` | `role` | `peptidoform` |        `mass` | `pair` | `collision` | `records` | `occurrences` | `sources` |
-| ------: | ------ | ------------- | ------------: | -----: | ----------: | --------: | ------------: | --------- |
-|       0 | target | `AGK`         | 274.164105196 |      3 |             |         1 |             1 | target    |
-|       1 | target | `GAK`         | 274.164105196 |      2 |             |         1 |             1 | target    |
-|       2 | decoy  | `AGK`         | 274.164105196 |      1 |           1 |         1 |             1 | target    |
-|       3 | decoy  | `GAK`         | 274.164105196 |      0 |           1 |         1 |             1 | target    |
-|       4 | target | `SIEK`        | 475.264213155 |      6 |             |         1 |             1 | target    |
-|       5 | target | `SLEK`        | 475.264213155 |      7 |             |         1 |             1 | target    |
-|       6 | decoy  | `EISK`        | 475.264213155 |      4 |           0 |         1 |             1 | target    |
-|       7 | decoy  | `ELSK`        | 475.264213155 |      5 |           0 |         1 |             1 | target    |
-|       8 | target | `TLDER`       | 632.312954249 |      9 |             |         2 |             2 | target    |
-|       9 | decoy  | `EDLTR`       | 632.312954249 |      8 |           0 |         2 |             2 | target    |
+The second part is the entry number and the five columns of its first occurrence:
 
-Each row ends with five more columns, the entry's first occurrence:
+```console
+$ zpx space two.fasta --digest trypsin --length 3: | cut -f 1,10-14 | sed 1d | column -t -s $'\t'
+entry  input  record  identifier  start  end
+0      0      0       P1          0      3
+1      0      1       P2          0      3
+2      0      1       P2          0      3
+3      0      0       P1          0      3
+4      0      0       P1          8      12
+5      0      1       P2          8      12
+6      0      0       P1          8      12
+7      0      1       P2          8      12
+8      0      0       P1          3      8
+9      0      0       P1          3      8
+```
 
-| `entry` | `input` | `record` | `identifier` | `start` | `end` |
-| ------: | ------: | -------: | ------------ | ------: | ----: |
-|       0 |       0 |        0 | P1           |       0 |     3 |
-|       1 |       0 |        1 | P2           |       0 |     3 |
-|       2 |       0 |        1 | P2           |       0 |     3 |
-|       3 |       0 |        0 | P1           |       0 |     3 |
-|       4 |       0 |        0 | P1           |       8 |    12 |
-|       5 |       0 |        1 | P2           |       8 |    12 |
-|       6 |       0 |        0 | P1           |       8 |    12 |
-|       7 |       0 |        1 | P2           |       8 |    12 |
-|       8 |       0 |        0 | P1           |       3 |     8 |
-|       9 |       0 |        0 | P1           |       3 |     8 |
+The first line is a `#` followed by the set definition as JSON. Its last fields give the decoy method and the identity policy the space used:
 
-<sub>Shown as two tables for width. zpx writes one row per entry, all fourteen columns separated by tabs, under a first line that records the [definition](Definition-Files#every-table-records-its-definition) with the decoys and the identity policy the space used.</sub>
+```console
+$ zpx space two.fasta --digest trypsin --length 3: | head -n 1 | grep -o '"decoys".*'
+"decoys":{"method":"enzyme-reverse","collisions":"flag"},"identity":"il"}
+```
 
-The rule and every digestion and modification option are those of [`zpx digest`](Digestion): `--missed`, `--length`, `--specificity`, `--mass`, `--fixed`, `--variable`. A [definition file](Definition-Files) gives them all at once: `zpx space two.fasta --definition peptides.json`.
+[Definition files](Definition-Files#every-table-records-its-definition) explains that line. The rule and the digestion and modification options are those of `zpx digest`: [Digestion](Digestion) explains them, and the [cheat sheet](Command-Cheat-Sheet#space) gives the command line. A [definition file](Definition-Files) holds the rule and the modifications in one file, and the command takes it in place of them:
+
+<!-- file: peptides.json -->
+```json
+{
+  "schema": "zpx.definition.v3",
+  "rule": "trypsin",
+  "missed": 0,
+  "length": { "min": 3, "max": null }
+}
+```
+
+```console
+$ zpx space two.fasta --definition peptides.json --format count | tr '\t' '\n'
+records=2
+residues=24
+occurrences=6
+skipped=0
+peptidoforms=6
+targets=5
+decoys=5
+collisions=2
+```
 
 ## What a row holds
 
 Each column is defined in the [Output reference](Output-Reference#space). Three properties matter most:
 
-- **Distinct.** A peptidoform appears once however many proteins hold it: `TLDER` is one row with `records` 2. Two peptides that differ only in I and L, like `SIEK` and `SLEK`, stay two rows.
-- **Ordered by mass.** Rows come by peptide mass, then targets before decoys, then residues, then modifications. An engine looking for a precursor mass reads a contiguous stretch.
-- **A decoy carries its target's occurrences**, so a decoy match can be traced to the proteins it stands for.
+- **Distinct.** A [peptidoform](Modifications-and-Masses), a peptide with its modifications, appears once however many proteins hold it: `TLDER` is one row, with `records` 2, the number of proteins that hold it. `SIEK` and `SLEK`, which differ only in I and L, stay two rows.
+- **Ordered by a mass key.** Rows come by a key: the residue masses, the fixed modifications placed on residues, and water. The key leaves out the variable modifications and any fixed modification placed on a terminus, such as `N-term`, `C-term`, `Protein-N-term`, or `N-term:A`. Then targets come before decoys. Then residues compare letter by letter, with I read as L under either `--identity` (`GGK` before `NK`, which have the same mass, and `KIAK` before `IKAK`; a pair that still ties, such as `SIEK` and `SLEK`, comes I first), and variable modifications decide by position: `MAMK`, then `M[Oxidation]AMK`, then `MAM[Oxidation]K`. The `mass` column includes every modification, so it can fall down the table: in the example below, entries 4 to 7 read 761.385, 777.380, 761.385, 777.380.
+- **A decoy carries its target's occurrences,** so a decoy match can be traced to the proteins it stands for.
 
-With modifications, each form is its own entry with its own decoy:
+A fixed modification on a terminus is in the `mass` column but not in the key. With `[Acetyl]@N-term:A`, `A[Acetyl]AAK` (401.227) comes before `GGGGK` (374.191), though `AAAK` is the lighter base peptide. `terminal.fasta` holds `AAAK` and `GGGGK`:
 
-```bash
-zpx space example.fasta --digest trypsin --length 5: \
-    --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M' --max-variable 1
+<!-- file: terminal.fasta -->
+```text
+>P1
+AAAK
+>P2
+GGGGK
 ```
 
-| `entry` | `role` | `peptidoform`       |        `mass` | `pair` | `collision` | `records` | `occurrences` | `sources` |
-| ------: | ------ | ------------------- | ------------: | -----: | ----------: | --------: | ------------: | --------- |
-|       4 | target | `QTMNLR`            | 761.385408166 |      6 |             |         1 |             1 | target    |
-|       5 | target | `QTM[Oxidation]NLR` | 777.380322785 |      7 |             |         1 |             1 | target    |
-|       6 | decoy  | `LNMTQR`            | 761.385408166 |      4 |           0 |         1 |             1 | target    |
-|       7 | decoy  | `LNM[Oxidation]TQR` | 777.380322785 |      5 |           0 |         1 |             1 | target    |
+```console
+$ zpx space terminal.fasta --digest trypsin --length 3: --fixed '[Acetyl]@N-term:A' --decoys none | sed 1d | cut -f 3,4 | column -t -s $'\t'
+peptidoform   mass
+A[Acetyl]AAK  401.227433726
+GGGGK         374.191382570
+```
 
-Those are four of the ten rows, without their last five columns. The oxidation moves with its methionine into the decoy.
+With modifications, each form is its own entry with its own decoy. `example.fasta` holds one protein:
+
+<!-- file: example.fasta -->
+```text
+>P1 example protein
+MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
+```
+
+```console
+$ zpx space example.fasta --digest trypsin --length 5: --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M' --max-variable 1 | cut -f 1-9 | sed 1d | column -t -s $'\t'
+entry  role    peptidoform                   mass            pair  collision  records  occurrences  sources
+0      target  ADLTR                         574.307474947   1                1        1            target
+1      decoy   TLDAR                         574.307474947   0     0          1        1            target
+2      target  GWSFK                         623.306746673   3                1        1            target
+3      decoy   FSWGK                         623.306746673   2     0          1        1            target
+4      target  QTMNLR                        761.385408166   6                1        1            target
+5      target  QTM[Oxidation]NLR             777.380322785   7                1        1            target
+6      decoy   LNMTQR                        761.385408166   4     0          1        1            target
+7      decoy   LNM[Oxidation]TQR             777.380322785   5     0          1        1            target
+8      target  LDEC[Carbamidomethyl]RPAEYVK  1378.655100626  9                1        1            target
+9      decoy   VYEAPRC[Carbamidomethyl]EDLK  1378.655100626  8     0          1        1            target
+```
+
+`QTMNLR` (entry 4) and its oxidized form `QTM[Oxidation]NLR` (entry 5) each have a decoy. The oxidation moves with its methionine into the decoy, `LNM[Oxidation]TQR`, and the `mass` of each form includes its modification.
 
 ## Decoys and collisions
 
-`--decoys enzyme-reverse`, the default, gives each distinct target one decoy: its residues reversed, with the residue on the enzyme's side of the bond kept in place. For trypsin that is the last residue, so `TLDER` becomes `EDLTR` and still ends in R, as every tryptic peptide does. A modification moves with its residue; one on a terminus stays on the terminus.
+`--decoys enzyme-reverse`, the default, gives each distinct target peptidoform one decoy: its residues reversed, with the cleavage-side residue kept in place. For trypsin that is the C-terminal residue, so `TLDER` becomes `EDLTR`, which keeps its R at the end. A modification moves with its residue, and one on a terminus stays on the terminus.
 
-- It needs a rule whose cleavage residues sit on one side of the bond.
-- `--decoys none` makes no decoys, for an engine that makes its own.
+The default needs a rule with one cleavage side: each of its patterns reaches further on the same side of the bond, where its cut residue lies. Trypsin's cut residues all lie before the bond. `formic-acid`, which cuts both after and before D, B, and X, is refused, and so is `hydroxylamine`, whose N\|G pattern reaches one residue each way (rules are listed on [Enzyme rules](Enzyme-Rules)):
 
-A reversed peptide is sometimes another real peptide: the decoy of `AGK` is `GAK`, which the second protein holds. zpx keeps such a decoy and sets `collision` to 1. Dropping it would leave a target without a decoy; flagging it lets the engine decide what to do.
+```console
+$ zpx space two.fasta --digest formic-acid --format count; echo $?
+error: rule has no single cleavage side
+2
+```
 
-`--identity` says what "equal" means in that comparison:
+`--decoys none` makes no decoys: the table has no decoy rows, and `pair` and `collision` are empty.
 
-- `il`, the default, reads I as L, since the two have the same mass and a spectrometer cannot tell them apart.
+A reversed peptide is sometimes another real peptide. The decoy of `AGK` is `GAK`, which the second protein holds. zpx keeps that decoy and sets its `collision` to 1, so every target still has its own decoy.
+
+`--identity` says what "equal" means when a decoy is compared with the targets. A collision compares residues only, never modifications.
+
+- `il`, the default, reads I as L.
 - `exact` compares the residues as written.
 
-Either way, entries themselves stay distinct by their residues as written.
+Either policy keeps two targets with different residues as two entries, as `SIEK` and `SLEK` are above. Take the targets `LIK` and `LLK`, whose decoys are `ILK` and `LLK`:
+
+<!-- file: il.fasta -->
+```text
+>P1
+LIK
+>P2
+LLK
+```
+
+```console
+$ zpx space il.fasta --cut-after K | sed 1d | cut -f 1-9 | column -t -s $'\t'
+entry  role    peptidoform  mass           pair  collision  records  occurrences  sources
+0      target  LIK          372.273655642  2                1        1            target
+1      target  LLK          372.273655642  3                1        1            target
+2      decoy   ILK          372.273655642  0     1          1        1            target
+3      decoy   LLK          372.273655642  1     1          1        1            target
+```
+
+Under `il` the comparison reads `I` as `L`, so `ILK`, `LIK`, and `LLK` all read as `LLK`. The decoys `ILK` and `LLK` are both flagged, though `LIK` and `LLK` stay two entries. Under `exact` only the decoy `LLK` is flagged:
+
+```console
+$ zpx space il.fasta --cut-after K --identity exact --format count | tr '\t' '\n'
+records=2
+residues=6
+occurrences=2
+skipped=0
+peptidoforms=2
+targets=2
+decoys=2
+collisions=1
+```
+
+Under `il` a fixed modification has to sit on I and L alike. One on L alone is refused, and one on both is accepted:
+
+```console
+$ zpx space two.fasta --digest trypsin --length 3: --fixed '[Methyl]@L' --format count; echo $?
+error: --identity il needs I and L to carry the same fixed modifications
+2
+$ zpx space two.fasta --digest trypsin --length 3: --fixed '[Methyl]@I,L' --format count > /dev/null; echo $?
+0
+```
 
 ## Count before you build
 
-A search space can be very large, so `space` counts before it commits.
+A search space can be large. `plan` counts it in one pass before any entry is built; for a larger database it still stages the proteins on scratch disk:
 
-```bash
-zpx space two.fasta --digest trypsin --length 3: --format plan
+```console
+$ zpx space two.fasta --digest trypsin --length 3: --format plan | tr '\t' '\n'
+records=2
+residues=24
+occurrences=6
+skipped=0
+peptidoforms=6
 ```
 
-```text
-records=2  residues=24  occurrences=6  skipped=0  peptidoforms=6
+`plan` stops at the build's limit too: a peptide longer than 65,534 residues fails it, as it fails the build ([Limits](Limits)). `occurrences` counts the places where a peptide occurs in the proteins, with a form in the `--mass` bounds when one is given, and `peptidoforms` counts their forms before distinct ones are merged ([Output reference](Output-Reference#space)). With `--mass 0:400`, the same two proteins give `occurrences=2`: AGK and GAK, since the other peptides weigh more. `count` runs the whole build and adds the targets, the decoys, and the collisions:
+
+```console
+$ zpx space two.fasta --digest trypsin --length 3: --format count | tr '\t' '\n'
+records=2
+residues=24
+occurrences=6
+skipped=0
+peptidoforms=6
+targets=5
+decoys=5
+collisions=2
 ```
 
-`plan` makes one counting pass and builds nothing. `count` does the whole build and adds what only the build knows: the distinct targets, their decoys, and the collisions.
-
-```bash
-zpx space two.fasta --digest trypsin --length 3: --format count
-```
-
-```text
-records=2  residues=24  occurrences=6  skipped=0  peptidoforms=6  targets=5  decoys=5  collisions=2
-```
-
+In these count lines `records` counts the proteins read, not the entries. Six peptidoforms make five targets, because `TLDER` is in both proteins.
 
 ## More inputs
 
-As in [`zpx decoy`](Decoys#more-inputs), inputs have roles: targets, `--contaminants`, `--entrapment`, and `--decoy-input` for a database that already holds decoys, which needs `--decoys none`. The `sources` column says which roles hold each peptide, so a peptide found in both a target and a contaminant says so.
+As in [`zpx decoy`](Decoys#more-inputs), inputs have roles: targets, `--contaminants`, `--entrapment`, and `--decoy-input`, a database that already holds decoys. `--decoy-input` needs `--decoys none`:
+
+```console
+$ zpx space two.fasta --decoy-input contaminants.fasta --digest trypsin --length 3: --format count; echo $?
+error: --decoy-input needs --decoys none
+2
+```
+
+The `sources` column lists the roles that hold each peptide, separated by commas. Here is a contaminant that holds two of the peptides:
+
+<!-- file: contaminants.fasta -->
+```text
+>CONT1 keratin fragment
+SIEKTLDER
+```
+
+```console
+$ zpx space two.fasta --contaminants contaminants.fasta --digest trypsin --length 3: | cut -f 3,7,9 | sed 1d | column -t -s $'\t'
+peptidoform  records  sources
+AGK          1        target
+GAK          1        target
+AGK          1        target
+GAK          1        target
+SIEK         2        target,contaminant
+SLEK         1        target
+EISK         2        target,contaminant
+ELSK         1        target
+TLDER        3        target,contaminant
+EDLTR        3        target,contaminant
+```
 
 ## Memory
 
-The space is built in slices of peptide mass on scratch disk, in about 40 MB for a database of any size, with one stated exception ([Memory and disk](Memory-and-Disk#where-memory-can-exceed-the-constant)). A peptide longer than 65,534 residues fails the build; bound `--length` to avoid one.
+A slice is a range of peptide masses. `space` builds its table one slice at a time, in turn, and each slice is held in memory. `space --help` gives the slices about 40 MB of memory, and [Memory and disk](Memory-and-Disk#peak-memory-by-job) gives the measured peaks of `space` on the human proteome and on Swiss-Prot. A small input makes no scratch directory; a larger database has its proteins spooled to scratch disk ([Memory and disk](Memory-and-Disk#two-kinds-of-job)).
+
+In the default mode, which spools to scratch disk, three cases take more memory, as `space --help` lists them:
+
+- A peptide mass whose occurrences need more than a slice's 16 MiB takes a slice of its own. The help's example is the residue K on Swiss-Prot at default lengths, and [Memory and disk](Memory-and-Disk#where-memory-can-exceed-the-constant) gives the same case.
+- A mass that occurs more than 1,572,864 times takes a slice of its own, and that slice is sorted on scratch.
+- A mass with more than 131,072 modified forms is built again on scratch, one peptide at a time, when the table is written. `--format count` does not write the table, so it does not take this path.
+
+The last two also take more memory while their entries are written, as the help says. A long protein also raises the peak ([Memory and disk](Memory-and-Disk#where-memory-can-exceed-the-constant)). [`--in-memory`](Memory-and-Disk#keeping-it-in-memory) holds the proteins in memory instead and writes nothing to disk; it uses another layout for the slices, so the cases above are stated for the default mode.
+
+A peptide longer than 65,534 residues fails the build, unless `--length` or `--mass` leaves it out ([Limits](Limits)). A protein of 70,000 residues with no cleavage site is one such peptide:
+
+```console
+$ printf '>P1 long\n%s\n' "$(head -c 70000 /dev/zero | tr '\0' A)" > long.fasta
+$ zpx space long.fasta --digest trypsin --format count; echo $?
+error: a peptide of the space is longer than 65,534 residues
+  source: "long.fasta"
+  record: 0
+1
+```
+
+With `--length 7:50` the same protein builds, with no peptide in range, and so does `--mass 0:1000`:
+
+```console
+$ zpx space long.fasta --digest trypsin --length 7:50 --format count | tr '\t' '\n'
+records=1
+residues=70000
+occurrences=0
+skipped=0
+peptidoforms=0
+targets=0
+decoys=0
+collisions=0
+```

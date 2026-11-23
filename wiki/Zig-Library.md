@@ -1,15 +1,19 @@
 # Zig library
 
-Everything the `zpx` executable does is a call into the `zpx` Zig package. The command line parses arguments, opens files, and prints errors; nothing else lives only there. A search engine can digest, place modifications, make decoys, and build its search space in-process, reading entries as values instead of parsing a table.
+The `zpx` executable is one client of the `zpx` Zig package. Its command modules parse arguments, open the files a command names, and write its output; `main.zig` prints the diagnostics and sets the exit status. The jobs they run (for example digest, rules, decoy, check, and space) are package modules, so a program can call them directly, and `space` hands each entry back as a value instead of a table row.
 
 ```mermaid
-flowchart LR
+flowchart TB
     M[main.zig<br/>dispatch, exit status] --> C[the commands<br/>arguments and files]
-    C --> J[the jobs<br/>digest, decoy, check, space]
-    J --> K[the parts<br/>rules, cleavage, mods, mass,<br/>fasta, identity, transform]
-    J --> S[spill<br/>sorting on scratch]
+    C --> J[the jobs<br/>digest, rules, decoy, check, space]
+    C -->|direct| K
+    C -->|direct| S
+    J --> K[the parts<br/>rules, cleavage, mods<br/>mass, fasta, identity, transform]
+    S[spill<br/>sorting, on disk or in memory]
+    J -->|decoy, check, space| S
     E[your program] --> J
     E --> K
+    E --> S
 ```
 
 <p align="center"><sub><b>Figure 1.</b> The command line is one client of the package. Your program can call a whole job, or the parts a job is built from.</sub></p>
@@ -19,18 +23,38 @@ flowchart LR
 
 ## Add it to a build
 
-zpx needs Zig 0.16.0 and has no dependencies. Add it to your `build.zig.zon` with `zig fetch --save` and the repository's URL, then import its module in `build.zig`:
+zpx's `build.zig.zon` sets the minimum Zig version to 0.16.0 and lists no dependencies. Add zpx to the `.dependencies` field of your own `build.zig.zon`. For a package archive at a URL, `zig fetch --save=zpx URL` writes the entry with its `.url` and `.hash`; for a checkout on disk, the entry is a path, `.zpx = .{ .path = "../zpx" }`. A new project's `build.zig.zon` also needs a `.fingerprint` field: without one, `zig build` stops with `missing top-level 'fingerprint' field; suggested value: …` and prints the value to use.
+
+Then import the module in `build.zig`, saved beside `build.zig.zon`. This file builds the two programs of the next sections, `src/digest_count.zig` and `src/space_count.zig`, with the package imported as `zpx`:
 
 ```zig
-const zpx = b.dependency("zpx", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("zpx", zpx.module("zpx"));
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const zpx = b.dependency("zpx", .{ .target = target, .optimize = optimize });
+    for ([_][]const u8{ "digest_count", "space_count" }) |name| {
+        const exe = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        exe.root_module.addImport("zpx", zpx.module("zpx"));
+        b.installArtifact(exe);
+    }
+}
 ```
 
-zpx builds in Debug and ReleaseFast. Its build refuses ReleaseSmall.
+The package builds in Debug, ReleaseSafe, and ReleaseFast. Its build refuses ReleaseSmall: `zig build -Doptimize=ReleaseSmall` panics with `ReleaseSmall is not supported; use Debug or ReleaseFast`.
 
 ## Count a digest
 
-A whole job in one call: read a FASTA file and write what `zpx digest --format count` writes.
+`src/digest_count.zig` reads a FASTA file and prints the count line that `zpx digest --format count` writes for the same file and profile, with the command's defaults: full specificity, no missed cleavage, and any length. The [output reference](Output-Reference#digest) lists the count fields.
 
 ```zig
 const std = @import("std");
@@ -51,51 +75,125 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-- `zpx.rules.resolve` turns a profile name into a rule.
-- `zpx.inputs.openPath` opens a file as a FASTA reader; `.strict` stops at the first malformed record.
-- `zpx.definition.init` makes the set definition from its fields: the rule and every setting, with the same defaults as the command line. It is the one validator, so a definition a job receives is always valid; a refused field is named in the second argument when one is given.
+- `zpx.rules.resolve` takes the name of a profile, one of the enzyme rules that `zpx rules --list` shows, such as `trypsin` ([Enzyme rules](Enzyme-Rules)).
+- `zpx.inputs.openPath` opens a path as a FASTA reader, or standard input for `-`; `.strict` stops at the first malformed record.
+- `zpx.definition.init` makes a set definition, the settings that decide which peptides a set holds: among its fields, the rule, specificity, missed cleavages, length, a mass window (`mass`, the lowest and highest peptide mass, in nanodaltons), modifications, decoys, and identity. Fields left out take the command's defaults, except `decoys` and `identity`, which stay unset until a space applies its defaults. A refused field is named in the `Fault` given as its second argument: declare `var fault: zpx.definition.Fault = .{};` and pass `&fault`. After a refusal it holds `parent`, `key`, and `message`; for `.length = .{ .min = 0 }`, they are `length`, `min`, and `expected a positive integer`. The file form is in [Definition files](Definition-Files).
+
+The program takes a FASTA path and a profile name. Here is a one-protein input:
+
+<!-- file: example.fasta -->
+```text
+>P1 example protein
+MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
+```
+
+The command prints the count line, here with one field to a line:
+
+```console
+$ zpx digest example.fasta --digest trypsin --format count | tr '\t' '\n'
+records=1
+residues=31
+sites=4
+occurrences=5
+```
+
+After `zig build` in the project, the program prints the same line for the same input and profile:
+
+<!-- run: skip needs a Zig 0.16.0 build of src/digest_count.zig, which the transcript runner does not make -->
+```console
+$ zig-out/bin/digest_count example.fasta trypsin | tr '\t' '\n'
+records=1
+residues=31
+sites=4
+occurrences=5
+```
 
 ## Build a search space
 
-The engine's use: add inputs, then read entries in order of mass.
+A program that builds a search space adds its inputs, then reads the entries. A peptidoform is a peptide with its modifications, in ProForma 2.1 notation ([Modifications and masses](Modifications-and-Masses)). `src/space_count.zig` builds the space of the same profile, using `/var/tmp` for its temporary files ([Memory and disk](Memory-and-Disk)), and prints the number of targets, the number of decoys, and the mass of the lightest entry. Decoys count as entries here; an enzyme-reverse decoy has the mass of its target, so the lightest entry is the lightest target or decoy. The defaults are those of `zpx space`: one enzyme-reverse decoy for each target peptidoform (the target's residues reversed, with its cleavage residue kept in place; see [Decoys](Decoys)). A collision is a decoy whose residues equal a target's, with I read as L.
 
 ```zig
-var scratch = zpx.spill.Scratch.init(init.gpa, init.io, .{ .disk = "/var/tmp" });
-defer scratch.deinit();
-const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve("trypsin") }, null);
-var space = try zpx.space.Space.init(init.gpa, &set, &scratch);
-defer space.deinit();
+const std = @import("std");
+const zpx = @import("zpx");
 
-var input = try zpx.inputs.openPath(init.gpa, init.io, path, 0, .strict);
-defer input.deinit();
-try space.add(&input.reader, .target);
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 3) return error.Usage;
 
-var entries = try space.iterator();
-defer entries.deinit();
-while (try entries.next()) |entry| {
-    // entry.role, entry.residues, entry.mass, entry.pair, entry.collision, entry.occurrences
+    var scratch = zpx.spill.Scratch.init(init.gpa, init.io, .{ .disk = "/var/tmp" });
+    defer scratch.deinit();
+    const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
+    var space = try zpx.space.Space.init(init.gpa, &set, &scratch);
+    defer space.deinit();
+    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
+    defer input.deinit();
+    try space.add(&input.reader, .target);
+
+    var targets: usize = 0;
+    var decoys: usize = 0;
+    var lightest: ?u64 = null;
+    var entries = try space.iterator();
+    defer entries.deinit();
+    while (try entries.next()) |entry| {
+        if (entry.role == .target) targets += 1 else decoys += 1;
+        lightest = if (lightest) |least| @min(least, entry.mass) else entry.mass;
+    }
+
+    var buffer: [256]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    try stdout.interface.print("targets={d}\tdecoys={d}\tlightest=", .{ targets, decoys });
+    try zpx.mass.formatDaltons(lightest orelse 0, &stdout.interface);
+    try stdout.interface.writeByte('\n');
+    try stdout.interface.flush();
 }
 ```
 
-An entry is a value, not text:
+The command prints the same counts for the same input, with its count fields:
 
-| Field         | Holds                                                      |
-| ------------- | ---------------------------------------------------------- |
-| `id`          | its position in the space's order                          |
-| `role`        | `.target` or `.decoy`                                      |
-| `residues`    | the peptide's residues                                     |
-| `placement`   | its modifications, by slot                                 |
-| `mass`        | its mass, in nanodaltons, as an integer                    |
-| `pair`        | the `id` of its decoy or its target; `null` without decoys |
-| `collision`   | for a decoy: whether its residues equal a target's         |
-| `occurrences` | the proteins and positions that hold it                    |
+```console
+$ zpx space example.fasta --digest trypsin --format count | tr '\t' '\n'
+records=1
+residues=31
+occurrences=5
+skipped=0
+peptidoforms=5
+targets=5
+decoys=5
+collisions=0
+```
 
-- `space.add` takes a reader and its role: `.target`, `.contaminant`, `.entrapment`, or `.decoy`.
-- `space.plan()` returns the counts before anything is built, and `entries.finish()` the counts of the build: targets, decoys, and collisions.
-- The definition may state the decoys and the identity policy (`.decoys`, `.identity`); where it states none, the space makes enzyme-reverse decoys and reads I as L.
-- `zpx.mass.formatDaltons` writes an integer mass as daltons with nine decimals.
+After `zig build`, the program prints the targets, the decoys, and the lightest mass:
 
-Both programs are in the repository's `examples/` directory, and `zig build test` builds and runs them.
+<!-- run: skip needs a Zig 0.16.0 build of src/space_count.zig, which the transcript runner does not make -->
+```console
+$ zig-out/bin/space_count example.fasta trypsin | tr '\t' '\n'
+targets=5
+decoys=5
+lightest=421.199504899
+```
+
+An entry is a value, not text. A span is a peptide's place in its protein, `[start, end)` ([Digestion](Digestion#coordinates)), and a record is a protein's number in its input, counted from 0:
+
+
+| Field         | Holds                                              |
+| ------------- | -------------------------------------------------- |
+| `id`          | its position in the space's order                  |
+| `role`        | `.target` or `.decoy`                              |
+| `residues`    | the peptide's residues                             |
+| `placement`   | its modifications and their positions              |
+| `mass`        | its mass, in nanodaltons, as an integer            |
+| `pair`        | its partner's `id`; `null` without decoys          |
+| `collision`   | `true` for a decoy whose residues equal a target's, I as L |
+| `occurrences` | the spans that hold it, each in a record           |
+
+- `placement` numbers the positions of its span from 0: position 0 is the N-terminal group, `i + 1` is residue `i` (residues count from 0), and the last position, `len + 1`, is the C-terminal group, where `len` is the number of residues.
+- `space.add` takes a reader and its role: `.target`, `.contaminant`, `.entrapment`, or `.decoy`. Contaminant and entrapment inputs are target-side, as `--contaminants` and `--entrapment` are in `zpx space`; a `.decoy` input already holds decoys, as `--decoy-input` does. See [More inputs](Decoys#more-inputs) and [Entrapment](Decoys#entrapment).
+- `space.plan()` returns the build's records, residues, occurrences, and peptidoforms, and its passes, before any entry is read.
+- `entries.finish()` reads the rest of the entries and returns the build's counts, among them targets, decoys, and collisions.
+- Entries come in order of a key: the residue masses, the fixed modifications placed on residues, and water. The `mass` field is the full mass, so the order can differ from it. The key leaves out variable modifications and fixed modifications on a terminus: with `[Oxidation]@M` declared as variable, `M[Oxidation]K` (293.14 Da) comes before the lighter `HK` (283.16 Da). Within equal keys, targets come before decoys, then residues, then modifications by position. [The search space](Search-Space) gives the order in full.
+- Where the set definition leaves `decoys` and `identity` null, the space makes enzyme-reverse decoys and reads I as L when it compares residues for collisions.
+- `zpx.mass.formatDaltons` writes an integer mass in nanodaltons as daltons with nine decimals.
+- The `examples/` directory holds a digest program and a space program, with comments. `zig build test` builds them and checks their output.
 
 ## The modules
 
@@ -109,29 +207,30 @@ Both programs are in the repository's `examples/` directory, and `zig build test
   - `rules`: the profile catalog, custom rules, and rule files.
   - `cleavage`: cleavage sites, and the spans of a protein under a digest's limits.
   - `digest`: the digest job.
-  - `compare`: the bonds where two rules differ.
+  - `compare`: the bonds that exactly one of two rules cuts.
   - `rules_job`: the catalog listing and the explanation of one rule.
-  - `definition`: the set definition, its validator, and definition files.
+  - `definition`: the set definition, its validation, and definition files.
 - **Modifications and masses**
-  - `mass`: exact masses as integers of nanodaltons, formulas, and their text.
-  - `mods`: modifications, placement, peptidoforms, and the Unimod table.
+  - `mass`: exact masses as integers of nanodaltons.
+  - `mods`: modifications, placement, peptidoforms, and the Unimod table. `mods.catalog` looks up its entries by name or by accession, and `mods.catalog.MassMatches` finds those near a mass shift.
 - **Decoys**
   - `transform`: the decoy transforms, as pure functions.
-  - `random`: the named generators that shuffles use.
+  - `random`: the named pseudo-random generators.
   - `decoy`: the decoy job.
 - **Whole-database jobs**
   - `identity`: when two peptides are one, and their canonical order.
-  - `overlap`: peptide and duplicate comparison across a whole job.
+  - `overlap`: what the decoy and check reports compare across a whole job.
   - `check`: the check job.
   - `space`: the search space.
-  - `spill`: sorting and grouping in fixed memory, on scratch or in memory.
+  - `spill`: sorting, spooling, and grouping, with runs in a scratch directory or in memory.
 
 `zpx.version` is the package's version, a `std.SemanticVersion`.
 
 ## How the library behaves
 
-- **It does no I/O of its own beyond what you hand it.** Modules take readers, writers, and slices. Only `inputs` opens an input file, and only `spill` writes scratch, in the place you give it.
-- **You own the memory.** Every call that allocates takes an allocator. A record borrows its reader's buffer until the next read; an entry borrows its iterator until the next entry.
-- **Errors are named.** A failure is an error value, with a `Failure` saying which input, line, and column it happened at.
+- **Files open where a job names them.** `inputs.openPath` and `inputs.open` open a FASTA input by path, and `-` is standard input. `check` and `decoy` also open input files themselves: `check` to read them, `decoy` to add up their sizes. The command line reads rule and definition files, and `definition.parse` takes their bytes.
+- **Scratch is a directory you name.** `spill.Scratch` with `.disk` writes its runs to a directory it creates inside the parent you give; with `.memory` it keeps them in memory. `deinit` deletes the runs and the directory.
+- **Jobs take an allocator.** `inputs.openPath`, `digest.runReader`, and `space.Space.init` each take one. A record borrows its reader's buffer until the next call to `next`. An entry's `residues` and `occurrences` borrow the iterator's buffers, so copy what must outlive the next call to `next`.
+- **A failure names where it happened.** A strict read stops at the first malformed record with an error value, such as `InvalidSequenceByte`. `inputs.openPath` returns an `Opened`, whose `failure(index)` method gives an optional `inputs.Failure`, null when the reader has no failure. A failure has the input, line, column, and byte: for a FASTA file whose fourth line is `MS1GK`, input 0, line 4, column 3, byte 49, the `1`. A refused definition field is named in its `Fault` by `parent` and `key`, such as `length` and `min`.
 - **One thread.** The library starts none.
-- **Input is untrusted.** Lengths, counts, and offsets are checked before use, and the parsers are fuzzed.
+- **Input is untrusted.** `zig build test` runs the protein reader, the modification declarations, and the rule and definition file parsers each on a corpus and then on seeded mutations of it: 2,000 mutations by default.
