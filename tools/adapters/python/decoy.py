@@ -7,7 +7,7 @@
 Each target is written, then its decoy named `rev_` and the identifier. Pyteomics reverses or
 shuffles whole proteins (`fasta.decoy_sequence`); pyOpenMS reverses proteins
 (`DecoyGenerator.reverseProtein`), reverses each peptide between Trypsin/P sites with the
-cleavage residue kept (`reversePeptides`, zpx's `pseudo-reverse --cut-after KR`), or shuffles
+cleavage residue kept (`reversePeptides`, zpx's `pseudo-reverse --cut-after KRX`), or shuffles
 each peptide (`shufflePeptides`). Records are written as zpx writes them: `>` identifier, a
 space and the description when there is one, then the uppercase sequence on one line.
 """

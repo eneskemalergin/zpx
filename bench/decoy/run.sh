@@ -41,8 +41,8 @@ lane pyopenms equal "$py pyopenms reverse {in}"
 lane decoypyrat equal "{bin} {in} -c KR -x -i -k -d rev -o {run}.fasta -t {run}.tmp" outputs=.fasta,.tmp
 lane pyopenms-entrapment descriptive "$overlap pyopenms entrapment {in}" note="retries a shuffle that is too like its own peptide, never checking it against the other target peptides as zpx does, so it does less work"
 
-# DecoyDatabase writes every target, then every decoy; its check reads the
-# decoys alone (-only_decoy), in input order, against zpx's.
+# DecoyDatabase writes each target followed by its decoy; its check reads the
+# decoys alone (-only_decoy), in input order, against zpx's decoys-only order.
 openms_reverse="-enzyme 'no cleavage' -Decoy:keepPeptideCTerm false"
 openms_pseudo="-enzyme Trypsin/P"
 openms_shuffle="-enzyme Trypsin/P -method shuffle"
@@ -101,7 +101,7 @@ command pyopenms "$py pyopenms shuffle {in}"
 profile openms-decoydatabase "--method shuffle --order decoys-only"
 profile pyteomics "--method shuffle"
 profile pyopenms "--method shuffle"
-differ openms-decoydatabase mutated "changes residues of a shuffled peptide still too like its target after 30 tries, so the decoy no longer holds its target's residues"
+differ openms-decoydatabase mutated "changes residues of a shuffled peptide still too like its target after 30 attempts in all, so the decoy no longer holds its target's residues"
 input real human whole
 
 family switch "Each protein reversed, cleavage residues switched back"

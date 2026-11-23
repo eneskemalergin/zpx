@@ -221,7 +221,7 @@ EOF
     cat <<'EOF'
 
 - A *whole-job* tool writes what zpx writes, and its output passed the check against zpx's. A *partial* tool does part of the job, or writes another format; it is shown and never ranked with the others.
-- zpx's own time and memory first, then each tool's as a multiple of zpx's: geometric means over the whole reference proteomes, every tool on one CPU.
+- zpx's own time and memory first, then each tool's as a multiple of zpx's, every tool on one CPU: geometric means over every timed input of the job. A suite report gives each input on its own, so its figures can differ from these.
 - In the figure, a faint mark is one input and the large mark the mean, so an input where a tool does better than its mean stays visible.
 
 ## How the numbers are taken
@@ -284,7 +284,7 @@ EOF
 ## Agreement
 
 EOF
-    printf 'Before any timing, %s comparisons of a tool'"'"'s output with zpx'"'"'s were made across the suites, and all passed. Rows that differ by a declared cause, which a check accepts:\n\n' "$inputs_checked"
+    printf 'Before any timing, %s comparisons of a tool'"'"'s output with zpx'"'"'s were made across the suites, the screening runs included, and all passed. Rows that differ by a declared cause, which a check accepts, summed over those comparisons, so a suite report, which leaves out its screening, can show fewer:\n\n' "$inputs_checked"
     {
         printf 'Suite\tTool\tCause\tRows\n'
         printf 'l\tl\tl\tr\n'

@@ -148,14 +148,17 @@ findings() {
                    printf "- **Memory:** zpx peaks at %s; the other tools peak at %s to %s as much.\n", mib(r), times(lo), times(hi) }' "$R/summary.tsv"
     fi
     for f in $(families_of param); do
+        # zpx's rows at each end, from the last check of that input, as the section states them.
         q -v f="$f" -v heading="$(fam "$f" heading)" -v anchor="$(anchor "$(fam "$f" heading)")" -v output="$(word output)" \
-           'v("family") != f { next } { m = param_of(v("case")); l = v("lane")
+           'pass == 1 { if (v("family") == f && v("lane") != "zpx") rows[param_of(v("case"))] = v("zpx_rows") + 0; next }
+           v("family") != f { next } { m = param_of(v("case")); l = v("lane")
              if (!(l in lo) || m < lo[l]) { lo[l] = m; t0[l] = v("wall_ns"); r0[l] = v("rss_kib") }
              if (!(l in hi) || m > hi[l]) { hi[l] = m; t1[l] = v("wall_ns"); r1[l] = v("rss_kib") } }
-           END { printf "- **%s:** from %d to %d, zpx'"'"'s time grows %s with the %s it writes and its memory %s", heading, lo["zpx"], hi["zpx"], times(t1["zpx"] / t0["zpx"]), output,
+           END { printf "- **%s:** from %d to %d, zpx'"'"'s time grows %s%s, and its memory %s", heading, lo["zpx"], hi["zpx"], times(t1["zpx"] / t0["zpx"]),
+                   (rows[lo["zpx"]] > 0 ? " for " times(rows[hi["zpx"]] / rows[lo["zpx"]]) " as many " output : ""),
                    (mib(r0["zpx"]) == mib(r1["zpx"]) ? "stays at " mib(r0["zpx"]) : "goes from " mib(r0["zpx"]) " to " mib(r1["zpx"]))
                  for (l in lo) if (l != "zpx" && r1[l] > 1.5 * r0[l]) { g = g sep l " " times(r1[l] / r0[l]); sep = ", " }
-                 printf "%s ([%s](#%s)).\n", g == "" ? "" : "; memory grows for " g, heading, anchor }' "$R/summary.tsv" | sed_labels
+                 printf "%s ([%s](#%s)).\n", g == "" ? "" : "; memory grows for " g, heading, anchor }' "$R/checks.tsv" "$R/summary.tsv" | sed_labels
     done
     for f in $(families_of scaling); do
         q -v f="$f" -v heading="$(fam "$f" heading)" -v anchor="$(anchor "$(fam "$f" heading)")" \

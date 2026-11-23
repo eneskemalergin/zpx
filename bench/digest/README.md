@@ -20,7 +20,7 @@
 - **Right answers:** every compared tool writes the peptides zpx writes under the matching settings, on all 41 checks ([Right answers](#right-answers)).
 - **Speed:** zpx digests the human proteome in 81.2 ms and the mouse proteome in 82.5 ms, writing every peptide. The fastest other tool, Sage, takes 7x as long ([Speed and memory](#speed-and-memory)).
 - **Memory:** zpx peaks at 1.2 MiB; the other tools peak at 27x to 106x as much.
-- **Missed cleavages:** from 0 to 3, zpx's time grows 2.5x with the peptides it writes and its memory stays at 1.2 MiB ([Missed cleavages](#missed-cleavages)).
+- **Missed cleavages:** from 0 to 3, zpx's time grows 2.5x for 6.2x as many peptides, and its memory stays at 1.2 MiB ([Missed cleavages](#missed-cleavages)).
 - **Database size:** from 1 MiB to 275 MiB of Swiss-Prot, zpx peaks at 1.3 MiB at every size; Sage grows from 4.7 MiB to 619 MiB ([Database size](#database-size)).
 - **Semi-specific digestion:** zpx takes 900 ms and 1.2 MiB on the Human proteome; the fastest other tool, Sage, takes 11x as long ([Semi-specific digestion](#semi-specific-digestion)).
 - **Peptidoforms:** zpx takes 461 ms and 1.8 MiB on the Human proteome; the fastest other tool, pyOpenMS, takes 38x as long ([Peptidoforms](#peptidoforms)).

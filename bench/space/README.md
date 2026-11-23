@@ -20,7 +20,7 @@
 - **Right answers:** every compared tool writes the peptidoforms zpx writes under the matching settings, on all 9 checks ([Right answers](#right-answers)).
 - **Speed:** zpx builds the search space of the human proteome in 1.68 s and the mouse proteome in 1.71 s, every target peptidoform and its decoy written. The fastest other tool, Sage, takes 11x as long ([Speed and memory](#speed-and-memory)).
 - **Memory:** zpx peaks at 22.1 MiB; the other tools peak at 96x to 99x as much.
-- **Variable modifications:** from 0 to 3, zpx's time grows 1.3x with the peptidoforms it writes and its memory stays at 22.2 MiB ([Variable modifications](#variable-modifications)).
+- **Variable modifications:** from 0 to 3, zpx's time grows 1.3x for 1.5x as many peptidoforms, and its memory stays at 22.2 MiB ([Variable modifications](#variable-modifications)).
 - **Database size:** from 1 MiB to 10 MiB of Swiss-Prot, zpx peaks at 11.8 MiB to 21.8 MiB; Sage grows from 176 MiB to 1,530 MiB ([Database size](#database-size)).
 - **Malformed input:** zpx is right on 33 of 33 edge inputs. Other tools accept malformed inputs and exit 0: Sage 7. Sage crashes on 6.
 - **Where zpx is not fastest or smallest:** nowhere. On every timed input, every other tool takes longer and peaks higher.
