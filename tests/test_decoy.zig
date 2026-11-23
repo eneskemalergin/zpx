@@ -370,6 +370,43 @@ fn namedLetters(rule: rules.Rule, buffer: *[28]u8) []const u8 {
     return buffer[0 .. len + 2];
 }
 
+test "[regression] - [entrapment]: a rule file with more than 128 residue sets still shuffles within its exact groups" {
+    const allocator = std.testing.allocator;
+    const accept = comptime blk: {
+        var text: []const u8 = "";
+        for (0..64) |index| text = text ++ std.fmt.comptimePrint("{s}{{\"before\": [\"K\"], \"after\": [\"P\"]}}", .{if (index == 0) "" else ", "});
+        break :blk text;
+    };
+    const document = "{\"schema\": \"zpx.rule.v1\", \"name\": \"many-sets\", \"kind\": \"context\", \"alphabet\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ\", \"boundary\": \"internal\", \"accept\": [" ++ accept ++ "], \"reject\": [{\"after\": [\"D\"]}]}";
+    var owned = try rules.file.compile(allocator, document, null);
+    defer owned.deinit();
+
+    const target = "MSGTAVLDEKPGHRLPWNQSTYVACDEFGIKPLMNPRSTVWYAGKLPDEMRSTVAGLPEKTGSAVNLLRDPWEQSKPLAHVTG";
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var entrapper = try decoy.Entrapper.init(allocator, owned.rule, 6, 1, &scratch, decoy.Entrapper.BLOOM_MAX_BITS);
+    defer entrapper.deinit();
+    try entrapper.addTargetSide(target);
+    const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = target };
+    try entrapper.addTarget(record);
+    try entrapper.begin();
+    const made = try entrapper.make(record, 1);
+    try std.testing.expect(!std.mem.eql(u8, target, made));
+    const finder = cleavage.SiteFinder.init(owned.rule);
+    var target_sites: [target.len]usize = undefined;
+    var made_sites: [target.len]usize = undefined;
+    const target_count = finder.find(target, &target_sites);
+    try std.testing.expectEqualSlices(usize, target_sites[0..target_count], made_sites[0..finder.find(made, &made_sites)]);
+    var target_letters: [26]u32 = @splat(0);
+    var made_letters: [26]u32 = @splat(0);
+    for (target) |byte| target_letters[byte - 'A'] += 1;
+    for (made) |byte| made_letters[byte - 'A'] += 1;
+    try std.testing.expectEqualSlices(u32, &target_letters, &made_letters);
+
+    var generator = random.Generator.init(21);
+    try expectEntrapmentKeepsSites(owned.rule, &generator);
+}
+
 test "[unit] - [entrapment]: a piece whose every arrangement is a target piece stays the target's" {
     const allocator = std.testing.allocator;
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);

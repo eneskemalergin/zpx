@@ -165,38 +165,27 @@ pub const Classes = struct {
 
     const fixed: u8 = 0xff;
 
+    // A class's id is its lowest letter, so shuffleWithinClasses draws the classes in a fixed order.
     pub fn init(rule: rules.Rule) Classes {
-        const Signatures = struct {
-            of: [26]u128 = @splat(0),
-            bit: u8 = 0,
-            exact: bool = true,
+        const Refinement = struct {
+            of: [26]u8 = @splat(0),
 
-            fn add(self: *@This(), members: residue.Set) void {
-                if (self.bit == 128) {
-                    self.exact = false;
-                    return;
+            fn refine(self: *@This(), members: residue.Set) void {
+                var keys: [26]u8 = undefined;
+                for (&keys, self.of, 0..) |*key, class, letter| key.* = class * 2 + @intFromBool(members.contains(@intCast('A' + letter)));
+                var next: [26]u8 = undefined;
+                for (&next, 0..) |*class, letter| {
+                    class.* = for (0..letter) |earlier| {
+                        if (keys[earlier] == keys[letter]) break next[earlier];
+                    } else @intCast(letter);
                 }
-                for (0..26) |letter| {
-                    if (members.contains(@intCast('A' + letter))) self.of[letter] |= @as(u128, 1) << @intCast(self.bit);
-                }
-                self.bit += 1;
+                self.of = next;
             }
         };
-        var collected: Signatures = .{};
-        rule.forEachSet(&collected, Signatures.add);
-        const signatures = collected.of;
-        const exact = collected.exact;
+        var refinement: Refinement = .{};
+        rule.forEachSet(&refinement, Refinement.refine);
         var classes: Classes = .{ .of = @splat(fixed) };
-        var count: u8 = 0;
-        for (0..26) |letter| {
-            const class = if (!exact) null else for (0..letter) |earlier| {
-                if (signatures[earlier] == signatures[letter]) break classes.of['A' + earlier];
-            } else null;
-            classes.of['A' + letter] = class orelse blk: {
-                count += 1;
-                break :blk count - 1;
-            };
-        }
+        for (refinement.of, 0..) |class, letter| classes.of['A' + letter] = class;
         return classes;
     }
 };
