@@ -931,7 +931,7 @@ test "[integration] - [decoy job]: roles decide decoys and where records are cou
 
     const decoys = try runRole(input, .decoy, .{}, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">rev_C1 keratin\nAKR\n>rev_D0\nKA\n", decoys.output);
-    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5 }, decoys.counts.read.get(.decoy));
+    try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 2 }, decoys.counts.read.get(.decoy));
 }
 
 test "[failure] - [decoy job]: refuses more inputs or copies than the report holds, and an analysis without duplicates" {

@@ -674,6 +674,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         }
         try generator.finish();
     }
+        output.counts.of(.decoy, .read).decoys += 1;
 
     var result: Result = .{};
     const output = Output{ .writer = writer, .counts = &result.counts, .analysis = job.analysis };
