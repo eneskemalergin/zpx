@@ -65,16 +65,21 @@ pub const Checker = struct {
         for (COMMON_TAGS) |tag| checker.addTag(tag);
         for (extra_tags) |tag| {
             try decoy.checkTag(tag);
-            if (checker.tag_count == MAX_TAGS) return error.TooManyTags;
+            if (checker.tag_count == MAX_TAGS and !checker.holds(.{ .text = tag })) return error.TooManyTags;
             checker.addTag(.{ .text = tag });
         }
         return checker;
     }
 
-    fn addTag(self: *Checker, tag: Tag) void {
+    fn holds(self: *const Checker, tag: Tag) bool {
         for (self.tags[0..self.tag_count]) |existing| {
-            if (existing.position == tag.position and std.mem.eql(u8, existing.text, tag.text)) return;
+            if (existing.position == tag.position and std.mem.eql(u8, existing.text, tag.text)) return true;
         }
+        return false;
+    }
+
+    fn addTag(self: *Checker, tag: Tag) void {
+        if (self.holds(tag)) return;
         const bit = @as(u64, 1) << @intCast(self.tag_count);
         switch (tag.position) {
             .prefix => self.starting[tag.text[0]] |= bit,

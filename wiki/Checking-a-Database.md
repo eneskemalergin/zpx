@@ -187,7 +187,7 @@ The counts are exact. A hash is a number computed from a record's bytes, and rec
 
 ## Decoy tags
 
-`check` looks for the common decoy tags: the prefixes `rev_`, `REV_`, `DECOY_`, `decoy_`, `XXX_`, `##`, `shuffled_`, and `random_`, and the suffixes `_REVERSED`, `-REVERSED`, `_reversed`, `_DECOY`, `_decoy`, `_shuffled`, and `_random`. `--tag TEXT` adds a prefix of your own. Up to 16 distinct extra prefixes are held. A repeat of one adds nothing, but once 16 are held, any further `--tag` is refused, a repeat included (`error: too many tags`, exit 2). A tag is 1 to 64 bytes with no space or control byte.
+`check` looks for the common decoy tags: the prefixes `rev_`, `REV_`, `DECOY_`, `decoy_`, `XXX_`, `##`, `shuffled_`, and `random_`, and the suffixes `_REVERSED`, `-REVERSED`, `_reversed`, `_DECOY`, `_decoy`, `_shuffled`, and `_random`. `--tag TEXT` adds a prefix of your own. Up to 16 distinct extra prefixes are held. A repeat of one adds nothing and is always accepted; a 17th distinct prefix is refused (`error: too many tags`, exit 2). A tag is 1 to 64 bytes with no space or control byte.
 
 A tag that is found is counted and reported. It moves no record, unless `--decoy-tag` declares it for [the peptide section](#peptides). Save this as `target-decoy.fasta`:
 

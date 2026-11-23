@@ -52,7 +52,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 
 - The declarations of one job share 4 KiB of text.
 - An entrapment piece still equal to a target-side piece after 20 draws keeps the target's residues; the report counts it as `pieces_kept` ([Decoys](Decoys#entrapment)).
-- A `--tag` that repeats a tag `check` already has adds nothing, but once 16 extra prefixes are in place any further `--tag` is refused, a repeat included.
+- A `--tag` that repeats a tag `check` already holds adds nothing, so it is accepted even when 16 extra prefixes are held. A 17th distinct extra prefix is refused.
 - A tag may not hold a space, a tab, or a control byte.
 - A rule file holds at most 64 accepted alternatives, 128 patterns in all, and 8 positions on each side of a pattern. Its name is 1 to 128 bytes with no ASCII whitespace or control byte, and may not be a catalog profile's name or `custom`.
 

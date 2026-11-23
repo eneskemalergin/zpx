@@ -576,7 +576,7 @@ Status 2. A command takes at most 64 inputs, counting targets, contaminants, ent
 
 ### `too many tags`
 
-Status 2. `check` has built-in tags and takes up to 16 `--tag` values in addition. The 17th is refused.
+Status 2. `check` has built-in tags and takes up to 16 distinct `--tag` values in addition. A repeat of one of them is accepted; a 17th distinct value is refused.
 
 ### `custom rule residue set is too long`
 

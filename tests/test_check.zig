@@ -364,6 +364,23 @@ test "[failure] - [check]: refuses an invalid extra tag and standard input twice
     try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{ stdin, stdin })), &.{}, null, null, &spill_area, &writer, &failure));
 }
 
+test "[edge] - [check]: a repeated extra tag is accepted at the cap, and a 17th distinct tag is refused" {
+    const allocator = std.testing.allocator;
+    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer spill_area.deinit();
+    var names: [17][4]u8 = undefined;
+    var tags: [17][]const u8 = undefined;
+    for (&names, &tags, 0..) |*name, *tag, index| tag.* = std.fmt.bufPrint(name, "t{d}_", .{index}) catch unreachable;
+
+    var at_cap = tags;
+    at_cap[16] = tags[5];
+    var repeated = try check.Checker.init(allocator, &at_cap, null, null, &spill_area);
+    defer repeated.deinit();
+    try std.testing.expectEqual(check.MAX_TAGS, repeated.tag_count);
+
+    try std.testing.expectError(error.TooManyTags, check.Checker.init(allocator, &tags, null, null, &spill_area));
+}
+
 test "[failure] - [check command]: rejects incomplete and repeated requests" {
     const cases = [_]struct { args: []const []const u8, err: anyerror }{
         .{ .args = &.{}, .err = error.MissingInput },
