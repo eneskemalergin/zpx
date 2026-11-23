@@ -71,6 +71,7 @@ pub const Failure = struct {
     byte: ?u8 = null,
     cause: ?anyerror = null,
     record: ?usize = null,
+    tag: ?[]const u8 = null,
 };
 
 pub const Opened = struct {

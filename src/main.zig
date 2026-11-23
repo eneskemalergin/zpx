@@ -202,7 +202,7 @@ const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.IlMassMismatch, .usage, "identity il needs I and L to weigh the same after fixed modifications" },
     .{ error.PeptideTooLong, .failure, "a peptide of the space is longer than 65,534 residues" },
     .{ error.PlanMismatch, .failure, "internal error: the build differs from its plan" },
-    .{ error.TaggedInput, .failure, "input record already carries the decoy tag" },
+    .{ error.TaggedInput, .failure, "input record already carries a decoy tag" },
     .{ error.ReportWriteFailed, .failure, "cannot write report" },
     .{ error.InputOpenFailed, .failure, "cannot open FASTA input" },
     .{ error.InputChangedDuringCheck, .failure, "an input changed between the check's two reads" },
@@ -449,7 +449,7 @@ test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
     const result = try runForTest(&.{ "decoy", input_path }, &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.failure, result.exit_code);
     var expected_buffer: [512]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buffer, "error: input record already carries the decoy tag: \"rev_\"\n  source: \"{f}\"\n  record: 1\n", .{std.zig.fmtString(input_path)});
+    const expected = try std.fmt.bufPrint(&expected_buffer, "error: input record already carries a decoy tag: \"rev_\"\n  source: \"{f}\"\n  record: 1\n", .{std.zig.fmtString(input_path)});
     try std.testing.expectEqualStrings(expected, result.stderr);
 }
 

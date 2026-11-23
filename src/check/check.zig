@@ -11,17 +11,7 @@ const spill = @import("spill");
 
 const Definition = @import("definition").Definition;
 
-pub const Tag = struct {
-    text: []const u8,
-    position: enum { prefix, suffix } = .prefix,
-
-    pub fn matches(tag: Tag, identifier: []const u8) bool {
-        return switch (tag.position) {
-            .prefix => std.mem.startsWith(u8, identifier, tag.text),
-            .suffix => std.mem.endsWith(u8, identifier, tag.text),
-        };
-    }
-};
+pub const Tag = decoy.Tag;
 
 pub const MAX_TAGS = COMMON_TAGS.len + 16;
 
@@ -467,23 +457,7 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
     try writer.writeByte('\n');
 }
 
-const COMMON_TAGS = [_]Tag{
-    .{ .text = "rev_" },
-    .{ .text = "REV_" },
-    .{ .text = "DECOY_" },
-    .{ .text = "decoy_" },
-    .{ .text = "XXX_" },
-    .{ .text = "##" },
-    .{ .text = "shuffled_" },
-    .{ .text = "random_" },
-    .{ .text = "_REVERSED", .position = .suffix },
-    .{ .text = "-REVERSED", .position = .suffix },
-    .{ .text = "_reversed", .position = .suffix },
-    .{ .text = "_DECOY", .position = .suffix },
-    .{ .text = "_decoy", .position = .suffix },
-    .{ .text = "_shuffled", .position = .suffix },
-    .{ .text = "_random", .position = .suffix },
-};
+const COMMON_TAGS = decoy.COMMON_TAGS;
 
 const MAX_EXAMPLES = 20;
 

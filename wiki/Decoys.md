@@ -190,7 +190,7 @@ The same report fields are written for your own database and settings ([The repo
 
 - `--tag TEXT` sets what a decoy's identifier starts with. The default is `rev_`.
 - `--order` sets how records are written: `interleaved` (each target, then its decoy; the default), `targets-first` (every target-side record, then every decoy), or `decoys-only`.
-- `--tagged` decides what happens to a target-side record (a target, a contaminant, or an entrapment protein) whose identifier starts with the `--tag` text. The default, `fail`, stops the job, so a database that already holds decoys with the default tag is not decoyed a second time:
+- `--tagged` decides what happens to a target-side record (a target, a contaminant, or an entrapment protein) whose identifier already carries a decoy tag: the `--tag` text, or one of the common tags `check` knows ([Decoy tags](Checking-a-Database#decoy-tags)). The default, `fail`, stops the job, so a database that already holds decoys is not decoyed a second time:
 
 <!-- file: earlier.fasta -->
 ```text
@@ -202,7 +202,7 @@ ACDEFGHIKLMNPQRSTVWY
 
 ```console
 $ zpx decoy earlier.fasta > out.fasta; echo $?
-error: input record already carries the decoy tag: "rev_"
+error: input record already carries a decoy tag: "rev_"
   source: "earlier.fasta"
   record: 1
 1
@@ -210,35 +210,21 @@ error: input record already carries the decoy tag: "rev_"
 
 The record number counts from 0, so `record: 1` is the second record of the file. A failed run can leave partial output in the file it wrote, so discard that file.
 
-The guard checks only the text of `--tag`. With the default tag, a record named `DECOY_P1` or `P9_decoy` is decoyed like any other:
+The guard also knows the common tags, so a record named `DECOY_P1` or `P9_decoy` stops the job under the default tag too, and the message names the tag it found:
 
 <!-- file: td.fasta -->
 ```text
->DECOY_P1 example protein
+>P1 example protein
 MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
->P9_decoy example protein
+>DECOY_P1 example protein
 MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
 ```
 
 ```console
-$ zpx decoy td.fasta
->DECOY_P1 example protein
-MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
->rev_DECOY_P1 example protein
-RTLDAKFSWGRLNMTQKVYEAPRCEDLKGSM
->P9_decoy example protein
-MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
->rev_P9_decoy example protein
-RTLDAKFSWGRLNMTQKVYEAPRCEDLKGSM
-```
-
-With `--tag DECOY_`, the same file stops at its first record, because that record's identifier starts with the tag:
-
-```console
-$ zpx decoy td.fasta --tag DECOY_ > out.txt; echo $?
-error: input record already carries the decoy tag: "DECOY_"
+$ zpx decoy td.fasta > out.txt; echo $?
+error: input record already carries a decoy tag: "DECOY_"
   source: "td.fasta"
-  record: 0
+  record: 1
 1
 ```
 

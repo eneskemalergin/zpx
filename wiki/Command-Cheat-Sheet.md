@@ -141,7 +141,7 @@ zpx decoy INPUT... [RULE] [options]
 - `reverse-switch` and `pseudo-reverse` refuse a rule with no single cleavage side: one whose patterns do not all reach further on the same side of the bond, such as `formic-acid` (cuts after and before D) or `hydroxylamine` (N\|G, one residue each way).
 - `--seed` is refused unless the method is `shuffle` or `--entrapment-copies` is given.
 - `--keep-initiator` is refused unless the method is `reverse` or `shuffle`.
-- `--tagged fail` stops the run with exit 1 at the first target-side record (see [input roles](#shared-options)) whose identifier starts with the `--tag` text. Output written before it may be partial. `--tagged pass` writes that record as a target, makes no decoy of it, and counts it under `tagged_records` in the report.
+- `--tagged fail` stops the run with exit 1 at the first target-side record (see [input roles](#shared-options)) whose identifier already carries a decoy tag: the `--tag` text, or one of the [common tags](Checking-a-Database#decoy-tags). Output written before it may be partial. `--tagged pass` writes that record as a target, makes no decoy of it, and counts it under `tagged_records` in the report.
 - `--report` writes a JSON document with the settings, the records and residues read per role, the decoys written, and the tagged records. With `--overlap`, it adds a peptide section and a duplicates section. `--overlap` takes a definition file, and every record read and decoy written is digested under it.
 - `--entrapment-tag` needs `--entrapment-copies`, and `--overlap` needs `--report`.
 - A `-` input, in any role, is refused with `--order targets-first` or `--entrapment-copies`.

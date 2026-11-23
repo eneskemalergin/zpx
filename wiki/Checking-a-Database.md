@@ -216,13 +216,13 @@ $ zpx check target-decoy.fasta | jq .decoy_tags
 
 ```console
 $ zpx decoy target-decoy.fasta > decoys.fasta; echo $?
-error: input record already carries the decoy tag: "rev_"
+error: input record already carries a decoy tag: "rev_"
   source: "target-decoy.fasta"
   record: 1
 1
 ```
 
-Record numbers count from 0, so `record: 1` is `rev_P1`. A record with a different tag is not refused, so a file of `DECOY_` records is decoyed again with the default. Save this as `decoy-tag.fasta`:
+Record numbers count from 0, so `record: 1` is `rev_P1`. `decoy` knows the same common tags as `check`, so a record with another of them is refused too, and the message names it. Save this as `decoy-tag.fasta`:
 
 <!-- file: decoy-tag.fasta -->
 ```text
@@ -231,14 +231,12 @@ RTLDAFKSWGRLNMTQKVYEAPRCEDLKGSM
 ```
 
 ```console
-$ zpx decoy decoy-tag.fasta
->DECOY_P1 decoy
-RTLDAFKSWGRLNMTQKVYEAPRCEDLKGSM
->rev_DECOY_P1 decoy
-MSGKLDECRPAEYVKQTMNLRGWSKFADLTR
+$ zpx decoy decoy-tag.fasta > out.txt; echo $?
+error: input record already carries a decoy tag: "DECOY_"
+  source: "decoy-tag.fasta"
+  record: 0
+1
 ```
-
-The decoy of `DECOY_P1` is named `rev_DECOY_P1`. Pass `--tag DECOY_` to have `decoy` refuse such a file instead.
 
 ## Peptides
 

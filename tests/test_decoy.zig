@@ -882,10 +882,11 @@ test "[integration] - [decoy job]: stops at tagged records unless told to pass t
     var decoyer = try decoy.Decoyer.init(std.testing.allocator, .{});
     defer decoyer.deinit();
     var writer = std.Io.Writer.fixed(&buffer);
-    var failed: u32 = 99;
+    var failed: decoy.TaggedRecord = .{ .record = 99 };
     var counts: decoy.Counts = .{};
     try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, null, &reader, .target, .interleaved, .{ .writer = &writer, .counts = &counts }, &failed));
-    try std.testing.expectEqual(@as(u32, 1), failed);
+    try std.testing.expectEqual(@as(u32, 1), failed.record);
+    try std.testing.expectEqualStrings("rev_", failed.tag);
 
     const passed = try runJob(input, .{ .tagged = .pass }, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">P1\nAK\n>rev_P1\nKA\n>rev_P0 kept\nKA\n>P2\nCD\n>rev_P2\nDC\n", passed.output);
@@ -894,6 +895,27 @@ test "[integration] - [decoy job]: stops at tagged records unless told to pass t
 
     const only = try runJob(input, .{ .tagged = .pass }, .decoys, &buffer);
     try std.testing.expectEqualStrings(">rev_P1\nKA\n>rev_P2\nDC\n", only.output);
+}
+
+test "[regression] - [decoy job]: stops at a record carrying a common decoy tag other than its own" {
+    var buffer: [512]u8 = undefined;
+    for ([_][2][]const u8{ .{ ">P1\nAK\n>DECOY_P2\nKA\n", "DECOY_" }, .{ ">P1\nAK\n>P2_REVERSED\nKA\n", "_REVERSED" } }) |case| {
+        var source = std.Io.Reader.fixed(case[0]);
+        var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
+        defer reader.deinit();
+        var decoyer = try decoy.Decoyer.init(std.testing.allocator, .{});
+        defer decoyer.deinit();
+        var writer = std.Io.Writer.fixed(&buffer);
+        var failed: decoy.TaggedRecord = .{};
+        var counts: decoy.Counts = .{};
+        try std.testing.expectError(error.TaggedInput, decoy.writeReader(&decoyer, null, &reader, .target, .interleaved, .{ .writer = &writer, .counts = &counts }, &failed));
+        try std.testing.expectEqual(@as(u32, 1), failed.record);
+        try std.testing.expectEqualStrings(case[1], failed.tag);
+    }
+
+    const passed = try runJob(">P1\nAK\n>DECOY_P2\nKA\n", .{ .tagged = .pass }, .interleaved, &buffer);
+    try std.testing.expectEqualStrings(">P1\nAK\n>rev_P1\nKA\n>DECOY_P2\nKA\n", passed.output);
+    try std.testing.expectEqual(@as(usize, 1), passed.counts.tagged);
 }
 
 test "[integration] - [decoy job]: shuffled decoys depend on each record's content, not its position" {

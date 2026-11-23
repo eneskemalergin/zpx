@@ -168,7 +168,7 @@ The table lists the 86 messages of the error table in `src/main.zig`, with the s
 | `invalid FASTA identifier byte` | 1 | FASTA input |
 | `invalid FASTA description byte` | 1 | FASTA input |
 | `invalid FASTA sequence byte` | 1 | FASTA input |
-| `input record already carries the decoy tag` | 1 | FASTA input |
+| `input record already carries a decoy tag` | 1 | FASTA input |
 | `an input changed between the check's two reads` | 1 | FASTA input |
 | `scratch directory failed` | 1 | scratch and output |
 | `cannot write report` | 1 | scratch and output |
@@ -745,7 +745,7 @@ record  identifier  start  end  missed  peptide
 0       P1          21     26   0       GWSFK
 0       P1          26     31   0       ADLTR
 $ zpx decoy example-tagged.fasta > /dev/null; echo $?
-error: input record already carries the decoy tag: "rev_"
+error: input record already carries a decoy tag: "rev_"
   source: "example-tagged.fasta"
   record: 1
 1
@@ -820,9 +820,9 @@ Status 1. The description, the text after the identifier, holds a control byte (
 
 Status 1. A sequence line holds a byte that is not a letter, such as `*`, or a space between two letters. Spaces and tabs at the start and end of a line are skipped. The rows of the records before the bad one are written. The bad record's rows are not, and the reader stops there, as the run above shows.
 
-### `input record already carries the decoy tag`
+### `input record already carries a decoy tag`
 
-Status 1. `decoy` refuses a record from a target or contaminant input whose identifier starts with the `--tag` prefix, which is `rev_` by default. The guard looks only at that prefix, so under the default a record named `DECOY_...` is decoyed again. Pass `--tagged pass` to carry tagged records through without making decoys of them, or remove them from the input. `record` is the zero-based number of the record.
+Status 1. `decoy` refuses a record from a target-side input whose identifier already carries a decoy tag: the `--tag` prefix (`rev_` by default), or one of the common tags `check` knows ([Decoy tags](Checking-a-Database#decoy-tags)). The quoted value is the tag the record carries. Pass `--tagged pass` to carry tagged records through without making decoys of them, or remove them from the input. `record` is the zero-based number of the record.
 
 ### `an input changed between the check's two reads`
 

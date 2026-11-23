@@ -560,6 +560,64 @@ pub fn checkTag(tag: []const u8) error{InvalidTag}!void {
     }
 }
 
+pub const Tag = struct {
+    text: []const u8,
+    position: enum { prefix, suffix } = .prefix,
+
+    pub fn matches(tag: Tag, identifier: []const u8) bool {
+        return switch (tag.position) {
+            .prefix => std.mem.startsWith(u8, identifier, tag.text),
+            .suffix => std.mem.endsWith(u8, identifier, tag.text),
+        };
+    }
+};
+
+pub const COMMON_TAGS = [_]Tag{
+    .{ .text = "rev_" },
+    .{ .text = "REV_" },
+    .{ .text = "DECOY_" },
+    .{ .text = "decoy_" },
+    .{ .text = "XXX_" },
+    .{ .text = "##" },
+    .{ .text = "shuffled_" },
+    .{ .text = "random_" },
+    .{ .text = "_REVERSED", .position = .suffix },
+    .{ .text = "-REVERSED", .position = .suffix },
+    .{ .text = "_reversed", .position = .suffix },
+    .{ .text = "_DECOY", .position = .suffix },
+    .{ .text = "_decoy", .position = .suffix },
+    .{ .text = "_shuffled", .position = .suffix },
+    .{ .text = "_random", .position = .suffix },
+};
+
+// Each table holds, per byte, the common tags whose first (prefix) or last (suffix) byte it is,
+// so an identifier is compared only with the tags its own first and last bytes can match.
+const common_by_byte = blk: {
+    var starting: [256]u16 = @splat(0);
+    var ending: [256]u16 = @splat(0);
+    for (COMMON_TAGS, 0..) |common, index| switch (common.position) {
+        .prefix => starting[common.text[0]] |= 1 << index,
+        .suffix => ending[common.text[common.text.len - 1]] |= 1 << index,
+    };
+    break :blk .{ starting, ending };
+};
+
+pub fn alreadyTagged(tag: []const u8, identifier: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, identifier, tag)) return tag;
+    if (identifier.len == 0) return null;
+    var candidates = common_by_byte[0][identifier[0]] | common_by_byte[1][identifier[identifier.len - 1]];
+    while (candidates != 0) : (candidates &= candidates - 1) {
+        const common = COMMON_TAGS[@ctz(candidates)];
+        if (common.matches(identifier)) return common.text;
+    }
+    return null;
+}
+
+pub const TaggedRecord = struct {
+    record: u32 = 0,
+    tag: []const u8 = "",
+};
+
 pub const Output = struct {
     writer: *std.Io.Writer,
     counts: *Counts,
@@ -577,7 +635,7 @@ pub fn writeReader(
     role: inputs.Role,
     pass: Pass,
     output: Output,
-    failed_record: ?*u32,
+    failed: ?*TaggedRecord,
 ) !void {
     std.debug.assert(role != .decoy);
     const options = decoyer.options;
@@ -587,9 +645,9 @@ pub fn writeReader(
     const decoyed = role != .contaminant or options.contaminant_decoys;
     while (try reader.next()) |record| {
         if (counting) try counts.add(role, .read, record.sequence.len);
-        if (inputs.movedByTag(options.tag, record.identifier)) {
+        if (alreadyTagged(options.tag, record.identifier)) |found| {
             if (options.tagged == .fail) {
-                if (failed_record) |slot| slot.* = record.number;
+                if (failed) |slot| slot.* = .{ .record = record.number, .tag = found };
                 return error.TaggedInput;
             }
             if (counting) {
@@ -616,6 +674,7 @@ pub fn writeReader(
 pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !void {
     while (try reader.next()) |record| {
         try output.counts.add(.decoy, .read, record.sequence.len);
+        output.counts.of(.decoy, .read).decoys += 1;
         const prefix = if (std.mem.startsWith(u8, record.identifier, tag)) "" else tag;
         try fasta.writeRecord(output.writer, &.{ prefix, record.identifier }, record.description, record.sequence);
         try output.analyze(.decoy, prefix, record.identifier, record.sequence);
@@ -666,7 +725,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
                 }) |record| {
                     if (target_side) {
                         try generator.addTargetSide(record.sequence);
-                    } else if (!inputs.movedByTag(job.options.tag, record.identifier)) {
+                    } else if (alreadyTagged(job.options.tag, record.identifier) == null) {
                         try generator.addTarget(record);
                     }
                 }
@@ -674,7 +733,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         }
         try generator.finish();
     }
-        output.counts.of(.decoy, .read).decoys += 1;
 
     var result: Result = .{};
     const output = Output{ .writer = writer, .counts = &result.counts, .analysis = job.analysis };
@@ -689,9 +747,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
             if (input.role == .decoy) continue;
             var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
             defer opened.deinit();
-            var failed_record: u32 = 0;
-            writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed_record) catch |err| {
-                if (err == error.TaggedInput) failure.* = .{ .input = index, .record = failed_record };
+            var failed: TaggedRecord = .{};
+            writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed) catch |err| {
+                if (err == error.TaggedInput) failure.* = .{ .input = index, .record = failed.record, .tag = failed.tag };
                 if (opened.failure(index)) |found| failure.* = found;
                 return err;
             };
