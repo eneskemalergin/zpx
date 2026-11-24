@@ -1127,6 +1127,9 @@ pub const Iterator = struct {
     scratch: std.ArrayList(u8) = .empty,
     collision_target: usize = 0,
     slice: usize = 0,
+    // Advances whenever the buffers an entry borrows are refilled, so `Occurrences.same` never
+    // compares with an entry whose run has since been replaced.
+    generation: usize = 0,
     current: Slice = .{ .min = 0, .max = 0, .spans = 0 },
     bucket: usize = 0,
     position: usize = 0,
@@ -1191,6 +1194,7 @@ pub const Iterator = struct {
         while (self.emit_at == self.emission.items.len) {
             if (self.crowded != null) {
                 try self.nextCrowdedBatch();
+                self.generation += 1;
             } else if (self.large != null) {
                 try self.nextBatch();
             } else if (self.position < self.items.items.len) {
@@ -1198,6 +1202,7 @@ pub const Iterator = struct {
             } else if (self.slice < self.space.slices.items.len) {
                 try self.buildSlice(self.slice);
                 self.slice += 1;
+                self.generation += 1;
             } else return false;
         }
         return true;
@@ -1210,7 +1215,7 @@ pub const Iterator = struct {
     fn entry(self: *const Iterator, run: *const Run, index: u32) Entry {
         if (self.crowded != null) return self.diskEntry(run, index);
         const items = self.items.items[run.start..][0..run.len];
-        const occurrences: Occurrences = .{ .items = items, .mask = run.ends_present, .count = items.len, .slice = self, .generation = self.slice };
+        const occurrences: Occurrences = .{ .items = items, .mask = run.ends_present, .count = items.len, .slice = self, .generation = self.generation };
         if (run.single) {
             return .{
                 .id = self.group_id + run.first,
@@ -2291,7 +2296,7 @@ pub const Iterator = struct {
             .mass = form.mass,
             .pair = if (form.pair == NO_PAIR) null else self.pair_base + form.pair,
             .collision = run.collision,
-            .occurrences = .{ .items = &.{}, .mask = form.mask, .count = @intCast(count), .slice = self, .generation = self.slice, .disk = disk },
+            .occurrences = .{ .items = &.{}, .mask = form.mask, .count = @intCast(count), .slice = self, .generation = self.generation, .disk = disk },
         };
     }
 
@@ -3914,6 +3919,64 @@ test "[property] - [search space]: one exact peptide mass past a slice, sorted o
         defer allocator.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
     };
+}
+
+test "[property] - [search space]: occurrences that compare the same give the same spread, across crowded batches" {
+    const allocator = std.testing.allocator;
+    const plan = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
+    const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .modifications = &plan, .max_variable = 1 }, null);
+    // Every order of MAGS is one protein of one mass, so one crowded mass holds 24 runs of two
+    // forms each, named by identifiers of different lengths.
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    var record: usize = 0;
+    for ("MAGS") |a| for ("MAGS") |b| for ("MAGS") |c| for ("MAGS") |d| {
+        const peptide = [4]u8{ a, b, c, d };
+        var sorted = peptide;
+        std.mem.sort(u8, &sorted, {}, std.sort.asc(u8));
+        if (!std.mem.eql(u8, &sorted, "AGMS")) continue;
+        try text.writer.print(">{s}{d}\n{s}\n", .{ ("x" ** 9)[0 .. record % 9 + 1], record, &peptide });
+        record += 1;
+    };
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(parent);
+    var reused: usize = 0;
+    for ([_]usize{ 1, 2, 3, 5, 8 }) |group_forms| {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .{ .disk = parent });
+        defer scratch.deinit();
+        var built = try Space.initTuned(allocator, &settings, &scratch, .{ .layout = .arena, .capacity = 2, .sort_bytes = 1024, .spool_buffer = 64, .group_forms = group_forms });
+        defer built.deinit();
+        var source = std.Io.Reader.fixed(text.written());
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, .target);
+        var entries = try built.iterator();
+        defer entries.deinit();
+        // A table writer keeps the last spread while entries compare the same, as `zpx space` does.
+        var cached: Spread = undefined;
+        var last: ?Occurrences = null;
+        var crowded: usize = 0;
+        while (try entries.next()) |entry| {
+            if (entry.occurrences.disk != null) crowded += 1;
+            const fresh = entry.occurrences.spread();
+            if (last == null or !last.?.same(entry.occurrences)) {
+                cached = fresh;
+                last = entry.occurrences;
+                continue;
+            }
+            reused += 1;
+            try std.testing.expectEqual(fresh.records, cached.records);
+            try std.testing.expectEqual(fresh.first, cached.first);
+            try std.testing.expectEqual(fresh.holder.input, cached.holder.input);
+            try std.testing.expectEqual(fresh.holder.ordinal, cached.holder.ordinal);
+            try std.testing.expectEqualStrings(fresh.holder.identifier, cached.holder.identifier);
+        }
+        _ = try entries.finish();
+        try std.testing.expect(crowded > 0);
+    }
+    try std.testing.expect(reused > 0);
 }
 
 test "[property] - [search space]: a pass spools at most its slices' bytes less one, a crowded mass's own slice counted at its size" {
