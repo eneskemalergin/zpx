@@ -66,14 +66,19 @@ pub fn deltaOf(composition: []const Atoms) CompositionError!Delta {
         total += @as(i128, atoms.count) * ELEMENT_PICODALTONS.get(atoms.element);
     }
     if (composition.len == 0) return error.InvalidComposition;
+    return roundPicodaltons(total);
+}
+
+fn roundPicodaltons(total: i128) CompositionError!Delta {
     const magnitude = (@abs(total) + 500) / 1000;
     if (magnitude > std.math.maxInt(Delta)) return error.InvalidComposition;
     const rounded: Delta = @intCast(magnitude);
     return if (total < 0) -rounded else rounded;
 }
 
-pub fn parseFormula(text: []const u8, buffer: []Atoms) CompositionError![]Atoms {
-    var len: usize = 0;
+pub fn formulaDelta(text: []const u8) CompositionError!Delta {
+    var total: i128 = 0;
+    var terms: usize = 0;
     var at: usize = 0;
     while (true) {
         while (at < text.len and text[at] == ' ') at += 1;
@@ -104,19 +109,18 @@ pub fn parseFormula(text: []const u8, buffer: []Atoms) CompositionError![]Atoms 
             if (at == text.len or text[at] != ']') return error.InvalidComposition;
             at += 1;
         }
-        if (len == buffer.len) return error.InvalidComposition;
-        buffer[len] = .{ .element = element, .count = count };
-        len += 1;
+        total = std.math.add(i128, total, @as(i128, count) * ELEMENT_PICODALTONS.get(element)) catch return error.InvalidComposition;
+        terms += 1;
     }
-    if (len == 0) return error.InvalidComposition;
-    return buffer[0..len];
+    if (terms == 0) return error.InvalidComposition;
+    return roundPicodaltons(total);
 }
 
 pub const WATER: Mass = fromComposition(&.{ .{ .element = .H, .count = 2 }, .{ .element = .O, .count = 1 } });
 
 pub const Window = struct {
     min: Mass = 0,
-    max: Mass = std.math.maxInt(Mass),
+    max: ?Mass = null,
 };
 
 pub const Residues = struct {
@@ -134,6 +138,12 @@ pub const Residues = struct {
 
     pub inline fn of(self: *const Residues, letter: u8) Mass {
         return self.masses[letter -% 'A'];
+    }
+
+    pub fn shift(self: *Residues, letter: u8, delta: Delta) error{ResidueWithoutMass}!void {
+        const shifted = @as(i128, self.masses[letter - 'A']) + delta;
+        if (shifted <= 0) return error.ResidueWithoutMass;
+        self.masses[letter - 'A'] = @intCast(shifted);
     }
 };
 
@@ -179,6 +189,11 @@ pub fn formatDaltons(value: Mass, writer: *std.Io.Writer) std.Io.Writer.Error!vo
 }
 
 pub const MAX_DALTONS_TEXT = 21;
+
+pub fn formatDelta(value: Delta, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (value < 0) try writer.writeByte('-');
+    try formatDaltons(@abs(value), writer);
+}
 
 pub fn renderDaltons(value: Mass, out: []u8) usize {
     var text: [MAX_DALTONS_TEXT]u8 = undefined;
@@ -376,6 +391,34 @@ test "[unit] - [mass]: residues stay within 6 nanodaltons of Pyteomics' older el
     }
 }
 
+test "[property] - [mass]: a shift refuses zero or less and leaves the table unchanged, so no entry is ever non-positive" {
+    var prng = std.Random.DefaultPrng.init(0x6d61_7373);
+    const random = prng.random();
+    for (0..2000) |_| {
+        var table = Residues.standard();
+        const letter: u8 = 'A' + random.uintLessThan(u8, 26);
+        const before = table;
+        const delta = random.intRangeAtMost(Delta, -300 * @as(Delta, PER_DALTON), 300 * @as(Delta, PER_DALTON));
+        const expected = @as(i128, before.of(letter)) + delta;
+        if (table.shift(letter, delta)) |_| {
+            try std.testing.expect(expected > 0);
+            try std.testing.expectEqual(@as(Mass, @intCast(expected)), table.of(letter));
+        } else |err| {
+            try std.testing.expectEqual(error.ResidueWithoutMass, err);
+            try std.testing.expect(expected <= 0);
+            try std.testing.expectEqualDeep(before, table);
+        }
+        for (table.masses, 0..) |entry, index| {
+            if (before.masses[index] != 0) try std.testing.expect(entry > 0);
+        }
+    }
+    var exact = Residues.standard();
+    const glycine: Delta = @intCast(exact.of('G'));
+    try std.testing.expectError(error.ResidueWithoutMass, exact.shift('G', -glycine));
+    try exact.shift('G', 1 - glycine);
+    try std.testing.expectEqual(@as(Mass, 1), exact.of('G'));
+}
+
 test "[unit] - [mass]: decimal daltons parse exactly" {
     try std.testing.expectEqual(@as(Mass, 57_021_464_000), try parseDaltons("57.021464"));
     try std.testing.expectEqual(@as(Mass, 500_000_000_000), try parseDaltons("500"));
@@ -423,7 +466,6 @@ test "[unit] - [mass]: compositions sum exactly and round halves away from zero"
 }
 
 test "[unit] - [mass]: formulas follow ProForma's rules, isotopes included" {
-    var buffer: [16]Atoms = undefined;
     const cases = [_]struct { []const u8, Delta }{
         .{ "C12H20O2", 196_146_329_876 },
         .{ "C12 H20 O2", 196_146_329_876 },
@@ -435,8 +477,25 @@ test "[unit] - [mass]: formulas follow ProForma's rules, isotopes included" {
         .{ "C2H3NO", 57_021_463_719 },
         .{ "C1C1H3N1O1", 57_021_463_719 },
     };
-    for (cases) |case| try std.testing.expectEqual(case[1], try deltaOf(try parseFormula(case[0], &buffer)));
+    for (cases) |case| try std.testing.expectEqual(case[1], try formulaDelta(case[0]));
     const bad = [_][]const u8{ "", " ", "c2", "C0", "C-0", "Xx", "[13C2", "[C2]", "[14C]", "[13]", "C2 3", "C+2", "CO-", "Hg2 [2H", "Cl-", "[13C2]]" };
-    for (bad) |text| try std.testing.expectError(error.InvalidComposition, parseFormula(text, &buffer));
-    try std.testing.expectError(error.InvalidComposition, parseFormula("CHNOS", buffer[0..4]));
+    for (bad) |text| try std.testing.expectError(error.InvalidComposition, formulaDelta(text));
+}
+
+test "[edge] - [mass]: a formula of any number of terms resolves, each atom summed once" {
+    const carbons = "C" ** 200;
+    try std.testing.expectEqual(@as(Delta, 2_400_000_000_000), try formulaDelta(carbons));
+    try std.testing.expectEqual(try formulaDelta("C200"), try formulaDelta(carbons));
+    try std.testing.expectEqual(try formulaDelta("C2H3NO"), try formulaDelta("C H C H H N O" ++ " C C-1" ** 80));
+}
+
+test "[unit] - [mass]: signed daltons keep nine decimals" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try formatDelta(-18_010_564_683, &writer);
+    try writer.writeByte(' ');
+    try formatDelta(0, &writer);
+    try writer.writeByte(' ');
+    try formatDelta(1, &writer);
+    try std.testing.expectEqualStrings("-18.010564683 0.000000000 0.000000001", writer.buffered());
 }

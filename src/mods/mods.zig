@@ -11,7 +11,7 @@
 const std = @import("std");
 
 const mass = @import("mass");
-pub const catalog = @import("catalog.zig");
+const catalog = @import("catalog");
 
 pub const MAX_DECLARATIONS = 32;
 pub const MAX_VARIABLE_LIMIT = 5;
@@ -20,44 +20,29 @@ const Delta = mass.Delta;
 
 const MAX_TARGETS = 32;
 
-pub const Where = enum(u3) {
-    anywhere,
-    n_term,
-    c_term,
-    protein_n_term,
-    protein_c_term,
+const Site = catalog.Site;
 
-    fn isN(self: Where) bool {
-        return self == .n_term or self == .protein_n_term;
-    }
+fn sameEnd(position: catalog.Position) [2]catalog.Position {
+    return if (position.isN()) .{ .n_term, .protein_n_term } else .{ .c_term, .protein_c_term };
+}
 
-    fn sameEnd(self: Where) [2]Where {
-        return if (self.isN()) .{ .n_term, .protein_n_term } else .{ .c_term, .protein_c_term };
-    }
-};
-
-pub const Target = struct {
-    where: Where,
-    residue: u8 = 0,
-};
-
-pub const DeclarationError = error{ InvalidModification, UnknownModification };
+pub const DeclarationError = catalog.TermError;
 
 pub const Declaration = struct {
     term: []const u8,
     delta: Delta,
-    record: ?usize = null,
+    record: ?catalog.Record = null,
     positions: []const u8 = "",
-    targets: [MAX_TARGETS]Target = undefined,
+    targets: [MAX_TARGETS]Site = undefined,
     target_count: usize = 0,
     cap: u8 = 0,
 
-    pub fn targetSlice(self: *const Declaration) []const Target {
+    pub fn targetSlice(self: *const Declaration) []const Site {
         return self.targets[0..self.target_count];
     }
 
     pub fn accession(self: *const Declaration) ?u16 {
-        return if (self.record) |index| catalog.accession(index) else null;
+        return if (self.record) |record| record.accession() else null;
     }
 
     pub fn withinUnimodSites(self: *const Declaration) ?bool {
@@ -80,8 +65,8 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
         }
     } else return error.InvalidModification;
     if (close + 1 >= text.len or text[close + 1] != '@') return error.InvalidModification;
-    var declaration = Declaration{ .term = text[1..close], .delta = 0 };
-    try resolveTerm(&declaration);
+    const term = try catalog.resolve(text[1..close]);
+    var declaration = Declaration{ .term = term.text, .delta = term.delta, .record = term.record };
 
     var rest = text[close + 2 ..];
     if (std.mem.lastIndexOfScalar(u8, rest, '^')) |caret| {
@@ -95,7 +80,7 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     while (positions.next()) |position| {
         const target = try parsePosition(position);
         for (declaration.targetSlice()) |seen| {
-            if (seen.where == target.where and seen.residue == target.residue) return error.InvalidModification;
+            if (seen.position == target.position and seen.residue == target.residue) return error.InvalidModification;
         }
         if (declaration.target_count == MAX_TARGETS) return error.InvalidModification;
         declaration.targets[declaration.target_count] = target;
@@ -104,32 +89,9 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     return declaration;
 }
 
-pub fn parseTerm(term: []const u8) DeclarationError!Declaration {
-    var declaration = Declaration{ .term = term, .delta = 0 };
-    try resolveTerm(&declaration);
-    return declaration;
-}
-
-fn resolveTerm(declaration: *Declaration) DeclarationError!void {
-    const term = declaration.term;
-    if (term.len == 0) return error.InvalidModification;
-    if (std.mem.startsWith(u8, term, "UNIMOD:")) {
-        const accession = decimal(u16, term["UNIMOD:".len..]) orelse return error.UnknownModification;
-        const index = catalog.byAccession(accession) orelse return error.UnknownModification;
-        declaration.record = index;
-        declaration.delta = catalog.delta(index);
-    } else if (std.mem.startsWith(u8, term, "Formula:")) {
-        var atoms: [64]mass.Atoms = undefined;
-        const composition = mass.parseFormula(term["Formula:".len..], &atoms) catch return error.InvalidModification;
-        declaration.delta = mass.deltaOf(composition) catch return error.InvalidModification;
-    } else if (term[0] == '+' or term[0] == '-') {
-        declaration.delta = mass.parseSignedDaltons(term) catch return error.InvalidModification;
-    } else {
-        const name = if (std.mem.startsWith(u8, term, "U:")) term[2..] else term;
-        const index = catalog.byName(name) orelse return error.UnknownModification;
-        declaration.record = index;
-        declaration.delta = catalog.delta(index);
-    }
+pub fn parseTerm(text: []const u8) DeclarationError!Declaration {
+    const term = try catalog.resolve(text);
+    return .{ .term = term.text, .delta = term.delta, .record = term.record };
 }
 
 fn decimal(comptime T: type, text: []const u8) ?T {
@@ -138,12 +100,12 @@ fn decimal(comptime T: type, text: []const u8) ?T {
     return std.fmt.parseUnsigned(T, text, 10) catch null;
 }
 
-fn parsePosition(text: []const u8) DeclarationError!Target {
+fn parsePosition(text: []const u8) DeclarationError!Site {
     if (text.len == 1) {
         if (!hasMass(text[0])) return error.InvalidModification;
-        return .{ .where = .anywhere, .residue = text[0] };
+        return .{ .position = .anywhere, .residue = text[0] };
     }
-    const terminals = [_]struct { []const u8, Where }{
+    const terminals = [_]struct { []const u8, catalog.Position }{
         .{ "N-term", .n_term },
         .{ "C-term", .c_term },
         .{ "Protein-N-term", .protein_n_term },
@@ -152,8 +114,8 @@ fn parsePosition(text: []const u8) DeclarationError!Target {
     for (terminals) |terminal| {
         if (!std.mem.startsWith(u8, text, terminal[0])) continue;
         const rest = text[terminal[0].len..];
-        if (rest.len == 0) return .{ .where = terminal[1] };
-        if (rest.len == 2 and rest[0] == ':' and hasMass(rest[1])) return .{ .where = terminal[1], .residue = rest[1] };
+        if (rest.len == 0) return .{ .position = terminal[1] };
+        if (rest.len == 2 and rest[0] == ':' and hasMass(rest[1])) return .{ .position = terminal[1], .residue = rest[1] };
         return error.InvalidModification;
     }
     return error.InvalidModification;
@@ -163,27 +125,9 @@ fn hasMass(letter: u8) bool {
     return letter >= 'A' and letter <= 'Z' and mass.Residues.standard().of(letter) != 0;
 }
 
-fn siteCovers(record: usize, target: Target) bool {
-    for (catalog.sites(record)) |listed| {
-        var site = listed;
-        if (site.position == .anywhere and site.site == 'n') site.position = .any_n_term;
-        if (site.position == .anywhere and site.site == 'c') site.position = .any_c_term;
-        const n_side = site.position == .any_n_term or site.position == .protein_n_term;
-        const c_side = site.position == .any_c_term or site.position == .protein_c_term;
-        const covered = if (target.residue == 0) switch (target.where) {
-            .anywhere => false,
-            .n_term => site.site == 'n' and site.position == .any_n_term,
-            .protein_n_term => site.site == 'n' and n_side,
-            .c_term => site.site == 'c' and site.position == .any_c_term,
-            .protein_c_term => site.site == 'c' and c_side,
-        } else site.site == target.residue and switch (target.where) {
-            .anywhere => site.position == .anywhere,
-            .n_term => site.position == .anywhere or site.position == .any_n_term,
-            .protein_n_term => site.position == .anywhere or n_side,
-            .c_term => site.position == .anywhere or site.position == .any_c_term,
-            .protein_c_term => site.position == .anywhere or c_side,
-        };
-        if (covered) return true;
+fn siteCovers(record: catalog.Record, target: Site) bool {
+    for (record.sites()) |listed| {
+        if (catalog.covers(listed, target)) return true;
     }
     return false;
 }
@@ -245,16 +189,16 @@ pub const Plan = struct {
                 next.fixed[id] = entry;
                 next.fixed_count += 1;
                 for (declaration.targetSlice()) |target| {
-                    if (target.residue == 0) {
-                        for (target.where.sameEnd()) |where| {
-                            if (next.fixed_group[@intFromEnum(where) - 1] != 0) return error.ConflictingFixedModifications;
+                    if (target.residue == null) {
+                        for (sameEnd(target.position)) |end| {
+                            if (next.fixed_group[@intFromEnum(end) - 1] != 0) return error.ConflictingFixedModifications;
                         }
-                        next.fixed_group[@intFromEnum(target.where) - 1] = id + 1;
+                        next.fixed_group[@intFromEnum(target.position) - 1] = id + 1;
                     } else {
                         for (next.fixed_residue) |row| {
-                            if (row[target.residue - 'A'] != 0) return error.ConflictingFixedModifications;
+                            if (row[target.residue.? - 'A'] != 0) return error.ConflictingFixedModifications;
                         }
-                        next.fixed_residue[@intFromEnum(target.where)][target.residue - 'A'] = id + 1;
+                        next.fixed_residue[@intFromEnum(target.position)][target.residue.? - 'A'] = id + 1;
                     }
                 }
             },
@@ -264,10 +208,10 @@ pub const Plan = struct {
                 next.variable[next.variable_count] = entry;
                 next.variable_count += 1;
                 for (declaration.targetSlice()) |target| {
-                    if (target.residue == 0) {
-                        next.variable_group[@intFromEnum(target.where) - 1] |= bit;
+                    if (target.residue == null) {
+                        next.variable_group[@intFromEnum(target.position) - 1] |= bit;
                     } else {
-                        next.variable_residue[@intFromEnum(target.where)][target.residue - 'A'] |= bit;
+                        next.variable_residue[@intFromEnum(target.position)][target.residue.? - 'A'] |= bit;
                     }
                 }
             },
@@ -276,32 +220,32 @@ pub const Plan = struct {
         self.* = next;
     }
 
-    fn alreadyOn(self: *const Plan, record: ?usize, term: []const u8, target: Target) bool {
+    fn alreadyOn(self: *const Plan, record: ?catalog.Record, term: []const u8, target: Site) bool {
         for (self.fixed[0..self.fixed_count], 1..) |entry, mark| {
             if (!self.sameModification(entry, record, term)) continue;
-            if (target.residue == 0) {
-                for (target.where.sameEnd()) |where| {
-                    if (self.fixed_group[@intFromEnum(where) - 1] == mark) return true;
+            if (target.residue == null) {
+                for (sameEnd(target.position)) |end| {
+                    if (self.fixed_group[@intFromEnum(end) - 1] == mark) return true;
                 }
             } else for (self.fixed_residue) |row| {
-                if (row[target.residue - 'A'] == mark) return true;
+                if (row[target.residue.? - 'A'] == mark) return true;
             }
         }
         for (self.variable[0..self.variable_count], 0..) |entry, id| {
             if (!self.sameModification(entry, record, term)) continue;
             const bit = @as(u32, 1) << @intCast(id);
-            if (target.residue == 0) {
-                for (target.where.sameEnd()) |where| {
-                    if (self.variable_group[@intFromEnum(where) - 1] & bit != 0) return true;
+            if (target.residue == null) {
+                for (sameEnd(target.position)) |end| {
+                    if (self.variable_group[@intFromEnum(end) - 1] & bit != 0) return true;
                 }
             } else for (self.variable_residue) |row| {
-                if (row[target.residue - 'A'] & bit != 0) return true;
+                if (row[target.residue.? - 'A'] & bit != 0) return true;
             }
         }
         return false;
     }
 
-    fn sameModification(self: *const Plan, entry: Entry, record: ?usize, term: []const u8) bool {
+    fn sameModification(self: *const Plan, entry: Entry, record: ?catalog.Record, term: []const u8) bool {
         if (entry.record) |known| return record == known;
         return record == null and std.mem.eql(u8, self.text[entry.term_start..][0..entry.term_len], term);
     }
@@ -388,12 +332,10 @@ pub const Plan = struct {
         return true;
     }
 
-    pub fn residues(self: *const Plan) mass.Residues {
+    pub fn residues(self: *const Plan) error{ResidueWithoutMass}!mass.Residues {
         var table = mass.Residues.standard();
-        for (self.fixed_residue[0], 0..) |id, letter| {
-            if (id == 0) continue;
-            const shifted = @as(i128, table.masses[letter]) + self.fixed[id - 1].delta;
-            table.masses[letter] = if (shifted > 0) @intCast(shifted) else 1;
+        for (self.fixed_residue[0], 'A'..) |id, letter| {
+            if (id != 0) try table.shift(@intCast(letter), self.fixed[id - 1].delta);
         }
         return table;
     }
@@ -403,11 +345,11 @@ pub const Plan = struct {
     }
 
     pub fn residueWithoutMass(self: *const Plan) ?[]const u8 {
-        const standard = mass.Residues.standard();
         for (self.fixed_residue) |row| {
-            for (row, 0..) |id, letter| {
+            for (row, 'A'..) |id, letter| {
                 if (id == 0) continue;
-                if (@as(i128, standard.masses[letter]) + self.fixed[id - 1].delta <= 0) return self.fixedDeclaration(id - 1);
+                var table = mass.Residues.standard();
+                table.shift(@intCast(letter), self.fixed[id - 1].delta) catch return self.fixedDeclaration(id - 1);
             }
         }
         return null;
@@ -460,9 +402,9 @@ pub const Plan = struct {
         return .{ .up = up, .down = down };
     }
 
-    pub fn formsHaveMass(self: *const Plan, min_len: usize) bool {
+    pub fn formsHaveMass(self: *const Plan, min_len: usize) error{ResidueWithoutMass}!bool {
         const standard = mass.Residues.standard();
-        const modified = self.residues();
+        const modified = try self.residues();
         var lightest: u64 = std.math.maxInt(u64);
         for (standard.masses, modified.masses) |plain, fixed| {
             if (plain == 0) continue;
@@ -476,8 +418,8 @@ pub const Plan = struct {
     fn endBounds(self: *const Plan) struct { up: u64, down: u64 } {
         const group = self.fixed_group;
         const residue = self.fixed_residue;
-        const n_residue = [_][26]u8{ residue[@intFromEnum(Where.n_term)], residue[@intFromEnum(Where.protein_n_term)] };
-        const c_residue = [_][26]u8{ residue[@intFromEnum(Where.c_term)], residue[@intFromEnum(Where.protein_c_term)] };
+        const n_residue = [_][26]u8{ residue[@intFromEnum(catalog.Position.n_term)], residue[@intFromEnum(catalog.Position.protein_n_term)] };
+        const c_residue = [_][26]u8{ residue[@intFromEnum(catalog.Position.c_term)], residue[@intFromEnum(catalog.Position.protein_c_term)] };
         const positions = [_][]const u8{ &.{ group[0], group[2] }, std.mem.sliceAsBytes(&n_residue), std.mem.sliceAsBytes(&c_residue), &.{ group[1], group[3] } };
         var up: u64 = 0;
         var down: u64 = 0;
@@ -509,7 +451,7 @@ const Entry = struct {
     delta: Delta,
     term_start: u16,
     term_len: u16,
-    record: ?usize,
+    record: ?catalog.Record,
     cap: u8 = 0,
 };
 
@@ -1051,17 +993,17 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     try std.testing.expectEqual(@as(?u16, null), (try parseTerm("+1")).accession());
     try std.testing.expectEqual(@as(?u16, 21), (try parseTerm("Phospho")).accession());
     try std.testing.expectEqual(@as(usize, 1), oxidation.target_count);
-    try std.testing.expectEqual(Target{ .where = .anywhere, .residue = 'M' }, oxidation.targets[0]);
+    try std.testing.expectEqual(Site{ .position = .anywhere, .residue = 'M' }, oxidation.targets[0]);
 
     const tmt = try parseDeclaration("[UNIMOD:2016]@K,N-term");
     try std.testing.expectEqual(@as(Delta, 304_207_145_303), tmt.delta);
-    try std.testing.expectEqual(Target{ .where = .n_term }, tmt.targets[1]);
+    try std.testing.expectEqual(Site{ .position = .n_term }, tmt.targets[1]);
 
     const pyro = try parseDeclaration("[U:Gln->pyro-Glu]@N-term:Q");
-    try std.testing.expectEqual(Target{ .where = .n_term, .residue = 'Q' }, pyro.targets[0]);
+    try std.testing.expectEqual(Site{ .position = .n_term, .residue = 'Q' }, pyro.targets[0]);
     const acetyl = try parseDeclaration("[Acetyl]@Protein-N-term,Protein-C-term:K");
-    try std.testing.expectEqual(Target{ .where = .protein_n_term }, acetyl.targets[0]);
-    try std.testing.expectEqual(Target{ .where = .protein_c_term, .residue = 'K' }, acetyl.targets[1]);
+    try std.testing.expectEqual(Site{ .position = .protein_n_term }, acetyl.targets[0]);
+    try std.testing.expectEqual(Site{ .position = .protein_c_term, .residue = 'K' }, acetyl.targets[1]);
 
     try std.testing.expectEqual(@as(Delta, 57_021_463_719), (try parseDeclaration("[Formula:C2H3NO]@C")).delta);
     try std.testing.expectEqual(@as(Delta, 18_025_433_739), (try parseDeclaration("[Formula:[13C2][12C-2]H2N]@K")).delta);
@@ -1123,6 +1065,17 @@ test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications
     try heavy.add(.fixed, "[-100]@G");
     try std.testing.expectError(error.ResidueWithoutMass, heavy.checkResidues());
     try std.testing.expectEqualStrings("[-100]@G", heavy.residueWithoutMass().?);
+    try std.testing.expectError(error.ResidueWithoutMass, heavy.residues());
+    var to_zero = Plan{};
+    try to_zero.add(.fixed, "[-57.021463719]@G");
+    try std.testing.expectError(error.ResidueWithoutMass, to_zero.checkResidues());
+    var to_one = Plan{};
+    try to_one.add(.fixed, "[-57.021463718]@G");
+    try to_one.checkResidues();
+    try std.testing.expectEqual(@as(mass.Mass, 1), (try to_one.residues()).of('G'));
+    var terminal = Plan{};
+    try terminal.add(.fixed, "[-200]@N-term:G");
+    try std.testing.expectEqualStrings("[-200]@N-term:G", terminal.residueWithoutMass().?);
 }
 
 test "[unit] - [declarations]: forms have a mass unless the modifications can take it all away" {
@@ -1144,23 +1097,23 @@ test "[unit] - [declarations]: forms have a mass unless the modifications can ta
 
 test "[unit] - [unimod]: sites cover the positions Unimod lists, and the narrower ones within them" {
     const oxidation = catalog.byName("Oxidation").?;
-    try std.testing.expect(siteCovers(oxidation, .{ .where = .anywhere, .residue = 'M' }));
-    try std.testing.expect(siteCovers(oxidation, .{ .where = .n_term, .residue = 'M' }));
-    try std.testing.expect(siteCovers(oxidation, .{ .where = .protein_c_term, .residue = 'M' }));
-    try std.testing.expect(!siteCovers(oxidation, .{ .where = .anywhere, .residue = 'A' }));
-    try std.testing.expect(!siteCovers(oxidation, .{ .where = .n_term }));
-    try std.testing.expect(siteCovers(oxidation, .{ .where = .c_term, .residue = 'G' }));
-    try std.testing.expect(siteCovers(oxidation, .{ .where = .protein_c_term, .residue = 'G' }));
-    try std.testing.expect(!siteCovers(oxidation, .{ .where = .anywhere, .residue = 'G' }));
-    try std.testing.expect(!siteCovers(oxidation, .{ .where = .n_term, .residue = 'G' }));
+    try std.testing.expect(siteCovers(oxidation, .{ .position = .anywhere, .residue = 'M' }));
+    try std.testing.expect(siteCovers(oxidation, .{ .position = .n_term, .residue = 'M' }));
+    try std.testing.expect(siteCovers(oxidation, .{ .position = .protein_c_term, .residue = 'M' }));
+    try std.testing.expect(!siteCovers(oxidation, .{ .position = .anywhere, .residue = 'A' }));
+    try std.testing.expect(!siteCovers(oxidation, .{ .position = .n_term }));
+    try std.testing.expect(siteCovers(oxidation, .{ .position = .c_term, .residue = 'G' }));
+    try std.testing.expect(siteCovers(oxidation, .{ .position = .protein_c_term, .residue = 'G' }));
+    try std.testing.expect(!siteCovers(oxidation, .{ .position = .anywhere, .residue = 'G' }));
+    try std.testing.expect(!siteCovers(oxidation, .{ .position = .n_term, .residue = 'G' }));
     const acetyl = catalog.byName("Acetyl").?;
-    try std.testing.expect(siteCovers(acetyl, .{ .where = .n_term }));
-    try std.testing.expect(siteCovers(acetyl, .{ .where = .protein_n_term }));
-    try std.testing.expect(!siteCovers(acetyl, .{ .where = .c_term }));
+    try std.testing.expect(siteCovers(acetyl, .{ .position = .n_term }));
+    try std.testing.expect(siteCovers(acetyl, .{ .position = .protein_n_term }));
+    try std.testing.expect(!siteCovers(acetyl, .{ .position = .c_term }));
     const pyro = catalog.byName("Gln->pyro-Glu").?;
-    try std.testing.expect(siteCovers(pyro, .{ .where = .n_term, .residue = 'Q' }));
-    try std.testing.expect(siteCovers(pyro, .{ .where = .protein_n_term, .residue = 'Q' }));
-    try std.testing.expect(!siteCovers(pyro, .{ .where = .anywhere, .residue = 'Q' }));
+    try std.testing.expect(siteCovers(pyro, .{ .position = .n_term, .residue = 'Q' }));
+    try std.testing.expect(siteCovers(pyro, .{ .position = .protein_n_term, .residue = 'Q' }));
+    try std.testing.expect(!siteCovers(pyro, .{ .position = .anywhere, .residue = 'Q' }));
 
     var plan = Plan{};
     try plan.add(.fixed, "[Carbamidomethyl]@C");
@@ -1174,36 +1127,36 @@ test "[unit] - [unimod]: sites cover the positions Unimod lists, and the narrowe
 test "[unit] - [unimod]: formulas and sites are written so they parse back" {
     var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try catalog.writeFormula(catalog.byName("TMTpro").?, &writer);
+    try catalog.byName("TMTpro").?.writeFormula(&writer);
     try std.testing.expectEqualStrings("H25C8[13C7]N[15N2]O3", writer.buffered());
     for (0..catalog.COUNT) |index| {
+        const record: catalog.Record = @enumFromInt(index);
         writer = std.Io.Writer.fixed(&buffer);
-        try catalog.writeFormula(index, &writer);
-        var atoms: [64]mass.Atoms = undefined;
-        const parsed = mass.parseFormula(writer.buffered(), &atoms) catch {
+        try record.writeFormula(&writer);
+        const parsed = mass.formulaDelta(writer.buffered()) catch {
             try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
             continue;
         };
-        try std.testing.expectEqual(catalog.delta(index), try mass.deltaOf(parsed));
-        for (catalog.sites(index)) |site| {
+        try std.testing.expectEqual(record.delta(), parsed);
+        for (record.sites()) |site| {
             writer = std.Io.Writer.fixed(&buffer);
             try catalog.writeSite(site, &writer);
             _ = try parsePosition(writer.buffered());
         }
     }
     writer = std.Io.Writer.fixed(&buffer);
-    try catalog.writeSite(.{ .site = 'Q', .position = .any_n_term }, &writer);
+    try catalog.writeSite(.{ .residue = 'Q', .position = .n_term }, &writer);
     try std.testing.expectEqualStrings("N-term:Q", writer.buffered());
 }
 
 test "[unit] - [unimod]: a terminal group Unimod lists at position Anywhere is at any terminus" {
     const biotin_n = catalog.byAccession(1251).?;
-    try std.testing.expect(siteCovers(biotin_n, .{ .where = .n_term }));
-    try std.testing.expect(siteCovers(biotin_n, .{ .where = .protein_n_term }));
-    try std.testing.expect(!siteCovers(biotin_n, .{ .where = .c_term }));
+    try std.testing.expect(siteCovers(biotin_n, .{ .position = .n_term }));
+    try std.testing.expect(siteCovers(biotin_n, .{ .position = .protein_n_term }));
+    try std.testing.expect(!siteCovers(biotin_n, .{ .position = .c_term }));
     const biotin_c = catalog.byAccession(811).?;
-    try std.testing.expect(siteCovers(biotin_c, .{ .where = .c_term }));
-    try std.testing.expect(siteCovers(biotin_c, .{ .where = .protein_c_term }));
+    try std.testing.expect(siteCovers(biotin_c, .{ .position = .c_term }));
+    try std.testing.expect(siteCovers(biotin_c, .{ .position = .protein_c_term }));
 }
 
 test "[edge] - [placements]: counting within a window includes forms exactly at its bounds" {
@@ -1215,7 +1168,7 @@ test "[edge] - [placements]: counting within a window includes forms exactly at 
     try placer.prepare("MK");
     try placer.select(.{ .start = 0, .end = 2, .protein_n = true, .protein_c = true });
     const base = mass.WATER + mass.Residues.standard().of('M') + mass.Residues.standard().of('K');
-    const oxidized = base + @as(mass.Mass, @intCast(catalog.delta(catalog.byName("Oxidation").?)));
+    const oxidized = base + @as(mass.Mass, @intCast(catalog.byName("Oxidation").?.delta()));
     try std.testing.expectEqual(@as(u64, 1), placer.countWithin(base, oxidized, oxidized + 1));
     try std.testing.expectEqual(@as(u64, 1), placer.countWithin(base, base - 1, base));
     try std.testing.expectEqual(@as(u64, 2), placer.countWithin(base, base, oxidized));

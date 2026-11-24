@@ -372,7 +372,7 @@ fn notePosition(diagnostic: ?*Diagnostic) void {
 fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
     const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidMass;
     const min = try mass.parseDaltons(text[0..colon]);
-    const max = if (colon + 1 == text.len) std.math.maxInt(mass.Mass) else try mass.parseDaltons(text[colon + 1 ..]);
+    const max: ?mass.Mass = if (colon + 1 == text.len) null else try mass.parseDaltons(text[colon + 1 ..]);
     return .{ .min = min, .max = max };
 }
 

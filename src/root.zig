@@ -16,7 +16,9 @@ pub const digest = @import("digest");
 pub const compare = @import("compare");
 pub const definition = @import("definition");
 pub const mass = @import("mass");
+pub const catalog = @import("catalog");
 pub const mods = @import("mods");
+pub const mods_job = @import("mods_job");
 pub const residue = @import("residue");
 pub const random = @import("random");
 pub const transform = @import("transform");
@@ -26,3 +28,7 @@ pub const overlap = @import("overlap");
 pub const check = @import("check");
 pub const space = @import("space");
 pub const spill = @import("spill");
+
+test "[integration] - [package]: every module the root lists resolves in the package" {
+    std.testing.refAllDecls(@This());
+}

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 
+const catalog = @import("catalog");
 const cleavage = @import("cleavage");
 const definition = @import("definition");
 const digest = @import("digest");
@@ -485,6 +486,7 @@ pub const Space = struct {
         const window = set.mass orelse mass.Window{};
         const bounds = modifications.deltaBounds();
         const unbounded = std.math.maxInt(mass.Mass);
+        const max = window.max orelse unbounded;
         var result: Space = .{
             .allocator = allocator,
             .definition = set,
@@ -493,12 +495,12 @@ pub const Space = struct {
             .modifications = modifications,
             .side = side,
             .span_min = window.min -| bounds.up,
-            .span_max = if (window.max == unbounded) unbounded else window.max +| bounds.down,
+            .span_max = if (window.max) |limit| limit +| bounds.down else unbounded,
             .entry_min = window.min,
-            .entry_max = window.max,
+            .entry_max = max,
             .ends_used = endsUsed(modifications),
             .single_form = modifications.onlyResidueFixed(),
-            .every_form = set.mass == null and !modifications.capped and modifications.formsHaveMass(set.length.min),
+            .every_form = set.mass == null and !modifications.capped and try modifications.formsHaveMass(set.length.min),
             .anywhere_only = modifications.anywhereOnly(),
             .longest_term = longestTerm(modifications),
             .layout = tuning.layout orelse if (scratch.place == .memory) .store else .arena,
@@ -1074,8 +1076,8 @@ fn longestTerm(plan: *const mods.Plan) usize {
 
 fn endsUsed(plan: *const mods.Plan) u8 {
     var used: u8 = 0;
-    const protein_n = @intFromEnum(mods.Where.protein_n_term);
-    const protein_c = @intFromEnum(mods.Where.protein_c_term);
+    const protein_n = @intFromEnum(catalog.Position.protein_n_term);
+    const protein_c = @intFromEnum(catalog.Position.protein_c_term);
     if (plan.fixed_group[protein_n - 1] != 0 or plan.variable_group[protein_n - 1] != 0) used |= 1;
     if (plan.fixed_group[protein_c - 1] != 0 or plan.variable_group[protein_c - 1] != 0) used |= 2;
     for (plan.fixed_residue[protein_n], plan.variable_residue[protein_n]) |fixed, variable| {

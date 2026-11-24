@@ -60,9 +60,8 @@ pub const Spans = struct {
             for (set.residues().masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
             // The window bounds the whole peptide; the spans' sums cover only their residues. Every
             // span has a positive sum, so a window below water's mass holds none.
-            const unbounded = std.math.maxInt(mass.Mass);
             self.residue_min = bounds.min -| mass.WATER;
-            self.residue_max = if (bounds.max == unbounded) unbounded else bounds.max -| mass.WATER;
+            self.residue_max = (bounds.max orelse std.math.maxInt(mass.Mass)) -| mass.WATER;
         }
         return self;
     }
@@ -267,19 +266,19 @@ fn runForms(
     writer: *std.Io.Writer,
 ) !Counts {
     const plan = &set.modifications;
-    if (format == .count and set.mass == null and !plan.capped and plan.formsHaveMass(set.length.min)) return countForms(allocator, reader, set, writer);
-    const unbounded = std.math.maxInt(mass.Mass);
+    if (format == .count and set.mass == null and !plan.capped and try plan.formsHaveMass(set.length.min)) return countForms(allocator, reader, set, writer);
     const window = set.mass orelse mass.Window{};
+    const max = window.max orelse std.math.maxInt(mass.Mass);
     const bounds = plan.deltaBounds();
     var spans = Spans.initWindow(allocator, set, .all, .{
         .min = window.min -| bounds.up,
-        .max = if (window.max == unbounded) unbounded else window.max +| bounds.down,
+        .max = if (window.max) |limit| limit +| bounds.down else null,
     });
     defer spans.deinit();
     var placer = mods.Placer.init(allocator, plan);
     defer placer.deinit();
     var counts: Counts = .{};
-    var forms = FormWriter{ .writer = writer, .min = window.min, .max = window.max, .write = format == .forms, .set = set };
+    var forms = FormWriter{ .writer = writer, .min = window.min, .max = max, .write = format == .forms, .set = set };
     while (try reader.next()) |record| {
         if (!try prepareRecord(&counts, &spans, record)) continue;
         try addCounter(&counts.skipped, try spans.skipped());
@@ -299,7 +298,7 @@ fn runForms(
                 forms.beginSpan(span, base);
                 try placer.forEach(&forms);
                 break :found forms.rows;
-            } else std.math.cast(usize, try placer.countWithin(base, window.min, window.max)) orelse return error.CounterOverflow;
+            } else std.math.cast(usize, try placer.countWithin(base, window.min, max)) orelse return error.CounterOverflow;
             if (found == 0) continue;
             try addCounter(&counts.occurrences, 1);
             try addCounter(&counts.peptidoforms, found);

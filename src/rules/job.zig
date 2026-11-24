@@ -67,7 +67,7 @@ fn writeSettings(writer: *std.Io.Writer, set: *const Definition) !void {
         try writer.writeAll("  mass: ");
         try mass.formatDaltons(window.min, writer);
         try writer.writeAll(":");
-        if (window.max != std.math.maxInt(mass.Mass)) try mass.formatDaltons(window.max, writer);
+        if (window.max) |max| try mass.formatDaltons(max, writer);
         try writer.writeAll("\n");
     }
     const plan = &set.modifications;

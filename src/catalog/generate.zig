@@ -1,12 +1,15 @@
-//! Writes `src/mods/unimod.zig` from a Unimod `unimod.xml` (schema `unimod_2`): every modification's
+//! Writes `src/catalog/unimod.zig` from a Unimod `unimod.xml` (schema `unimod_2`): every modification's
 //! accession, name, tabulated monoisotopic mass, elemental composition, and sites (each
-//! specificity's residue or terminus and position, once each), sorted by accession.
+//! specificity's residue or terminal group and position, once each), sorted by accession, in the
+//! types of `catalog.zig`.
 //!
 //! usage: generate UNIMOD_XML SNAPSHOT_DATE OUTPUT
 //!
 //! Before writing, it checks every record: the composition summed with the file's own element
-//! masses must equal the tabulated mass at its printed precision, and every element must be one
-//! `mass.Element` names. A failed check names the record and writes nothing.
+//! masses must equal the tabulated mass at its printed precision, and every element, in the
+//! records and in the file's element table (the electron excepted), must be one `mass.Element`
+//! names. No two names may be equal ignoring case, and a terminal group may sit only at its own
+//! end. A failed check names the record or the element and writes nothing.
 
 const std = @import("std");
 
@@ -15,9 +18,12 @@ const mass = @import("mass");
 const SCALE_DIGITS = 10;
 
 const POSITIONS = [_][]const u8{ "Anywhere", "Any N-term", "Any C-term", "Protein N-term", "Protein C-term" };
-const POSITION_NAMES = [_][]const u8{ "anywhere", "any_n_term", "any_c_term", "protein_n_term", "protein_c_term" };
+// `catalog.Position` for each of POSITIONS: a terminal group listed at Anywhere is at its terminus.
+const RESIDUE_POSITIONS = [_][]const u8{ "anywhere", "n_term", "c_term", "protein_n_term", "protein_c_term" };
+const N_TERM_POSITIONS = [_]?[]const u8{ "n_term", "n_term", null, "protein_n_term", null };
+const C_TERM_POSITIONS = [_]?[]const u8{ "c_term", null, "c_term", null, "protein_c_term" };
 
-const Site = struct { site: u8, position: u8 };
+const Site = struct { residue: ?u8, position: []const u8 };
 
 const Record = struct {
     accession: u16,
@@ -53,7 +59,11 @@ pub fn main(init: std.process.Init) !void {
     var elements_tag = Tags.init(xml, "<umod:elem ");
     while (elements_tag.next()) |tag| {
         const title = try attribute(arena, tag, "title");
-        const element = std.meta.stringToEnum(mass.Element, title) orelse continue;
+        const element = std.meta.stringToEnum(mass.Element, title) orelse {
+            if (std.mem.eql(u8, title, "e")) continue; // the electron: no composition uses it
+            std.debug.print("element {s}: not in mass.Element\n", .{title});
+            return error.InvalidRecord;
+        };
         unimod_masses.set(element, try attribute(arena, tag, "mono_mass"));
     }
 
@@ -87,21 +97,20 @@ pub fn main(init: std.process.Init) !void {
         var specificities = Tags.init(body, "<umod:specificity ");
         while (specificities.next()) |specificity| {
             const site_text = try attribute(arena, specificity, "site");
-            const site: u8 = if (std.mem.eql(u8, site_text, "N-term"))
-                'n'
+            const position_text = try attribute(arena, specificity, "position");
+            const position = for (POSITIONS, 0..) |known, index| {
+                if (std.mem.eql(u8, known, position_text)) break index;
+            } else return fail(accession, position_text);
+            const entry: Site = if (std.mem.eql(u8, site_text, "N-term"))
+                .{ .residue = null, .position = N_TERM_POSITIONS[position] orelse return fail(accession, "N-term at a C-terminal position") }
             else if (std.mem.eql(u8, site_text, "C-term"))
-                'c'
+                .{ .residue = null, .position = C_TERM_POSITIONS[position] orelse return fail(accession, "C-term at an N-terminal position") }
             else if (site_text.len == 1 and std.ascii.isUpper(site_text[0]))
-                site_text[0]
+                .{ .residue = site_text[0], .position = RESIDUE_POSITIONS[position] }
             else
                 return fail(accession, site_text);
-            const position_text = try attribute(arena, specificity, "position");
-            const position: u8 = for (POSITIONS, 0..) |known, index| {
-                if (std.mem.eql(u8, known, position_text)) break @intCast(index);
-            } else return fail(accession, position_text);
-            const entry = Site{ .site = site, .position = position };
             for (sites.items) |seen| {
-                if (seen.site == entry.site and seen.position == entry.position) break;
+                if (seen.residue == entry.residue and std.mem.eql(u8, seen.position, entry.position)) break;
             } else try sites.append(arena, entry);
         }
         try records.append(arena, .{ .accession = accession, .name = name, .tabulated = tabulated, .atoms = atoms.items, .sites = sites.items });
@@ -109,6 +118,11 @@ pub fn main(init: std.process.Init) !void {
     std.mem.sort(Record, records.items, {}, Record.lessThan);
     for (records.items[1..], records.items[0 .. records.items.len - 1]) |record, previous| {
         if (record.accession == previous.accession) return fail(record.accession, "repeated accession");
+    }
+    for (records.items, 0..) |record, index| {
+        for (records.items[index + 1 ..]) |other| {
+            if (std.ascii.eqlIgnoreCase(record.name, other.name)) return fail(other.accession, "name equal to another's ignoring case");
+        }
     }
 
     var out_buffer: [65536]u8 = undefined;
@@ -128,16 +142,12 @@ pub fn main(init: std.process.Init) !void {
         \\
         \\const mass = @import("mass");
         \\
+        \\const catalog = @import("catalog.zig");
+        \\
         \\pub const snapshot = "{s}";
         \\
-        \\/// Where a specificity puts a modification.
-        \\pub const Position = enum {{ anywhere, any_n_term, any_c_term, protein_n_term, protein_c_term }};
-        \\
-        \\/// A residue letter, or 'n' and 'c' for the termini, and where.
-        \\pub const Site = struct {{ u8, Position }};
-        \\
         \\/// Accession, name, tabulated monoisotopic mass in daltons, composition, and sites.
-        \\pub const Record = struct {{ u16, []const u8, []const u8, []const struct {{ mass.Element, i32 }}, []const Site }};
+        \\pub const Record = struct {{ u16, []const u8, []const u8, []const mass.Atoms, []const catalog.Site }};
         \\
         \\pub const records = [_]Record{{
         \\
@@ -148,14 +158,18 @@ pub fn main(init: std.process.Init) !void {
         if (spaced) try out.writeAll(" ");
         for (record.atoms, 0..) |atom, index| {
             if (index > 0) try out.writeAll(", ");
-            try out.print(".{{ {f}, {d} }}", .{ enumLiteral(atom.element), atom.count });
+            try out.print(".{{ .element = {f}, .count = {d} }}", .{ enumLiteral(atom.element), atom.count });
         }
         try out.writeAll(if (spaced) " }, &.{" else "}, &.{");
         const sites_spaced = record.sites.len > 1;
         if (sites_spaced) try out.writeAll(" ");
         for (record.sites, 0..) |site, index| {
             if (index > 0) try out.writeAll(", ");
-            try out.print(".{{ '{c}', .{s} }}", .{ site.site, POSITION_NAMES[site.position] });
+            if (site.residue) |residue| {
+                try out.print(".{{ .residue = '{c}', .position = .{s} }}", .{ residue, site.position });
+            } else {
+                try out.print(".{{ .position = .{s} }}", .{site.position});
+            }
         }
         try out.writeAll(if (sites_spaced) " } },\n" else "} },\n");
     }

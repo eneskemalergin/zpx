@@ -587,7 +587,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     defer masses.deinit();
     const window = masses.mass orelse return error.MissingMass;
     try std.testing.expectEqual(@as(mass.Mass, 500_000_000_000), window.min);
-    try std.testing.expectEqual(@as(mass.Mass, 4_999_999_999_999), window.max);
+    try std.testing.expectEqual(@as(?mass.Mass, 4_999_999_999_999), window.max);
     const standard = mass.Residues.standard();
     const residues = masses.residues();
     try std.testing.expectEqual(standard.of('C') + 57_021_464_000, residues.of('C'));
@@ -874,7 +874,7 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         };
         if (random.boolean()) {
             const low = random.uintLessThan(u64, 4) * 500 * mass.PER_DALTON;
-            fields.mass = .{ .min = low, .max = if (random.boolean()) std.math.maxInt(mass.Mass) else if (rarely(random)) 250 * mass.PER_DALTON else low + random.uintLessThan(u64, 4) * 500 * mass.PER_DALTON };
+            fields.mass = .{ .min = low, .max = if (random.boolean()) null else if (rarely(random)) 250 * mass.PER_DALTON else low + random.uintLessThan(u64, 4) * 500 * mass.PER_DALTON };
         }
 
         var args: std.ArrayList([]const u8) = .empty;
@@ -893,10 +893,10 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         if (!unbounded) try file.print(",\"max\":{d}", .{fields.length.max});
         try file.writeAll("}");
         if (fields.mass) |window| {
-            const open = window.max == std.math.maxInt(mass.Mass);
-            try args.appendSlice(allocator, &.{ "--mass", if (open) try std.fmt.allocPrint(allocator, "{d}:", .{window.min / mass.PER_DALTON}) else try std.fmt.allocPrint(allocator, "{d}:{d}", .{ window.min / mass.PER_DALTON, window.max / mass.PER_DALTON }) });
+            const open = window.max == null;
+            try args.appendSlice(allocator, &.{ "--mass", if (open) try std.fmt.allocPrint(allocator, "{d}:", .{window.min / mass.PER_DALTON}) else try std.fmt.allocPrint(allocator, "{d}:{d}", .{ window.min / mass.PER_DALTON, window.max.? / mass.PER_DALTON }) });
             try file.print(",\"mass\":{{\"min\":{d}", .{window.min / mass.PER_DALTON});
-            if (!open) try file.print(",\"max\":{d}", .{window.max / mass.PER_DALTON});
+            if (!open) try file.print(",\"max\":{d}", .{window.max.? / mass.PER_DALTON});
             try file.writeAll("}");
         }
         var ordered: std.ArrayList(definition.Declaration) = .empty;
@@ -2490,7 +2490,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
                 skipped += 1;
                 continue;
             };
-            if (peptide < window.min or peptide > window.max) continue;
+            if (!(window.min <= peptide and (window.max == null or peptide <= window.max.?))) continue;
             expected[count] = span;
             count += 1;
         }
@@ -2509,7 +2509,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
         try spans.prepare(sequence[0..length]);
         try std.testing.expectEqual(skipped, try spans.skipped());
         std.testing.expectEqual(count, try spans.count()) catch |err| {
-            std.debug.print("{s} {s} missed {d} length {d}:{d} mass {d}:{d}\n", .{ sequence[0..length], @tagName(specificity), missed, min_len, max_len, window.min, window.max });
+            std.debug.print("{s} {s} missed {d} length {d}:{d} mass {d}:{d}\n", .{ sequence[0..length], @tagName(specificity), missed, min_len, max_len, window.min, window.max.? });
             return err;
         };
         var cursor = try spans.cursor();
@@ -2590,7 +2590,7 @@ fn filterRowsByMass(tsv: []const u8, window: mass.Window, residues: mass.Residue
             skipped.* += 1;
             continue;
         };
-        if (peptide_mass < window.min or peptide_mass > window.max) continue;
+        if (!(window.min <= peptide_mass and (window.max == null or peptide_mass <= window.max.?))) continue;
         try out.print("{s}\n", .{line});
         rows += 1;
     }

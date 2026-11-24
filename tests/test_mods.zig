@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+const catalog = @import("catalog");
 const cli = @import("cli");
 const command = @import("command");
 const document = @import("document");
@@ -24,12 +25,12 @@ fn rowsOf(output: []const u8) []const u8 {
 const Reference = struct {
     const Form = struct { text: []const u8, mass: i128, key: []const u32 };
 
-    fn matches(target: mods.Target, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
+    fn matches(target: catalog.Site, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
         const len = peptide.len;
-        if (slot == 0) return target.residue == 0 and (target.where == .n_term or (target.where == .protein_n_term and protein_n));
-        if (slot == len + 1) return target.residue == 0 and (target.where == .c_term or (target.where == .protein_c_term and protein_c));
+        if (slot == 0) return target.residue == null and (target.position == .n_term or (target.position == .protein_n_term and protein_n));
+        if (slot == len + 1) return target.residue == null and (target.position == .c_term or (target.position == .protein_c_term and protein_c));
         if (target.residue != peptide[slot - 1]) return false;
-        return switch (target.where) {
+        return switch (target.position) {
             .anywhere => true,
             .n_term => slot == 1,
             .protein_n_term => slot == 1 and protein_n,
@@ -215,7 +216,7 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 const peptide = protein[start..end];
                 try placer.select(span);
                 var base: mass.Mass = mass.WATER;
-                for (peptide) |letter| base += plan.residues().of(letter);
+                for (peptide) |letter| base += (try plan.residues()).of(letter);
                 var recorder = Recorder{ .allocator = allocator, .base = base };
                 try placer.forEach(&recorder);
                 const expected = try Reference.forms(allocator, fixed.items, variable.items, plan.max_variable, peptide, span.protein_n, span.protein_c);
@@ -345,7 +346,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
         if (random.boolean()) {
             window.min = random.intRangeAtMost(u64, 0, 1500) * mass.PER_DALTON;
             window.max = window.min + random.intRangeAtMost(u64, 0, 1500) * mass.PER_DALTON;
-            try args.appendSlice(allocator, &.{ "--mass", try std.fmt.allocPrint(allocator, "{d}:{d}", .{ window.min / mass.PER_DALTON, window.max / mass.PER_DALTON }) });
+            try args.appendSlice(allocator, &.{ "--mass", try std.fmt.allocPrint(allocator, "{d}:{d}", .{ window.min / mass.PER_DALTON, window.max.? / mass.PER_DALTON }) });
         }
 
         const spans_tsv = try runCommand(allocator, args.items[0..span_arg_count]);
@@ -378,7 +379,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             const forms = try Reference.forms(allocator, fixed.items, variable.items, effective_limit, peptide, protein_n, end == sequence.len);
             var kept: usize = 0;
             for (forms) |form| {
-                if (form.mass <= 0 or form.mass < window.min or form.mass > window.max) continue;
+                if (form.mass <= 0 or form.mass < window.min or (window.max != null and form.mass > window.max.?)) continue;
                 kept += 1;
                 try expected.writer.print("{d}\t{s}\t{d}\t{d}\t{s}\t{s}\t", .{ record, identifier, start, end, missed, form.text });
                 try mass.formatDaltons(@intCast(form.mass), &expected.writer);
@@ -600,7 +601,7 @@ fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
             const span = mods.SpanContext{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein.len };
             try placer.select(span);
             var base: mass.Mass = mass.WATER;
-            for (protein[start..end]) |letter| base += plan.residues().of(letter);
+            for (protein[start..end]) |letter| base += (try plan.residues()).of(letter);
             var recorder = Recorder{ .allocator = allocator, .base = base };
             try placer.forEach(&recorder);
             const expected = try Reference.forms(allocator, fixed.items, variable.items, plan.max_variable, protein[start..end], span.protein_n, span.protein_c);

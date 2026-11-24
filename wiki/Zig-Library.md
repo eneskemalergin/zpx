@@ -8,7 +8,7 @@ flowchart TB
     C --> J[the jobs<br/>digest, rules, decoy, check, space]
     C -->|direct| K
     C -->|direct| S
-    J --> K[the parts<br/>rules, cleavage, mods<br/>mass, fasta, identity, transform]
+    J --> K[the parts<br/>rules, cleavage, mods, catalog<br/>mass, fasta, identity, transform]
     S[spill<br/>sorting, on disk or in memory]
     J -->|decoy, check, space| S
     E[your program] --> J
@@ -212,7 +212,9 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
   - `definition`: the set definition, its validation, and definition files.
 - **Modifications and masses**
   - `mass`: exact masses as integers of nanodaltons.
-  - `mods`: modifications, placement, peptidoforms, and the Unimod table. `mods.catalog` looks up its entries by name or by accession, and `mods.catalog.MassMatches` finds those near a mass shift.
+  - `mods`: modifications, placement, and peptidoforms.
+  - `catalog`: the Unimod table. It looks up its entries by name or by accession, and `catalog.MassMatches` finds those near a mass shift.
+  - `mods_job`: the Unimod table as TSV, the explanation of one modification, and the mass search.
 - **Decoys**
   - `transform`: the decoy transforms, as pure functions.
   - `random`: the named pseudo-random generators.

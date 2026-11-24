@@ -16,8 +16,8 @@ const MODULES = [_]Module{
     .{ .name = "output", .path = "src/output.zig", .tests = true },
     .{ .name = "residue", .path = "src/residue.zig", .tests = true },
     .{ .name = "mass", .path = "src/mass.zig", .tests = true },
-    .{ .name = "unimod", .path = "src/mods/unimod.zig", .imports = &.{"mass"} },
-    .{ .name = "mods", .path = "src/mods/mods.zig", .imports = &.{ "mass", "unimod" }, .tests = true },
+    .{ .name = "catalog", .path = "src/catalog/catalog.zig", .imports = &.{"mass"}, .tests = true },
+    .{ .name = "mods", .path = "src/mods/mods.zig", .imports = &.{ "catalog", "mass" }, .tests = true },
     .{ .name = "document", .path = "src/document.zig" },
     .{ .name = "rules", .path = "src/rules/rules.zig", .imports = &.{ "document", "residue" }, .tests = true },
     .{ .name = "cleavage", .path = "src/digest/cleavage.zig", .imports = &.{ "residue", "rules" }, .tests = true },
@@ -28,6 +28,7 @@ const MODULES = [_]Module{
     .{ .name = "digest", .path = "src/digest/digest.zig", .imports = &.{ "cleavage", "definition", "fasta", "mass", "mods", "output" } },
     .{ .name = "compare", .path = "src/rules/compare.zig", .imports = &.{ "cleavage", "digest", "fasta", "output", "rules" }, .tests = true },
     .{ .name = "rules_job", .path = "src/rules/job.zig", .imports = &.{ "definition", "mass", "mods", "residue", "rules" }, .tests = true },
+    .{ .name = "mods_job", .path = "src/mods/job.zig", .imports = &.{ "catalog", "mass", "mods" }, .tests = true },
     .{ .name = "sort", .path = "src/sort.zig", .tests = true },
     .{ .name = "spill", .path = "src/spill.zig", .imports = &.{"sort"}, .tests = true },
     .{ .name = "overlap", .path = "src/overlap.zig", .imports = &.{ "definition", "digest", "identity", "inputs", "residue", "spill" } },
@@ -38,12 +39,12 @@ const MODULES = [_]Module{
     .{ .name = "decoy_command", .path = "src/decoy/command.zig", .imports = &.{ "cli", "command", "decoy", "definition", "fasta", "inputs", "overlap", "rules", "spill" } },
     .{ .name = "check", .path = "src/check/check.zig", .imports = &.{ "decoy", "definition", "fasta", "inputs", "overlap", "spill" } },
     .{ .name = "check_command", .path = "src/check/command.zig", .imports = &.{ "check", "cli", "command", "decoy", "definition", "fasta", "inputs", "overlap", "spill" } },
-    .{ .name = "space", .path = "src/space/space.zig", .imports = &.{ "cleavage", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "output", "residue", "rules", "sort", "spill", "transform" }, .tests = true },
+    .{ .name = "space", .path = "src/space/space.zig", .imports = &.{ "catalog", "cleavage", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "output", "residue", "rules", "sort", "spill", "transform" }, .tests = true },
     .{ .name = "space_command", .path = "src/space/command.zig", .imports = &.{ "cli", "command", "definition", "fasta", "identity", "inputs", "mass", "output", "rules", "space", "spill" }, .tests = true },
-    .{ .name = "mods_command", .path = "src/mods/command.zig", .imports = &.{ "cli", "command", "mass", "mods" }, .tests = true },
+    .{ .name = "mods_command", .path = "src/mods/command.zig", .imports = &.{ "catalog", "cli", "command", "mass", "mods_job" }, .tests = true },
 };
 
-const PACKAGE_IMPORTS = [_][]const u8{ "check", "cleavage", "compare", "decoy", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "overlap", "random", "residue", "rules", "rules_job", "space", "spill", "transform" };
+const PACKAGE_IMPORTS = [_][]const u8{ "catalog", "check", "cleavage", "compare", "decoy", "definition", "digest", "fasta", "identity", "inputs", "mass", "mods", "mods_job", "overlap", "random", "residue", "rules", "rules_job", "space", "spill", "transform" };
 
 const COMMAND_IMPORTS = [_][]const u8{ "check_command", "cli", "command", "decoy_command", "digest_command", "mods_command", "rules_command", "space_command" };
 
@@ -52,7 +53,7 @@ const TEST_FILES = [_]Module{
     .{ .name = "test_digest", .path = "tests/test_digest.zig", .imports = &.{ "cleavage", "cli", "command", "compare", "definition", "digest", "digest_command", "document", "fasta", "fuzz", "mass", "mods", "residue", "rules", "rules_command", "rules_job" } },
     .{ .name = "test_decoy", .path = "tests/test_decoy.zig", .imports = &.{ "cleavage", "cli", "command", "decoy", "decoy_command", "definition", "digest", "fasta", "inputs", "mass", "overlap", "random", "residue", "rules", "spill", "transform" } },
     .{ .name = "test_check", .path = "tests/test_check.zig", .imports = &.{ "check", "check_command", "cli", "command", "decoy", "definition", "digest", "fasta", "inputs", "overlap", "random", "rules", "spill" } },
-    .{ .name = "test_mods", .path = "tests/test_mods.zig", .imports = &.{ "cli", "command", "definition", "digest", "digest_command", "document", "fasta", "fuzz", "mass", "mods", "mods_command", "rules" } },
+    .{ .name = "test_mods", .path = "tests/test_mods.zig", .imports = &.{ "catalog", "cli", "command", "definition", "digest", "digest_command", "document", "fasta", "fuzz", "mass", "mods", "mods_command", "rules" } },
     .{ .name = "test_space", .path = "tests/test_space.zig", .imports = &.{ "cleavage", "cli", "command", "definition", "fasta", "identity", "inputs", "mass", "mods", "rules", "space", "space_command", "spill", "transform" } },
 };
 
@@ -82,6 +83,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
     package_module.addOptions("build_options", build_options);
     built.put("zpx", package_module) catch @panic("out of memory");
+    addTests(b, test_step, package_module);
 
     const executable_module = createModule(b, &built, "src/main.zig", &(COMMAND_IMPORTS ++ .{"zpx"}), target, optimize);
     executable_module.strip = optimize == .ReleaseFast;
@@ -99,7 +101,7 @@ pub fn build(b: *std.Build) void {
     const unimod_generator = b.addExecutable(.{
         .name = "unimod-generate",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mods/generate.zig"),
+            .root_source_file = b.path("src/catalog/generate.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
             .imports = &.{.{ .name = "mass", .module = built.get("mass").? }},
@@ -107,8 +109,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_unimod_generator = b.addRunArtifact(unimod_generator);
     if (b.args) |args| run_unimod_generator.addArgs(args);
-    run_unimod_generator.addArg(b.pathFromRoot("src/mods/unimod.zig"));
-    const unimod_step = b.step("unimod", "Regenerate src/mods/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
+    run_unimod_generator.addArg(b.pathFromRoot("src/catalog/unimod.zig"));
+    const unimod_step = b.step("unimod", "Regenerate src/catalog/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
     unimod_step.dependOn(&run_unimod_generator.step);
     test_step.dependOn(&unimod_generator.step);
 

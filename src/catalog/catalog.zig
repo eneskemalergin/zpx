@@ -1,91 +1,163 @@
 //! The Unimod catalog, compiled in: every record's accession, name, tabulated mass, composition,
-//! and sites in flat arrays, its exact delta, lookups by name and accession, and the search of
-//! records and pairs of records by mass.
+//! and sites in flat arrays, its exact delta, lookups by name and accession, the search of
+//! records and pairs of records by mass, and the resolution of a modification term.
 //!
-//! A record is named by its index in the table, which `byName` and `byAccession` return; an index
-//! is not an accession.
+//! A record is named by a `Record` handle, which `byName` and `byAccession` return; a handle is
+//! not an accession. A site is a residue, or null for a terminal group, at one of five positions;
+//! Unimod's specificities and a declaration's positions share that type.
 
 const std = @import("std");
 
 const mass = @import("mass");
-const unimod = @import("unimod");
+const unimod = @import("unimod.zig");
 
-pub const Site = struct { site: u8, position: unimod.Position };
+pub const Position = enum(u3) {
+    anywhere,
+    n_term,
+    c_term,
+    protein_n_term,
+    protein_c_term,
+
+    pub fn isN(self: Position) bool {
+        return self == .n_term or self == .protein_n_term;
+    }
+
+    pub fn isC(self: Position) bool {
+        return self == .c_term or self == .protein_c_term;
+    }
+};
+
+pub const Site = struct {
+    residue: ?u8 = null,
+    position: Position,
+};
 
 pub const SNAPSHOT = unimod.snapshot;
 pub const COUNT = UNIMOD_LEN;
 
-pub fn byAccession(wanted: u16) ?usize {
-    return std.sort.binarySearch(u16, &UNIMOD_ACCESSIONS, wanted, struct {
+pub const Record = enum(u16) {
+    _,
+
+    pub fn accession(record: Record) u16 {
+        return UNIMOD_ACCESSIONS[@intFromEnum(record)];
+    }
+
+    pub fn name(record: Record) []const u8 {
+        return run(u8, &UNIMOD_NAMES, &UNIMOD_NAME_ENDS, @intFromEnum(record));
+    }
+
+    pub fn delta(record: Record) Delta {
+        return UNIMOD_DELTAS[@intFromEnum(record)];
+    }
+
+    pub fn tabulated(record: Record) []const u8 {
+        return run(u8, &UNIMOD_TABULATED, &UNIMOD_TABULATED_ENDS, @intFromEnum(record));
+    }
+
+    pub fn sites(record: Record) []const Site {
+        return run(Site, &UNIMOD_SITES, &UNIMOD_SITE_ENDS, @intFromEnum(record));
+    }
+
+    pub fn writeFormula(record: Record, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (run(mass.Atoms, &UNIMOD_ATOMS, &UNIMOD_ATOM_ENDS, @intFromEnum(record))) |atom| {
+            const symbol = @tagName(atom.element);
+            if (std.ascii.isDigit(symbol[0])) {
+                try writer.print("[{s}{d}]", .{ symbol, atom.count });
+            } else if (atom.count == 1) {
+                try writer.writeAll(symbol);
+            } else {
+                try writer.print("{s}{d}", .{ symbol, atom.count });
+            }
+        }
+    }
+};
+
+pub fn byAccession(wanted: u16) ?Record {
+    const index = std.sort.binarySearch(u16, &UNIMOD_ACCESSIONS, wanted, struct {
         fn order(key: u16, item: u16) std.math.Order {
             return std.math.order(key, item);
         }
-    }.order);
+    }.order) orelse return null;
+    return @enumFromInt(index);
 }
 
-pub fn byName(wanted: []const u8) ?usize {
+/// The record whose name equals `wanted` ignoring case; no two names are equal ignoring case.
+pub fn byName(wanted: []const u8) ?Record {
     for (0..UNIMOD_LEN) |index| {
-        if (std.mem.eql(u8, name(index), wanted)) return index;
-    }
-    for (0..UNIMOD_LEN) |index| {
-        if (std.ascii.eqlIgnoreCase(name(index), wanted)) return index;
+        const record: Record = @enumFromInt(index);
+        if (std.ascii.eqlIgnoreCase(record.name(), wanted)) return record;
     }
     return null;
 }
 
-pub fn accession(index: usize) u16 {
-    return UNIMOD_ACCESSIONS[index];
-}
-
-pub fn name(index: usize) []const u8 {
-    return run(u8, &UNIMOD_NAMES, &UNIMOD_NAME_ENDS, index);
-}
-
-pub fn delta(index: usize) Delta {
-    return UNIMOD_DELTAS[index];
-}
-
-pub fn tabulated(index: usize) []const u8 {
-    return run(u8, &UNIMOD_TABULATED, &UNIMOD_TABULATED_ENDS, index);
-}
-
-pub fn sites(index: usize) []const Site {
-    return run(Site, &UNIMOD_SITES, &UNIMOD_SITE_ENDS, index);
-}
-
-pub fn writeFormula(index: usize, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    for (run(mass.Atoms, &UNIMOD_ATOMS, &UNIMOD_ATOM_ENDS, index)) |atom| {
-        const symbol = @tagName(atom.element);
-        if (std.ascii.isDigit(symbol[0])) {
-            try writer.print("[{s}{d}]", .{ symbol, atom.count });
-        } else if (atom.count == 1) {
-            try writer.writeAll(symbol);
-        } else {
-            try writer.print("{s}{d}", .{ symbol, atom.count });
-        }
-    }
-}
-
 pub fn writeSite(site: Site, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    if (site.position == .anywhere and (site.site == 'n' or site.site == 'c')) {
-        return writer.writeAll(if (site.site == 'n') "N-term" else "C-term");
-    }
     const terminus: []const u8 = switch (site.position) {
         .anywhere => "",
-        .any_n_term => "N-term",
-        .any_c_term => "C-term",
+        .n_term => "N-term",
+        .c_term => "C-term",
         .protein_n_term => "Protein-N-term",
         .protein_c_term => "Protein-C-term",
     };
-    if (site.site == 'n' or site.site == 'c') return writer.writeAll(terminus);
+    const residue = site.residue orelse return writer.writeAll(terminus);
     if (terminus.len > 0) try writer.print("{s}:", .{terminus});
-    try writer.writeByte(site.site);
+    try writer.writeByte(residue);
+}
+
+/// Whether a listed site admits a wanted one: the same residue or terminal group, at the same
+/// position or a wider one (anywhere for a residue, any end for its protein's end).
+pub fn covers(listed: Site, wanted: Site) bool {
+    if (listed.residue != wanted.residue) return false;
+    if (wanted.residue == null) return switch (wanted.position) {
+        .anywhere => false,
+        .n_term, .c_term => listed.position == wanted.position,
+        .protein_n_term => listed.position.isN(),
+        .protein_c_term => listed.position.isC(),
+    };
+    return switch (wanted.position) {
+        .anywhere => listed.position == .anywhere,
+        .n_term, .c_term => listed.position == .anywhere or listed.position == wanted.position,
+        .protein_n_term => listed.position == .anywhere or listed.position.isN(),
+        .protein_c_term => listed.position == .anywhere or listed.position.isC(),
+    };
+}
+
+pub const TermError = error{ InvalidModification, UnknownModification };
+
+pub const Term = struct {
+    text: []const u8,
+    delta: Delta,
+    record: ?Record = null,
+};
+
+/// A Unimod name (optionally `U:`), `UNIMOD:` and an accession, `Formula:` and a formula, or a
+/// signed mass in daltons.
+pub fn resolve(text: []const u8) TermError!Term {
+    if (text.len == 0) return error.InvalidModification;
+    if (std.mem.startsWith(u8, text, "UNIMOD:")) {
+        const accession = decimal(text["UNIMOD:".len..]) orelse return error.UnknownModification;
+        const record = byAccession(accession) orelse return error.UnknownModification;
+        return .{ .text = text, .delta = record.delta(), .record = record };
+    }
+    if (std.mem.startsWith(u8, text, "Formula:")) {
+        return .{ .text = text, .delta = mass.formulaDelta(text["Formula:".len..]) catch return error.InvalidModification };
+    }
+    if (text[0] == '+' or text[0] == '-') {
+        return .{ .text = text, .delta = mass.parseSignedDaltons(text) catch return error.InvalidModification };
+    }
+    const record = byName(if (std.mem.startsWith(u8, text, "U:")) text[2..] else text) orelse return error.UnknownModification;
+    return .{ .text = text, .delta = record.delta(), .record = record };
+}
+
+fn decimal(text: []const u8) ?u16 {
+    if (text.len == 0) return null;
+    for (text) |byte| if (byte < '0' or byte > '9') return null;
+    return std.fmt.parseUnsigned(u16, text, 10) catch null;
 }
 
 pub const MassMatches = struct {
     matches: std.ArrayList(Match) = .empty,
 
-    pub const Match = struct { error_nda: Delta, first: u16, second: ?u16 };
+    pub const Match = struct { error_nda: Delta, first: Record, second: ?Record };
 
     pub fn find(allocator: std.mem.Allocator, target: Delta, tolerance: u64, pairs: bool) !MassMatches {
         var result = MassMatches{};
@@ -111,8 +183,8 @@ pub const MassMatches = struct {
         std.sort.pdq(Match, result.matches.items, {}, struct {
             fn less(_: void, a: Match, b: Match) bool {
                 if (@abs(a.error_nda) != @abs(b.error_nda)) return @abs(a.error_nda) < @abs(b.error_nda);
-                const a_key = .{ UNIMOD_ACCESSIONS[a.first], if (a.second) |s| UNIMOD_ACCESSIONS[s] else 0 };
-                const b_key = .{ UNIMOD_ACCESSIONS[b.first], if (b.second) |s| UNIMOD_ACCESSIONS[s] else 0 };
+                const a_key = .{ a.first.accession(), if (a.second) |s| s.accession() else 0 };
+                const b_key = .{ b.first.accession(), if (b.second) |s| s.accession() else 0 };
                 return a_key[0] < b_key[0] or (a_key[0] == b_key[0] and a_key[1] < b_key[1]);
             }
         }.less);
@@ -133,7 +205,7 @@ pub const MassMatches = struct {
                 (if (UNIMOD_ACCESSIONS[other] <= UNIMOD_ACCESSIONS[index]) .{ other, @as(?u16, index) } else .{ index, @as(?u16, other) })
             else
                 .{ index, @as(?u16, null) };
-            try self.matches.append(allocator, .{ .error_nda = @intCast(total - target), .first = one, .second = two });
+            try self.matches.append(allocator, .{ .error_nda = @intCast(total - target), .first = @enumFromInt(one), .second = if (two) |other| @enumFromInt(other) else null });
         }
     }
 
@@ -159,7 +231,7 @@ const UNIMOD_TABULATED_ENDS: [UNIMOD_LEN]u16 = runEnds(2);
 const UNIMOD_DELTAS: [UNIMOD_LEN]Delta = blk: {
     @setEvalBranchQuota(2_000_000);
     var deltas: [UNIMOD_LEN]Delta = undefined;
-    for (unimod.records, &deltas) |record, *slot| slot.* = compositionDelta(record[3]);
+    for (unimod.records, &deltas) |record, *slot| slot.* = mass.deltaOf(record[3]) catch unreachable;
     break :blk deltas;
 };
 
@@ -174,10 +246,8 @@ const UNIMOD_ATOMS: [UNIMOD_ATOMS_LEN]mass.Atoms = blk: {
     var atoms: [UNIMOD_ATOMS_LEN]mass.Atoms = undefined;
     var at: usize = 0;
     for (unimod.records) |record| {
-        for (record[3]) |pair| {
-            atoms[at] = .{ .element = pair[0], .count = pair[1] };
-            at += 1;
-        }
+        @memcpy(atoms[at..][0..record[3].len], record[3]);
+        at += record[3].len;
     }
     break :blk atoms;
 };
@@ -194,10 +264,8 @@ const UNIMOD_SITES: [UNIMOD_SITES_LEN]Site = blk: {
     var table: [UNIMOD_SITES_LEN]Site = undefined;
     var at: usize = 0;
     for (unimod.records) |record| {
-        for (record[4]) |site| {
-            table[at] = .{ .site = site[0], .position = site[1] };
-            at += 1;
-        }
+        @memcpy(table[at..][0..record[4].len], record[4]);
+        at += record[4].len;
     }
     break :blk table;
 };
@@ -230,12 +298,6 @@ fn run(comptime T: type, items: []const T, run_ends: []const u16, index: usize) 
     return items[start..run_ends[index]];
 }
 
-fn compositionDelta(comptime composition: []const struct { mass.Element, i32 }) Delta {
-    var atoms: [composition.len]mass.Atoms = undefined;
-    for (composition, &atoms) |pair, *slot| slot.* = .{ .element = pair[0], .count = pair[1] };
-    return mass.deltaOf(&atoms) catch unreachable;
-}
-
 fn scaledTenths(text: []const u8) i128 {
     var rest = text;
     const negative = rest[0] == '-';
@@ -255,6 +317,16 @@ fn scaledTenths(text: []const u8) i128 {
     return if (negative) -value else value;
 }
 
+test "[unit] - [unimod]: Unimod's element table holds every element zpx's table names" {
+    for (std.enums.values(mass.Element)) |element| {
+        const found = for (unimod.element_masses) |entry| {
+            if (entry[0] == element) break true;
+        } else false;
+        try std.testing.expect(found);
+    }
+    try std.testing.expectEqual(std.enums.values(mass.Element).len, unimod.element_masses.len);
+}
+
 test "[property] - [unimod]: every record's AME2020 delta differs from Unimod's only by its element table" {
     var unimod_tenths = std.enums.EnumArray(mass.Element, ?i128).initFill(null);
     for (unimod.element_masses) |entry| unimod_tenths.set(entry[0], scaledTenths(entry[1]));
@@ -263,28 +335,32 @@ test "[property] - [unimod]: every record's AME2020 delta differs from Unimod's 
         const dot = std.mem.indexOfScalar(u8, record[2], '.');
         const decimals = if (dot) |at| record[2].len - at - 1 else 0;
         var allowed: i128 = @divExact(std.math.pow(i128, 10, 10 - decimals), 2);
-        for (record[3]) |pair| {
-            const theirs = unimod_tenths.get(pair[0]).? * 100;
-            const ours = try mass.deltaOf(&.{.{ .element = pair[0], .count = 1000 }});
+        for (record[3]) |atom| {
+            const theirs = unimod_tenths.get(atom.element).? * 100;
+            const ours = try mass.deltaOf(&.{.{ .element = atom.element, .count = 1000 }});
             const difference: i128 = @intCast(@abs(@as(i128, ours) - theirs));
-            allowed += @as(i128, @abs(pair[1])) * @divFloor(difference + 99, 100);
+            allowed += @as(i128, @abs(atom.count)) * @divFloor(difference + 99, 100);
         }
         const ours_tenths = @as(i128, record_delta) * 10;
         allowed += 5;
         try std.testing.expect(@abs(ours_tenths - tabulated_tenths) <= allowed);
     }
-    try std.testing.expectEqual(@as(Delta, 15_994_914_619), delta(byAccession(35).?));
-    try std.testing.expectEqual(@as(Delta, 57_021_463_719), delta(byAccession(4).?));
-    try std.testing.expectEqual(@as(Delta, 304_207_145_303), delta(byAccession(2016).?));
-    try std.testing.expectEqual(@as(Delta, -17_026_549_100), delta(byName("Gln->pyro-Glu").?));
+    try std.testing.expectEqual(@as(Delta, 15_994_914_619), byAccession(35).?.delta());
+    try std.testing.expectEqual(@as(Delta, 57_021_463_719), byAccession(4).?.delta());
+    try std.testing.expectEqual(@as(Delta, 304_207_145_303), byAccession(2016).?.delta());
+    try std.testing.expectEqual(@as(Delta, -17_026_549_100), byName("Gln->pyro-Glu").?.delta());
 }
 
 test "[unit] - [unimod]: records are found by name, ignoring case, and by accession" {
-    try std.testing.expectEqual(@as(u16, 35), accession(byName("Oxidation").?));
-    try std.testing.expectEqual(@as(u16, 35), accession(byName("oxidation").?));
-    try std.testing.expectEqualStrings("Phospho", name(byAccession(21).?));
-    try std.testing.expectEqual(@as(?usize, null), byName("Oxidised"));
-    try std.testing.expectEqual(@as(?usize, null), byAccession(14));
+    try std.testing.expectEqual(@as(u16, 35), byName("Oxidation").?.accession());
+    try std.testing.expectEqual(@as(u16, 35), byName("oxidation").?.accession());
+    try std.testing.expectEqualStrings("Phospho", byAccession(21).?.name());
+    try std.testing.expectEqual(@as(?Record, null), byName("Oxidised"));
+    try std.testing.expectEqual(@as(?Record, null), byAccession(14));
+    for (0..UNIMOD_LEN) |index| {
+        const record: Record = @enumFromInt(index);
+        try std.testing.expectEqual(record, byName(record.name()).?);
+    }
     for (UNIMOD_ACCESSIONS[1..], UNIMOD_ACCESSIONS[0 .. UNIMOD_LEN - 1]) |current, previous| try std.testing.expect(previous < current);
     try std.testing.expectEqual(@as(usize, 1560), UNIMOD_LEN);
 }
@@ -313,7 +389,7 @@ test "[property] - [unimod]: mass matches equal a scan of every record and every
         }
         try std.testing.expectEqual(expected, found.matches.items.len);
         for (found.matches.items, 0..) |match, at| {
-            const sum = @as(i128, UNIMOD_DELTAS[match.first]) + (if (match.second) |s| UNIMOD_DELTAS[s] else 0);
+            const sum = @as(i128, match.first.delta()) + (if (match.second) |s| s.delta() else 0);
             try std.testing.expectEqual(sum - target, match.error_nda);
             if (at > 0) try std.testing.expect(@abs(found.matches.items[at - 1].error_nda) <= @abs(match.error_nda));
         }
@@ -323,7 +399,7 @@ test "[property] - [unimod]: mass matches equal a scan of every record and every
     var named = false;
     for (both.matches.items) |match| {
         if (match.second) |second| {
-            if (accession(match.first) == 21 and accession(second) == 35) named = true;
+            if (match.first.accession() == 21 and second.accession() == 35) named = true;
         }
     }
     try std.testing.expect(named);

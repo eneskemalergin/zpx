@@ -93,7 +93,7 @@ pub const Definition = struct {
             try jw.objectField("min");
             try writeDaltons(jw, window.min);
             try jw.objectField("max");
-            if (window.max == std.math.maxInt(mass.Mass)) try jw.write(null) else try writeDaltons(jw, window.max);
+            if (window.max) |max| try writeDaltons(jw, max) else try jw.write(null);
             try jw.endObject();
         } else try jw.write(null);
         const plan = &self.modifications;
@@ -186,7 +186,7 @@ pub fn init(fields: Fields, fault: ?*Fault) Error!Definition {
     if (fields.length.min == 0) return refuse(fault, error.InvalidLength, "length", "min", "expected a positive integer", null);
     if (fields.length.max < fields.length.min) return refuse(fault, error.InvalidLength, "length", "max", "expected null or at least min", null);
     if (fields.mass) |window| {
-        if (window.max < window.min) return refuse(fault, error.InvalidMass, "mass", "max", "expected null or at least min", null);
+        if (window.max) |max| if (max < window.min) return refuse(fault, error.InvalidMass, "mass", "max", "expected null or at least min", null);
     }
     var result: Definition = .{
         .rule = fields.rule,
@@ -213,7 +213,7 @@ pub fn init(fields: Fields, fault: ?*Fault) Error!Definition {
         error.ResidueWithoutMass => refuse(fault, err, null, "fixed", "leaves a residue weighing zero or less", given(fields, plan.residueWithoutMass())),
         error.OutsideUnimodSites => refuse(fault, err, null, "strict_sites", "a modification is declared outside its Unimod sites", given(fields, plan.outsideUnimodSites())),
     };
-    result.residue_masses = plan.residues();
+    result.residue_masses = try plan.residues();
     if (fields.decoys != null or fields.identity != null) {
         result.admits(fields.decoys orelse .{ .method = .none }, fields.identity orelse .exact) catch |err| return switch (err) {
             error.RuleWithoutCleavageSide => refuse(fault, err, "decoys", "method", "needs a rule whose cleavage residues sit on one side", null),

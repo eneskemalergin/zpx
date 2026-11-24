@@ -132,7 +132,7 @@ const Expected = struct {
 
 fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: []const Protein) !struct { entries: std.StringArrayHashMapUnmanaged(Expected), forms: u64, collisions: u64 } {
     const plan = &settings.modifications;
-    const table = plan.residues();
+    const table = try plan.residues();
     var entries: std.StringArrayHashMapUnmanaged(Expected) = .empty;
     var forms: u64 = 0;
     var placer = mods.Placer.init(allocator, plan);
@@ -175,7 +175,7 @@ fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: [
                     .protein_n = start == 0 or (initiator and start == 1),
                     .protein_c = end == sequence.len,
                 });
-                var visitor = Visitor{ .allocator = allocator, .base = base, .min = window.min, .max = window.max, .forms = .empty };
+                var visitor = Visitor{ .allocator = allocator, .base = base, .min = window.min, .max = window.max orelse std.math.maxInt(mass.Mass), .forms = .empty };
                 try placer.forEach(&visitor);
                 for (visitor.forms.items) |found| {
                     forms += 1;
@@ -309,7 +309,7 @@ fn expectMatchesOracle(allocator: std.mem.Allocator, settings: *const Definition
     try std.testing.expectEqual(expected.entries.count(), rows.len);
     try std.testing.expectEqual(expected.forms, built.counts.peptidoforms);
     try std.testing.expectEqual(expected.collisions, built.counts.collisions);
-    const table = settings.modifications.residues();
+    const table = try settings.modifications.residues();
     var previous: ?struct { base: u64, role: Side, residues: []const u8, placement: space.Placement } = null;
     for (rows, 0..) |row, index| {
         try std.testing.expectEqual(@as(u64, index), row.id);

@@ -12,7 +12,7 @@ Cite the repository and the version you used, which `zpx --version` prints. The 
 
 - Wang M, Huang WJ, Kondev FG, Audi G, Naimi S. The AME 2020 atomic mass evaluation (II). Tables, graphs and references. *Chinese Physics C* 45, 030003 (2021). doi:10.1088/1674-1137/abddaf
 
-**Modifications.** The Unimod table in `src/mods/unimod.zig` is derived from Unimod, the snapshot of 2026-02-17, and is distributed under Unimod's Design Science License. `NOTICE` says the table is distributed under that license the rest of zpx under Apache-2.0, and the logo files under CC BY-SA 4.0; `DSL.txt` at the root of the repository is the license text.
+**Modifications.** The Unimod table in `src/catalog/unimod.zig` is derived from Unimod, the snapshot of 2026-02-17, and is distributed under Unimod's Design Science License. `NOTICE` says the table is distributed under that license the rest of zpx under Apache-2.0, and the logo files under CC BY-SA 4.0; `DSL.txt` at the root of the repository is the license text.
 
 - Creasy DM, Cottrell JS. Unimod: Protein modifications for mass spectrometry. *Proteomics* 4, 1534-1536 (2004). doi:10.1002/pmic.200300744
 
