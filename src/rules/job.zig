@@ -5,7 +5,7 @@ const std = @import("std");
 
 const Definition = @import("../definition.zig").Definition;
 const mass = @import("../mass.zig");
-const mods = @import("../mods/mods.zig");
+const mods = @import("../mods.zig");
 const fasta = @import("../fasta.zig");
 const rules = @import("rules.zig");
 

@@ -10,7 +10,7 @@ const cleavage = @import("digest/cleavage.zig");
 const document = @import("document.zig");
 const identity = @import("identity.zig");
 const mass = @import("mass.zig");
-const mods = @import("mods/mods.zig");
+const mods = @import("mods.zig");
 const rules = @import("rules/rules.zig");
 const transform = @import("transform.zig");
 

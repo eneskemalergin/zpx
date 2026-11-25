@@ -1205,8 +1205,7 @@ pub const check_command = struct {
 pub const mods_command = struct {
     //! Parses `zpx mods` arguments into one of the job's three calls.
 
-    const catalog = zpx.catalog;
-    const job = zpx.mods_job;
+    const mods = zpx.mods;
     const mass = zpx.mass;
 
     pub fn run(
@@ -1263,14 +1262,14 @@ pub const mods_command = struct {
         const chosen = mode orelse return error.MissingMode;
         if (chosen != .mass and (tolerance != null or combinations != null)) return error.MassOptionsWithoutMass;
         switch (chosen) {
-            .list => try job.writeTable(writer),
-            .explain => job.writeExplanation(writer, explained) catch |err| {
+            .list => try mods.writeTable(writer),
+            .explain => mods.writeExplanation(writer, explained) catch |err| {
                 if (err != error.WriteFailed) if (diagnostic) |detail| {
                     detail.value = explained;
                 };
                 return err;
             },
-            .mass => try job.writeMatches(allocator, writer, target, tolerance orelse job.DEFAULT_TOLERANCE, (combinations orelse 1) == 2),
+            .mass => try mods.writeMatches(allocator, writer, target, tolerance orelse mods.DEFAULT_TOLERANCE, (combinations orelse 1) == 2),
         }
     }
 
@@ -1279,7 +1278,7 @@ pub const mods_command = struct {
         "       zpx mods --explain MOD\n" ++
         "       zpx mods --mass DELTA [--tolerance DA] [--combinations 1|2]\n" ++
         "\n" ++
-        "The Unimod snapshot of " ++ catalog.SNAPSHOT ++ ", every record compiled in; deltas sum AME2020 element masses over each composition.\n" ++
+        "The Unimod snapshot of " ++ mods.SNAPSHOT ++ ", every record compiled in; deltas sum AME2020 element masses over each composition.\n" ++
         "--list writes TSV: accession, name, delta, unimod_delta (as Unimod tabulates it), formula (usable as Formula:), and unimod_sites (Unimod's specificities as ProForma positions, joined by commas so they read as a declaration's POSITIONS).\n" ++
         "--explain MOD explains a declaration ([Oxidation]@M^2) or a bare term (Oxidation, UNIMOD:35, Formula:C2H3NO, +15.994915), one key per line, in --list's formats: term, accession, name, delta, unimod_delta, formula, and unimod_sites, then for a declaration positions, cap, and within_unimod_sites (whether Unimod's sites cover every position).\n" ++
         "--mass DELTA writes TSV of every record whose delta is within --tolerance daltons of DELTA (default 0.01); --combinations 2 (default 1) adds every unordered pair of records whose summed delta is.\n" ++

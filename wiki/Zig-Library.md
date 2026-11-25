@@ -210,9 +210,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
   - `definition`: the set definition, its validation, and definition files.
 - **Modifications and masses**
   - `mass`: exact masses as integers of nanodaltons.
-  - `mods`: modifications, placement, and peptidoforms.
-  - `catalog`: the Unimod table. It looks up its entries by name or by accession, and `catalog.MassMatches` finds those near a mass shift.
-  - `mods_job`: the Unimod table as TSV, the explanation of one modification, and the mass search.
+  - `mods`: modifications, placement, and peptidoforms; the Unimod table, looked up by name or by accession, with `mods.MassMatches` for the records near a mass shift; and the `mods` job: the table as TSV, the explanation of one modification, and the mass search.
 - **Decoys**
   - `transform`: the decoy transforms, as pure functions.
   - `random`: the named pseudo-random generators.

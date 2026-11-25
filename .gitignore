@@ -19,6 +19,7 @@ tmp/
 !/tools/install.sh
 !/tools/versions.sh
 !/tools/requirements.txt
+!/tools/unimod.zig
 !/tools/adapters/
 /tools/adapters/**/target/
 

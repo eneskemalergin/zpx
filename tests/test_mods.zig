@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-const catalog = @import("zpx").catalog;
+const mods = @import("zpx").mods;
 const cli = @import("main").cli;
 const command = @import("main").command;
 const document = @import("zpx").document;
@@ -13,7 +13,6 @@ const digest_command = @import("main").digest_command;
 const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
 const mass = @import("zpx").mass;
-const mods = @import("zpx").mods;
 const mods_command = @import("main").mods_command;
 const rules = @import("zpx").rules;
 
@@ -25,7 +24,7 @@ fn rowsOf(output: []const u8) []const u8 {
 const Reference = struct {
     const Form = struct { text: []const u8, mass: i128, key: []const u32 };
 
-    fn matches(target: catalog.Site, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
+    fn matches(target: mods.Site, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
         const len = peptide.len;
         if (slot == 0) return target.residue == null and (target.position == .n_term or (target.position == .protein_n_term and protein_n));
         if (slot == len + 1) return target.residue == null and (target.position == .c_term or (target.position == .protein_c_term and protein_c));

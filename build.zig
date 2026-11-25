@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
     const unimod_generator = b.addExecutable(.{
         .name = "unimod-generate",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/catalog/generate.zig"),
+            .root_source_file = b.path("tools/unimod.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
             .imports = &.{.{ .name = "mass", .module = b.createModule(.{ .root_source_file = b.path("src/mass.zig"), .target = b.graph.host, .optimize = .Debug }) }},
@@ -53,8 +53,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_unimod_generator = b.addRunArtifact(unimod_generator);
     if (b.args) |args| run_unimod_generator.addArgs(args);
-    run_unimod_generator.addArg(b.pathFromRoot("src/catalog/unimod.zig"));
-    const unimod_step = b.step("unimod", "Regenerate src/catalog/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
+    run_unimod_generator.addArg(b.pathFromRoot("src/unimod.zig"));
+    const unimod_step = b.step("unimod", "Regenerate src/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
     unimod_step.dependOn(&run_unimod_generator.step);
     test_step.dependOn(&unimod_generator.step);
 

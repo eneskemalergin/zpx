@@ -7,14 +7,13 @@
 
 const std = @import("std");
 
-const catalog = @import("../catalog/catalog.zig");
+const mods = @import("../mods.zig");
 const cleavage = @import("../digest/cleavage.zig");
 const definition = @import("../definition.zig");
 const digest = @import("../digest/digest.zig");
 const fasta = @import("../fasta.zig");
 const identity = @import("../identity.zig");
 const mass = @import("../mass.zig");
-const mods = @import("../mods/mods.zig");
 const output = @import("../output.zig");
 const rules = @import("../rules/rules.zig");
 const sort = @import("../sort.zig");
@@ -1074,8 +1073,8 @@ fn longestTerm(plan: *const mods.Plan) usize {
 
 fn endsUsed(plan: *const mods.Plan) u8 {
     var used: u8 = 0;
-    const protein_n = @intFromEnum(catalog.Position.protein_n_term);
-    const protein_c = @intFromEnum(catalog.Position.protein_c_term);
+    const protein_n = @intFromEnum(mods.Position.protein_n_term);
+    const protein_c = @intFromEnum(mods.Position.protein_c_term);
     if (plan.fixed_group[protein_n - 1] != 0 or plan.variable_group[protein_n - 1] != 0) used |= 1;
     if (plan.fixed_group[protein_c - 1] != 0 or plan.variable_group[protein_c - 1] != 0) used |= 2;
     for (plan.fixed_residue[protein_n], plan.variable_residue[protein_n]) |fixed, variable| {

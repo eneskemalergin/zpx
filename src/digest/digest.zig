@@ -9,7 +9,7 @@ const definition = @import("../definition.zig");
 const fasta = @import("../fasta.zig");
 const output = @import("../output.zig");
 const mass = @import("../mass.zig");
-const mods = @import("../mods/mods.zig");
+const mods = @import("../mods.zig");
 
 pub const Format = enum {
     tsv,
