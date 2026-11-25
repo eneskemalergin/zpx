@@ -1,4 +1,7 @@
-//! Builds the `zpx` executable, the `zpx` package module, their tests, and the examples.
+//! Builds `zpx`: one package module, `zpx`, rooted at `src/root.zig`; the executable, `src/main.zig`
+//! on that module; the tests of both and of every suite under `tests/`; the examples, run on a
+//! fixture and checked by their output; and `zig build unimod`, which regenerates
+//! `src/unimod.zig` with `tools/unimod.zig`. ReleaseSmall is refused.
 
 const std = @import("std");
 

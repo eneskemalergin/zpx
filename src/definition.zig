@@ -1,11 +1,13 @@
-//! The set definition: its one validator, its file, and the canonical text outputs record it by.
+//! The set definition: the one value that decides a peptide set, its validator, its file, and the
+//! canonical text every output records it by.
 //!
-//! Files are `zpx.definition.v3`; `zpx.definition.v2`, without `decoys` and `identity`, is still
-//! read. Omitted fields take the command line's defaults. `init` takes a rule file's rule from
-//! its fields only when it succeeds; a `Fault` borrows the fields' declaration texts.
-//!
-//! Diagnostics for the JSON documents zpx reads, rule files and definition files: where a
-//! document was refused, by position or by field path, and why.
+//! - The set definition: `Definition` with every field that decides a set, `init`, the one
+//!   validator, and the `zpx.definition.v3` file; `zpx.definition.v2`, without `decoys` and
+//!   `identity`, is still read. Omitted fields take the command line's defaults. `init` takes a rule
+//!   file's rule from its fields only when it succeeds; a `Fault` borrows the fields' declaration
+//!   texts.
+//! - Document diagnostics: for the JSON documents zpx reads, rule files and definition files,
+//!   where a document was refused, by position or by field path, and why.
 
 const std = @import("std");
 
@@ -15,6 +17,8 @@ const mass = @import("mass.zig");
 const mods = @import("mods.zig");
 const rules = @import("rules.zig");
 const decoy = @import("decoy.zig");
+
+// --- The set definition ---
 
 pub const SCHEMA = "zpx.definition.v3";
 pub const SCHEMA_V2 = "zpx.definition.v2";
@@ -231,7 +235,6 @@ fn refuse(fault: ?*Fault, err: Error, parent: ?[]const u8, key: []const u8, mess
     return err;
 }
 
-// The plan's copy of a declaration does not outlive a refusal; the fault borrows the caller's.
 fn given(fields: Fields, text: ?[]const u8) ?[]const u8 {
     const wanted = text orelse return null;
     for (fields.modifications) |declaration| {
@@ -256,7 +259,6 @@ pub fn parse(
     defer scanner.deinit();
     var position: std.json.Diagnostics = .{};
     if (diagnostic != null) scanner.enableDiagnostics(&position);
-    // Numbers stay as their text, so masses parse exactly.
     const value = std.json.parseFromTokenSourceLeaky(std.json.Value, document_allocator, &scanner, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -480,6 +482,8 @@ fn invalidIn(
     if (parent) |name| prependKey(diagnostic, name, null);
     return error.InvalidDefinitionFile;
 }
+
+// --- Document diagnostics ---
 
 pub const Diagnostic = struct {
     line: u64 = 0,

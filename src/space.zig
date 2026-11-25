@@ -404,7 +404,6 @@ fn prefixOf(residues: []const u8) u32 {
 fn decoyPrefix(side: rules.Direction, residues: []const u8) u32 {
     var prefix: u32 = 0;
     for (0..4) |index| {
-        // The reversal is its own inverse: the decoy's residue at `index` comes from there.
         const letter: u32 = if (index < residues.len) fasta.foldLetter(residues[Space.decoyPosition(side, index, residues.len)]) else 0;
         prefix = prefix << 8 | letter;
     }
@@ -1121,8 +1120,6 @@ pub const Iterator = struct {
     scratch: std.ArrayList(u8) = .empty,
     collision_target: usize = 0,
     slice: usize = 0,
-    // Advances whenever the buffers an entry borrows are refilled, so `Occurrences.same` never
-    // compares with an entry whose run has since been replaced.
     generation: usize = 0,
     current: Slice = .{ .min = 0, .max = 0, .spans = 0 },
     bucket: usize = 0,
@@ -1456,7 +1453,6 @@ pub const Iterator = struct {
         while (start >= self.starts[self.bucket + 1]) self.bucket += 1;
         const mass_low = items[start].massLow();
         const base = bucketLow(self.current, self.bucket) + mass_low;
-        // A bucket ends where the next begins; equal masses never cross one.
         const bucket_end = self.starts[self.bucket + 1];
         var end = start + 1;
         while (end < bucket_end and items[end].massLow() == mass_low) end += 1;
@@ -1476,7 +1472,6 @@ pub const Iterator = struct {
         var index = start;
         var target_runs: usize = 0;
         while (index < end) {
-            // Residues sit in the store in protein order, not mass order: fetch ahead.
             if (index + PREFETCH_DISTANCE < items.len) @prefetch(&store[items[index + PREFETCH_DISTANCE].offset], .{});
             const item = &items[index];
             var ends_present: u8 = @as(u8, 1) << @intCast(item.ends);
@@ -2532,7 +2527,6 @@ const Collector = struct {
         const iterator = self.iterator;
         const slice = self.slice;
         const bucket = bucketOf(slice, base);
-        // The plan counted every bucket exactly; a span outside them is a defect.
         if (bucket >= self.buckets or iterator.cursors[bucket] == iterator.starts[bucket + 1]) return error.PlanMismatch;
         const protein_n = digest.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
@@ -2556,7 +2550,6 @@ const Distributor = struct {
 
     inline fn span(self: *Distributor, start: usize, end: usize, base: u64) !void {
         const iterator = self.iterator;
-        // The plan's slices hold every span of the pass; a span outside them is a defect.
         var at: usize = iterator.slice_of[binOf(base)];
         if (at & DIVIDED != 0) {
             at &= ~@as(usize, DIVIDED);
@@ -3097,7 +3090,6 @@ const CrowdSorter = struct {
     ends_used: u8,
 
     inline fn span(self: *CrowdSorter, start: usize, end: usize, base: u64) !void {
-        // The pass covers this one mass; a span of another is a defect.
         if (base != self.mass) return error.PlanMismatch;
         const residues = self.protein[start..end];
         const len = residues.len;
@@ -3572,6 +3564,8 @@ fn reverseInto(out: []u8, source: []const u8) void {
     while (at < n) : (at += 1) out[at] = source[n - 1 - at];
 }
 
+// --- Tests ---
+
 test "[unit] - [search space]: mass bins tile every peptide mass in order" {
     try std.testing.expectEqual(@as(usize, 0), binOf(0));
     try std.testing.expectEqual(@as(usize, LINEAR_BINS - 1), binOf((1 << 46) - 1));
@@ -3919,8 +3913,6 @@ test "[property] - [search space]: occurrences that compare the same give the sa
     const allocator = std.testing.allocator;
     const plan = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .modifications = &plan, .max_variable = 1 }, null);
-    // Every order of MAGS is one protein of one mass, so one crowded mass holds 24 runs of two
-    // forms each, named by identifiers of different lengths.
     var text: std.Io.Writer.Allocating = .init(allocator);
     defer text.deinit();
     var record: usize = 0;
@@ -3948,7 +3940,6 @@ test "[property] - [search space]: occurrences that compare the same give the sa
         try built.add(&reader, .target);
         var entries = try built.iterator();
         defer entries.deinit();
-        // A table writer keeps the last spread while entries compare the same, as `zpx space` does.
         var cached: Spread = undefined;
         var last: ?Occurrences = null;
         var crowded: usize = 0;

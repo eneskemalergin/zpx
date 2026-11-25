@@ -161,6 +161,8 @@ const Recorder = struct {
     }
 };
 
+// --- Tests ---
+
 test "[property] - [placements]: forms, their order, masses, and counts equal a per-slot enumeration" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

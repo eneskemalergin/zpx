@@ -1,18 +1,31 @@
-//! Runs the `zpx` command: dispatches to each subcommand, prints its diagnostics, and sets the
-//! exit status.
+//! The `zpx` command: one invocation runs one job, and `main` turns its outcome into output and
+//! an exit status.
+//!
+//! - Dispatch: `main` makes buffered writers for standard output (64 KiB, written at the file's
+//!   current offset) and standard error, takes the scratch parent from `TMPDIR` (`/var/tmp` when
+//!   it is unset or empty), runs the command the first argument names, prints the
+//!   diagnostic of a failed job, and exits: 0 success, 1 failure, 2 usage error, 3 when `check`
+//!   logs a problem, 141 when the reader closes standard output early. The failure table gives
+//!   each error its message and whether it is a usage error.
+//! - Arguments: the argument cursor every command parses with, and the exit statuses.
+//! - Shared options: what every command shares: its diagnostic, opening inputs and recording
+//!   where they failed, the scratch place on disk or in memory, the rule and set options, and
+//!   reading rule and definition files.
+//! - One part per command, `zpx digest`, `rules`, `decoy`, `check`, `mods`, and `space`: each
+//!   parses its arguments into its job's library call and writes what the job returns. `check`
+//!   reads its inputs leniently; `space` writes the table, its counts, or its plan.
 
 const std = @import("std");
 
 const zpx = @import("zpx");
+
+// --- Dispatch ---
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var cursor = cli.Args.init(args);
     _ = cursor.next() orelse return error.MissingExecutableArgument;
 
-    // Row output can be gigabytes; 64 KiB per write keeps the syscall count low on files and pipes.
-    // Both streams write where the file's offset stands, after whatever a shell or an earlier
-    // command wrote to the same file, never from its start.
     var stdout_buffer: [64 * 1024]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
 
@@ -28,8 +41,6 @@ pub fn main(init: std.process.Init) !void {
         &stderr_writer.interface,
     );
     const flushed = if (stdout_writer.interface.flush()) true else |_| false;
-    // A reader that closed the output early, as `head` does, leaves it partial, so the run is no
-    // success; stopping was the reader's choice, so there is no diagnostic.
     if (stdout_writer.err) |err| if (err == error.BrokenPipe) std.process.exit(@intFromEnum(cli.Status.closed));
     if (!flushed) {
         if (exit_code == .success) {
@@ -237,9 +248,9 @@ fn errorText(err: anyerror) []const u8 {
     return @errorName(err);
 }
 
-pub const cli = struct {
-    //! The argument cursor every command parses with, and the exit statuses of `zpx`.
+// --- Arguments ---
 
+pub const cli = struct {
     pub const Status = enum(u8) {
         success = 0,
         failure = 1,
@@ -298,10 +309,9 @@ pub const cli = struct {
     };
 };
 
-pub const command = struct {
-    //! What every command shares: its diagnostic, opening inputs and recording where they failed,
-    //! the scratch place, the rule and set options, and reading rule and definition files.
+// --- Shared options ---
 
+pub const command = struct {
     const digest = zpx.digest;
     const definition = zpx.definition;
     const fasta = zpx.fasta;
@@ -599,7 +609,6 @@ pub const command = struct {
                 }
                 return err;
             };
-            // The definition owns the rule now.
             owned_rule = null;
             const made = &owned.*.?;
             if (mode == .digest) try digest.checkFormat(made, format);
@@ -643,7 +652,6 @@ pub const command = struct {
 
         var read_buffer: [8192]u8 = undefined;
         var file_reader = std.Io.File.readerStreaming(file, io, &read_buffer);
-        // Allow an EOF check after exactly the maximum document size.
         const too_large = if (kind == .rule_file) error.RuleFileTooLarge else error.DefinitionFileTooLarge;
         const bytes = file_reader.interface.allocRemaining(allocator, .limited(limit + 1)) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -684,9 +692,9 @@ pub const command = struct {
     }
 };
 
-pub const digest_command = struct {
-    //! Parses `zpx digest` arguments, opens its input, and runs the digest job.
+// --- zpx digest ---
 
+pub const digest_command = struct {
     const definition = zpx.definition;
     const digest = zpx.digest;
 
@@ -760,10 +768,9 @@ pub const digest_command = struct {
         "--definition PATH reads the rule and every digestion setting from one zpx.definition.v3 (or v2) JSON file; only --format may accompany it. Its decoys and identity fields, which zpx space reads, are checked against the rule and the modifications here too. A definition with variable or terminal modifications needs --format forms or count, and one with fixed modifications on residues needs a mass window for tsv or fasta.\n";
 };
 
-pub const rules_command = struct {
-    //! Parses `zpx rules` arguments: list the profile catalog, explain one rule, or compare two rules
-    //! on a FASTA input.
+// --- zpx rules ---
 
+pub const rules_command = struct {
     const rules = zpx.rules;
     const definition = zpx.definition;
 
@@ -863,9 +870,9 @@ pub const rules_command = struct {
     }
 };
 
-pub const decoy_command = struct {
-    //! Parses `zpx decoy` arguments, opens its files, and runs the decoy job.
+// --- zpx decoy ---
 
+pub const decoy_command = struct {
     const decoy = zpx.decoy;
     const definition = zpx.definition;
     const fasta = zpx.fasta;
@@ -1104,9 +1111,9 @@ pub const decoy_command = struct {
     }
 };
 
-pub const check_command = struct {
-    //! Parses `zpx check` arguments, reads its inputs leniently, and writes the check report.
+// --- zpx check ---
 
+pub const check_command = struct {
     const check = zpx.check;
     const decoy = zpx.decoy;
     const definition = zpx.definition;
@@ -1198,9 +1205,9 @@ pub const check_command = struct {
         "Output from a failed command may be partial and must be discarded.\n";
 };
 
-pub const mods_command = struct {
-    //! Parses `zpx mods` arguments into one of the job's three calls.
+// --- zpx mods ---
 
+pub const mods_command = struct {
     const mods = zpx.mods;
     const mass = zpx.mass;
 
@@ -1282,10 +1289,9 @@ pub const mods_command = struct {
         "Masses are read and written as exact decimals with at most nine places.\n";
 };
 
-pub const space_command = struct {
-    //! Parses `zpx space` arguments, reads its inputs, and writes the search space, its counts, or its
-    //! plan.
+// --- zpx space ---
 
+pub const space_command = struct {
     const definition = zpx.definition;
     const overlap = zpx.overlap;
     const fasta = zpx.fasta;
@@ -1469,7 +1475,6 @@ pub const space_command = struct {
                 try writeRow(built, entry, spread, writer);
             }
         }
-        // The header waits for the first entry so that a build failing early writes nothing.
         if (!wrote_header) try writeTableHead(built, writer);
     }
 
@@ -1610,6 +1615,8 @@ pub const space_command = struct {
         try std.testing.expect(rows > 20);
     }
 };
+
+// --- Tests ---
 
 const TestRun = struct {
     exit_code: cli.Status,

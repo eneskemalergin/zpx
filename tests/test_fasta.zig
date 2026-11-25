@@ -6,6 +6,8 @@ const std = @import("std");
 const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
 
+// --- Tests ---
+
 test "[property] - [protein reader]: preserves records across buffered and unbuffered short reads" {
     const input = ">first description\r\n aaK \r\n\n>second\nRRk";
     for ([_]usize{ 0, 1, 2, 64 }) |capacity| {

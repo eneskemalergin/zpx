@@ -1,4 +1,6 @@
-//! Tests the digest command across input, cleavage, and output.
+//! Tests digestion and its rules end to end: spans and cleavage sites against per-bond oracles,
+//! the rule catalog, rule files, and the rule comparison, and `zpx digest` and `zpx rules` across
+//! input, cleavage, and output.
 
 const std = @import("std");
 
@@ -244,6 +246,8 @@ fn containsSpan(spans: []const digest.Window, start: usize, end: usize) bool {
 fn spanLessThan(_: void, left: digest.Window, right: digest.Window) bool {
     return left.start < right.start or (left.start == right.start and left.end < right.end);
 }
+
+// --- Tests ---
 
 test "[integration] - [digest]: emits ordered coordinates and borrowed peptides" {
     var reader = std.Io.Reader.fixed(">protein description\nAAKRR\n");

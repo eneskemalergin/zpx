@@ -35,6 +35,8 @@ fn naiveDuplicates(items: []const []const u8) usize {
     return duplicates;
 }
 
+// --- Tests ---
+
 test "[property] - [check]: every count equals a naive recount of the records" {
     const allocator = std.testing.allocator;
     var generator = decoy.Generator.init(5);

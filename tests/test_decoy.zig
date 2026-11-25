@@ -98,6 +98,8 @@ fn sortedCopy(buffer: []u8, bytes: []const u8) []u8 {
     return buffer[0..bytes.len];
 }
 
+// --- Tests ---
+
 test "[property] - [decoy transforms]: every rule-free and residue-set method equals its oracle on every short sequence" {
     const alphabet = "AKRDM";
     const max_len = 7;

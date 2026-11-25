@@ -1,5 +1,12 @@
 //! The check job: reads every input to the end, leniently, and reports what a database holds and
-//! what is wrong with it.
+//! what is wrong with it, as one JSON report.
+//!
+//! The first read counts records, residues, and the residue census, logs malformed records, finds
+//! decoy tags, and keeps a 64-bit hash of each identifier and sequence with where it was read.
+//! Records whose hashes repeat are candidates only: a second read compares their bytes, so a
+//! duplicate is always an exact one, and an input whose bytes differ between the two reads fails
+//! as `InputChangedDuringCheck`. Standard input is copied to scratch first, and both reads take
+//! the copy. Given a set definition, the peptides of each role are counted too (`overlap`).
 
 const std = @import("std");
 
@@ -332,8 +339,6 @@ pub fn run(
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
     var checker = try Checker.init(allocator, extra_tags, decoy_tag, analysis, scratch);
     defer checker.deinit();
-    // Hash on the first read, confirm the candidates on the second. Standard input is copied to
-    // the scratch first, so that it reads twice like a path.
     checker.hashed = Hashed.init(allocator, scratch);
     checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;
     checker.duplicates.sequences.capacity = Hashed.EXACT_BUFFER_BYTES;

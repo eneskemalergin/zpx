@@ -1,20 +1,90 @@
-//! Reads normalized protein records from one FASTA input, and writes records back.
+//! The record layer: residues, FASTA records, and the inputs a job reads.
 //!
-//! A reader owns its current header and sequence. Returned records borrow
-//! those buffers until the next call to `next`. Strict reading stops at the first malformed
-//! record and gives where as a value (`failure`); lenient reading, which `zpx check` uses, logs it
-//! and goes on. The reading mode is chosen when the reader is made. A UTF-8 byte-order mark at the
-//! very start of an input is skipped in both modes, and the input reads as without it.
-//!
-//! A job's inputs: FASTA paths, or `-` for standard input, each with the role it is declared
-//! with, kept in reading order; and opening one as a FASTA reader. Commands open their inputs
-//! here, except `check`, which opens its own for its two reads, and `decoy`, which sizes them.
-//!
-//! Residues: the A-Z alphabet, sets of residues, and I read as L.
-//!
-//! Every letter is literal: an ambiguity code (B, J, X, Z) matches only itself and is never expanded.
+//! - Residues: the A to Z alphabet, residue sets as 64-bit masks, and I read as L. Every letter
+//!   is literal: an ambiguity code (B, J, X, Z) matches only itself and is never expanded.
+//! - Records: reads normalized protein records from one FASTA input, and writes records back.
+//!   A reader owns its current header and sequence; a returned record borrows them until the next
+//!   call to `next`. Strict reading stops at the first malformed record and gives where as a value
+//!   (`failure`); lenient reading, which `zpx check` uses, logs it and goes on. The mode is chosen
+//!   when the reader is made. A UTF-8 byte-order mark at the very start of an input is skipped in
+//!   both modes, and the input reads as without it.
+//! - Inputs: FASTA paths, or `-` for standard input, each with the role it is declared with, kept
+//!   in reading order, and opening one as a FASTA reader. Commands open their inputs here, except
+//!   `check`, which opens its own for its two reads, and `decoy`, which sizes them.
 
 const std = @import("std");
+
+// --- Residues ---
+
+pub const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+pub const Set = struct {
+    bits: u64 = 0,
+
+    pub fn init(letters: []const u8) Set {
+        var result: Set = .{};
+        for (letters) |letter| {
+            if (letter < 'A' or letter > 'Z') @panic("a residue set holds letters A to Z only");
+            result.bits |= @as(u64, 1) << @as(u6, @truncate(letter));
+        }
+        return result;
+    }
+
+    pub inline fn contains(self: Set, byte: u8) bool {
+        return byte >> 6 == 1 and self.containsLetter(byte);
+    }
+
+    pub inline fn containsLetter(self: Set, letter: u8) bool {
+        return (self.bits >> @as(u6, @truncate(letter))) & 1 != 0;
+    }
+
+    pub inline fn eql(self: Set, other: Set) bool {
+        return self.bits == other.bits;
+    }
+
+    pub inline fn isEmpty(self: Set) bool {
+        return self.bits == 0;
+    }
+
+    pub inline fn count(self: Set) u32 {
+        return @popCount(self.bits);
+    }
+
+    pub fn members(self: Set, out: *[26]u8) []const u8 {
+        var len: usize = 0;
+        var rest = self.bits;
+        while (rest != 0) : (rest &= rest - 1) {
+            out[len] = @as(u8, 64) + @as(u8, @intCast(@ctz(rest)));
+            len += 1;
+        }
+        return out[0..len];
+    }
+
+    pub fn with(self: Set, other: Set) Set {
+        return .{ .bits = self.bits | other.bits };
+    }
+
+    pub fn without(self: Set, excluded: Set) Set {
+        return .{ .bits = self.bits & ~excluded.bits };
+    }
+};
+
+pub const ALL = Set.init(LETTERS);
+
+pub inline fn foldLetter(letter: u8) u8 {
+    return if (letter == 'I') 'L' else letter;
+}
+
+pub inline fn foldWord(word: u64) u64 {
+    const ones: u64 = 0x0101010101010101;
+    const low7 = 0x7f * ones;
+    const differ = word ^ ('I' * ones);
+    const nonzero = ((differ & low7) + low7) | differ;
+    const is_i = ~nonzero & (0x80 * ones);
+    return word ^ ((is_i >> 7) * ('I' ^ 'L'));
+}
+
+// --- Records ---
 
 pub const Record = struct {
     input: u16,
@@ -307,7 +377,6 @@ pub const Reader = struct {
     }
 
     fn storeHeader(self: *Reader, destination: *std.ArrayList(u8), split: *HeaderSplit, bytes: []const u8) Error!void {
-        // The copy writes whole chunks, so the header holds a chunk of room past its bytes.
         const room = std.math.add(usize, bytes.len, SIMD_CHUNK) catch return error.InputTooLarge;
         destination.clearRetainingCapacity();
         try destination.ensureTotalCapacity(self.allocator, room);
@@ -339,7 +408,6 @@ pub const Reader = struct {
         const window = self.reader.buffer[self.reader.seek..self.reader.end];
         if (window.len < 2 * SIMD_CHUNK) return;
         const start = self.sequence.items.len;
-        // Each run's store writes a whole chunk, so the sequence holds a chunk of room past the end.
         const room = std.math.add(usize, start, window.len + SIMD_CHUNK) catch return error.InputTooLarge;
         try self.sequence.ensureTotalCapacity(self.allocator, room);
         const out_bytes = self.sequence.allocatedSlice();
@@ -348,8 +416,6 @@ pub const Reader = struct {
         var taken: usize = 0;
         var taken_out = start;
         var lines: usize = 0;
-        // A run's load reads a whole chunk from its start, so the loop keeps a chunk of input
-        // past the current one.
         while (in + 2 * SIMD_CHUNK <= window.len) : (in += SIMD_CHUNK) {
             const chunk: SimdBytes = window[in..][0..SIMD_CHUNK].*;
             const upper = (chunk >= @as(SimdBytes, @splat('A'))) & (chunk <= @as(SimdBytes, @splat('Z')));
@@ -359,9 +425,6 @@ pub const Reader = struct {
             const other = ~(letters | newlines);
             const usable: u32 = if (other == 0) 0xffff_ffff else (@as(u32, 1) << @intCast(@ctz(other))) - 1;
             const ends = newlines & usable;
-            // Each run is one full-width store loaded straight from the input; bytes past the run
-            // are overwritten by the next store or cut off. A chunk holding lowercase letters is
-            // uppercased first, through a copy on the stack.
             var keep: u64 = letters & usable;
             var at = out;
             if (@reduce(.Or, lower)) {
@@ -422,9 +485,6 @@ pub const Reader = struct {
         self.sequence.items.len = new_len;
         const destination = self.sequence.items[start..];
 
-        // Letters are checked, uppercased, and copied 32 at a time, the last chunk overlapping the
-        // one before it. A chunk holding any other byte, and a line shorter than a chunk, go to the
-        // byte loop, which finds the first such byte.
         var pos: usize = 0;
         if (trimmed.len >= SIMD_CHUNK) {
             while (pos < trimmed.len) {
@@ -552,8 +612,6 @@ fn splitHeader(bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier
     const split = splitHeaderAsRead(bytes);
     invalid_offset.* = split.identifier_start;
     if (split.identifier_start == split.identifier_end) return error.EmptyIdentifier;
-    // One scan of both parts; only spaces and tabs lie between them, and the identifier holds no
-    // tab, so the first control byte other than tab is the identifier's or the description's.
     const at = split.identifier_start + (findControlByte(bytes[split.identifier_start..split.description_end]) orelse return split);
     invalid_offset.* = at;
     return if (at < split.identifier_end) error.InvalidIdentifierByte else error.InvalidDescriptionByte;
@@ -611,6 +669,8 @@ fn appendChecked(
     try destination.ensureTotalCapacity(allocator, new_len);
     destination.appendSliceAssumeCapacity(bytes);
 }
+
+// --- Inputs ---
 
 pub const Role = enum {
     target,
@@ -735,89 +795,7 @@ pub fn open(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index
 
 const READ_BYTES = 64 << 10;
 
-test "[unit] - [inputs]: inputs keep reading order by role, each role in the order added" {
-    var list: Inputs = .{};
-    try list.add(.{ .path = "decoys.fa", .role = .decoy });
-    try list.add(.{ .path = "crap.fa", .role = .contaminant });
-    try list.add(.{ .path = "human.fa", .role = .target });
-    try list.add(.{ .path = "more.fa", .role = .contaminant });
-    try list.add(.{ .path = "-", .role = .entrapment });
-    const expected = [_][]const u8{ "human.fa", "crap.fa", "more.fa", "-", "decoys.fa" };
-    for (expected, list.items()) |path, input| try std.testing.expectEqualStrings(path, input.path);
-    try std.testing.expectEqual(@as(usize, 1), list.standardInputs());
-    for (list.len..MAX_INPUTS) |_| try list.add(.{ .path = "x.fa", .role = .target });
-    try std.testing.expectError(error.TooManyInputs, list.add(.{ .path = "x.fa", .role = .target }));
-    const many = [_]Input{.{ .path = "x.fa", .role = .target }} ** (MAX_INPUTS + 1);
-    try std.testing.expectError(error.TooManyInputs, Inputs.init(&many));
-}
-
-pub const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
-pub const Set = struct {
-    bits: u64 = 0,
-
-    pub fn init(letters: []const u8) Set {
-        var result: Set = .{};
-        for (letters) |letter| {
-            if (letter < 'A' or letter > 'Z') @panic("a residue set holds letters A to Z only");
-            result.bits |= @as(u64, 1) << @as(u6, @truncate(letter));
-        }
-        return result;
-    }
-
-    pub inline fn contains(self: Set, byte: u8) bool {
-        return byte >> 6 == 1 and self.containsLetter(byte);
-    }
-
-    pub inline fn containsLetter(self: Set, letter: u8) bool {
-        return (self.bits >> @as(u6, @truncate(letter))) & 1 != 0;
-    }
-
-    pub inline fn eql(self: Set, other: Set) bool {
-        return self.bits == other.bits;
-    }
-
-    pub inline fn isEmpty(self: Set) bool {
-        return self.bits == 0;
-    }
-
-    pub inline fn count(self: Set) u32 {
-        return @popCount(self.bits);
-    }
-
-    pub fn members(self: Set, out: *[26]u8) []const u8 {
-        var len: usize = 0;
-        var rest = self.bits;
-        while (rest != 0) : (rest &= rest - 1) {
-            out[len] = @as(u8, 64) + @as(u8, @intCast(@ctz(rest)));
-            len += 1;
-        }
-        return out[0..len];
-    }
-
-    pub fn with(self: Set, other: Set) Set {
-        return .{ .bits = self.bits | other.bits };
-    }
-
-    pub fn without(self: Set, excluded: Set) Set {
-        return .{ .bits = self.bits & ~excluded.bits };
-    }
-};
-
-pub const ALL = Set.init(LETTERS);
-
-pub inline fn foldLetter(letter: u8) u8 {
-    return if (letter == 'I') 'L' else letter;
-}
-
-pub inline fn foldWord(word: u64) u64 {
-    const ones: u64 = 0x0101010101010101;
-    const low7 = 0x7f * ones;
-    const differ = word ^ ('I' * ones);
-    const nonzero = ((differ & low7) + low7) | differ;
-    const is_i = ~nonzero & (0x80 * ones);
-    return word ^ ((is_i >> 7) * ('I' ^ 'L'));
-}
+// --- Tests ---
 
 test "[property] - [residue]: a word folds as its letters do" {
     var prng = std.Random.DefaultPrng.init(0xf01d);
@@ -841,4 +819,20 @@ test "[unit] - [residue]: the alphabet is the 26 uppercase letters" {
     try std.testing.expectEqual(@as(u32, 26), ALL.count());
     try std.testing.expect(Set.init("KR").with(Set.init("P")).eql(Set.init("PKR")));
     try std.testing.expectEqual(@as(u32, 1), Set.init("AAA").count());
+}
+
+test "[unit] - [inputs]: inputs keep reading order by role, each role in the order added" {
+    var list: Inputs = .{};
+    try list.add(.{ .path = "decoys.fa", .role = .decoy });
+    try list.add(.{ .path = "crap.fa", .role = .contaminant });
+    try list.add(.{ .path = "human.fa", .role = .target });
+    try list.add(.{ .path = "more.fa", .role = .contaminant });
+    try list.add(.{ .path = "-", .role = .entrapment });
+    const expected = [_][]const u8{ "human.fa", "crap.fa", "more.fa", "-", "decoys.fa" };
+    for (expected, list.items()) |path, input| try std.testing.expectEqualStrings(path, input.path);
+    try std.testing.expectEqual(@as(usize, 1), list.standardInputs());
+    for (list.len..MAX_INPUTS) |_| try list.add(.{ .path = "x.fa", .role = .target });
+    try std.testing.expectError(error.TooManyInputs, list.add(.{ .path = "x.fa", .role = .target }));
+    const many = [_]Input{.{ .path = "x.fa", .role = .target }} ** (MAX_INPUTS + 1);
+    try std.testing.expectError(error.TooManyInputs, Inputs.init(&many));
 }

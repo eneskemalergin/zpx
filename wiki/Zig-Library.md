@@ -193,7 +193,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - Entries come in order of a key: the residue masses, the fixed modifications placed on residues, and water. The `mass` field is the full mass, so the order can differ from it. The key leaves out variable modifications and fixed modifications on a terminus: with `[Oxidation]@M` declared as variable, `M[Oxidation]K` (293.14 Da) comes before the lighter `HK` (283.16 Da). Within equal keys, targets come before decoys, then residues, then modifications by position. [The search space](Search-Space) gives the order in full.
 - Where the set definition leaves `decoys` and `identity` null, the space makes enzyme-reverse decoys and reads I as L when it compares residues for collisions.
 - `zpx.mass.formatDaltons` writes an integer mass in nanodaltons as daltons with nine decimals.
-- The `examples/` directory holds a digest program and a space program, with comments. `zig build test` builds them and checks their output.
+- The `examples/` directory holds a digest program and a space program, each explained in its opening comment. `zig build test` builds them and checks their output.
 
 ## The modules
 

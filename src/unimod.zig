@@ -13,7 +13,6 @@ const mods = @import("mods.zig");
 
 pub const snapshot = "2026-02-17";
 
-/// Accession, name, tabulated monoisotopic mass in daltons, composition, and sites.
 pub const Record = struct { u16, []const u8, []const u8, []const mass.Atoms, []const mods.Site };
 
 pub const records = [_]Record{
@@ -1579,7 +1578,6 @@ pub const records = [_]Record{
     .{ 2147, "imidazolone", "144.042259", &.{ .{ .element = .H, .count = 8 }, .{ .element = .C, .count = 6 }, .{ .element = .O, .count = 4 } }, &.{.{ .residue = 'R', .position = .anywhere }} },
 };
 
-/// Unimod's own element masses, which reproduce every tabulated mass; zpx computes with AME2020.
 pub const element_masses = [_]struct { mass.Element, []const u8 }{
     .{ .H, "1.007825035" },
     .{ .@"2H", "2.014101779" },

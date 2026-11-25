@@ -19,6 +19,8 @@ pub const check = @import("check.zig");
 pub const space = @import("space.zig");
 pub const spill = @import("spill.zig");
 
+// --- Tests ---
+
 test "[integration] - [package]: every module the root lists resolves in the package" {
     std.testing.refAllDecls(@This());
 }

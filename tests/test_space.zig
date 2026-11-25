@@ -380,6 +380,8 @@ const POOL = [_]struct { mods.Kind, []const u8 }{
 
 const PROFILES = [_][]const u8{ "trypsin", "lys-c", "asp-n-before-d", "no-cleavage", "trypsin-no-proline" };
 
+// --- Tests ---
+
 test "[property] - [search space]: entries, masses, occurrences, decoys, and collisions equal a plain construction" {
     var prng = std.Random.DefaultPrng.init(0x5ace);
     const random = prng.random();

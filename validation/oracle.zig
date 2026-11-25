@@ -37,7 +37,6 @@ const Record = struct { identifier: []const u8, description: []const u8, sequenc
 
 const Formula = struct { c: i64 = 0, h: i64 = 0, n: i64 = 0, o: i64 = 0, s: i64 = 0, p: i64 = 0, se: i64 = 0 };
 
-// AME2020 monoisotopic masses in picodaltons.
 const H = 1_007_825_031_898;
 const C = 12_000_000_000_000;
 const N = 14_003_074_004_251;
@@ -521,7 +520,6 @@ fn space(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Record,
         const peptide = key.*;
         const peptide_forms = variableForms(peptide, max_variable);
         targets += peptide_forms;
-        // Trypsin cuts after its residue, so the decoy keeps the last residue in place.
         decoy.clearRetainingCapacity();
         var at = peptide.len - 1;
         while (at > 0) {
@@ -557,7 +555,6 @@ fn checkCensus(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const R
 
 const Side = struct {
     occurrences: u64 = 0,
-    // Each distinct peptide with the number of records holding it.
     held: std.StringHashMapUnmanaged(u64) = .empty,
 
     fn add(self: *Side, arena: std.mem.Allocator, sequence: []const u8, limits: Limits) !void {
