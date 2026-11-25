@@ -6,7 +6,7 @@
 
 const std = @import("std");
 
-const cleavage = @import("digest/cleavage.zig");
+const digest = @import("digest.zig");
 const document = @import("document.zig");
 const identity = @import("identity.zig");
 const mass = @import("mass.zig");
@@ -38,7 +38,7 @@ pub const Decoys = struct {
 
 pub const Definition = struct {
     rule: rules.Profile,
-    specificity: cleavage.Specificity = .full,
+    specificity: digest.Specificity = .full,
     missed: usize = 0,
     length: Length = .{},
     initiator_met: bool = false,
@@ -145,7 +145,7 @@ pub const Declaration = struct {
 pub const Fields = struct {
     rule: rules.Profile,
     owned_rule: ?rules.OwnedRule = null,
-    specificity: cleavage.Specificity = .full,
+    specificity: digest.Specificity = .full,
     missed: ?usize = null,
     length: Length = .{},
     initiator_met: bool = false,
@@ -301,7 +301,7 @@ pub fn parse(
 
     if (object.get("specificity")) |field| {
         if (field != .string) return invalid(diagnostic, "specificity", "expected full, semi, or none");
-        fields.specificity = std.meta.stringToEnum(cleavage.Specificity, field.string) orelse
+        fields.specificity = std.meta.stringToEnum(digest.Specificity, field.string) orelse
             return invalid(diagnostic, "specificity", "expected full, semi, or none");
     }
     if (stated(&object, "missed", current)) |field| fields.missed = try unsigned(field, null, "missed", 0, diagnostic);

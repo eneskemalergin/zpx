@@ -3,12 +3,11 @@
 const std = @import("std");
 
 const cli = @import("main").cli;
-const cleavage = @import("zpx").cleavage;
+const digest = @import("zpx").digest;
 const command = @import("main").command;
 const decoy = @import("zpx").decoy;
 const decoy_command = @import("main").decoy_command;
 const definition = @import("zpx").definition;
-const digest = @import("zpx").digest;
 const mass = @import("zpx").mass;
 const fasta = @import("zpx").fasta;
 const overlap = @import("zpx").overlap;

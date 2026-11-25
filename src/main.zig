@@ -302,10 +302,9 @@ pub const command = struct {
     //! What every command shares: its diagnostic, opening inputs and recording where they failed,
     //! the scratch place, the rule and set options, and reading rule and definition files.
 
-    const cleavage = zpx.cleavage;
+    const digest = zpx.digest;
     const definition = zpx.definition;
     const document = zpx.document;
-    const digest = zpx.digest;
     const fasta = zpx.fasta;
     const mass = zpx.mass;
     const mods = zpx.mods;
@@ -495,7 +494,7 @@ pub const command = struct {
         missed: ?usize = null,
         length: ?definition.Length = null,
         format: ?digest.Format = null,
-        specificity: ?cleavage.Specificity = null,
+        specificity: ?digest.Specificity = null,
         initiator_met: bool = false,
         definition_path: ?[]const u8 = null,
         mass_window: ?mass.Window = null,
@@ -538,7 +537,7 @@ pub const command = struct {
                 self.format = std.meta.stringToEnum(digest.Format, try args.requireValue()) orelse return error.InvalidFormat;
             } else if (std.mem.eql(u8, arg, "--specificity")) {
                 if (self.specificity != null) return error.RepeatedOption;
-                self.specificity = std.meta.stringToEnum(cleavage.Specificity, try args.requireValue()) orelse return error.InvalidSpecificity;
+                self.specificity = std.meta.stringToEnum(digest.Specificity, try args.requireValue()) orelse return error.InvalidSpecificity;
             } else if (std.mem.eql(u8, arg, "--definition")) {
                 if (self.definition_path != null) return error.RepeatedOption;
                 self.definition_path = try args.requireValue();
@@ -1292,7 +1291,7 @@ pub const space_command = struct {
     const identity = zpx.identity;
     const fasta = zpx.fasta;
     const mass = zpx.mass;
-    const output = zpx.output;
+    const digest = zpx.digest;
     const rules = zpx.rules;
     const space = zpx.space;
     const spill = zpx.spill;
@@ -1445,8 +1444,8 @@ pub const space_command = struct {
     const TABLE_HEADER = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
 
     fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
-        const digits = output.decimalLength(value);
-        output.writeDecimal(try writer.writableSlice(digits), value);
+        const digits = digest.decimalLength(value);
+        digest.writeDecimal(try writer.writableSlice(digits), value);
     }
 
     fn writeTable(entries: *space.Iterator, writer: *std.Io.Writer) !void {
@@ -1480,7 +1479,7 @@ pub const space_command = struct {
         try writer.writeAll(TABLE_HEADER);
     }
 
-    const ROW_FIELDS_BYTES = 9 * output.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t1".len + "target,contaminant,entrapment,decoy".len + 16;
+    const ROW_FIELDS_BYTES = 9 * digest.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t1".len + "target,contaminant,entrapment,decoy".len + 16;
 
     fn renderRow(built: *const space.Space, entry: space.Entry, spread: space.Spread, out: []u8) usize {
         var at = putDecimal(out, 0, entry.id);
@@ -1532,13 +1531,13 @@ pub const space_command = struct {
     };
 
     inline fn put(out: []u8, at: usize, bytes: []const u8) usize {
-        output.copyShort(out[at..][0..bytes.len], bytes);
+        digest.copyShort(out[at..][0..bytes.len], bytes);
         return at + bytes.len;
     }
 
     inline fn putDecimal(out: []u8, at: usize, value: usize) usize {
-        const len = output.decimalLength(value);
-        output.writeDecimal(out[at..][0..len], value);
+        const len = digest.decimalLength(value);
+        digest.writeDecimal(out[at..][0..len], value);
         return at + len;
     }
 

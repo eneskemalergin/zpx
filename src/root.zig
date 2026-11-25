@@ -9,11 +9,9 @@ pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("buil
 
 pub const fasta = @import("fasta.zig");
 pub const rules = @import("rules.zig");
-pub const cleavage = @import("digest/cleavage.zig");
-pub const digest = @import("digest/digest.zig");
+pub const digest = @import("digest.zig");
 pub const definition = @import("definition.zig");
 pub const document = @import("document.zig");
-pub const output = @import("output.zig");
 pub const mass = @import("mass.zig");
 pub const mods = @import("mods.zig");
 pub const random = @import("random.zig");

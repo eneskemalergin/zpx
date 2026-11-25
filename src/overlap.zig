@@ -5,7 +5,7 @@
 const std = @import("std");
 
 const Definition = @import("definition.zig").Definition;
-const digest = @import("digest/digest.zig");
+const digest = @import("digest.zig");
 const identity = @import("identity.zig");
 const fasta = @import("fasta.zig");
 const spill = @import("spill.zig");

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const cleavage = @import("../digest/cleavage.zig");
+const digest = @import("../digest.zig");
 const fasta = @import("../fasta.zig");
 const overlap = @import("../overlap.zig");
 const random = @import("../random.zig");

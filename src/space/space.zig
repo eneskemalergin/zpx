@@ -8,13 +8,11 @@
 const std = @import("std");
 
 const mods = @import("../mods.zig");
-const cleavage = @import("../digest/cleavage.zig");
+const digest = @import("../digest.zig");
 const definition = @import("../definition.zig");
-const digest = @import("../digest/digest.zig");
 const fasta = @import("../fasta.zig");
 const identity = @import("../identity.zig");
 const mass = @import("../mass.zig");
-const output = @import("../output.zig");
 const rules = @import("../rules.zig");
 const sort = @import("../sort.zig");
 const spill = @import("../spill.zig");
@@ -1090,7 +1088,7 @@ fn spanContext(spans: *const digest.Spans, span: anytype, protein_len: usize) mo
     return .{
         .start = span.start,
         .end = span.end,
-        .protein_n = cleavage.startsProtein(span.start, spans.options.initiator_start),
+        .protein_n = digest.startsProtein(span.start, spans.options.initiator_start),
         .protein_c = span.end == protein_len,
     };
 }
@@ -2331,7 +2329,7 @@ pub const Iterator = struct {
     }
 };
 
-inline fn eachSpan(spans: *const digest.Spans, specificity: cleavage.Specificity, visitor: anytype) !void {
+inline fn eachSpan(spans: *const digest.Spans, specificity: digest.Specificity, visitor: anytype) !void {
     const running = spans.options.mass.?.running;
     switch (specificity) {
         .full => {
@@ -2415,7 +2413,7 @@ const PlanCounter = struct {
         if (self.histogram) |histogram| histogram[binOf(base)] += 1;
         if (self.residue_histogram) |residues| residues[binOf(base)] += end - start;
         if (!self.count_forms) return;
-        const window = cleavage.Window{ .start = start, .end = end, .missed = 0 };
+        const window = digest.Window{ .start = start, .end = end, .missed = 0 };
         const forms: u64 = if (space.single_form) 1 else if (space.every_form) (try self.form_counter.countSpan(spanContext(self.spans, window, self.protein_len))).forms else blk: {
             try self.placer.select(spanContext(self.spans, window, self.protein_len));
             break :blk try self.placer.countWithin(base, space.entry_min, space.entry_max);
@@ -2537,7 +2535,7 @@ const Collector = struct {
         const bucket = bucketOf(slice, base);
         // The plan counted every bucket exactly; a span outside them is a defect.
         if (bucket >= self.buckets or iterator.cursors[bucket] == iterator.starts[bucket + 1]) return error.PlanMismatch;
-        const protein_n = cleavage.startsProtein(start, self.initiator);
+        const protein_n = digest.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
         iterator.items.items[iterator.cursors[bucket]] = .{
             .key = itemKey(@intCast(base - bucketLow(slice, bucket)), self.role, self.protein[start..end]),
@@ -2566,7 +2564,7 @@ const Distributor = struct {
             while (at < iterator.pass_end and self.slices[at].max < base) at += 1;
         }
         if (at < iterator.pass_first or at >= iterator.pass_end or base < self.slices[at].min or base > self.slices[at].max) return error.PlanMismatch;
-        const protein_n = cleavage.startsProtein(start, self.initiator);
+        const protein_n = digest.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
         const ends = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & iterator.space.ends_used;
         const residues = self.protein[start..end];
@@ -3112,7 +3110,7 @@ const CrowdSorter = struct {
         @memcpy(room[2 + len ..][0..len], residues);
         std.mem.writeInt(u32, room[2 + 2 * len ..][0..4], self.record, .big);
         std.mem.writeInt(u32, room[6 + 2 * len ..][0..4], @intCast(start), .big);
-        const protein_n = cleavage.startsProtein(start, self.initiator);
+        const protein_n = digest.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
         room[key_len] = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & self.ends_used;
         room[key_len + 1] = @intFromEnum(self.role);

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const cleavage = @import("zpx").cleavage;
+const digest = @import("zpx").digest;
 const definition = @import("zpx").definition;
 const cli = @import("main").cli;
 const command = @import("main").command;
@@ -416,7 +416,7 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
             try inputs.append(allocator, .{ .role = role, .text = text.items });
         }
 
-        const specificity: cleavage.Specificity = switch (random.uintLessThan(u8, 3)) {
+        const specificity: digest.Specificity = switch (random.uintLessThan(u8, 3)) {
             0 => .full,
             1 => .semi,
             else => .none,

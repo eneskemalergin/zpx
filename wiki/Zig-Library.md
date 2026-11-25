@@ -203,8 +203,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
   - `fasta`: the protein reader, strict or lenient, and the record writer; a job's inputs with their roles, and opening one as a reader; the alphabet, residue sets, and I read as L.
 - **Rules and digestion**
   - `rules`: the profile catalog, custom rules, rule files, and a protein's cleavage sites; the bonds that exactly one of two rules cuts; and the `rules` job: the catalog listing and the explanation of one rule.
-  - `cleavage`: the spans of a protein under a digest's limits.
-  - `digest`: the digest job.
+  - `digest`: the spans of a protein under a digest's limits, and the digest job with its table output.
   - `definition`: the set definition, its validation, and definition files.
 - **Modifications and masses**
   - `mass`: exact masses as integers of nanodaltons.

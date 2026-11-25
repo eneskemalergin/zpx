@@ -15,8 +15,7 @@ const std = @import("std");
 const document = @import("document.zig");
 const fasta = @import("fasta.zig");
 const catalog = @import("rules_catalog.zig");
-const output = @import("output.zig");
-const digest = @import("digest/digest.zig");
+const digest = @import("digest.zig");
 const Definition = @import("definition.zig").Definition;
 const mass = @import("mass.zig");
 const mods = @import("mods.zig");
@@ -1115,7 +1114,7 @@ pub fn compareReader(
         try digest.addCounter(&counts.second_sites, b);
 
         var differences = Differences{ .first = first_sites.items[0..a], .second = second_sites.items[0..b] };
-        if (format == .tsv) try output.checkField(record.identifier);
+        if (format == .tsv) try digest.checkField(record.identifier);
         while (differences.next()) |difference| {
             try digest.addCounter(if (difference.first) &counts.first_only else &counts.second_only, 1);
             if (format != .tsv) continue;
