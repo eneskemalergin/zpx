@@ -120,7 +120,7 @@ zpx stops at the neutral peptide and its mass. It does not read spectra, score m
 
 ## License
 
-Apache 2.0. See [LICENSE](LICENSE). The Unimod table in `src/catalog/unimod.zig` is derived from Unimod and distributed under the Design Science License ([DSL.txt](DSL.txt)). The logo and icons in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0. [NOTICE](NOTICE) has the details.
+Apache 2.0. See [LICENSE](LICENSE). The Unimod table in `src/unimod.zig` is derived from Unimod and distributed under the Design Science License ([DSL.txt](DSL.txt)). The logo and icons in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0. [NOTICE](NOTICE) has the details.
 
 <p align="center">
   <picture>

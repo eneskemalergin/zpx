@@ -1,9 +1,9 @@
-//! Writes `src/catalog/unimod.zig` from a Unimod `unimod.xml` (schema `unimod_2`): every modification's
+//! Writes `src/unimod.zig` from a Unimod `unimod.xml` (schema `unimod_2`): every modification's
 //! accession, name, tabulated monoisotopic mass, elemental composition, and sites (each
 //! specificity's residue or terminal group and position, once each), sorted by accession, in the
-//! types of `catalog.zig`.
+//! types of `mods.zig`.
 //!
-//! usage: generate UNIMOD_XML SNAPSHOT_DATE OUTPUT
+//! usage: unimod-generate UNIMOD_XML SNAPSHOT_DATE OUTPUT, run by `zig build unimod -- UNIMOD_XML DATE`
 //!
 //! Before writing, it checks every record: the composition summed with the file's own element
 //! masses must equal the tabulated mass at its printed precision, and every element, in the
@@ -18,7 +18,6 @@ const mass = @import("mass");
 const SCALE_DIGITS = 10;
 
 const POSITIONS = [_][]const u8{ "Anywhere", "Any N-term", "Any C-term", "Protein N-term", "Protein C-term" };
-// `catalog.Position` for each of POSITIONS: a terminal group listed at Anywhere is at its terminus.
 const RESIDUE_POSITIONS = [_][]const u8{ "anywhere", "n_term", "c_term", "protein_n_term", "protein_c_term" };
 const N_TERM_POSITIONS = [_]?[]const u8{ "n_term", "n_term", null, "protein_n_term", null };
 const C_TERM_POSITIONS = [_]?[]const u8{ "c_term", null, "c_term", null, "protein_c_term" };
@@ -60,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
     while (elements_tag.next()) |tag| {
         const title = try attribute(arena, tag, "title");
         const element = std.meta.stringToEnum(mass.Element, title) orelse {
-            if (std.mem.eql(u8, title, "e")) continue; // the electron: no composition uses it
+            if (std.mem.eql(u8, title, "e")) continue;
             std.debug.print("element {s}: not in mass.Element\n", .{title});
             return error.InvalidRecord;
         };
@@ -140,14 +139,13 @@ pub fn main(init: std.process.Init) !void {
         \\//! under the Design Science License (DSL.txt); see NOTICE. This derivative keeps five fields
         \\//! of each record and drops everything else.
         \\
-        \\const mass = @import("mass");
+        \\const mass = @import("mass.zig");
         \\
-        \\const catalog = @import("catalog.zig");
+        \\const mods = @import("mods.zig");
         \\
         \\pub const snapshot = "{s}";
         \\
-        \\/// Accession, name, tabulated monoisotopic mass in daltons, composition, and sites.
-        \\pub const Record = struct {{ u16, []const u8, []const u8, []const mass.Atoms, []const catalog.Site }};
+        \\pub const Record = struct {{ u16, []const u8, []const u8, []const mass.Atoms, []const mods.Site }};
         \\
         \\pub const records = [_]Record{{
         \\
@@ -176,7 +174,6 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll(
         \\};
         \\
-        \\/// Unimod's own element masses, which reproduce every tabulated mass; zpx computes with AME2020.
         \\pub const element_masses = [_]struct { mass.Element, []const u8 }{
         \\
     );

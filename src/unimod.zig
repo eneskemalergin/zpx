@@ -7,14 +7,13 @@
 //! under the Design Science License (DSL.txt); see NOTICE. This derivative keeps five fields
 //! of each record and drops everything else.
 
-const mass = @import("mass");
+const mass = @import("mass.zig");
 
-const catalog = @import("catalog.zig");
+const mods = @import("mods.zig");
 
 pub const snapshot = "2026-02-17";
 
-/// Accession, name, tabulated monoisotopic mass in daltons, composition, and sites.
-pub const Record = struct { u16, []const u8, []const u8, []const mass.Atoms, []const catalog.Site };
+pub const Record = struct { u16, []const u8, []const u8, []const mass.Atoms, []const mods.Site };
 
 pub const records = [_]Record{
     .{ 1, "Acetyl", "42.010565", &.{ .{ .element = .H, .count = 2 }, .{ .element = .C, .count = 2 }, .{ .element = .O, .count = 1 } }, &.{ .{ .residue = 'T', .position = .anywhere }, .{ .position = .protein_n_term }, .{ .residue = 'S', .position = .anywhere }, .{ .residue = 'C', .position = .anywhere }, .{ .position = .n_term }, .{ .residue = 'K', .position = .anywhere }, .{ .residue = 'Y', .position = .anywhere }, .{ .residue = 'H', .position = .anywhere }, .{ .residue = 'R', .position = .anywhere } } },
@@ -1579,7 +1578,6 @@ pub const records = [_]Record{
     .{ 2147, "imidazolone", "144.042259", &.{ .{ .element = .H, .count = 8 }, .{ .element = .C, .count = 6 }, .{ .element = .O, .count = 4 } }, &.{.{ .residue = 'R', .position = .anywhere }} },
 };
 
-/// Unimod's own element masses, which reproduce every tabulated mass; zpx computes with AME2020.
 pub const element_masses = [_]struct { mass.Element, []const u8 }{
     .{ .H, "1.007825035" },
     .{ .@"2H", "2.014101779" },

@@ -66,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
 
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
+    var input = try zpx.fasta.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
 
     const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
@@ -76,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
 ```
 
 - `zpx.rules.resolve` takes the name of a profile, one of the enzyme rules that `zpx rules --list` shows, such as `trypsin` ([Enzyme rules](Enzyme-Rules)).
-- `zpx.inputs.openPath` opens a path as a FASTA reader, or standard input for `-`; `.strict` stops at the first malformed record.
+- `zpx.fasta.openPath` opens a path as a FASTA reader, or standard input for `-`; `.strict` stops at the first malformed record.
 - `zpx.definition.init` makes a set definition, the settings that decide which peptides a set holds: among its fields, the rule, specificity, missed cleavages, length, a mass window (`mass`, the lowest and highest peptide mass, in nanodaltons), modifications, decoys, and identity. Fields left out take the command's defaults, except `decoys` and `identity`, which stay unset until a space applies its defaults. A refused field is named in the `Fault` given as its second argument: declare `var fault: zpx.definition.Fault = .{};` and pass `&fault`. After a refusal it holds `parent`, `key`, and `message`; for `.length = .{ .min = 0 }`, they are `length`, `min`, and `expected a positive integer`. The file form is in [Definition files](Definition-Files).
 
 The program takes a FASTA path and a profile name. Here is a one-protein input:
@@ -125,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
     const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
     var space = try zpx.space.Space.init(init.gpa, &set, &scratch);
     defer space.deinit();
-    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
+    var input = try zpx.fasta.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
     try space.add(&input.reader, .target);
 
@@ -193,35 +193,25 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - Entries come in order of a key: the residue masses, the fixed modifications placed on residues, and water. The `mass` field is the full mass, so the order can differ from it. The key leaves out variable modifications and fixed modifications on a terminus: with `[Oxidation]@M` declared as variable, `M[Oxidation]K` (293.14 Da) comes before the lighter `HK` (283.16 Da). Within equal keys, targets come before decoys, then residues, then modifications by position. [The search space](Search-Space) gives the order in full.
 - Where the set definition leaves `decoys` and `identity` null, the space makes enzyme-reverse decoys and reads I as L when it compares residues for collisions.
 - `zpx.mass.formatDaltons` writes an integer mass in nanodaltons as daltons with nine decimals.
-- The `examples/` directory holds a digest program and a space program, with comments. `zig build test` builds them and checks their output.
+- The `examples/` directory holds a digest program and a space program, each explained in its opening comment. `zig build test` builds them and checks their output.
 
 ## The modules
 
 `src/root.zig` lists what the package exports.
 
 - **Reading**
-  - `fasta`: the protein reader, strict or lenient, and the record writer.
-  - `inputs`: a job's inputs with their roles, and opening one as a reader.
-  - `residue`: the alphabet, residue sets, and I read as L.
+  - `fasta`: the protein reader, strict or lenient, and the record writer; a job's inputs with their roles, and opening one as a reader; the alphabet, residue sets, and I read as L.
 - **Rules and digestion**
-  - `rules`: the profile catalog, custom rules, and rule files.
-  - `cleavage`: cleavage sites, and the spans of a protein under a digest's limits.
-  - `digest`: the digest job.
-  - `compare`: the bonds that exactly one of two rules cuts.
-  - `rules_job`: the catalog listing and the explanation of one rule.
+  - `rules`: the profile catalog, custom rules, rule files, and a protein's cleavage sites; the bonds that exactly one of two rules cuts; and the `rules` job: the catalog listing and the explanation of one rule.
+  - `digest`: the spans of a protein under a digest's limits, and the digest job with its table output.
   - `definition`: the set definition, its validation, and definition files.
 - **Modifications and masses**
   - `mass`: exact masses as integers of nanodaltons.
-  - `mods`: modifications, placement, and peptidoforms.
-  - `catalog`: the Unimod table. It looks up its entries by name or by accession, and `catalog.MassMatches` finds those near a mass shift.
-  - `mods_job`: the Unimod table as TSV, the explanation of one modification, and the mass search.
+  - `mods`: modifications, placement, and peptidoforms; the Unimod table, looked up by name or by accession, with `mods.MassMatches` for the records near a mass shift; and the `mods` job: the table as TSV, the explanation of one modification, and the mass search.
 - **Decoys**
-  - `transform`: the decoy transforms, as pure functions.
-  - `random`: the named pseudo-random generators.
-  - `decoy`: the decoy job.
+  - `decoy`: the decoy transforms, as pure functions; the named pseudo-random generators; and the decoy job.
 - **Whole-database jobs**
-  - `identity`: when two peptides are one, and their canonical order.
-  - `overlap`: what the decoy and check reports compare across a whole job.
+  - `overlap`: when two peptides are one, and their canonical order; what the decoy and check reports compare across a whole job.
   - `check`: the check job.
   - `space`: the search space.
   - `spill`: sorting, spooling, and grouping, with runs in a scratch directory or in memory.

@@ -355,6 +355,8 @@ const RESIDUE_COMPOSITIONS = [_]struct { u8, []const Atoms }{
     .{ 'O', residueAtoms(12, 19, 3, 2, 0, 0) },
 };
 
+// --- Tests ---
+
 test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to nanodaltons" {
     const expected = [_]struct { u8, Mass }{
         .{ 'G', 57_021_463_719 },  .{ 'A', 71_037_113_783 },  .{ 'S', 87_032_028_402 },  .{ 'P', 97_052_763_847 },

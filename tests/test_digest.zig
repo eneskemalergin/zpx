@@ -1,23 +1,22 @@
-//! Tests the digest command across input, cleavage, and output.
+//! Tests digestion and its rules end to end: spans and cleavage sites against per-bond oracles,
+//! the rule catalog, rule files, and the rule comparison, and `zpx digest` and `zpx rules` across
+//! input, cleavage, and output.
 
 const std = @import("std");
 
-const cli = @import("cli");
-const fasta = @import("fasta");
+const cli = @import("main").cli;
+const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
-const DocumentDiagnostic = @import("document").Diagnostic;
-const digest = @import("digest");
-const digest_command = @import("digest_command");
-const command = @import("command");
-const compare = @import("compare");
-const definition = @import("definition");
-const cleavage = @import("cleavage");
-const mods = @import("mods");
-const ResidueSet = @import("residue").Set;
-const rules_command = @import("rules_command");
-const rules_job = @import("rules_job");
-const rules = @import("rules");
-const mass = @import("mass");
+const DocumentDiagnostic = @import("zpx").definition.Diagnostic;
+const digest = @import("zpx").digest;
+const digest_command = @import("main").digest_command;
+const command = @import("main").command;
+const rules = @import("zpx").rules;
+const definition = @import("zpx").definition;
+const mods = @import("zpx").mods;
+const ResidueSet = @import("zpx").fasta.Set;
+const rules_command = @import("main").rules_command;
+const mass = @import("zpx").mass;
 
 fn rowsOf(output: []const u8) []const u8 {
     if (output.len == 0 or output[0] != '#') return output;
@@ -99,7 +98,7 @@ fn expectSitePrefixes(resolved: rules.Profile, sequence: []const u8) !void {
         errdefer std.debug.print("profile={s}, length={d}, sequence={s}\n", .{
             resolved.canonical_id, length, sequence[0..length],
         });
-        const optimized_count = cleavage.findSites(resolved.rule, sequence[0..length], &optimized);
+        const optimized_count = rules.findSites(resolved.rule, sequence[0..length], &optimized);
         const expected_count = scalarSites(resolved, sequence[0..length], &expected);
         try std.testing.expectEqualSlices(usize, expected[0..expected_count], optimized[0..optimized_count]);
     }
@@ -147,7 +146,7 @@ fn expectResiduePrefixes(
     var expected: [128]usize = undefined;
     for (0..sequence.len + 1) |length| {
         const prefix = sequence[0..length];
-        const optimized_count = cleavage.findSites(resolved.rule, prefix, &optimized);
+        const optimized_count = rules.findSites(resolved.rule, prefix, &optimized);
         const expected_count = scalarResidueSites(direction, cut, restrict, prefix, &expected);
         try std.testing.expectEqualSlices(
             usize,
@@ -191,7 +190,7 @@ fn expectContextPrefixes(
     var expected: [128]usize = undefined;
     for (0..sequence.len + 1) |length| {
         const prefix = sequence[0..length];
-        const optimized_count = cleavage.findSites(resolved.rule, prefix, &optimized);
+        const optimized_count = rules.findSites(resolved.rule, prefix, &optimized);
         const expected_count = scalar(prefix, &expected);
         try std.testing.expectEqualSlices(
             usize,
@@ -202,14 +201,14 @@ fn expectContextPrefixes(
 }
 
 fn scalarSpans(
-    specificity: cleavage.Specificity,
+    specificity: digest.Specificity,
     initiator: bool,
     sites: []const usize,
     sequence_len: usize,
     missed: usize,
     min_len: usize,
     max_len: usize,
-    out: []cleavage.Window,
+    out: []digest.Window,
 ) usize {
     if (sequence_len == 0 or min_len == 0 or min_len > max_len) return 0;
 
@@ -237,16 +236,18 @@ fn scalarSpans(
     return count;
 }
 
-fn containsSpan(spans: []const cleavage.Window, start: usize, end: usize) bool {
+fn containsSpan(spans: []const digest.Window, start: usize, end: usize) bool {
     for (spans) |span| {
         if (span.start == start and span.end == end) return true;
     }
     return false;
 }
 
-fn spanLessThan(_: void, left: cleavage.Window, right: cleavage.Window) bool {
+fn spanLessThan(_: void, left: digest.Window, right: digest.Window) bool {
     return left.start < right.start or (left.start == right.start and left.end < right.end);
 }
+
+// --- Tests ---
 
 test "[integration] - [digest]: emits ordered coordinates and borrowed peptides" {
     var reader = std.Io.Reader.fixed(">protein description\nAAKRR\n");
@@ -339,7 +340,7 @@ test "[integration] - [no-cleavage]: emits records without allocating site scrat
 
 test "[property] - [windows]: every short site layout matches independent spans" {
     var sites: [8]usize = undefined;
-    var expected: [64]cleavage.Window = undefined;
+    var expected: [64]digest.Window = undefined;
     for (0..9) |length| {
         const layouts = @as(usize, 1) << @intCast(length -| 1);
         for (0..layouts) |layout| {
@@ -363,21 +364,21 @@ test "[property] - [windows]: every short site layout matches independent spans"
                         else
                             scalarSpans(.full, false, internal_sites, length, missed, min_len, max_len, &expected);
                         if (initiator) {
-                            var cursor = try cleavage.InitiatorWindowCursor.init(internal_sites, length, missed, min_len, max_len);
+                            var cursor = try digest.InitiatorWindowCursor.init(internal_sites, length, missed, min_len, max_len);
                             for (expected[0..count]) |window| {
                                 try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
                             }
                             try std.testing.expect(cursor.next() == null);
                             try std.testing.expect(cursor.next() == null);
                         } else {
-                            var cursor = try cleavage.WindowCursor.init(internal_sites, length, missed, min_len, max_len);
+                            var cursor = try digest.WindowCursor.init(internal_sites, length, missed, min_len, max_len);
                             for (expected[0..count]) |window| {
                                 try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
                             }
                             try std.testing.expect(cursor.next() == null);
                             try std.testing.expect(cursor.next() == null);
                         }
-                        try std.testing.expectEqual(count, try cleavage.countBoundaryWindows(
+                        try std.testing.expectEqual(count, try digest.countBoundaryWindows(
                             boundaries[0 .. site_count + 2],
                             missed,
                             min_len,
@@ -393,11 +394,11 @@ test "[property] - [windows]: every short site layout matches independent spans"
 
 test "[property] - [windows]: semi and non-specific oracles match independent constructions" {
     var sites: [8]usize = undefined;
-    var full: [36]cleavage.Window = undefined;
-    var semi: [36]cleavage.Window = undefined;
-    var none: [36]cleavage.Window = undefined;
-    var constructed: [36]cleavage.Window = undefined;
-    var filtered: [36]cleavage.Window = undefined;
+    var full: [36]digest.Window = undefined;
+    var semi: [36]digest.Window = undefined;
+    var none: [36]digest.Window = undefined;
+    var constructed: [36]digest.Window = undefined;
+    var filtered: [36]digest.Window = undefined;
     for (0..9) |length| {
         const layouts = @as(usize, 1) << @intCast(length -| 1);
         for (0..layouts) |layout| {
@@ -421,7 +422,7 @@ test "[property] - [windows]: semi and non-specific oracles match independent co
                         }
                     }
                 }
-                std.mem.sort(cleavage.Window, constructed[0..constructed_count], {}, spanLessThan);
+                std.mem.sort(digest.Window, constructed[0..constructed_count], {}, spanLessThan);
 
                 for (1..10) |min_len| {
                     for (min_len..10) |max_len| {
@@ -457,7 +458,7 @@ test "[property] - [windows]: semi and non-specific oracles match independent co
 
 test "[property] - [spans]: span cursor and count match the reference for every specificity" {
     var sites: [8]usize = undefined;
-    var expected: [36]cleavage.Window = undefined;
+    var expected: [36]digest.Window = undefined;
     for (0..9) |length| {
         const layouts = @as(usize, 1) << @intCast(length -| 1);
         for (0..layouts) |layout| {
@@ -469,27 +470,27 @@ test "[property] - [spans]: span cursor and count match the reference for every 
                 }
             }
             const internal_sites = sites[0..site_count];
-            for ([_]cleavage.Specificity{ .full, .semi, .none }) |specificity| {
+            for ([_]digest.Specificity{ .full, .semi, .none }) |specificity| {
                 for ([_]bool{ false, true }) |initiator| {
                     for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |missed| {
                         for (1..10) |min_len| {
                             for ([_]usize{ min_len, min_len + 1, min_len + 3, 9, std.math.maxInt(usize) }) |max_len| {
                                 if (max_len < min_len) continue;
                                 const count = scalarSpans(specificity, initiator, internal_sites, length, missed, min_len, max_len, &expected);
-                                const options = cleavage.SpanOptions{
+                                const options = digest.SpanOptions{
                                     .specificity = specificity,
                                     .missed = missed,
                                     .min_len = min_len,
                                     .max_len = max_len,
                                     .initiator_start = initiator,
                                 };
-                                var cursor = try cleavage.SpanCursor.init(internal_sites, length, options);
+                                var cursor = try digest.SpanCursor.init(internal_sites, length, options);
                                 for (expected[0..count]) |span| {
                                     try std.testing.expectEqual(span, cursor.next() orelse return error.MissingSpan);
                                 }
                                 try std.testing.expect(cursor.next() == null);
                                 try std.testing.expect(cursor.next() == null);
-                                try std.testing.expectEqual(count, try cleavage.countSpans(internal_sites, length, options));
+                                try std.testing.expectEqual(count, try digest.countSpans(internal_sites, length, options));
                             }
                         }
                     }
@@ -546,7 +547,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     , null);
     defer minimal.deinit();
     try std.testing.expectEqualStrings("trypsin", minimal.rule.canonical_id);
-    try std.testing.expectEqual(cleavage.Specificity.full, minimal.specificity);
+    try std.testing.expectEqual(digest.Specificity.full, minimal.specificity);
     try std.testing.expectEqual(@as(usize, 0), minimal.missed);
     try std.testing.expectEqual(@as(usize, 1), minimal.length.min);
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), minimal.length.max);
@@ -558,7 +559,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     var complete = try definition.parse(std.testing.allocator, @embedFile("data/digest-definition.json"), null);
     defer complete.deinit();
     try std.testing.expectEqualStrings("trypsin", complete.rule.canonical_id);
-    try std.testing.expectEqual(cleavage.Specificity.semi, complete.specificity);
+    try std.testing.expectEqual(digest.Specificity.semi, complete.specificity);
     try std.testing.expectEqual(@as(usize, 2), complete.missed);
     try std.testing.expectEqual(@as(usize, 7), complete.length.min);
     try std.testing.expectEqual(@as(usize, 50), complete.length.max);
@@ -570,7 +571,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     , null);
     defer inline_rule.deinit();
     try std.testing.expectEqualStrings("inline-k", inline_rule.rule.canonical_id);
-    try std.testing.expectEqual(cleavage.Specificity.none, inline_rule.specificity);
+    try std.testing.expectEqual(digest.Specificity.none, inline_rule.specificity);
     try std.testing.expectEqual(@as(usize, 3), inline_rule.length.min);
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), inline_rule.length.max);
     try std.testing.expect(inline_rule.mass == null);
@@ -858,7 +859,7 @@ test "[property] - [definition]: options, a file, and fields give the same defin
             try declarations.append(allocator, refused_one);
             has_variable = has_variable or refused_one.kind == .variable;
         }
-        const specificity = random.enumValue(cleavage.Specificity);
+        const specificity = random.enumValue(digest.Specificity);
         const min_len: usize = if (rarely(random)) 0 else 1 + random.uintLessThan(usize, 3);
         const rule_name = if (rarely(random)) "formic-acid" else "trypsin";
         var fields = definition.Fields{
@@ -1023,8 +1024,8 @@ test "[integration] - [digest]: a definition file reproduces the rows of the equ
 
 test "[unit] - [windows]: emits the expected window order with length filtering" {
     const sites = [_]usize{ 3, 6, 9 };
-    var cursor = try cleavage.WindowCursor.init(&sites, 12, 2, 3, 9);
-    const expected = [_]cleavage.Window{
+    var cursor = try digest.WindowCursor.init(&sites, 12, 2, 3, 9);
+    const expected = [_]digest.Window{
         .{ .start = 0, .end = 3, .missed = 0 },
         .{ .start = 0, .end = 6, .missed = 1 },
         .{ .start = 0, .end = 9, .missed = 2 },
@@ -1039,7 +1040,7 @@ test "[unit] - [windows]: emits the expected window order with length filtering"
         try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
     }
     try std.testing.expect(cursor.next() == null);
-    try std.testing.expectEqual(expected.len, try cleavage.countBoundaryWindows(&.{ 0, 3, 6, 9, 12 }, 2, 3, 9, false));
+    try std.testing.expectEqual(expected.len, try digest.countBoundaryWindows(&.{ 0, 3, 6, 9, 12 }, 2, 3, 9, false));
 }
 
 test "[failure] - [windows]: rejects zero and inverted length filters" {
@@ -1048,8 +1049,8 @@ test "[failure] - [windows]: rejects zero and inverted length filters" {
         .{ .min = 2, .max = 1 },
     };
     for (cases) |case| {
-        try std.testing.expectError(error.InvalidLength, cleavage.WindowCursor.init(&.{}, 1, 0, case.min, case.max));
-        try std.testing.expectError(error.InvalidLength, cleavage.countBoundaryWindows(&.{ 0, 1 }, 0, case.min, case.max, false));
+        try std.testing.expectError(error.InvalidLength, digest.WindowCursor.init(&.{}, 1, 0, case.min, case.max));
+        try std.testing.expectError(error.InvalidLength, digest.countBoundaryWindows(&.{ 0, 1 }, 0, case.min, case.max, false));
     }
 }
 
@@ -1059,20 +1060,20 @@ test "[edge] - [windows]: preserves spans near the coordinate limit" {
     const cases = [_]struct {
         min: usize,
         max: usize,
-        expected: []const cleavage.Window,
+        expected: []const digest.Window,
     }{
         .{ .min = 2, .max = 2, .expected = &.{.{ .start = limit - 3, .end = limit - 1, .missed = 0 }} },
         .{ .min = limit, .max = limit, .expected = &.{.{ .start = 0, .end = limit, .missed = 2 }} },
         .{ .min = limit - 2, .max = limit - 1, .expected = &.{.{ .start = 0, .end = limit - 1, .missed = 1 }} },
     };
     for (cases) |case| {
-        var cursor = try cleavage.WindowCursor.init(&sites, limit, limit, case.min, case.max);
+        var cursor = try digest.WindowCursor.init(&sites, limit, limit, case.min, case.max);
         for (case.expected) |expected| {
             try std.testing.expectEqual(expected, cursor.next() orelse return error.MissingWindow);
         }
         try std.testing.expect(cursor.next() == null);
         try std.testing.expect(cursor.next() == null);
-        try std.testing.expectEqual(case.expected.len, try cleavage.countBoundaryWindows(&.{ 0, sites[0], sites[1], limit }, limit, case.min, case.max, false));
+        try std.testing.expectEqual(case.expected.len, try digest.countBoundaryWindows(&.{ 0, sites[0], sites[1], limit }, limit, case.min, case.max, false));
     }
 }
 
@@ -1355,7 +1356,7 @@ test "[integration] - [digest profiles]: preserves semantic rule differences" {
     for (cases) |case| {
         var sites: [32]usize = undefined;
         const profile = try rules.resolve(case.name);
-        const count = cleavage.findSites(profile.rule, case.sequence, &sites);
+        const count = rules.findSites(profile.rule, case.sequence, &sites);
         try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
     }
 }
@@ -1488,7 +1489,7 @@ test "[integration] - [digest profiles]: executes promoted source rules" {
     for (cases) |case| {
         const profile = try rules.resolve(case.name);
         var sites: [32]usize = undefined;
-        const count = cleavage.findSites(profile.rule, case.sequence, &sites);
+        const count = rules.findSites(profile.rule, case.sequence, &sites);
         try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
     }
 }
@@ -1539,16 +1540,16 @@ test "[edge] - [digest profiles]: rejects excluded residues and incomplete conte
         errdefer std.debug.print("profile={s}, positive={s}\n", .{ case.name, case.positive });
         const profile = try rules.resolve(case.name);
         var sites: [8]usize = undefined;
-        const count = cleavage.findSites(profile.rule, case.positive, &sites);
+        const count = rules.findSites(profile.rule, case.positive, &sites);
         try std.testing.expectEqualSlices(usize, &.{case.site}, sites[0..count]);
         for (case.negative) |sequence| {
-            try std.testing.expectEqual(@as(usize, 0), cleavage.findSites(profile.rule, sequence, &sites));
+            try std.testing.expectEqual(@as(usize, 0), rules.findSites(profile.rule, sequence, &sites));
         }
         for (0..case.positive.len) |length| {
-            try std.testing.expectEqual(@as(usize, 0), cleavage.findSites(profile.rule, case.positive[0..length], &sites));
+            try std.testing.expectEqual(@as(usize, 0), rules.findSites(profile.rule, case.positive[0..length], &sites));
         }
         for (1..case.positive.len) |start| {
-            try std.testing.expectEqual(@as(usize, 0), cleavage.findSites(profile.rule, case.positive[start..], &sites));
+            try std.testing.expectEqual(@as(usize, 0), rules.findSites(profile.rule, case.positive[start..], &sites));
         }
     }
 }
@@ -1561,7 +1562,7 @@ test "[integration] - [caspase-8]: blocks the source rule excluded following res
         for ('A'..'Z' + 1) |residue| {
             sequence[4] = @intCast(residue);
             var sites: [5]usize = undefined;
-            const found = cleavage.findSites(profile.rule, &sequence, &sites);
+            const found = rules.findSites(profile.rule, &sequence, &sites);
             const expected: []const usize = if (std.mem.indexOfScalar(u8, "PEDQKR", sequence[4]) == null) &.{4} else &.{};
             try std.testing.expectEqualSlices(usize, expected, sites[0..found]);
         }
@@ -1641,7 +1642,7 @@ fn expectGeneratedContext(
         count += 1;
     }
     var actual: [64]usize = undefined;
-    const found = cleavage.findSites(compiled, sequence, &actual);
+    const found = rules.findSites(compiled, sequence, &actual);
     try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..found]);
 }
 
@@ -1679,7 +1680,7 @@ test "[integration] - [custom rule file]: generated contexts match independent p
         }, .{ .emit_null_optional_fields = false });
         defer std.testing.allocator.free(document);
         errdefer std.debug.print("seed={d}, iteration={d}, rule={s}\n", .{ std.testing.random_seed, iteration, document });
-        var owned = try rules.file.compile(std.testing.allocator, document, null);
+        var owned = try rules.compile(std.testing.allocator, document, null);
         defer owned.deinit();
 
         var sequence: [64]u8 = undefined;
@@ -1724,10 +1725,10 @@ test "[integration] - [custom rule file]: documented examples produce the stated
         .{ .document = @embedFile("data/digest-rule-no-cleavage.json"), .sequence = "CKDAKPAWKP", .sites = &.{} },
     };
     for (cases) |case| {
-        var owned = try rules.file.compile(std.testing.allocator, case.document, null);
+        var owned = try rules.compile(std.testing.allocator, case.document, null);
         defer owned.deinit();
         var sites: [16]usize = undefined;
-        const count = cleavage.findSites(owned.rule, case.sequence, &sites);
+        const count = rules.findSites(owned.rule, case.sequence, &sites);
         try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
     }
 }
@@ -1753,12 +1754,12 @@ test "[integration] - [custom rule file]: fixed contexts execute through the dig
         \\  ]
         \\}
     ;
-    var owned = try rules.file.compile(std.testing.allocator, document, null);
+    var owned = try rules.compile(std.testing.allocator, document, null);
     defer owned.deinit();
 
     const profile = owned.profile();
     var sites: [16]usize = undefined;
-    const count = cleavage.findSites(profile.rule, "DMQDA", &sites);
+    const count = rules.findSites(profile.rule, "DMQDA", &sites);
     try std.testing.expectEqualSlices(usize, &.{4}, sites[0..count]);
 }
 
@@ -1773,13 +1774,13 @@ test "[integration] - [custom rule file]: distinguishes local and global rejecti
     for (cases) |case| {
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.suffix });
         defer std.testing.allocator.free(document);
-        var owned = try rules.file.compile(std.testing.allocator, document, null);
+        var owned = try rules.compile(std.testing.allocator, document, null);
         defer owned.deinit();
         var sites: [3]usize = undefined;
-        const count = cleavage.findSites(owned.rule, "WKP", &sites);
+        const count = rules.findSites(owned.rule, "WKP", &sites);
         try std.testing.expectEqualSlices(usize, case.wkp_sites, sites[0..count]);
-        try std.testing.expectEqual(@as(usize, 0), cleavage.findSites(owned.rule, "AKP", &sites));
-        const ordinary_count = cleavage.findSites(owned.rule, "AKA", &sites);
+        try std.testing.expectEqual(@as(usize, 0), rules.findSites(owned.rule, "AKP", &sites));
+        const ordinary_count = rules.findSites(owned.rule, "AKA", &sites);
         try std.testing.expectEqualSlices(usize, &.{2}, sites[0..ordinary_count]);
     }
 }
@@ -1787,7 +1788,7 @@ test "[integration] - [custom rule file]: distinguishes local and global rejecti
 test "[integration] - [profile inspection]: emits only rule source fields" {
     var catalog_buffer: [32768]u8 = undefined;
     var catalog = std.Io.Writer.fixed(&catalog_buffer);
-    try rules_job.writeCatalog(&catalog);
+    try rules.writeCatalog(&catalog);
     var profiles = std.mem.splitScalar(u8, catalog.buffered(), '\n');
     _ = profiles.next();
 
@@ -1796,7 +1797,7 @@ test "[integration] - [profile inspection]: emits only rule source fields" {
         const name = row[0 .. std.mem.indexOfScalar(u8, row, '\t') orelse return error.TestUnexpectedResult];
         var buffer: [8192]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try rules_job.writeExplanation(&writer, try rules.resolve(name), null);
+        try rules.writeExplanation(&writer, try rules.resolve(name), null);
         const text = writer.buffered();
         const start = std.mem.indexOf(u8, text, "evidence:\n") orelse return error.TestUnexpectedResult;
         var lines = std.mem.splitScalar(u8, text[start + "evidence:\n".len ..], '\n');
@@ -1826,16 +1827,16 @@ test "[integration] - [custom rule file]: owns its label and contexts after inpu
     var document =
         \\{"schema":"zpx.rule.v1","name":"owned","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]}],"reject":[{"before":["K","D"]}]}
     .*;
-    var owned = try rules.file.compile(std.testing.allocator, &document, null);
+    var owned = try rules.compile(std.testing.allocator, &document, null);
     defer owned.deinit();
     @memset(&document, 0xdd);
 
     var sites: [8]usize = undefined;
-    const count = cleavage.findSites(owned.rule, "AKADKA", &sites);
+    const count = rules.findSites(owned.rule, "AKADKA", &sites);
     try std.testing.expectEqualSlices(usize, &.{2}, sites[0..count]);
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try rules_job.writeExplanation(&writer, owned.profile(), null);
+    try rules.writeExplanation(&writer, owned.profile(), null);
     try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "profile: owned\nrule:\n  kind: context\n"));
 }
 
@@ -1857,7 +1858,7 @@ test "[failure] - [custom rule file]: refuses a catalog profile's name, and a co
         , .{name});
         defer std.testing.allocator.free(document);
         var diagnostic: DocumentDiagnostic = .{};
-        try std.testing.expectError(error.InvalidRuleFile, rules.file.compile(std.testing.allocator, document, &diagnostic));
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, &diagnostic));
         try std.testing.expectEqualStrings("name", diagnostic.field().?);
     }
     var source = std.Io.Reader.fixed(">p\nAAKAARAAKPAA\n");
@@ -1866,7 +1867,7 @@ test "[failure] - [custom rule file]: refuses a catalog profile's name, and a co
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const trypsin = try rules.resolve("trypsin");
-    try std.testing.expectError(error.SameRuleNames, compare.compareReader(std.testing.allocator, &reader, trypsin, trypsin, .tsv, &writer));
+    try std.testing.expectError(error.SameRuleNames, rules.compareReader(std.testing.allocator, &reader, trypsin, trypsin, .tsv, &writer));
 }
 
 test "[failure] - [custom rule file]: rejects nested exclusion fields" {
@@ -1890,7 +1891,7 @@ test "[failure] - [custom rule file]: rejects nested exclusion fields" {
     for (bodies) |body| {
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, body });
         defer std.testing.allocator.free(document);
-        var owned = rules.file.compile(std.testing.allocator, document, null) catch |err| {
+        var owned = rules.compile(std.testing.allocator, document, null) catch |err| {
             try std.testing.expectEqual(error.InvalidRuleFile, err);
             continue;
         };
@@ -1980,12 +1981,12 @@ test "[failure] - [custom rule file]: identifies nested fields and array element
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body });
         defer std.testing.allocator.free(document);
         var diagnostic: DocumentDiagnostic = .{};
-        try std.testing.expectError(error.InvalidRuleFile, rules.file.compile(std.testing.allocator, document, &diagnostic));
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, &diagnostic));
         try std.testing.expectEqualStrings(case.field, diagnostic.field().?);
         try std.testing.expectEqualStrings(case.message, diagnostic.message.?);
         try std.testing.expectEqual(case.truncated, diagnostic.field_truncated);
         try std.testing.expect(diagnostic.cause == null);
-        try std.testing.expectError(error.InvalidRuleFile, rules.file.compile(std.testing.allocator, document, null));
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, null));
     }
 }
 
@@ -2052,7 +2053,7 @@ test "[edge] - [custom rule file]: enforces alternative, pattern, width, and nam
         try writer.writeAll("]}");
 
         var diagnostic: DocumentDiagnostic = .{};
-        var owned = rules.file.compile(std.testing.allocator, writer.buffered(), &diagnostic) catch |err| {
+        var owned = rules.compile(std.testing.allocator, writer.buffered(), &diagnostic) catch |err| {
             if (case.valid) return err;
             try std.testing.expectEqual(error.InvalidRuleFile, err);
             try std.testing.expect(diagnostic.field() != null);
@@ -2122,8 +2123,8 @@ test "[property] - [rule catalog]: source variants share internal cuts on litera
                     residue.* = 'A' + @as(u8, @intCast(value % 26));
                     value /= 26;
                 }
-                const left_count = cleavage.findSites(left.rule, sequence[0..length], &left_sites);
-                const right_count = cleavage.findSites(right.rule, sequence[0..length], &right_sites);
+                const left_count = rules.findSites(left.rule, sequence[0..length], &left_sites);
+                const right_count = rules.findSites(right.rule, sequence[0..length], &right_sites);
                 try std.testing.expectEqualSlices(usize, left_sites[0..left_count], right_sites[0..right_count]);
             }
         }
@@ -2192,17 +2193,17 @@ test "[integration] - [rule catalog]: fixed context and no-cleavage rules preser
     var sites: [64]usize = undefined;
     for (0..6) |length| {
         const sequence = "AKRPA"[0..@min(length, 5)];
-        const count = cleavage.findSites(no_cleavage.rule, sequence, &sites);
+        const count = rules.findSites(no_cleavage.rule, sequence, &sites);
         try std.testing.expectEqual(@as(usize, 0), count);
     }
 
-    var count = cleavage.findSites(formic.rule, "ADBXXDPA", &sites);
+    var count = rules.findSites(formic.rule, "ADBXXDPA", &sites);
     try std.testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5 }, sites[0..count]);
 
-    count = cleavage.findSites(proline.rule, "AKPAPHRXAP", &sites);
+    count = rules.findSites(proline.rule, "AKPAPHRXAP", &sites);
     try std.testing.expectEqualSlices(usize, &.{ 3, 8 }, sites[0..count]);
 
-    count = cleavage.findSites(no_cleavage.rule, "AKRPA", &sites);
+    count = rules.findSites(no_cleavage.rule, "AKRPA", &sites);
     try std.testing.expectEqual(@as(usize, 0), count);
 }
 
@@ -2251,8 +2252,8 @@ test "[unit] - [trypsin rules]: positive branches and exception precedence are d
     for (cases) |case| {
         var plain_sites: [8]usize = undefined;
         var exception_sites: [8]usize = undefined;
-        const plain_count = cleavage.findSites(plain.rule, case.sequence, &plain_sites);
-        const exception_count = cleavage.findSites(exceptions.rule, case.sequence, &exception_sites);
+        const plain_count = rules.findSites(plain.rule, case.sequence, &plain_sites);
+        const exception_count = rules.findSites(exceptions.rule, case.sequence, &exception_sites);
         try std.testing.expectEqualSlices(usize, case.plain_sites, plain_sites[0..plain_count]);
         try std.testing.expectEqualSlices(usize, case.exception_sites, exception_sites[0..exception_count]);
     }
@@ -2261,12 +2262,12 @@ test "[unit] - [trypsin rules]: positive branches and exception precedence are d
 test "[integration] - [custom rule]: compiles after and before residue programs" {
     const after = try rules.compileCustom("KR", "", "P");
     var after_sites: [16]usize = undefined;
-    const after_count = cleavage.findSites(after.rule, "AKPRAKR", &after_sites);
+    const after_count = rules.findSites(after.rule, "AKPRAKR", &after_sites);
     try std.testing.expectEqualSlices(usize, &.{ 4, 6 }, after_sites[0..after_count]);
 
     const before = try rules.compileCustom("", "DP", "P");
     var before_sites: [16]usize = undefined;
-    const before_count = cleavage.findSites(before.rule, "ADPA", &before_sites);
+    const before_count = rules.findSites(before.rule, "ADPA", &before_sites);
     try std.testing.expectEqualSlices(usize, &.{1}, before_sites[0..before_count]);
     try std.testing.expectEqualStrings("custom", before.canonical_id);
 }
@@ -2359,7 +2360,7 @@ test "[property] - [every profile]: sites match the definition on random sequenc
                     'A' + random.uintLessThan(u8, 26);
             }
             const want = oracleSites(profile.rule, sequence[0..len], &expected);
-            const got = cleavage.findSites(profile.rule, sequence[0..len], &actual);
+            const got = rules.findSites(profile.rule, sequence[0..len], &actual);
             std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]) catch |err| {
                 std.debug.print("profile {s}, sequence {s}\n", .{ name, sequence[0..len] });
                 return err;
@@ -2374,7 +2375,7 @@ test "[property] - [span API]: prepare, sites, count, and cursor match the refer
     const profile = try rules.compileCustom("K", "", "");
     var sequence: [6]u8 = undefined;
     var expected_sites: [6]usize = undefined;
-    var expected: [64]cleavage.Window = undefined;
+    var expected: [64]digest.Window = undefined;
     for (0..7) |length| {
         var code: usize = 0;
         while (code < std.math.pow(usize, 3, length)) : (code += 1) {
@@ -2390,7 +2391,7 @@ test "[property] - [span API]: prepare, sites, count, and cursor match the refer
                     site_count += 1;
                 }
             }
-            for ([_]cleavage.Specificity{ .full, .semi, .none }) |specificity| {
+            for ([_]digest.Specificity{ .full, .semi, .none }) |specificity| {
                 for ([_]bool{ false, true }) |initiator_met| {
                     for ([_]usize{ 0, 1, 2 }) |missed| {
                         for ([_][2]usize{ .{ 1, std.math.maxInt(usize) }, .{ 1, 1 }, .{ 2, 3 }, .{ 3, 6 } }) |window| {
@@ -2405,7 +2406,7 @@ test "[property] - [span API]: prepare, sites, count, and cursor match the refer
                             defer spans.deinit();
                             try spans.prepare(sequence[0..length]);
                             try std.testing.expectEqualSlices(usize, expected_sites[0..site_count], spans.sites());
-                            const initiator = cleavage.initiatorStart(initiator_met, sequence[0..length]);
+                            const initiator = digest.initiatorStart(initiator_met, sequence[0..length]);
                             const count = scalarSpans(specificity, initiator, expected_sites[0..site_count], length, missed, window[0], window[1], &expected);
                             try std.testing.expectEqual(count, try spans.count());
                             var cursor = try spans.cursor();
@@ -2443,8 +2444,8 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
     const fixed = try residuesWith("[+57.021464]@C");
     var sequence: [14]u8 = undefined;
     var sites: [14]usize = undefined;
-    var reference: [128]cleavage.Window = undefined;
-    var expected: [128]cleavage.Window = undefined;
+    var reference: [128]digest.Window = undefined;
+    var expected: [128]digest.Window = undefined;
     for (0..6000) |round| {
         const length = random.uintLessThan(usize, sequence.len + 1);
         const alphabet: []const u8 = if (round % 3 == 0) "GKMCWX" else "GKMCW";
@@ -2457,14 +2458,14 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             }
         }
         const residues = if (round % 2 == 0) fixed else mass.Residues.standard();
-        const specificities = [_]cleavage.Specificity{ .full, .semi, .none };
+        const specificities = [_]digest.Specificity{ .full, .semi, .none };
         const specificity = specificities[(round / 3) % 3];
         const initiator_met = random.boolean();
         const missed_limits = [_]usize{ 0, 1, 2, std.math.maxInt(usize) };
         const missed = missed_limits[random.uintLessThan(usize, missed_limits.len)];
         const min_len = 1 + random.uintLessThan(usize, 3);
         const max_len = if (random.boolean()) std.math.maxInt(usize) else min_len + random.uintLessThan(usize, 8);
-        const initiator = cleavage.initiatorStart(initiator_met, sequence[0..length]);
+        const initiator = digest.initiatorStart(initiator_met, sequence[0..length]);
         const reference_count = scalarSpans(specificity, initiator, sites[0..site_count], length, missed, min_len, max_len, &reference);
 
         const window = mass_window: {
@@ -2738,9 +2739,9 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
     var running: [62]u64 = undefined;
     var unknown: [61]usize = undefined;
     var boundaries: [62]usize = undefined;
-    var reference: [2048]cleavage.Window = undefined;
-    var expected: [2048]cleavage.Window = undefined;
-    const specificities = [_]cleavage.Specificity{ .full, .semi, .none };
+    var reference: [2048]digest.Window = undefined;
+    var expected: [2048]digest.Window = undefined;
+    const specificities = [_]digest.Specificity{ .full, .semi, .none };
     const missed_limits = [_]usize{ 0, 1, 2, std.math.maxInt(usize) };
     for (0..20000) |round| {
         const length = 1 + random.uintLessThan(usize, 60);
@@ -2780,8 +2781,8 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
             1 => low,
             else => low + random.uintLessThan(u64, 12),
         };
-        const bounds = cleavage.MassBounds{ .running = running[0 .. length + 1], .unknown = unknown[0..unknown_count], .min = low, .max = high };
-        const options = cleavage.SpanOptions{ .specificity = specificity, .missed = missed, .min_len = min_len, .max_len = max_len, .initiator_start = initiator, .mass = bounds };
+        const bounds = digest.MassBounds{ .running = running[0 .. length + 1], .unknown = unknown[0..unknown_count], .min = low, .max = high };
+        const options = digest.SpanOptions{ .specificity = specificity, .missed = missed, .min_len = min_len, .max_len = max_len, .initiator_start = initiator, .mass = bounds };
 
         const reference_count = scalarSpans(specificity, initiator, sites, length, missed, min_len, max_len, &reference);
         var count: usize = 0;
@@ -2793,7 +2794,7 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
             count += 1;
         }
 
-        var cursor = try cleavage.MassSpanCursor.init(protein, options);
+        var cursor = try digest.MassSpanCursor.init(protein, options);
         for (expected[0..count]) |span| {
             const got = cursor.next() orelse return error.MissingSpan;
             std.testing.expectEqual(span, got) catch |err| {
@@ -2803,11 +2804,11 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
         }
         try std.testing.expect(cursor.next() == null);
         try std.testing.expect(cursor.next() == null);
-        try std.testing.expectEqual(count, try cleavage.countMassSpans(protein, options));
+        try std.testing.expectEqual(count, try digest.countMassSpans(protein, options));
         if (specificity == .semi) {
-            var by_site: [4096]cleavage.Window = undefined;
+            var by_site: [4096]digest.Window = undefined;
             var found: usize = 0;
-            var runs = try cleavage.MassSiteCursor.init(protein, options);
+            var runs = try digest.MassSiteCursor.init(protein, options);
             while (runs.next()) |run| {
                 for (run.first..run.last + 1) |other| {
                     if (found == count) return error.ExtraSpan;
@@ -2816,8 +2817,8 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
                 }
             }
             try std.testing.expectEqual(count, found);
-            std.mem.sort(cleavage.Window, by_site[0..found], {}, struct {
-                fn lessThan(_: void, a: cleavage.Window, b: cleavage.Window) bool {
+            std.mem.sort(digest.Window, by_site[0..found], {}, struct {
+                fn lessThan(_: void, a: digest.Window, b: digest.Window) bool {
                     return a.start < b.start or (a.start == b.start and a.end < b.end);
                 }
             }.lessThan);
@@ -2830,9 +2831,9 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
             }
         }
         if (specificity == .none) {
-            var by_end: [4096]cleavage.Window = undefined;
+            var by_end: [4096]digest.Window = undefined;
             var found: usize = 0;
-            var ends = try cleavage.MassEndCursor.init(protein, options);
+            var ends = try digest.MassEndCursor.init(protein, options);
             while (ends.next()) |starts| {
                 for (starts.first..starts.last + 1) |start| {
                     if (found == count) return error.ExtraSpan;
@@ -2841,8 +2842,8 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
                 }
             }
             try std.testing.expectEqual(count, found);
-            std.mem.sort(cleavage.Window, by_end[0..found], {}, struct {
-                fn lessThan(_: void, a: cleavage.Window, b: cleavage.Window) bool {
+            std.mem.sort(digest.Window, by_end[0..found], {}, struct {
+                fn lessThan(_: void, a: digest.Window, b: digest.Window) bool {
                     return a.start < b.start or (a.start == b.start and a.end < b.end);
                 }
             }.lessThan);
@@ -2852,10 +2853,10 @@ test "[property] - [mass spans]: every mass kernel matches the reference on long
             }
         }
         if (specificity == .full) {
-            var windows = try cleavage.MassWindowCursor.init(protein, missed, min_len, max_len, initiator, bounds);
+            var windows = try digest.MassWindowCursor.init(protein, missed, min_len, max_len, initiator, bounds);
             for (expected[0..count]) |span| try std.testing.expectEqual(span, windows.next() orelse return error.MissingSpan);
             try std.testing.expect(windows.next() == null);
-            try std.testing.expectEqual(count, try cleavage.countMassWindows(protein, missed, min_len, max_len, initiator, bounds));
+            try std.testing.expectEqual(count, try digest.countMassWindows(protein, missed, min_len, max_len, initiator, bounds));
         }
     }
 }
@@ -2919,7 +2920,7 @@ test "[property] - [rule comparison]: rows are the bonds where exactly one rule'
         var input = std.Io.Reader.fixed(text.items);
         var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
         defer reader.deinit();
-        const counts = try compare.compareReader(std.testing.allocator, &reader, first, second, .tsv, &rows);
+        const counts = try rules.compareReader(std.testing.allocator, &reader, first, second, .tsv, &rows);
         std.testing.expectEqualStrings(expected.buffered(), rows.buffered()) catch |err| {
             std.debug.print("{s} against {s}\n", .{ first.canonical_id, second.canonical_id });
             return err;
@@ -2959,7 +2960,7 @@ fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
     var document: [fuzz.MAX_PART]u8 = undefined;
     const bytes = document[0..smith.slice(&document)];
     var diagnostic: DocumentDiagnostic = .{};
-    var owned = rules.file.compile(std.testing.allocator, bytes, &diagnostic) catch |err| switch (err) {
+    var owned = rules.compile(std.testing.allocator, bytes, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             try std.testing.expect(diagnostic.cause != null or diagnostic.message != null);
@@ -2973,7 +2974,7 @@ fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
     var actual: [MAX_FUZZ_SEQUENCE]usize = undefined;
     const rule = owned.profile().rule;
     const want = oracleSites(rule, sequence, &expected);
-    try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..cleavage.findSites(rule, sequence, &actual)]);
+    try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..rules.findSites(rule, sequence, &actual)]);
 }
 
 fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {

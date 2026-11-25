@@ -2,21 +2,19 @@
 
 const std = @import("std");
 
-const check = @import("check");
-const check_command = @import("check_command");
-const cli = @import("cli");
-const command = @import("command");
-const decoy = @import("decoy");
-const definition = @import("definition");
-const digest = @import("digest");
-const fasta = @import("fasta");
-const inputs = @import("inputs");
-const overlap = @import("overlap");
-const random = @import("random");
-const rules = @import("rules");
-const spill = @import("spill");
+const check = @import("zpx").check;
+const check_command = @import("main").check_command;
+const cli = @import("main").cli;
+const command = @import("main").command;
+const decoy = @import("zpx").decoy;
+const definition = @import("zpx").definition;
+const digest = @import("zpx").digest;
+const fasta = @import("zpx").fasta;
+const overlap = @import("zpx").overlap;
+const rules = @import("zpx").rules;
+const spill = @import("zpx").spill;
 
-const Record = struct { identifier: []const u8, sequence: []const u8, role: inputs.Role };
+const Record = struct { identifier: []const u8, sequence: []const u8, role: fasta.Role };
 
 fn naiveCount(items: []const []const u8, item: []const u8) usize {
     var count: usize = 0;
@@ -37,9 +35,11 @@ fn naiveDuplicates(items: []const []const u8) usize {
     return duplicates;
 }
 
+// --- Tests ---
+
 test "[property] - [check]: every count equals a naive recount of the records" {
     const allocator = std.testing.allocator;
-    var generator = random.Generator.init(5);
+    var generator = decoy.Generator.init(5);
     const profile = try rules.resolve("trypsin-low");
     const set = try definition.init(.{ .rule = profile, .missed = 1, .length = .{ .min = 2, .max = 10 } }, null);
     for (0..40) |_| {
@@ -57,7 +57,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
                 generator.below(8),
                 ([_][]const u8{ "", "", "_REVERSED" })[@intCast(generator.below(3))],
             });
-            const role: inputs.Role = @enumFromInt(generator.below(4));
+            const role: fasta.Role = @enumFromInt(generator.below(4));
             try records.append(scratch, .{ .identifier = identifier, .sequence = sequence, .role = role });
         }
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
@@ -67,7 +67,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         var checker = try check.Checker.init(allocator, &.{}, "rev_", &analysis, &spill_area);
         defer checker.deinit();
         var input_counts: [4]check.InputCounts = undefined;
-        for (std.enums.values(inputs.Role), 0..) |role, index| {
+        for (std.enums.values(fasta.Role), 0..) |role, index| {
             var text: std.ArrayList(u8) = .empty;
             for (records.items) |record| {
                 if (record.role != role) continue;
@@ -83,7 +83,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         defer report.deinit(allocator);
 
         var ordered: std.ArrayList(Record) = .empty;
-        for (std.enums.values(inputs.Role)) |role| {
+        for (std.enums.values(fasta.Role)) |role| {
             for (records.items) |record| {
                 if (record.role == role) try ordered.append(scratch, record);
             }
@@ -178,7 +178,7 @@ fn summarize(allocator: std.mem.Allocator, set: *const definition.Definition, re
     var checker = try check.Checker.init(allocator, &.{}, "rev_", &analysis, &spill_area);
     defer checker.deinit();
     var input_counts: [4]check.InputCounts = undefined;
-    for (std.enums.values(inputs.Role), 0..) |role, index| {
+    for (std.enums.values(fasta.Role), 0..) |role, index| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(allocator);
         for (records) |record| {
@@ -206,7 +206,7 @@ fn summarize(allocator: std.mem.Allocator, set: *const definition.Definition, re
 
 test "[property] - [check]: record order leaves every count unchanged" {
     const allocator = std.testing.allocator;
-    var generator = random.Generator.init(11);
+    var generator = decoy.Generator.init(11);
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 2, .max = 10 } }, null);
     for (0..40) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -267,7 +267,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 3, .max = 30 } }, null);
     var scratch = spill.Scratch.init(allocator, io, .memory);
     defer scratch.deinit();
-    var failure: inputs.Failure = .{};
+    var failure: fasta.Failure = .{};
 
     var written: std.Io.Writer.Allocating = .init(allocator);
     defer written.deinit();
@@ -276,7 +276,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
     {
         var analysis = overlap.Analysis.init(allocator, &set, &scratch, .{ .duplicates = true });
         defer analysis.deinit();
-        const job_inputs = try inputs.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
+        const job_inputs = try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
         const result = try decoy.run(allocator, io, .{ .options = .{}, .inputs = &job_inputs, .analysis = &analysis, .scratch = &scratch }, &written.writer, &failure);
         try decoy.writeReport(&decoy_report.writer, job_inputs.items(), .{}, .interleaved, null, null, result);
     }
@@ -288,7 +288,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
     defer check_report.deinit();
     var analysis = overlap.Analysis.init(allocator, &set, &scratch, .{});
     defer analysis.deinit();
-    _ = try check.run(allocator, io, &(try inputs.Inputs.init(&.{.{ .path = path, .role = .target }})), &.{}, "rev_", &analysis, &scratch, &check_report.writer, &failure);
+    _ = try check.run(allocator, io, &(try fasta.Inputs.init(&.{.{ .path = path, .role = .target }})), &.{}, "rev_", &analysis, &scratch, &check_report.writer, &failure);
     try std.testing.expectEqualStrings(peptideSection(decoy_report.written()), peptideSection(check_report.written()));
 }
 
@@ -356,12 +356,12 @@ test "[failure] - [check]: refuses an invalid extra tag and standard input twice
     defer spill_area.deinit();
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: inputs.Failure = .{};
-    const input = inputs.Input{ .path = "tests/data/decoy.fa", .role = .target };
-    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{}, "", null, &spill_area, &writer, &failure));
-    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{input})), &.{""}, null, null, &spill_area, &writer, &failure));
-    const stdin = inputs.Input{ .path = "-", .role = .target };
-    try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &(try inputs.Inputs.init(&.{ stdin, stdin })), &.{}, null, null, &spill_area, &writer, &failure));
+    var failure: fasta.Failure = .{};
+    const input = fasta.Input{ .path = "tests/data/decoy.fa", .role = .target };
+    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try fasta.Inputs.init(&.{input})), &.{}, "", null, &spill_area, &writer, &failure));
+    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, &(try fasta.Inputs.init(&.{input})), &.{""}, null, null, &spill_area, &writer, &failure));
+    const stdin = fasta.Input{ .path = "-", .role = .target };
+    try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, &(try fasta.Inputs.init(&.{ stdin, stdin })), &.{}, null, null, &spill_area, &writer, &failure));
 }
 
 test "[edge] - [check]: a repeated extra tag is accepted at the cap, and a 17th distinct tag is refused" {
@@ -436,7 +436,7 @@ fn duplicateCounts(report: []const u8) !struct { identifiers: u64, sequences: u6
 
 test "[property] - [check]: two reads of path inputs count the duplicates a naive recount finds" {
     const allocator = std.testing.allocator;
-    var generator = random.Generator.init(11);
+    var generator = decoy.Generator.init(11);
     for (0..12) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -487,7 +487,7 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "db.fa", .data = ">a\nMKRA\n>b\nMKRA\n>c\nGGGG\n" });
     const path = try directory.dir.realPathFileAlloc(std.testing.io, "db.fa", allocator);
     defer allocator.free(path);
-    var job_inputs: inputs.Inputs = .{};
+    var job_inputs: fasta.Inputs = .{};
     try job_inputs.add(.{ .path = path, .role = .target });
 
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
@@ -495,9 +495,9 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     var checker = try check.Checker.init(allocator, &.{}, null, null, &spill_area);
     defer checker.deinit();
     checker.hashed = check.Hashed.init(allocator, &spill_area);
-    var failure: inputs.Failure = .{};
+    var failure: fasta.Failure = .{};
     {
-        var opened = try inputs.open(allocator, std.testing.io, &job_inputs, 0, .{ .lenient = &checker.issues }, &failure);
+        var opened = try fasta.open(allocator, std.testing.io, &job_inputs, 0, .{ .lenient = &checker.issues }, &failure);
         defer opened.deinit();
         var counts: check.InputCounts = .{ .path = path, .role = .target };
         try checker.readInput(&opened.reader, &counts);
@@ -511,7 +511,7 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
 
 test "[property] - [check]: standard input's copy reads twice like a path, counting the duplicates a naive recount finds" {
     const allocator = std.testing.allocator;
-    var generator = random.Generator.init(23);
+    var generator = decoy.Generator.init(23);
     for (0..10) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -535,7 +535,7 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
             try names.append(scratch_memory, name);
             try sequences.append(scratch_memory, sequence);
         }
-        var job_inputs: inputs.Inputs = .{};
+        var job_inputs: fasta.Inputs = .{};
         try job_inputs.add(.{ .path = "-", .role = .target });
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
@@ -559,7 +559,7 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
         var candidates = spill.PairSorter.init(allocator, &spill_area);
         defer candidates.deinit();
         try checker.hashed.?.collect(&candidates);
-        var failure: inputs.Failure = .{};
+        var failure: fasta.Failure = .{};
         try check.confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copy, &failure);
         var report = try checker.finish(&.{.{ .path = "-", .role = .target }});
         defer report.deinit(allocator);

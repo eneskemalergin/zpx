@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const residue = @import("residue");
+const fasta = @import("fasta.zig");
 const rules = @import("rules.zig");
 
 pub const CUSTOM = RuleDefinition{
@@ -31,67 +31,67 @@ const PatternAnchor = rules.PatternAnchor;
 const Rule = rules.Rule;
 const RuleDefinition = rules.RuleDefinition;
 
-const ALL_RESIDUES = residue.ALL;
-const NOT_P = ALL_RESIDUES.without(residue.Set.init("P"));
-const NOT_R = ALL_RESIDUES.without(residue.Set.init("R"));
-const NOT_HKR = ALL_RESIDUES.without(residue.Set.init("HKR"));
-const NOT_DE = ALL_RESIDUES.without(residue.Set.init("DE"));
-const NOT_E = ALL_RESIDUES.without(residue.Set.init("E"));
-const NOT_MP = ALL_RESIDUES.without(residue.Set.init("MP"));
-const NOT_PY = ALL_RESIDUES.without(residue.Set.init("PY"));
-const NOT_DMPW = ALL_RESIDUES.without(residue.Set.init("DMPW"));
-const NOT_PEDQKR = ALL_RESIDUES.without(residue.Set.init("PEDQKR"));
+const ALL_RESIDUES = fasta.ALL;
+const NOT_P = ALL_RESIDUES.without(fasta.Set.init("P"));
+const NOT_R = ALL_RESIDUES.without(fasta.Set.init("R"));
+const NOT_HKR = ALL_RESIDUES.without(fasta.Set.init("HKR"));
+const NOT_DE = ALL_RESIDUES.without(fasta.Set.init("DE"));
+const NOT_E = ALL_RESIDUES.without(fasta.Set.init("E"));
+const NOT_MP = ALL_RESIDUES.without(fasta.Set.init("MP"));
+const NOT_PY = ALL_RESIDUES.without(fasta.Set.init("PY"));
+const NOT_DMPW = ALL_RESIDUES.without(fasta.Set.init("DMPW"));
+const NOT_PEDQKR = ALL_RESIDUES.without(fasta.Set.init("PEDQKR"));
 
 const TRYPSIN_BLOCK_P = [_]Pattern{
     .{
-        .before = &.{residue.Set.init("KR")},
-        .after = &.{residue.Set.init("P")},
+        .before = &.{fasta.Set.init("KR")},
+        .after = &.{fasta.Set.init("P")},
     },
 };
 
 const TRYPSIN_ALTERNATIVES = [_]ContextAlternative{
     .{
-        .match = .{ .before = &.{residue.Set.init("KR")} },
+        .match = .{ .before = &.{fasta.Set.init("KR")} },
         .reject = TRYPSIN_BLOCK_P[0..],
     },
     .{
         .match = .{
-            .before = &.{ residue.Set.init("K"), residue.Set.init("W") },
-            .after = &.{residue.Set.init("P")},
+            .before = &.{ fasta.Set.init("K"), fasta.Set.init("W") },
+            .after = &.{fasta.Set.init("P")},
         },
     },
     .{
         .match = .{
-            .before = &.{ residue.Set.init("R"), residue.Set.init("M") },
-            .after = &.{residue.Set.init("P")},
+            .before = &.{ fasta.Set.init("R"), fasta.Set.init("M") },
+            .after = &.{fasta.Set.init("P")},
         },
     },
 };
 
 const TRYPSIN_EXCEPTIONS = [_]Pattern{
     .{
-        .before = &.{ residue.Set.init("K"), residue.Set.init("CD") },
-        .after = &.{residue.Set.init("D")},
+        .before = &.{ fasta.Set.init("K"), fasta.Set.init("CD") },
+        .after = &.{fasta.Set.init("D")},
     },
     .{
-        .before = &.{ residue.Set.init("K"), residue.Set.init("C") },
-        .after = &.{residue.Set.init("HY")},
+        .before = &.{ fasta.Set.init("K"), fasta.Set.init("C") },
+        .after = &.{fasta.Set.init("HY")},
     },
     .{
-        .before = &.{ residue.Set.init("R"), residue.Set.init("C") },
-        .after = &.{residue.Set.init("K")},
+        .before = &.{ fasta.Set.init("R"), fasta.Set.init("C") },
+        .after = &.{fasta.Set.init("K")},
     },
     .{
-        .before = &.{ residue.Set.init("R"), residue.Set.init("R") },
-        .after = &.{residue.Set.init("HR")},
+        .before = &.{ fasta.Set.init("R"), fasta.Set.init("R") },
+        .after = &.{fasta.Set.init("HR")},
     },
 };
 
 const FORMIC_ACID_ALTERNATIVES = [_]ContextAlternative{
     .{
         .match = .{
-            .before = &.{residue.Set.init("DBX")},
-            .after = &.{residue.Set.init("DBX")},
+            .before = &.{fasta.Set.init("DBX")},
+            .after = &.{fasta.Set.init("DBX")},
         },
     },
 };
@@ -99,7 +99,7 @@ const FORMIC_ACID_ALTERNATIVES = [_]ContextAlternative{
 const PROLINE_ENDOPEPTIDASE_ALTERNATIVES = [_]ContextAlternative{
     .{
         .match = .{
-            .before = &.{ residue.Set.init("PX"), residue.Set.init("HKRX") },
+            .before = &.{ fasta.Set.init("PX"), fasta.Set.init("HKRX") },
             .after = &.{NOT_P},
         },
     },
@@ -124,9 +124,9 @@ const PROLINE_ENDOPEPTIDASE_SEMANTIC = Rule{ .context = .{
 
 const TRYPSIN_LYS_C_SEMANTIC = contextSemantic(
     &.{
-        .{ .match = .{ .before = &.{residue.Set.init("K")} } },
+        .{ .match = .{ .before = &.{fasta.Set.init("K")} } },
         .{ .match = .{
-            .before = &.{residue.Set.init("R")},
+            .before = &.{fasta.Set.init("R")},
             .after = &.{NOT_P},
         } },
     },
@@ -140,11 +140,11 @@ const ASP_N_BEFORE_D_SEMANTIC = residueSemantic(.before, "D", "");
 const CHYMOTRYPSIN_HIGH_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{residue.Set.init("FY")},
+            .before = &.{fasta.Set.init("FY")},
             .after = &.{NOT_P},
         } },
         .{ .match = .{
-            .before = &.{residue.Set.init("W")},
+            .before = &.{fasta.Set.init("W")},
             .after = &.{NOT_MP},
         } },
     },
@@ -154,19 +154,19 @@ const CHYMOTRYPSIN_HIGH_SEMANTIC = contextSemantic(
 const CHYMOTRYPSIN_LOW_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{residue.Set.init("FLY")},
+            .before = &.{fasta.Set.init("FLY")},
             .after = &.{NOT_P},
         } },
         .{ .match = .{
-            .before = &.{residue.Set.init("W")},
+            .before = &.{fasta.Set.init("W")},
             .after = &.{NOT_MP},
         } },
         .{ .match = .{
-            .before = &.{residue.Set.init("M")},
+            .before = &.{fasta.Set.init("M")},
             .after = &.{NOT_PY},
         } },
         .{ .match = .{
-            .before = &.{residue.Set.init("H")},
+            .before = &.{fasta.Set.init("H")},
             .after = &.{NOT_DMPW},
         } },
     },
@@ -178,7 +178,7 @@ const CNBR_AFTER_M_SEMANTIC = residueSemantic(.after, "M", "");
 const ENTEROKINASE_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("K"), residue.Set.init("DE"), residue.Set.init("DE"), residue.Set.init("DE") },
+            .before = &.{ fasta.Set.init("K"), fasta.Set.init("DE"), fasta.Set.init("DE"), fasta.Set.init("DE") },
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -188,7 +188,7 @@ const ENTEROKINASE_SEMANTIC = contextSemantic(
 const FACTOR_XA_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("R"), residue.Set.init("G"), residue.Set.init("DE"), residue.Set.init("AFGILTVM") },
+            .before = &.{ fasta.Set.init("R"), fasta.Set.init("G"), fasta.Set.init("DE"), fasta.Set.init("AFGILTVM") },
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -202,7 +202,7 @@ const GLUTAMYL_AFTER_E_SEMANTIC = residueSemantic(.after, "E", "");
 const GRANZYME_B_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("P"), residue.Set.init("E"), residue.Set.init("I") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("P"), fasta.Set.init("E"), fasta.Set.init("I") },
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -212,8 +212,8 @@ const GRANZYME_B_SEMANTIC = contextSemantic(
 const HYDROXYLAMINE_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{residue.Set.init("N")},
-            .after = &.{residue.Set.init("G")},
+            .before = &.{fasta.Set.init("N")},
+            .after = &.{fasta.Set.init("G")},
         } },
     },
     &.{},
@@ -224,7 +224,7 @@ const LYSN_BEFORE_K_SEMANTIC = residueSemantic(.before, "K", "");
 const TRYPSIN_SIMPLE_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{residue.Set.init("KR")},
+            .before = &.{fasta.Set.init("KR")},
         } },
     },
     &.{},
@@ -233,7 +233,7 @@ const TRYPSIN_SIMPLE_SEMANTIC = contextSemantic(
 const LYS_C_FOLLOWED_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{residue.Set.init("K")},
+            .before = &.{fasta.Set.init("K")},
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -244,7 +244,7 @@ const LYSARGINASE_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ALL_RESIDUES},
-            .after = &.{residue.Set.init("KR")},
+            .after = &.{fasta.Set.init("KR")},
         } },
     },
     &.{},
@@ -256,7 +256,7 @@ const NTCB_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ALL_RESIDUES},
-            .after = &.{residue.Set.init("C")},
+            .after = &.{fasta.Set.init("C")},
         } },
     },
     &.{},
@@ -265,7 +265,7 @@ const NTCB_SEMANTIC = contextSemantic(
 const IODOSOBENZOATE_FOLLOWED_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{residue.Set.init("W")},
+            .before = &.{fasta.Set.init("W")},
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -276,10 +276,10 @@ const PEPSIN_PH2_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P, NOT_HKR },
-            .after = &.{ residue.Set.init("FLWY"), NOT_P },
+            .after = &.{ fasta.Set.init("FLWY"), NOT_P },
         } },
         .{ .match = .{
-            .before = &.{ residue.Set.init("FLWY"), NOT_P, NOT_HKR },
+            .before = &.{ fasta.Set.init("FLWY"), NOT_P, NOT_HKR },
             .after = &.{ ALL_RESIDUES, NOT_P },
         } },
     },
@@ -290,19 +290,19 @@ const PEPSIN_PH2_CLEAVER_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P, NOT_HKR },
-            .after = &.{ residue.Set.init("FLWY"), NOT_P },
+            .after = &.{ fasta.Set.init("FLWY"), NOT_P },
         } },
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P },
-            .after = &.{ residue.Set.init("FLWY"), NOT_P },
+            .after = &.{ fasta.Set.init("FLWY"), NOT_P },
             .anchor = .start,
         } },
         .{ .match = .{
-            .before = &.{ residue.Set.init("FLWY"), NOT_P, NOT_HKR },
+            .before = &.{ fasta.Set.init("FLWY"), NOT_P, NOT_HKR },
             .after = &.{ ALL_RESIDUES, NOT_P },
         } },
         .{ .match = .{
-            .before = &.{ residue.Set.init("FLWY"), NOT_P },
+            .before = &.{ fasta.Set.init("FLWY"), NOT_P },
             .after = &.{ ALL_RESIDUES, NOT_P },
             .anchor = .start,
         } },
@@ -314,19 +314,19 @@ const PEPSIN_13_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P, NOT_HKR },
-            .after = &.{ residue.Set.init("FL"), NOT_P },
+            .after = &.{ fasta.Set.init("FL"), NOT_P },
         } },
         .{ .match = .{
             .before = &.{ NOT_R, NOT_P },
-            .after = &.{ residue.Set.init("FL"), NOT_P },
+            .after = &.{ fasta.Set.init("FL"), NOT_P },
             .anchor = .start,
         } },
         .{ .match = .{
-            .before = &.{ residue.Set.init("FL"), NOT_P, NOT_HKR },
+            .before = &.{ fasta.Set.init("FL"), NOT_P, NOT_HKR },
             .after = &.{ ALL_RESIDUES, NOT_P },
         } },
         .{ .match = .{
-            .before = &.{ residue.Set.init("FL"), NOT_P },
+            .before = &.{ fasta.Set.init("FL"), NOT_P },
             .after = &.{ ALL_RESIDUES, NOT_P },
             .anchor = .start,
         } },
@@ -337,7 +337,7 @@ const PEPSIN_13_SEMANTIC = contextSemantic(
 const PROLINE_CLASSIC_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("P"), residue.Set.init("HKR") },
+            .before = &.{ fasta.Set.init("P"), fasta.Set.init("HKR") },
             .after = &.{NOT_P},
         } },
     },
@@ -349,7 +349,7 @@ const PROTEINASE_K_AFTER_AEFILTVWY_SEMANTIC = residueSemantic(.after, "AEFILTVWY
 const STAPHYLOCOCCAL_PEPTIDASE_I_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("E"), NOT_E },
+            .before = &.{ fasta.Set.init("E"), NOT_E },
             .after = &.{ALL_RESIDUES},
         } },
     },
@@ -360,7 +360,7 @@ const THERMOLYSIN_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
             .before = &.{NOT_DE},
-            .after = &.{residue.Set.init("AFILMV")},
+            .after = &.{fasta.Set.init("AFILMV")},
         } },
     },
     &.{},
@@ -371,15 +371,15 @@ const TRYPSIN_LOW_SEMANTIC = residueSemantic(.after, "KR", "P");
 const THROMBIN_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("R"), residue.Set.init("G") },
-            .after = &.{residue.Set.init("G")},
+            .before = &.{ fasta.Set.init("R"), fasta.Set.init("G") },
+            .after = &.{fasta.Set.init("G")},
         } },
         .{ .match = .{
             .before = &.{
-                residue.Set.init("R"),
-                residue.Set.init("P"),
-                residue.Set.init("AFGILTVW"),
-                residue.Set.init("AFGILTVM"),
+                fasta.Set.init("R"),
+                fasta.Set.init("P"),
+                fasta.Set.init("AFGILTVW"),
+                fasta.Set.init("AFGILTVM"),
             },
             .after = &.{ NOT_DE, NOT_DE },
         } },
@@ -390,7 +390,7 @@ const THROMBIN_SEMANTIC = contextSemantic(
 const CASPASE_1_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("HAT"), ALL_RESIDUES, residue.Set.init("FWYL") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("HAT"), ALL_RESIDUES, fasta.Set.init("FWYL") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -400,7 +400,7 @@ const CASPASE_1_SEMANTIC = contextSemantic(
 const CASPASE_2_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("A"), residue.Set.init("V"), residue.Set.init("D") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("A"), fasta.Set.init("V"), fasta.Set.init("D") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -410,7 +410,7 @@ const CASPASE_2_SEMANTIC = contextSemantic(
 const CASPASE_3_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("Q"), residue.Set.init("M"), residue.Set.init("D") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("Q"), fasta.Set.init("M"), fasta.Set.init("D") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -420,7 +420,7 @@ const CASPASE_3_SEMANTIC = contextSemantic(
 const CASPASE_4_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("V"), residue.Set.init("E"), residue.Set.init("L") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("V"), fasta.Set.init("E"), fasta.Set.init("L") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -430,7 +430,7 @@ const CASPASE_4_SEMANTIC = contextSemantic(
 const CASPASE_5_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("H"), residue.Set.init("E"), residue.Set.init("LW") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("H"), fasta.Set.init("E"), fasta.Set.init("LW") },
             .after = &.{},
         } },
     },
@@ -440,7 +440,7 @@ const CASPASE_5_SEMANTIC = contextSemantic(
 const CASPASE_6_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("HI"), residue.Set.init("E"), residue.Set.init("V") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("HI"), fasta.Set.init("E"), fasta.Set.init("V") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -450,7 +450,7 @@ const CASPASE_6_SEMANTIC = contextSemantic(
 const CASPASE_7_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("V"), residue.Set.init("E"), residue.Set.init("D") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("V"), fasta.Set.init("E"), fasta.Set.init("D") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -460,7 +460,7 @@ const CASPASE_7_SEMANTIC = contextSemantic(
 const CASPASE_8_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("T"), residue.Set.init("E"), residue.Set.init("IL") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("T"), fasta.Set.init("E"), fasta.Set.init("IL") },
             .after = &.{NOT_PEDQKR},
         } },
     },
@@ -470,7 +470,7 @@ const CASPASE_8_SEMANTIC = contextSemantic(
 const CASPASE_9_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("H"), residue.Set.init("E"), residue.Set.init("L") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("H"), fasta.Set.init("E"), fasta.Set.init("L") },
             .after = &.{},
         } },
     },
@@ -480,7 +480,7 @@ const CASPASE_9_SEMANTIC = contextSemantic(
 const CASPASE_10_SEMANTIC = contextSemantic(
     &.{
         .{ .match = .{
-            .before = &.{ residue.Set.init("D"), residue.Set.init("A"), residue.Set.init("E"), residue.Set.init("I") },
+            .before = &.{ fasta.Set.init("D"), fasta.Set.init("A"), fasta.Set.init("E"), fasta.Set.init("I") },
             .after = &.{},
         } },
     },
@@ -1082,8 +1082,8 @@ pub const DEFINITIONS = [_]RuleDefinition{
 pub fn residueSemantic(direction: Direction, cut: []const u8, restrict: []const u8) Rule {
     return .{ .pockets = .{
         .direction = direction,
-        .cut = residue.Set.init(cut),
-        .restrict = residue.Set.init(restrict),
+        .cut = fasta.Set.init(cut),
+        .restrict = fasta.Set.init(restrict),
     } };
 }
 

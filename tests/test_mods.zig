@@ -4,18 +4,17 @@
 
 const std = @import("std");
 
-const catalog = @import("catalog");
-const cli = @import("cli");
-const command = @import("command");
-const document = @import("document");
-const digest = @import("digest");
-const digest_command = @import("digest_command");
-const fasta = @import("fasta");
+const mods = @import("zpx").mods;
+const cli = @import("main").cli;
+const command = @import("main").command;
+const definition = @import("zpx").definition;
+const digest = @import("zpx").digest;
+const digest_command = @import("main").digest_command;
+const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
-const mass = @import("mass");
-const mods = @import("mods");
-const mods_command = @import("mods_command");
-const rules = @import("rules");
+const mass = @import("zpx").mass;
+const mods_command = @import("main").mods_command;
+const rules = @import("zpx").rules;
 
 fn rowsOf(output: []const u8) []const u8 {
     if (output.len == 0 or output[0] != '#') return output;
@@ -25,7 +24,7 @@ fn rowsOf(output: []const u8) []const u8 {
 const Reference = struct {
     const Form = struct { text: []const u8, mass: i128, key: []const u32 };
 
-    fn matches(target: catalog.Site, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
+    fn matches(target: mods.Site, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
         const len = peptide.len;
         if (slot == 0) return target.residue == null and (target.position == .n_term or (target.position == .protein_n_term and protein_n));
         if (slot == len + 1) return target.residue == null and (target.position == .c_term or (target.position == .protein_c_term and protein_c));
@@ -161,6 +160,8 @@ const Recorder = struct {
         try self.forms.append(self.allocator, .{ .text = text.written(), .mass = @as(i128, self.base) + delta, .key = &.{} });
     }
 };
+
+// --- Tests ---
 
 test "[property] - [placements]: forms, their order, masses, and counts equal a per-slot enumeration" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -467,9 +468,8 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
         .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "unknown field" },
         .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed\":[]}", .field = "schema", .message = "zpx.definition.v1 is no longer read; write zpx.definition.v3" },
     };
-    const definition = @import("definition");
     for (cases) |case| {
-        var detail: document.Diagnostic = .{};
+        var detail: definition.Diagnostic = .{};
         try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, case.document, &detail));
         try std.testing.expectEqualStrings(case.field, detail.field().?);
         try std.testing.expectEqualStrings(case.message, detail.message.?);

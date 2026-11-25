@@ -32,7 +32,7 @@ flowchart TD
 
 - Status 2 covers the command line, its settings, and a rule file or definition file ([below](#rule-and-definition-files)) whose contents are wrong or larger than 1 MiB. One that cannot be opened or read is status 1.
 - Status 3 comes from `check` alone: its report is complete and logs a problem, so the report's `valid` key, its last key, is `false`. That covers malformed records and a line of text before the first header, which is not a record. A pipeline can read the report of a status-3 run and then stop on the status ([Checking a database](Checking-a-Database#exit-status)).
-- Status 141 is what a shell reports for a program stopped by a closed pipe, as in `zpx digest ... | head`. A job that finishes while its reader has closed exits 141 with no message, and so does a job that fails after it has written output: its diagnostic is dropped, because the program exits before the error text is flushed (`src/main.zig`, lines 41 and 48). A job that fails before writing keeps its message and its status. A flush failure that is not a closed pipe is status 1 ([`output write failed`](#output-write-failed)).
+- Status 141 is what a shell reports for a program stopped by a closed pipe, as in `zpx digest ... | head`. A job that finishes while its reader has closed exits 141 with no message, and so does a job that fails after it has written output: its diagnostic is dropped, because the program exits before the error text is flushed (`src/main.zig`). A job that fails before writing keeps its message and its status. A flush failure that is not a closed pipe is status 1 ([`output write failed`](#output-write-failed)).
 
 ```console
 $ awk 'BEGIN { for (i = 0; i < 50000; i++) { print ">P" i " example"; print "MSGKLDECRPAEYVKQTMNLRGWSFKADLTR" } }' > many.fasta
@@ -506,7 +506,7 @@ Status 2. A rule was given with `reverse` or `shuffle` and no `--entrapment-copi
 
 ### `rule has no single cleavage side`
 
-Status 2. `reverse-switch`, `pseudo-reverse`, and the enzyme-reverse decoys of `space` need a rule with one cleavage side. The test (`src/transform.zig`, `cleavageOf`) looks at each context of the rule. A context whose two sides hold the same number of letters is skipped. Each other context leans toward the side with fewer letters, and all of them must lean the same way. If no context is left, or they lean both ways, the rule is refused. `formic-acid` (`after DBX` and `before DBX`) and `hydroxylamine` (N before, G after) have equal sides, and the contexts of `pepsin-ph2` lean both ways. `--entrapment-copies` does not run this test, so `decoy --method reverse --entrapment-copies 1` accepts those rules.
+Status 2. `reverse-switch`, `pseudo-reverse`, and the enzyme-reverse decoys of `space` need a rule with one cleavage side. The test (`src/decoy.zig`, `cleavageOf`) looks at each context of the rule. A context whose two sides hold the same number of letters is skipped. Each other context leans toward the side with fewer letters, and all of them must lean the same way. If no context is left, or they lean both ways, the rule is refused. `formic-acid` (`after DBX` and `before DBX`) and `hydroxylamine` (N before, G after) have equal sides, and the contexts of `pepsin-ph2` lean both ways. `--entrapment-copies` does not run this test, so `decoy --method reverse --entrapment-copies 1` accepts those rules.
 
 ### `invalid output order`
 
@@ -612,24 +612,24 @@ Status 2. A definition file has the same 1 MiB limit.
 
 Status 1. The job reached a limit inside its own data. The checks are:
 
-- one record's key or value longer than 2^32 - 1 bytes, or the sorter's buffer past that size (the sort buffer normally holds 16 MiB, see [Scratch](#scratch-output-and-the-system)): `src/spill.zig` lines 168, 680, and 1553, and `src/space/space.zig` lines 552 and 553 for one protein's residues or identifier;
-- a total past 2^32 - 1: sort keys in one table (`src/spill.zig` line 970), stored proteins (`src/space/space.zig` line 548), residues and identifier bytes held by `space` (`src/space/space.zig` lines 552 and 553);
-- a position past its field: a check offset past 2^48 (`src/check/check.zig` line 174), a decoy overlap record past 2^40 (`src/overlap.zig` line 48), a peptide tally with no partition bits left (`src/spill.zig` line 1089);
-- an integer sum or length past its type: residue masses (`src/digest/digest.zig` lines 107 and 110), and lengths plus buffer room in `src/fasta.zig` (lines 303, 335, 412, and 602), `src/decoy/decoy.zig` (line 132), and `src/digest/cleavage.zig` (lines 81 and 156).
+- one record's key or value longer than 2^32 - 1 bytes, or the sorter's buffer past that size (the sort buffer normally holds 16 MiB, see [Scratch](#scratch-output-and-the-system)): `src/spill.zig`, and `src/space.zig` for one protein's residues or identifier;
+- a total past 2^32 - 1: sort keys in one table (`src/spill.zig`), stored proteins, and residues and identifier bytes held by `space` (`src/space.zig`);
+- a position past its field: a check offset past 2^48 (`src/check.zig`), a decoy overlap record past 2^40 (`src/overlap.zig`), a peptide tally with no partition bits left (`src/spill.zig`);
+- an integer sum or length past its type: residue masses (`src/digest.zig`), and lengths plus buffer room in `src/fasta.zig`, `src/decoy.zig`, `src/rules.zig` (a protein's cleavage sites), and `src/digest.zig`.
 
 A FASTA record of 4 GiB is not a protein. Look for a missing `>` line, since sequence lines after a missing header join the previous record. For the other checks, split the input. No command is shown for the 4 GiB case, since none of the inputs on this page reaches it.
 
 ### `an input holds more than 2^32 - 1 records`
 
-Status 1. Record numbers start at 0, so the record numbered 2^32 - 1, the 4,294,967,296th record, is refused (`src/fasta.zig`, line 229). Split the input so that no file holds that many records. The block above was run by hand, with 4,294,967,296 header lines on standard input. It stopped at line 4,294,967,297, column 1, and took 161 seconds.
+Status 1. Record numbers start at 0, so the record numbered 2^32 - 1, the 4,294,967,296th record, is refused (`src/fasta.zig`). Split the input so that no file holds that many records. The block above was run by hand, with 4,294,967,296 header lines on standard input. It stopped at line 4,294,967,297, column 1, and took 161 seconds.
 
 ### `a count passed 2^64 - 1`
 
-Status 1. A line counter of one input passed 2^64 - 1 (`src/fasta.zig`, lines 245 and 400). No input reaches it, since the record limit above comes first.
+Status 1. A line counter of one input passed 2^64 - 1 (`src/fasta.zig`). No input reaches it, since the record limit above comes first.
 
 ### `a peptide of the space is longer than 65,534 residues`
 
-Status 1. The space stores each peptide's length in 16 bits (`src/space/space.zig`, line 251), and its limit, `MAX_PEPTIDE_LEN`, is one less than the largest 16-bit value (line 322), so 65,534 residues is the longest peptide it holds. Bound the length with `--length MIN:MAX`, as the second `space` run above does. `digest` writes the same peptide, 70,000 residues long, without a length limit, as the last run above shows: its peptide column is 70,001 bytes with the newline.
+Status 1. The space stores each peptide's length in 16 bits (`src/space.zig`), and its limit, `MAX_PEPTIDE_LEN`, is one less than the largest 16-bit value, so 65,534 residues is the longest peptide it holds. Bound the length with `--length MIN:MAX`, as the second `space` run above does. `digest` writes the same peptide, 70,000 residues long, without a length limit, as the last run above shows: its peptide column is 70,001 bytes with the newline.
 
 ## Rule and definition files
 
@@ -826,7 +826,7 @@ Status 1. `decoy` refuses a record from a target-side input whose identifier alr
 
 ### `an input changed between the check's two reads`
 
-Status 1. `check` reads each input a second time to confirm it, and refuses an input whose bytes differ between the two reads (`src/check/check.zig`, lines 228 and 313 to 322). Do not write to an input while `check` runs. No command is shown: the message needs an input that another process changes during the check, and this page cannot produce that.
+Status 1. `check` reads each input a second time to confirm it, and refuses an input whose bytes differ between the two reads (`src/check.zig`). Do not write to an input while `check` runs. No command is shown: the message needs an input that another process changes during the check, and this page cannot produce that.
 
 ## Scratch, output, and the system
 
@@ -875,4 +875,4 @@ A job stopped by SIGKILL (`kill -9`), SIGTERM, or SIGINT cannot remove its scrat
 
 ### `internal error: the build differs from its plan`
 
-Status 1. `space` checks its own plan against the data it builds (`src/space/space.zig`, lines 595 and 1309 among others), and this message means a check failed. No input is known to reach it, so no command is shown. Report the command, the input, and the build.
+Status 1. `space` checks its own plan against the data it builds (`src/space.zig`, in many places), and this message means a check failed. No input is known to reach it, so no command is shown. Report the command, the input, and the build.

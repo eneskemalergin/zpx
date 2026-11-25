@@ -1,15 +1,21 @@
 //! The check job: reads every input to the end, leniently, and reports what a database holds and
-//! what is wrong with it.
+//! what is wrong with it, as one JSON report.
+//!
+//! The first read counts records, residues, and the residue census, logs malformed records, finds
+//! decoy tags, and keeps a 64-bit hash of each identifier and sequence with where it was read.
+//! Records whose hashes repeat are candidates only: a second read compares their bytes, so a
+//! duplicate is always an exact one, and an input whose bytes differ between the two reads fails
+//! as `InputChangedDuringCheck`. Standard input is copied to scratch first, and both reads take
+//! the copy. Given a set definition, the peptides of each role are counted too (`overlap`).
 
 const std = @import("std");
 
-const decoy = @import("decoy");
-const fasta = @import("fasta");
-const inputs = @import("inputs");
-const overlap = @import("overlap");
-const spill = @import("spill");
+const decoy = @import("decoy.zig");
+const fasta = @import("fasta.zig");
+const overlap = @import("overlap.zig");
+const spill = @import("spill.zig");
 
-const Definition = @import("definition").Definition;
+const Definition = @import("definition.zig").Definition;
 
 pub const Tag = decoy.Tag;
 
@@ -23,7 +29,7 @@ pub const RARE_LETTERS = "BJOUXZ";
 
 pub const InputCounts = struct {
     path: []const u8,
-    role: inputs.Role,
+    role: fasta.Role,
     records: usize = 0,
     residues: usize = 0,
     empty_records: usize = 0,
@@ -42,8 +48,8 @@ pub const Checker = struct {
     ending: [256]u64 = @splat(0),
     residues: [26]u64 = @splat(0),
     records_with: [RARE_LETTERS.len]u64 = @splat(0),
-    role_records: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
-    role_residues: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
+    role_records: std.enums.EnumArray(fasta.Role, usize) = .initFill(0),
+    role_residues: std.enums.EnumArray(fasta.Role, usize) = .initFill(0),
     duplicates: overlap.Duplicates,
     hashed: ?Hashed = null,
     analysis: ?*overlap.Analysis,
@@ -111,7 +117,7 @@ pub const Checker = struct {
 
             if (self.hashed) |*hashed| try hashed.add(record, sequence) else try self.duplicates.add("", record.identifier, sequence);
             if (self.analysis) |analysis| {
-                const role: inputs.Role = if (inputs.movedByTag(self.decoy_tag, record.identifier)) .decoy else counts.role;
+                const role: fasta.Role = if (fasta.movedByTag(self.decoy_tag, record.identifier)) .decoy else counts.role;
                 try analysis.add(role, "", record.identifier, sequence);
             }
         }
@@ -195,7 +201,7 @@ const Source = struct {
     file_reader: std.Io.File.Reader = undefined,
     copy: ?spill.LogReader = null,
 
-    fn open(self: *Source, io: std.Io, job_inputs: *const inputs.Inputs, index: u16, copy: ?*const spill.Log, buffer: []u8, failure: *inputs.Failure) !void {
+    fn open(self: *Source, io: std.Io, job_inputs: *const fasta.Inputs, index: u16, copy: ?*const spill.Log, buffer: []u8, failure: *fasta.Failure) !void {
         if (std.mem.eql(u8, job_inputs.items()[index].path, "-")) {
             self.* = .{ .copy = try copy.?.reader(buffer) };
             return;
@@ -233,7 +239,7 @@ const Source = struct {
     }
 };
 
-fn copyStandardInput(allocator: std.mem.Allocator, io: std.Io, index: u16, copy: *spill.Log, failure: *inputs.Failure) !void {
+fn copyStandardInput(allocator: std.mem.Allocator, io: std.Io, index: u16, copy: *spill.Log, failure: *fasta.Failure) !void {
     const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
     defer allocator.free(buffer);
     var stdin = std.Io.File.stdin().readerStreaming(io, buffer);
@@ -258,11 +264,11 @@ pub fn copyInput(source: *std.Io.Reader, copy: *spill.Log) (spill.Error || error
 pub fn confirmCandidates(
     allocator: std.mem.Allocator,
     io: std.Io,
-    job_inputs: *const inputs.Inputs,
+    job_inputs: *const fasta.Inputs,
     checker: *Checker,
     candidates: *spill.PairSorter,
     copy: ?*const spill.Log,
-    failure: *inputs.Failure,
+    failure: *fasta.Failure,
 ) !void {
     var reader = try candidates.finish();
     defer reader.deinit();
@@ -322,19 +328,17 @@ const SECOND_READ_BYTES = 64 << 10;
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
-    job_inputs: *const inputs.Inputs,
+    job_inputs: *const fasta.Inputs,
     extra_tags: []const []const u8,
     decoy_tag: ?[]const u8,
     analysis: ?*overlap.Analysis,
     scratch: *spill.Scratch,
     writer: *std.Io.Writer,
-    failure: *inputs.Failure,
+    failure: *fasta.Failure,
 ) !bool {
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
     var checker = try Checker.init(allocator, extra_tags, decoy_tag, analysis, scratch);
     defer checker.deinit();
-    // Hash on the first read, confirm the candidates on the second. Standard input is copied to
-    // the scratch first, so that it reads twice like a path.
     checker.hashed = Hashed.init(allocator, scratch);
     checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;
     checker.duplicates.sequences.capacity = Hashed.EXACT_BUFFER_BYTES;
@@ -348,7 +352,7 @@ pub fn run(
     const copied: ?*const spill.Log = if (copy) |*log| log else null;
     const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
     defer allocator.free(buffer);
-    var counts: [inputs.MAX_INPUTS]InputCounts = undefined;
+    var counts: [fasta.MAX_INPUTS]InputCounts = undefined;
     for (job_inputs.items(), 0..) |input, index| {
         counts[index] = .{ .path = input.path, .role = input.role };
         var source: Source = .{};
@@ -391,7 +395,7 @@ pub const Report = struct {
 pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     const checker = report.checker;
     const ReportInput = struct { path: []const u8, role: []const u8, byte_order_mark: bool, records: usize, residues: usize, empty_records: usize, shortest: ?usize, longest: usize };
-    var listed: [inputs.MAX_INPUTS]ReportInput = undefined;
+    var listed: [fasta.MAX_INPUTS]ReportInput = undefined;
     for (report.inputs, 0..) |input, index| listed[index] = .{
         .path = input.path,
         .role = @tagName(input.role),

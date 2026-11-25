@@ -7,21 +7,15 @@
 
 const std = @import("std");
 
-const catalog = @import("catalog");
-const cleavage = @import("cleavage");
-const definition = @import("definition");
-const digest = @import("digest");
-const fasta = @import("fasta");
-const identity = @import("identity");
-const inputs = @import("inputs");
-const mass = @import("mass");
-const mods = @import("mods");
-const output = @import("output");
-const residue = @import("residue");
-const rules = @import("rules");
-const sort = @import("sort");
-const spill = @import("spill");
-const transform = @import("transform");
+const mods = @import("mods.zig");
+const digest = @import("digest.zig");
+const definition = @import("definition.zig");
+const fasta = @import("fasta.zig");
+const overlap = @import("overlap.zig");
+const mass = @import("mass.zig");
+const rules = @import("rules.zig");
+const spill = @import("spill.zig");
+const decoy = @import("decoy.zig");
 
 const Definition = definition.Definition;
 
@@ -37,7 +31,7 @@ const SPOOL_BUFFER = 128 << 10;
 const GROUP_FORMS = 1 << 17;
 
 pub const DEFAULT_DECOYS: definition.Decoys = .{};
-pub const DEFAULT_IDENTITY: identity.Policy = .il;
+pub const DEFAULT_IDENTITY: overlap.Policy = .il;
 
 pub const Plan = struct {
     records: u64 = 0,
@@ -91,7 +85,7 @@ pub const RecordView = struct {
     input: u16,
     ordinal: usize,
     identifier: []const u8,
-    role: inputs.Role,
+    role: fasta.Role,
 };
 
 pub const Occurrence = struct {
@@ -212,14 +206,14 @@ pub const OccurrenceIterator = struct {
 
 pub const Spread = struct {
     records: usize,
-    sources: std.EnumSet(inputs.Role),
+    sources: std.EnumSet(fasta.Role),
     first: Occurrence,
     holder: RecordView,
 };
 
 pub const Entry = struct {
     id: u64,
-    role: inputs.Side,
+    role: fasta.Side,
     residues: []const u8,
     placement: Placement,
     mass: u64,
@@ -245,7 +239,7 @@ const Tuning = struct {
 
 const HEADER_BYTES = 20;
 
-fn writeHeader(out: *[HEADER_BYTES]u8, peptide_mass: u64, record_index: u32, start: u32, len: u16, ends: u8, role: inputs.Role) void {
+fn writeHeader(out: *[HEADER_BYTES]u8, peptide_mass: u64, record_index: u32, start: u32, len: u16, ends: u8, role: fasta.Role) void {
     std.mem.writeInt(u64, out[0..8], peptide_mass, .little);
     std.mem.writeInt(u32, out[8..12], record_index, .little);
     std.mem.writeInt(u32, out[12..16], start, .little);
@@ -274,7 +268,7 @@ fn headerEnds(arena: []const u8, offset: usize) u8 {
     return arena[offset - 2];
 }
 
-fn headerRole(arena: []const u8, offset: usize) inputs.Role {
+fn headerRole(arena: []const u8, offset: usize) fasta.Role {
     return @enumFromInt(arena[offset - 1]);
 }
 
@@ -297,7 +291,7 @@ fn identifierView(value: []const u8, identifier: []const u8) RecordView {
 
 const Holder = struct {
     input: u16,
-    role: inputs.Role,
+    role: fasta.Role,
     ordinal: u32,
     start: u32,
     len: u32,
@@ -336,7 +330,7 @@ const Item = struct {
         return @intCast(self.key >> 32);
     }
 
-    fn role(self: Item) inputs.Side {
+    fn role(self: Item) fasta.Side {
         return @enumFromInt((self.key >> 31) & 1);
     }
 
@@ -345,7 +339,7 @@ const Item = struct {
     }
 };
 
-fn itemKey(mass_low: u32, role: inputs.Side, residues: []const u8) u64 {
+fn itemKey(mass_low: u32, role: fasta.Side, residues: []const u8) u64 {
     const prefix = prefixOf(residues);
     const packed_prefix = (prefix >> 24 & 0x7f) << 21 | (prefix >> 16 & 0x7f) << 14 | (prefix >> 8 & 0x7f) << 7 | (prefix & 0x7f);
     return @as(u64, mass_low) << 32 | @as(u64, @intFromEnum(role)) << 31 | @as(u64, packed_prefix) << 3;
@@ -356,7 +350,7 @@ const Record = struct {
     name_offset: u32,
     ordinal: u32,
     input: u16,
-    role: inputs.Role,
+    role: fasta.Role,
 
     comptime {
         std.debug.assert(@sizeOf(Record) == 16);
@@ -398,10 +392,10 @@ fn bucketOf(slice: Slice, value: u64) usize {
 }
 
 fn prefixOf(residues: []const u8) u32 {
-    if (residues.len >= 4) return @truncate(residue.foldWord(std.mem.readInt(u32, residues[0..4], .big)));
+    if (residues.len >= 4) return @truncate(fasta.foldWord(std.mem.readInt(u32, residues[0..4], .big)));
     var prefix: u32 = 0;
     for (0..4) |index| {
-        const letter: u32 = if (index < residues.len) residue.foldLetter(residues[index]) else 0;
+        const letter: u32 = if (index < residues.len) fasta.foldLetter(residues[index]) else 0;
         prefix = prefix << 8 | letter;
     }
     return prefix;
@@ -410,8 +404,7 @@ fn prefixOf(residues: []const u8) u32 {
 fn decoyPrefix(side: rules.Direction, residues: []const u8) u32 {
     var prefix: u32 = 0;
     for (0..4) |index| {
-        // The reversal is its own inverse: the decoy's residue at `index` comes from there.
-        const letter: u32 = if (index < residues.len) residue.foldLetter(residues[Space.decoyPosition(side, index, residues.len)]) else 0;
+        const letter: u32 = if (index < residues.len) fasta.foldLetter(residues[Space.decoyPosition(side, index, residues.len)]) else 0;
         prefix = prefix << 8 | letter;
     }
     return prefix;
@@ -435,7 +428,7 @@ pub const Space = struct {
     allocator: std.mem.Allocator,
     definition: *const Definition,
     decoys: definition.Decoys.Method,
-    policy: identity.Policy,
+    policy: overlap.Policy,
     modifications: *const mods.Plan,
     side: rules.Direction,
     span_min: u64,
@@ -482,7 +475,7 @@ pub const Space = struct {
         const policy = set.identity orelse DEFAULT_IDENTITY;
         if (set.decoys == null or set.identity == null) try set.admits(decoys, policy);
         const modifications = &set.modifications;
-        const side: rules.Direction = if (decoys.method == .none) .after else transform.cleavageOf(set.rule.rule).?.side;
+        const side: rules.Direction = if (decoys.method == .none) .after else decoy.cleavageOf(set.rule.rule).?.side;
         const window = set.mass orelse mass.Window{};
         const bounds = modifications.deltaBounds();
         const unbounded = std.math.maxInt(mass.Mass);
@@ -534,7 +527,7 @@ pub const Space = struct {
         self.identifier.deinit(self.allocator);
     }
 
-    pub fn add(self: *Space, reader: *fasta.Reader, role: inputs.Role) !void {
+    pub fn add(self: *Space, reader: *fasta.Reader, role: fasta.Role) !void {
         if (self.planned or self.sealed) return error.AlreadyPlanned;
         if (role == .decoy and self.decoys != .none) return error.DecoyInputWithDecoys;
         if (self.inputs == std.math.maxInt(u16)) return error.TooManyInputs;
@@ -1076,8 +1069,8 @@ fn longestTerm(plan: *const mods.Plan) usize {
 
 fn endsUsed(plan: *const mods.Plan) u8 {
     var used: u8 = 0;
-    const protein_n = @intFromEnum(catalog.Position.protein_n_term);
-    const protein_c = @intFromEnum(catalog.Position.protein_c_term);
+    const protein_n = @intFromEnum(mods.Position.protein_n_term);
+    const protein_c = @intFromEnum(mods.Position.protein_c_term);
     if (plan.fixed_group[protein_n - 1] != 0 or plan.variable_group[protein_n - 1] != 0) used |= 1;
     if (plan.fixed_group[protein_c - 1] != 0 or plan.variable_group[protein_c - 1] != 0) used |= 2;
     for (plan.fixed_residue[protein_n], plan.variable_residue[protein_n]) |fixed, variable| {
@@ -1093,7 +1086,7 @@ fn spanContext(spans: *const digest.Spans, span: anytype, protein_len: usize) mo
     return .{
         .start = span.start,
         .end = span.end,
-        .protein_n = cleavage.startsProtein(span.start, spans.options.initiator_start),
+        .protein_n = digest.startsProtein(span.start, spans.options.initiator_start),
         .protein_c = span.end == protein_len,
     };
 }
@@ -1127,8 +1120,6 @@ pub const Iterator = struct {
     scratch: std.ArrayList(u8) = .empty,
     collision_target: usize = 0,
     slice: usize = 0,
-    // Advances whenever the buffers an entry borrows are refilled, so `Occurrences.same` never
-    // compares with an entry whose run has since been replaced.
     generation: usize = 0,
     current: Slice = .{ .min = 0, .max = 0, .spans = 0 },
     bucket: usize = 0,
@@ -1307,7 +1298,7 @@ pub const Iterator = struct {
                 .buckets = buckets,
                 .offset = stored.offset,
                 .protein = protein,
-                .role = inputs.sideOf(stored.role),
+                .role = fasta.sideOf(stored.role),
                 .initiator = spans.options.initiator_start,
             };
             try eachSpan(spans, space.definition.specificity, &collector);
@@ -1404,7 +1395,7 @@ pub const Iterator = struct {
             const bucket = bucketOf(slice, peptide_mass);
             if (bucket >= buckets or self.cursors[bucket] == self.starts[bucket + 1]) return error.PlanMismatch;
             items[self.cursors[bucket]] = .{
-                .key = itemKey(@intCast(peptide_mass - bucketLow(slice, bucket)), inputs.sideOf(headerRole(arena, offset)), residues),
+                .key = itemKey(@intCast(peptide_mass - bucketLow(slice, bucket)), fasta.sideOf(headerRole(arena, offset)), residues),
                 .offset = @intCast(offset),
                 .len = len,
                 .ends = headerEnds(arena, offset),
@@ -1462,7 +1453,6 @@ pub const Iterator = struct {
         while (start >= self.starts[self.bucket + 1]) self.bucket += 1;
         const mass_low = items[start].massLow();
         const base = bucketLow(self.current, self.bucket) + mass_low;
-        // A bucket ends where the next begins; equal masses never cross one.
         const bucket_end = self.starts[self.bucket + 1];
         var end = start + 1;
         while (end < bucket_end and items[end].massLow() == mass_low) end += 1;
@@ -1482,7 +1472,6 @@ pub const Iterator = struct {
         var index = start;
         var target_runs: usize = 0;
         while (index < end) {
-            // Residues sit in the store in protein order, not mass order: fetch ahead.
             if (index + PREFETCH_DISTANCE < items.len) @prefetch(&store[items[index + PREFETCH_DISTANCE].offset], .{});
             const item = &items[index];
             var ends_present: u8 = @as(u8, 1) << @intCast(item.ends);
@@ -1573,7 +1562,7 @@ pub const Iterator = struct {
                 const target = &self.forms.items[source.forms_start + at];
                 pair.* = .{ .key = mirroredKey(&target.placement, source.residues_len, space.side), .target = @intCast(at) };
             }
-            if (pairs.len > 1) sort.introsort(KeyPair, pairs, KeyPairOrder{});
+            if (pairs.len > 1) spill.introsort(KeyPair, pairs, KeyPairOrder{});
             try self.forms.ensureUnusedCapacity(allocator, pairs.len);
             for (pairs, 0..) |pair, at| {
                 const target = &self.forms.items[source.forms_start + pair.target];
@@ -1600,7 +1589,7 @@ pub const Iterator = struct {
             });
         }
         const generated = self.forms.items[first..];
-        if (generated.len > 1) sort.introsort(Form, generated, FormOrder{});
+        if (generated.len > 1) spill.introsort(Form, generated, FormOrder{});
         for (generated, 0..) |*form, at| {
             self.forms.items[source.forms_start + form.pair].pair = decoy_first + at;
             form.pair += target_first;
@@ -1693,7 +1682,7 @@ pub const Iterator = struct {
             run.forms_len = @intCast(forms.len);
             return;
         }
-        sort.introsort(Form, forms, FormOrder{});
+        spill.introsort(Form, forms, FormOrder{});
         var kept: usize = 0;
         for (forms) |form| {
             if (kept > 0 and forms[kept - 1].key == form.key and Placement.order(&forms[kept - 1].placement, &form.placement) == .eq) {
@@ -1800,10 +1789,10 @@ pub const Iterator = struct {
                 source.forms_start = @intCast(large.run_start);
                 source.forms_len = @intCast(buffered.len);
                 try self.mirrorForms(source, 0, 0);
-                for (self.forms.items[large.run_start + buffered.len ..]) |decoy| {
+                for (self.forms.items[large.run_start + buffered.len ..]) |decoy_form| {
                     var bytes: [8 + FORM_BYTES]u8 = undefined;
-                    std.mem.writeInt(u64, bytes[0..8], decoy.pair, .little);
-                    const form = formBytes(bytes[8..], &decoy.placement, decoy.mass, decoy.mask);
+                    std.mem.writeInt(u64, bytes[0..8], decoy_form.pair, .little);
+                    const form = formBytes(bytes[8..], &decoy_form.placement, decoy_form.mass, decoy_form.mask);
                     _ = try large.decoys.add(&.{}, &.{bytes[0 .. 8 + form.len]});
                 }
                 for (self.forms.items[large.run_start..][0..buffered.len]) |target| {
@@ -2057,7 +2046,7 @@ pub const Iterator = struct {
             });
             try self.large_runs.resize(allocator, 1);
             self.large_runs.items[0] = .{};
-            const with_decoy = generate and run.side == @intFromEnum(inputs.Side.target);
+            const with_decoy = generate and run.side == @intFromEnum(fasta.Side.target);
             try self.expandLarge(0, base, with_decoy, run.by_ends);
             const info = self.large_runs.items[0];
             run.forms = info.forms;
@@ -2066,7 +2055,7 @@ pub const Iterator = struct {
             run.decoy_offset = info.decoy_offset;
             run.held = info.held;
             position += info.forms;
-            if (run.side == @intFromEnum(inputs.Side.target)) self.built.targets += info.forms else self.built.decoys += info.forms;
+            if (run.side == @intFromEnum(fasta.Side.target)) self.built.targets += info.forms else self.built.decoys += info.forms;
             crowded.spreads.clearRetainingCapacity();
             var walk = SpreadWalk{ .bytes = record.spreads };
             while (walk.next()) |found| {
@@ -2087,7 +2076,7 @@ pub const Iterator = struct {
             try decoy_key.resize(allocator, 2 * record.residues.len + 1);
             const raw = decoy_key.items[record.residues.len + 1 ..];
             writeDecoy(space.side, record.residues, raw);
-            for (raw, decoy_key.items[0..record.residues.len]) |letter, *out| out.* = residue.foldLetter(letter);
+            for (raw, decoy_key.items[0..record.residues.len]) |letter, *out| out.* = fasta.foldLetter(letter);
             decoy_key.items[record.residues.len] = 0;
             try decoys.add(&.{decoy_key.items}, &.{crowded.record.items});
         }
@@ -2124,7 +2113,7 @@ pub const Iterator = struct {
             };
             const record = CrowdRecord.parse(bytes);
             var run = record.run;
-            if (!generate and run.side == @intFromEnum(inputs.Side.target)) continue;
+            if (!generate and run.side == @intFromEnum(fasta.Side.target)) continue;
             const residues = if (generate) blk: {
                 try decoy_residues.resize(allocator, record.residues.len);
                 writeDecoy(space.side, record.residues, decoy_residues.items);
@@ -2140,7 +2129,7 @@ pub const Iterator = struct {
             if (crowded.emit) {
                 run.target_first = run.first;
                 run.first = position;
-                run.side = @intFromEnum(inputs.Side.decoy);
+                run.side = @intFromEnum(fasta.Side.decoy);
                 run.collision = @intFromBool(collision);
                 try CrowdRecord.write(&crowded.record, allocator, run, residues, record.spreads);
                 _ = try crowded.decoy_runs.add(&.{}, &.{crowded.record.items});
@@ -2227,7 +2216,7 @@ pub const Iterator = struct {
                 continue;
             };
             var record = CrowdRecord.parse(found.value);
-            if (!crowded.decoy_stage and record.run.side == @intFromEnum(inputs.Side.decoy) and self.space.decoys == .none) {
+            if (!crowded.decoy_stage and record.run.side == @intFromEnum(fasta.Side.decoy) and self.space.decoys == .none) {
                 const flag = (try crowded.flag_reader.?.next()) orelse return error.PlanMismatch;
                 record.run.collision = flag.value[0];
             }
@@ -2243,7 +2232,7 @@ pub const Iterator = struct {
                 const size = self.space.tuning.spool_buffer;
                 large.decoy_reader = try large.decoys.reader(record.run.decoy_offset, large.buffers[2 * size ..][0..size]);
             } else if (crowded.first_reader) |*reader| {
-                if (record.run.side == @intFromEnum(inputs.Side.target)) {
+                if (record.run.side == @intFromEnum(fasta.Side.target)) {
                     const first = (try reader.next()) orelse return error.PlanMismatch;
                     if (std.mem.readInt(u64, first.key[0..8], .big) != record.run.first) return error.PlanMismatch;
                     crowded.current_pair = std.mem.readInt(u64, first.value[0..8], .little);
@@ -2310,7 +2299,7 @@ pub const Iterator = struct {
 
     fn foldedOrder(self: *const Iterator, a: *const Run, b: *const Run) std.math.Order {
         if (a.prefix != b.prefix) return std.math.order(a.prefix, b.prefix);
-        return identity.orderFolded(self.residuesOf(a), self.residuesOf(b));
+        return overlap.orderFolded(self.residuesOf(a), self.residuesOf(b));
     }
 
     fn flagCollision(self: *Iterator, run: u32, target_runs: usize) void {
@@ -2334,7 +2323,7 @@ pub const Iterator = struct {
     }
 };
 
-inline fn eachSpan(spans: *const digest.Spans, specificity: cleavage.Specificity, visitor: anytype) !void {
+inline fn eachSpan(spans: *const digest.Spans, specificity: digest.Specificity, visitor: anytype) !void {
     const running = spans.options.mass.?.running;
     switch (specificity) {
         .full => {
@@ -2366,7 +2355,7 @@ inline fn eachSpan(spans: *const digest.Spans, specificity: cleavage.Specificity
 const Stored = struct {
     index: usize,
     residues: []const u8,
-    role: inputs.Role,
+    role: fasta.Role,
 };
 
 const ProteinReader = struct {
@@ -2418,7 +2407,7 @@ const PlanCounter = struct {
         if (self.histogram) |histogram| histogram[binOf(base)] += 1;
         if (self.residue_histogram) |residues| residues[binOf(base)] += end - start;
         if (!self.count_forms) return;
-        const window = cleavage.Window{ .start = start, .end = end, .missed = 0 };
+        const window = digest.Window{ .start = start, .end = end, .missed = 0 };
         const forms: u64 = if (space.single_form) 1 else if (space.every_form) (try self.form_counter.countSpan(spanContext(self.spans, window, self.protein_len))).forms else blk: {
             try self.placer.select(spanContext(self.spans, window, self.protein_len));
             break :blk try self.placer.countWithin(base, space.entry_min, space.entry_max);
@@ -2531,16 +2520,15 @@ const Collector = struct {
     buckets: usize,
     offset: u32,
     protein: []const u8,
-    role: inputs.Side,
+    role: fasta.Side,
     initiator: bool,
 
     inline fn span(self: *Collector, start: usize, end: usize, base: u64) !void {
         const iterator = self.iterator;
         const slice = self.slice;
         const bucket = bucketOf(slice, base);
-        // The plan counted every bucket exactly; a span outside them is a defect.
         if (bucket >= self.buckets or iterator.cursors[bucket] == iterator.starts[bucket + 1]) return error.PlanMismatch;
-        const protein_n = cleavage.startsProtein(start, self.initiator);
+        const protein_n = digest.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
         iterator.items.items[iterator.cursors[bucket]] = .{
             .key = itemKey(@intCast(base - bucketLow(slice, bucket)), self.role, self.protein[start..end]),
@@ -2557,19 +2545,18 @@ const Distributor = struct {
     slices: []const Slice,
     record: u32,
     protein: []const u8,
-    role: inputs.Role,
+    role: fasta.Role,
     initiator: bool,
 
     inline fn span(self: *Distributor, start: usize, end: usize, base: u64) !void {
         const iterator = self.iterator;
-        // The plan's slices hold every span of the pass; a span outside them is a defect.
         var at: usize = iterator.slice_of[binOf(base)];
         if (at & DIVIDED != 0) {
             at &= ~@as(usize, DIVIDED);
             while (at < iterator.pass_end and self.slices[at].max < base) at += 1;
         }
         if (at < iterator.pass_first or at >= iterator.pass_end or base < self.slices[at].min or base > self.slices[at].max) return error.PlanMismatch;
-        const protein_n = cleavage.startsProtein(start, self.initiator);
+        const protein_n = digest.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
         const ends = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & iterator.space.ends_used;
         const residues = self.protein[start..end];
@@ -2595,7 +2582,7 @@ const Distributor = struct {
 };
 
 const Run = struct {
-    role: inputs.Side,
+    role: fasta.Side,
     start: u32,
     len: u32,
     offset: u32,
@@ -2718,14 +2705,14 @@ const LargeGroup = struct {
         _ = try self.forms.add(&.{}, &.{formBytes(&bytes, &form.placement, form.mass, form.mask)});
         if (!(self.spilled and self.with_decoy)) return;
         const run = iterator.runs.items[self.run];
-        const decoy = mirror(form.placement, run.residues_len, iterator.space.side);
+        const decoy_placement = mirror(form.placement, run.residues_len, iterator.space.side);
         var key: [PLACEMENT_BYTES]u8 = undefined;
         var value: [17]u8 = undefined;
         std.mem.writeInt(u64, value[0..8], index, .little);
         std.mem.writeInt(u64, value[8..16], form.mass, .little);
         value[16] = form.mask;
         self.mirrored_used = true;
-        try self.sorter(&self.mirrored).add(&.{placementBytes(&key, &decoy)}, &.{&value});
+        try self.sorter(&self.mirrored).add(&.{placementBytes(&key, &decoy_placement)}, &.{&value});
     }
 
     fn finishRun(self: *LargeGroup, iterator: *Iterator) !void {
@@ -2864,7 +2851,7 @@ const DiskOccurrence = struct {
     start: u32,
     len: u16,
     ends: u8,
-    role: inputs.Role,
+    role: fasta.Role,
 
     fn bytes(self: DiskOccurrence, out: *[12]u8) []const u8 {
         std.mem.writeInt(u32, out[0..4], self.record, .little);
@@ -3002,7 +2989,7 @@ const CollisionWindow = struct {
                 return null;
             };
             const record = CrowdRecord.parse(stored.value);
-            if (record.run.side != @intFromEnum(inputs.Side.target)) {
+            if (record.run.side != @intFromEnum(fasta.Side.target)) {
                 self.ended = true;
                 return null;
             }
@@ -3014,14 +3001,14 @@ const CollisionWindow = struct {
     }
 
     fn collides(self: *CollisionWindow, targets: *spill.SpoolReader, residues: []const u8) !bool {
-        if (!self.found or identity.orderFolded(self.key.items, residues) != .eq) {
+        if (!self.found or overlap.orderFolded(self.key.items, residues) != .eq) {
             self.key.clearRetainingCapacity();
             try self.key.appendSlice(self.allocator, residues);
             self.residues.clearRetainingCapacity();
             self.lens.clearRetainingCapacity();
             self.found = true;
             while (try self.peek(targets)) |target| {
-                const order = identity.orderFolded(target.residues, residues);
+                const order = overlap.orderFolded(target.residues, residues);
                 if (order == .gt) break;
                 if (order == .eq and target.run.forms > 0) {
                     try self.residues.appendSlice(self.allocator, target.residues);
@@ -3040,9 +3027,9 @@ const CollisionWindow = struct {
     }
 };
 
-fn sourcesFrom(bits: u8) std.EnumSet(inputs.Role) {
-    var set: std.EnumSet(inputs.Role) = .{};
-    for (std.enums.values(inputs.Role)) |role| {
+fn sourcesFrom(bits: u8) std.EnumSet(fasta.Role) {
+    var set: std.EnumSet(fasta.Role) = .{};
+    for (std.enums.values(fasta.Role)) |role| {
         if ((bits >> @intFromEnum(role)) & 1 != 0) set.insert(role);
     }
     return set;
@@ -3098,24 +3085,23 @@ const CrowdSorter = struct {
     mass: u64,
     record: u32,
     protein: []const u8,
-    role: inputs.Role,
+    role: fasta.Role,
     initiator: bool,
     ends_used: u8,
 
     inline fn span(self: *CrowdSorter, start: usize, end: usize, base: u64) !void {
-        // The pass covers this one mass; a span of another is a defect.
         if (base != self.mass) return error.PlanMismatch;
         const residues = self.protein[start..end];
         const len = residues.len;
         const key_len = 2 * len + 10;
         const room = try self.sorter.reserve(key_len + 2);
-        room[0] = @intFromEnum(inputs.sideOf(self.role));
-        for (residues, room[1..][0..len]) |letter, *out| out.* = residue.foldLetter(letter);
+        room[0] = @intFromEnum(fasta.sideOf(self.role));
+        for (residues, room[1..][0..len]) |letter, *out| out.* = fasta.foldLetter(letter);
         room[1 + len] = 0;
         @memcpy(room[2 + len ..][0..len], residues);
         std.mem.writeInt(u32, room[2 + 2 * len ..][0..4], self.record, .big);
         std.mem.writeInt(u32, room[6 + 2 * len ..][0..4], @intCast(start), .big);
-        const protein_n = cleavage.startsProtein(start, self.initiator);
+        const protein_n = digest.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
         room[key_len] = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & self.ends_used;
         room[key_len + 1] = @intFromEnum(self.role);
@@ -3318,7 +3304,7 @@ const Expansion = struct {
 };
 
 fn sortItems(items: []Item, order: ItemOrder) void {
-    if (items.len <= 32) return sort.introsort(Item, items, order);
+    if (items.len <= 32) return spill.introsort(Item, items, order);
     var low: u64 = std.math.maxInt(u64);
     var high: u64 = 0;
     for (items) |item| {
@@ -3330,9 +3316,9 @@ fn sortItems(items: []Item, order: ItemOrder) void {
     const bits: u7 = 64 - @as(u7, @clz(high - low));
     const shift: u6 = if (bits > digit_bits) @intCast(bits - digit_bits) else 0;
     const parts = @as(usize, 1) << @intCast(@min(bits, digit_bits));
-    var tails_buffer: [sort.MAX_PARTS]u32 = undefined;
+    var tails_buffer: [spill.MAX_PARTS]u32 = undefined;
     const tails = tails_buffer[0..parts];
-    sort.distribute(Item, items, tails, struct {
+    spill.distribute(Item, items, tails, struct {
         low: u64,
         shift: u6,
         pub fn of(self: @This(), item: Item) usize {
@@ -3349,7 +3335,7 @@ fn sortItems(items: []Item, order: ItemOrder) void {
 fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
     if (items.len <= 32) return sortSameKey(items, order, 32);
     var tails: [27 * 2]u32 = undefined;
-    sort.distribute(Item, items, &tails, struct {
+    spill.distribute(Item, items, &tails, struct {
         order: ItemOrder,
         depth: usize,
         pub fn of(self: @This(), item: Item) usize {
@@ -3367,7 +3353,7 @@ fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
 
 fn sortSameKey(items: []Item, order: ItemOrder, budget: usize) void {
     if (items.len < 2) return;
-    if (budget == 0) return sort.introsort(Item, items, order);
+    if (budget == 0) return spill.introsort(Item, items, order);
     const pivot = items[items.len / 2];
     const residues = order.residues[pivot.offset..][0..pivot.len];
     var less: usize = 0;
@@ -3387,7 +3373,7 @@ fn sortSameKey(items: []Item, order: ItemOrder, budget: usize) void {
             },
         }
     }
-    sort.introsort(Item, items[less..greater], PlaceOrder{ .order = order });
+    spill.introsort(Item, items[less..greater], PlaceOrder{ .order = order });
     sortSameKey(items[0..less], order, budget - 1);
     sortSameKey(items[greater..], order, budget - 1);
 }
@@ -3401,9 +3387,9 @@ const PlaceOrder = struct {
 };
 
 fn sortDecoyRuns(runs: []u32, order: DecoyRunOrder, depth: usize) void {
-    if (runs.len <= 32) return sort.introsort(u32, runs, order);
+    if (runs.len <= 32) return spill.introsort(u32, runs, order);
     var tails: [27]u32 = undefined;
-    sort.distribute(u32, runs, &tails, struct {
+    spill.distribute(u32, runs, &tails, struct {
         order: DecoyRunOrder,
         depth: usize,
         pub fn of(self: @This(), run: u32) usize {
@@ -3413,7 +3399,7 @@ fn sortDecoyRuns(runs: []u32, order: DecoyRunOrder, depth: usize) void {
     var start: u32 = 0;
     for (tails, 0..) |end, part| {
         if (end - start > 1) {
-            if (part == 0) sort.introsort(u32, runs[start..end], order) else sortDecoyRuns(runs[start..end], order, depth + 1);
+            if (part == 0) spill.introsort(u32, runs[start..end], order) else sortDecoyRuns(runs[start..end], order, depth + 1);
         }
         start = end;
     }
@@ -3424,7 +3410,7 @@ fn samePeptide(store: []const u8, a: *const Item, b: *const Item) bool {
 }
 
 fn orderPeptides(a: []const u8, b: []const u8) std.math.Order {
-    return identity.orderFoldedThenBytes(a, b);
+    return overlap.orderFoldedThenBytes(a, b);
 }
 
 const ItemOrder = struct {
@@ -3450,7 +3436,7 @@ const ItemOrder = struct {
     fn digit(self: ItemOrder, item: Item, depth: usize) usize {
         const role = @as(usize, @intFromEnum(item.role())) * 27;
         if (depth >= item.len) return role;
-        return role + residue.foldLetter(self.residues[item.offset + depth]) - 'A' + 1;
+        return role + fasta.foldLetter(self.residues[item.offset + depth]) - 'A' + 1;
     }
 };
 
@@ -3466,7 +3452,7 @@ const DecoyRunOrder = struct {
     fn digit(self: DecoyRunOrder, index: u32, depth: usize) usize {
         const run = self.runs[index];
         if (depth >= run.residues_len) return 0;
-        return residue.foldLetter(self.scratch[run.offset + depth]) - 'A' + 1;
+        return fasta.foldLetter(self.scratch[run.offset + depth]) - 'A' + 1;
     }
 
     pub fn lessThan(self: DecoyRunOrder, a: *const u32, b: *const u32) bool {
@@ -3578,6 +3564,8 @@ fn reverseInto(out: []u8, source: []const u8) void {
     while (at < n) : (at += 1) out[at] = source[n - 1 - at];
 }
 
+// --- Tests ---
+
 test "[unit] - [search space]: mass bins tile every peptide mass in order" {
     try std.testing.expectEqual(@as(usize, 0), binOf(0));
     try std.testing.expectEqual(@as(usize, LINEAR_BINS - 1), binOf((1 << 46) - 1));
@@ -3622,7 +3610,7 @@ test "[unit] - [search space]: occurrences of one key sort as by comparison" {
     random.shuffle(Item, &items);
     const order = ItemOrder{ .residues = &store, .layout = .store };
     var expected = items;
-    sort.introsort(Item, &expected, order);
+    spill.introsort(Item, &expected, order);
     for ([_]usize{ 32, 1, 0 }) |budget| {
         var actual = items;
         sortSameKey(&actual, order, budget);
@@ -3701,7 +3689,7 @@ test "[unit] - [search space]: packed keys decode to their placements and mirror
     }
 }
 
-const TestInput = struct { role: inputs.Role, text: []const u8 };
+const TestInput = struct { role: fasta.Role, text: []const u8 };
 
 fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
     var scratch = spill.Scratch.init(allocator, std.testing.io, if (parent) |path| .{ .disk = path } else .memory);
@@ -3727,7 +3715,7 @@ fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inp
         while (try each.next()) |occurrence| try writer.print(" {d}:{d}-{d}", .{ occurrence.record, occurrence.start, occurrence.end });
         const spread = entry.occurrences.spread();
         try writer.print(" | {d} {d}:{d}-{d} {s} {d} {d}", .{ spread.records, spread.first.record, spread.first.start, spread.first.end, spread.holder.identifier, spread.holder.input, spread.holder.ordinal });
-        for (std.enums.values(inputs.Role)) |role| {
+        for (std.enums.values(fasta.Role)) |role| {
             if (spread.sources.contains(role)) try writer.print(" {s}", .{@tagName(role)});
         }
         try writer.writeByte('\n');
@@ -3925,8 +3913,6 @@ test "[property] - [search space]: occurrences that compare the same give the sa
     const allocator = std.testing.allocator;
     const plan = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .modifications = &plan, .max_variable = 1 }, null);
-    // Every order of MAGS is one protein of one mass, so one crowded mass holds 24 runs of two
-    // forms each, named by identifiers of different lengths.
     var text: std.Io.Writer.Allocating = .init(allocator);
     defer text.deinit();
     var record: usize = 0;
@@ -3954,7 +3940,6 @@ test "[property] - [search space]: occurrences that compare the same give the sa
         try built.add(&reader, .target);
         var entries = try built.iterator();
         defer entries.deinit();
-        // A table writer keeps the last spread while entries compare the same, as `zpx space` does.
         var cached: Spread = undefined;
         var last: ?Occurrences = null;
         var crowded: usize = 0;

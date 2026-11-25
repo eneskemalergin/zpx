@@ -1,9 +1,24 @@
-//! Finds cleavage sites, and enumerates and counts a protein's spans under a digest's limits.
+//! Digestion: the spans of each protein under a set definition, and the `zpx digest` job that
+//! writes them.
+//!
+//! - Spans: enumerates and counts a protein's spans from its cleavage boundaries: full,
+//!   semi-specific, or non-specific, with missed cleavages, length limits, the initiator
+//!   methionine, and a neutral mass window over prefix sums. Counts are exact and fail as
+//!   `CounterOverflow` instead of wrapping.
+//! - The digest job: reads records from a FASTA reader one at a time and writes each span as TSV
+//!   with coordinates, as FASTA, as peptidoforms, or as counts, holding one protein at a time.
+//! - Table output: decimal numbers, and the tab-separated rows every table writes, with fields
+//!   checked for the control bytes and DEL that would break a row.
 
 const std = @import("std");
 
-const residue = @import("residue");
-const rules = @import("rules");
+const definition = @import("definition.zig");
+const fasta = @import("fasta.zig");
+const rules = @import("rules.zig");
+const mass = @import("mass.zig");
+const mods = @import("mods.zig");
+
+// --- Spans ---
 
 pub const Error = error{
     InvalidLength,
@@ -11,86 +26,6 @@ pub const Error = error{
     InputTooLarge,
     CounterOverflow,
 };
-
-pub fn findSites(rule: rules.Rule, sequence: []const u8, out: []usize) usize {
-    const finder = SiteFinder.init(rule);
-    return finder.find(sequence, out);
-}
-
-pub const SiteFinder = struct {
-    rule: rules.Rule,
-    plan: Plan,
-
-    pub const Plan = union(enum) {
-        none,
-        after_k,
-        after_kr,
-        residue_sets: struct { cut: ResidueList, restrict: ResidueList },
-        residue,
-        context_vector: VectorContext,
-        context_anchored: ContextAnchor,
-        context,
-    };
-
-    pub fn init(rule: rules.Rule) SiteFinder {
-        return .{ .rule = rule, .plan = switch (rule) {
-            .no_cleavage => .none,
-            .pockets => |pocket_rule| residuePlan(pocket_rule),
-            .context => |context_rule| contextPlan(context_rule),
-        } };
-    }
-
-    fn residuePlan(rule: rules.PocketRule) Plan {
-        if (rule.direction == .after and rule.restrict.isEmpty()) {
-            if (rule.cut.eql(K_SET)) return .after_k;
-            if (rule.cut.eql(KR_SET)) return .after_kr;
-        }
-        const cut = ResidueList.of(rule.cut) orelse return .residue;
-        const restrict = ResidueList.of(rule.restrict) orelse return .residue;
-        return .{ .residue_sets = .{ .cut = cut, .restrict = restrict } };
-    }
-
-    fn contextPlan(rule: rules.ContextRule) Plan {
-        const vector = VectorContext.of(rule);
-        const anchor = ContextAnchor.of(rule);
-        if (vector != null and (anchor == null or vector.?.cost() < anchor.?.cost(rule))) return .{ .context_vector = vector.? };
-        if (anchor) |found| return .{ .context_anchored = found };
-        return .context;
-    }
-
-    pub fn find(self: *const SiteFinder, sequence: []const u8, out: []usize) usize {
-        if (self.plan == .none) return 0;
-        return @call(.never_inline, findPlanned, .{ self, sequence, out });
-    }
-
-    fn findPlanned(self: *const SiteFinder, sequence: []const u8, out: []usize) usize {
-        return switch (self.plan) {
-            .none => 0,
-            .after_k => findSitesAfterLetters("K", sequence, out),
-            .after_kr => findSitesAfterLetters("KR", sequence, out),
-            .residue_sets => |sets| findSitesSimdSets(self.rule.pockets, sets.cut, sets.restrict, sequence, out),
-            .residue => findSitesResidueGeneric(self.rule.pockets, sequence, out, 0, 0),
-            .context_vector => |*vector| findSitesVectorContext(self.rule.context, vector, sequence, out),
-            .context_anchored => |anchor| findSitesAnchoredContext(self.rule.context, anchor, sequence, out),
-            .context => findSitesGenericContext(self.rule.context, sequence, out, 1, 0),
-        };
-    }
-
-    pub fn boundaries(self: *const SiteFinder, allocator: std.mem.Allocator, buffer: *std.ArrayList(usize), sequence: []const u8) error{ OutOfMemory, InputTooLarge }![]const usize {
-        // Room for the two ends and up to `len - 1` sites.
-        try buffer.resize(allocator, @max(std.math.add(usize, sequence.len, 1) catch return error.InputTooLarge, 2));
-        const slots = buffer.items;
-        const count = if (sequence.len == 0) 0 else self.find(sequence, slots[1..]);
-        slots[0] = 0;
-        slots[count + 1] = sequence.len;
-        return slots[0 .. count + 2];
-    }
-};
-
-const SIMD_CHUNK: usize = 32;
-const SimdBytes = @Vector(SIMD_CHUNK, u8);
-const K_SET = residue.Set.init("K");
-const KR_SET = residue.Set.init("KR");
 
 pub const Window = struct {
     start: usize,
@@ -221,7 +156,6 @@ fn WindowCursorOf(comptime with_initiator: bool) type {
 
 noinline fn countWindowsByWidth(boundaries: []const usize, widths: usize, min_len: usize, max_len: usize) usize {
     const segments = boundaries.len - 1;
-    // `len - min_len <= spread` holds exactly when `min_len <= len <= max_len`, by unsigned wraparound.
     const spread = max_len - min_len;
     var count: usize = 0;
     var width: usize = 1;
@@ -917,7 +851,6 @@ fn upperBound(running: []const u64, from: usize, end: usize, value: u64) usize {
     return low;
 }
 
-// The scan is a local, so its state stays in registers.
 noinline fn countMassScan(comptime specificity: Specificity, initial: MassScan) Error!usize {
     var scan = initial;
     var count: usize = 0;
@@ -952,519 +885,643 @@ const MassWindowEnds = struct {
     }
 };
 
-fn findSitesAfterLetters(comptime letters: []const u8, sequence: []const u8, out: []usize) usize {
-    var count: usize = 0;
-    var pos: usize = 0;
-    while (sequence.len - pos >= SIMD_CHUNK) {
-        const chunk: SimdBytes = sequence[pos..][0..SIMD_CHUNK].*;
-        var hits: @Vector(SIMD_CHUNK, bool) = @splat(false);
-        inline for (letters) |letter| hits = hits | (chunk == @as(SimdBytes, @splat(letter)));
-        var mask = laneMask(hits);
-        while (mask != 0) {
-            const offset: usize = @intCast(@ctz(mask));
-            const site = pos + offset + 1;
-            if (site < sequence.len) {
-                out[count] = site;
-                count += 1;
+// --- The digest job ---
+
+pub const Format = enum {
+    tsv,
+    fasta,
+    count,
+    forms,
+};
+
+const Definition = definition.Definition;
+
+pub const Counts = struct {
+    records: usize = 0,
+    residues: usize = 0,
+    sites: usize = 0,
+    occurrences: usize = 0,
+    skipped: usize = 0,
+    rejected: usize = 0,
+    peptidoforms: usize = 0,
+    modifiable: usize = 0,
+    most_forms: usize = 0,
+};
+
+pub const Spans = struct {
+    allocator: std.mem.Allocator,
+    definition: *const Definition,
+    window: ?mass.Window,
+    sites_found: Sites,
+    finder: rules.SiteFinder,
+    boundaries_buffer: std.ArrayList(usize) = .empty,
+    end_boundaries: [2]usize = undefined,
+    boundaries: []const usize = &.{},
+    options: SpanOptions = undefined,
+    running_buffer: std.ArrayList(mass.Mass) = .empty,
+    unknown_buffer: std.ArrayList(usize) = .empty,
+    residue_masses: [256]mass.Mass = @splat(0),
+    residue_min: mass.Mass = 0,
+    residue_max: mass.Mass = 0,
+
+    pub const Sites = enum { all, bounding };
+
+    pub fn init(allocator: std.mem.Allocator, set: *const Definition, sites_found: Sites) Spans {
+        return initWindow(allocator, set, sites_found, set.mass);
+    }
+
+    pub fn initWindow(allocator: std.mem.Allocator, set: *const Definition, sites_found: Sites, window: ?mass.Window) Spans {
+        var self = Spans{ .allocator = allocator, .definition = set, .window = window, .sites_found = sites_found, .finder = .init(set.rule.rule) };
+        if (window) |bounds| {
+            for (set.residues().masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
+            self.residue_min = bounds.min -| mass.WATER;
+            self.residue_max = (bounds.max orelse std.math.maxInt(mass.Mass)) -| mass.WATER;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Spans) void {
+        self.boundaries_buffer.deinit(self.allocator);
+        self.running_buffer.deinit(self.allocator);
+        self.unknown_buffer.deinit(self.allocator);
+    }
+
+    pub fn prepare(self: *Spans, sequence: []const u8) !void {
+        const set = self.definition;
+        const without_sites = set.rule.rule == .no_cleavage or (set.specificity == .none and self.sites_found == .bounding);
+        if (without_sites) {
+            self.end_boundaries = .{ 0, sequence.len };
+            self.boundaries = &self.end_boundaries;
+        } else {
+            self.boundaries = try self.finder.boundaries(self.allocator, &self.boundaries_buffer, sequence);
+        }
+        self.options = .{
+            .specificity = set.specificity,
+            .missed = set.missed,
+            .min_len = set.length.min,
+            .max_len = set.length.max,
+            .initiator_start = initiatorStart(set.initiator_met, sequence),
+        };
+        if (self.window != null) try self.prepareMasses(sequence);
+    }
+
+    fn prepareMasses(self: *Spans, sequence: []const u8) !void {
+        try self.running_buffer.resize(self.allocator, sequence.len + 1);
+        self.unknown_buffer.clearRetainingCapacity();
+        const running = self.running_buffer.items;
+        running[0] = 0;
+        var sum: mass.Mass = 0;
+        for (sequence, running[1..], 0..) |residue, *slot, position| {
+            const residue_mass = self.residue_masses[residue];
+            if (residue_mass == 0) {
+                @branchHint(.unlikely);
+                try self.unknown_buffer.append(self.allocator, position);
             }
-            mask &= mask - 1;
+            sum = std.math.add(mass.Mass, sum, residue_mass) catch return error.InputTooLarge;
+            slot.* = sum;
         }
-        pos += SIMD_CHUNK;
-    }
-    while (pos < sequence.len) : (pos += 1) {
-        var hit = false;
-        inline for (letters) |letter| hit = hit or sequence[pos] == letter;
-        if (!hit) continue;
-        const site = pos + 1;
-        if (site < sequence.len) {
-            out[count] = site;
-            count += 1;
-        }
-    }
-    return count;
-}
-
-const VectorContext = struct {
-    const max_width = 4;
-    const max_shifts = 2 * max_width;
-    const max_compares = 32;
-    const max_sets = 16;
-    const max_patterns = 16;
-    const max_alternatives = 4;
-    const max_rejects = 4;
-
-    const Compare = struct { shift: u8, letter: u8 };
-    const SetPlan = struct { compares: u32, negate: bool };
-    const PatternPlan = struct { sets: u16 };
-    const AlternativePlan = struct { match: u8, rejects: u16 };
-
-    shift_count: usize = 0,
-    shifts: [max_shifts]isize = undefined,
-    compare_count: usize = 0,
-    compares: [max_compares]Compare = undefined,
-    set_count: usize = 0,
-    sets: [max_sets]SetPlan = undefined,
-    pattern_count: usize = 0,
-    patterns: [max_patterns]PatternPlan = undefined,
-    alternative_count: usize = 0,
-    alternatives: [max_alternatives]AlternativePlan = undefined,
-    rejects: u16 = 0,
-    reach_before: usize = 0,
-    reach_after: usize = 0,
-
-    fn of(rule: rules.ContextRule) ?VectorContext {
-        if (rule.alternatives.len > max_alternatives or rule.reject.len > max_rejects) return null;
-        var plan: VectorContext = .{ .alternative_count = rule.alternatives.len };
-        for (rule.alternatives, 0..) |alternative, index| {
-            if (alternative.reject.len > max_rejects) return null;
-            var rejects: u16 = 0;
-            for (alternative.reject) |pattern| rejects |= @as(u16, 1) << (plan.addPattern(pattern) orelse return null);
-            plan.alternatives[index] = .{ .match = plan.addPattern(alternative.match) orelse return null, .rejects = rejects };
-        }
-        for (rule.reject) |pattern| plan.rejects |= @as(u16, 1) << (plan.addPattern(pattern) orelse return null);
-        return plan;
+        if (sum > std.math.maxInt(mass.Mass) - mass.WATER) return error.InputTooLarge;
+        self.options.mass = .{ .running = running, .unknown = self.unknown_buffer.items, .min = self.residue_min, .max = self.residue_max };
     }
 
-    fn addPattern(self: *VectorContext, pattern: rules.Pattern) ?u4 {
-        if (pattern.anchor != .none) return null;
-        if (pattern.before.len > max_width or pattern.after.len > max_width) return null;
-        var sets: u16 = 0;
-        for (pattern.before, 0..) |set, offset| sets |= @as(u16, 1) << (self.addSet(set, -@as(isize, @intCast(offset))) orelse return null);
-        for (pattern.after, 0..) |set, offset| sets |= @as(u16, 1) << (self.addSet(set, @as(isize, @intCast(offset)) + 1) orelse return null);
-        self.reach_before = @max(self.reach_before, pattern.before.len);
-        self.reach_after = @max(self.reach_after, pattern.after.len);
-        for (self.patterns[0..self.pattern_count], 0..) |existing, index| {
-            if (existing.sets == sets) return @intCast(index);
-        }
-        if (self.pattern_count == max_patterns) return null;
-        self.patterns[self.pattern_count] = .{ .sets = sets };
-        self.pattern_count += 1;
-        return @intCast(self.pattern_count - 1);
+    pub fn peptideMass(self: *const Spans, window: Window) mass.Mass {
+        const running = self.options.mass.?.running;
+        return running[window.end] - running[window.start] + mass.WATER;
     }
 
-    fn addSet(self: *VectorContext, set: residue.Set, shift: isize) ?u4 {
-        var negate = false;
-        const list = ResidueList.of(set) orelse blk: {
-            negate = true;
-            break :blk ResidueList.of(residue.ALL.without(set)) orelse return null;
-        };
-        var compares: u32 = 0;
-        for (list.bytes[0..list.len]) |letter| compares |= @as(u32, 1) << (self.addCompare(shift, letter) orelse return null);
-        for (self.sets[0..self.set_count], 0..) |existing, index| {
-            if (existing.compares == compares and existing.negate == negate) return @intCast(index);
-        }
-        if (self.set_count == max_sets) return null;
-        self.sets[self.set_count] = .{ .compares = compares, .negate = negate };
-        self.set_count += 1;
-        return @intCast(self.set_count - 1);
+    pub fn sites(self: *const Spans) []const usize {
+        return self.boundaries[1 .. self.boundaries.len - 1];
     }
 
-    fn addCompare(self: *VectorContext, shift: isize, letter: u8) ?u5 {
-        const shift_index = for (self.shifts[0..self.shift_count], 0..) |existing, index| {
-            if (existing == shift) break index;
-        } else blk: {
-            self.shifts[self.shift_count] = shift;
-            self.shift_count += 1;
-            break :blk self.shift_count - 1;
-        };
-        for (self.compares[0..self.compare_count], 0..) |existing, index| {
-            if (existing.shift == shift_index and existing.letter == letter) return @intCast(index);
-        }
-        if (self.compare_count == max_compares) return null;
-        self.compares[self.compare_count] = .{ .shift = @intCast(shift_index), .letter = letter };
-        self.compare_count += 1;
-        return @intCast(self.compare_count - 1);
+    fn sequenceLen(self: *const Spans) usize {
+        return self.boundaries[self.boundaries.len - 1];
     }
 
-    fn cost(self: *const VectorContext) f64 {
-        var terms: usize = 0;
-        for (self.sets[0..self.set_count]) |set| terms += @popCount(set.compares);
-        for (self.patterns[0..self.pattern_count]) |pattern| terms += @popCount(pattern.sets);
-        return 7 + 0.6 * @as(f64, @floatFromInt(self.compare_count)) + 3.4 * @as(f64, @floatFromInt(terms));
+    fn fullWindows(self: *const Spans) bool {
+        return self.options.specificity == .full;
     }
 
-    inline fn sites(self: *const VectorContext, sequence: []const u8, pos: usize) u32 {
-        var chunks: [max_shifts]SimdBytes = undefined;
-        for (self.shifts[0..self.shift_count], 0..) |shift, index| {
-            chunks[index] = sequence[@as(usize, @intCast(@as(isize, @intCast(pos)) + shift))..][0..SIMD_CHUNK].*;
+    pub fn count(self: *const Spans) !usize {
+        if (self.sequenceLen() == 0) return 0;
+        const set = self.options;
+        if (self.options.mass) |bounds| {
+            if (self.fullWindows()) return countMassWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start, bounds);
+            return countMassSpans(self.boundaries, self.options);
         }
-        var equal: [max_compares]u32 = undefined;
-        for (self.compares[0..self.compare_count], 0..) |compare, index| {
-            equal[index] = laneMask(chunks[compare.shift] == @as(SimdBytes, @splat(compare.letter)));
+        if (self.fullWindows()) return countBoundaryWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start);
+        return countSpans(self.sites(), self.sequenceLen(), self.options);
+    }
+
+    pub fn skipped(self: *const Spans) !usize {
+        const bounds = self.options.mass orelse return 0;
+        if (bounds.unknown.len == 0) return 0;
+        var any_mass = bounds;
+        any_mass.min = 0;
+        any_mass.max = std.math.maxInt(u64);
+        var known_options = self.options;
+        known_options.mass = any_mass;
+        var all_options = self.options;
+        all_options.mass = null;
+        const set = self.options;
+        if (self.fullWindows()) {
+            const all = try countBoundaryWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start);
+            return all - try countMassWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start, any_mass);
         }
-        var set_masks: [max_sets]u32 = undefined;
-        for (self.sets[0..self.set_count], 0..) |set, index| {
-            var mask: u32 = 0;
-            var rest = set.compares;
-            while (rest != 0) : (rest &= rest - 1) mask |= equal[@ctz(rest)];
-            set_masks[index] = if (set.negate) ~mask else mask;
+        const all = try countSpans(self.sites(), self.sequenceLen(), all_options);
+        return all - try countMassSpans(self.boundaries, known_options);
+    }
+
+    fn windowCursor(self: *const Spans) !WindowCursor {
+        std.debug.assert(self.fullWindows() and self.options.mass == null and !self.options.initiator_start);
+        return WindowCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
+    }
+
+    fn initiatorWindowCursor(self: *const Spans) !InitiatorWindowCursor {
+        std.debug.assert(self.fullWindows() and self.options.mass == null and self.options.initiator_start);
+        return InitiatorWindowCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
+    }
+
+    pub fn massWindowCursor(self: *const Spans) !MassWindowCursor {
+        std.debug.assert(self.fullWindows() and self.options.mass != null);
+        return MassWindowCursor.init(self.boundaries, self.options.missed, self.options.min_len, self.options.max_len, self.options.initiator_start, self.options.mass.?);
+    }
+
+    fn spanCursor(self: *const Spans) !SpanCursor {
+        return SpanCursor.init(self.sites(), self.sequenceLen(), self.options);
+    }
+
+    fn massSpanCursor(self: *const Spans) !MassSpanCursor {
+        return MassSpanCursor.init(self.boundaries, self.options);
+    }
+
+    pub fn massEndCursor(self: *const Spans) !MassEndCursor {
+        std.debug.assert(self.options.specificity == .none);
+        return MassEndCursor.init(self.boundaries, self.options);
+    }
+
+    pub fn massSiteCursor(self: *const Spans) !MassSiteCursor {
+        std.debug.assert(self.options.specificity == .semi);
+        return MassSiteCursor.init(self.boundaries, self.options);
+    }
+
+    pub fn cursor(self: *const Spans) !Cursor {
+        if (self.options.mass != null) {
+            return if (self.fullWindows()) .{ .mass_windows = try self.massWindowCursor() } else .{ .mass_spans = try self.massSpanCursor() };
         }
-        var pattern_masks: [max_patterns]u32 = undefined;
-        for (self.patterns[0..self.pattern_count], 0..) |pattern, index| {
-            var mask: u32 = ~@as(u32, 0);
-            var rest = pattern.sets;
-            while (rest != 0) : (rest &= rest - 1) mask &= set_masks[@ctz(rest)];
-            pattern_masks[index] = mask;
-        }
-        var accepted: u32 = 0;
-        for (self.alternatives[0..self.alternative_count]) |alternative| {
-            var mask = pattern_masks[alternative.match];
-            var rest = alternative.rejects;
-            while (rest != 0) : (rest &= rest - 1) mask &= ~pattern_masks[@ctz(rest)];
-            accepted |= mask;
-        }
-        var rest = self.rejects;
-        while (rest != 0) : (rest &= rest - 1) accepted &= ~pattern_masks[@ctz(rest)];
-        return accepted;
+        if (self.sequenceLen() == 0) return .{ .spans = try SpanCursor.init(&.{}, 0, self.options) };
+        if (!self.fullWindows()) return .{ .spans = try self.spanCursor() };
+        return if (self.options.initiator_start) .{ .initiator_windows = try self.initiatorWindowCursor() } else .{ .windows = try self.windowCursor() };
     }
 };
 
-fn findSitesVectorContext(rule: rules.ContextRule, vector: *const VectorContext, sequence: []const u8, out: []usize) usize {
-    // A chunk at `pos` covers bonds `pos + 1` to `pos + 32`; it may start once every pattern's
-    // residues before the first bond exist, and must end where every bond is internal and every
-    // pattern's residues after the last bond exist.
-    const first = @max(vector.reach_before, 1) - 1;
-    const tail = @max(vector.reach_after, 1);
-    var count = findSitesGenericContextBetween(rule, sequence, out, 1, @min(first + 1, sequence.len), 0);
-    var pos = first;
-    while (pos + SIMD_CHUNK + tail <= sequence.len) : (pos += SIMD_CHUNK) {
-        var mask = vector.sites(sequence, pos);
-        while (mask != 0) : (mask &= mask - 1) {
-            out[count] = pos + @ctz(mask) + 1;
-            count += 1;
-        }
-    }
-    return findSitesGenericContext(rule, sequence, out, pos + 1, count);
-}
+pub const Cursor = union(enum) {
+    windows: WindowCursor,
+    initiator_windows: InitiatorWindowCursor,
+    spans: SpanCursor,
+    mass_windows: MassWindowCursor,
+    mass_spans: MassSpanCursor,
 
-const RESIDUE_FREQUENCY = blk: {
-    var table: [26]f64 = @splat(0);
-    for ([_]struct { u8, f64 }{
-        .{ 'A', 0.0825 }, .{ 'R', 0.0553 }, .{ 'N', 0.0406 }, .{ 'D', 0.0546 }, .{ 'C', 0.0138 },
-        .{ 'Q', 0.0393 }, .{ 'E', 0.0672 }, .{ 'G', 0.0707 }, .{ 'H', 0.0227 }, .{ 'I', 0.0591 },
-        .{ 'L', 0.0965 }, .{ 'K', 0.0580 }, .{ 'M', 0.0241 }, .{ 'F', 0.0386 }, .{ 'P', 0.0474 },
-        .{ 'S', 0.0665 }, .{ 'T', 0.0536 }, .{ 'W', 0.0110 }, .{ 'Y', 0.0292 }, .{ 'V', 0.0686 },
-    }) |entry| table[entry[0] - 'A'] = entry[1];
-    break :blk table;
-};
-
-const ContextAnchor = struct {
-    before: ResidueList,
-    after: ResidueList,
-
-    fn of(rule: rules.ContextRule) ?ContextAnchor {
-        var before = residue.Set{};
-        var after = residue.Set{};
-        for (rule.alternatives) |alternative| {
-            const match = &alternative.match;
-            if (match.before.len == 0 and match.after.len == 0) return null;
-            const use_before = match.after.len == 0 or
-                (match.before.len != 0 and members(&match.before[0]) <= members(&match.after[0]));
-            if (use_before) addSet(&before, &match.before[0]) else addSet(&after, &match.after[0]);
-        }
-        return .{
-            .before = ResidueList.of(before) orelse return null,
-            .after = ResidueList.of(after) orelse return null,
+    pub fn next(self: *Cursor) ?Window {
+        return switch (self.*) {
+            inline else => |*inner| inner.next(),
         };
     }
-
-    inline fn candidates(self: *const ContextAnchor, sequence: []const u8, pos: usize) u32 {
-        var mask: u32 = 0;
-        if (self.before.len != 0) mask |= self.before.matches(sequence[pos..][0..SIMD_CHUNK].*);
-        if (self.after.len != 0) mask |= self.after.matches(sequence[pos + 1 ..][0..SIMD_CHUNK].*);
-        return mask;
-    }
-
-    fn cost(self: *const ContextAnchor, rule: rules.ContextRule) f64 {
-        var positions: usize = 0;
-        for (rule.alternatives) |alternative| {
-            positions += alternative.match.before.len + alternative.match.after.len;
-            for (alternative.reject) |pattern| positions += pattern.before.len + pattern.after.len;
-        }
-        for (rule.reject) |pattern| positions += pattern.before.len + pattern.after.len;
-        const expected = 32 * (frequencyOf(&self.before) + frequencyOf(&self.after));
-        return expected * (12 + 2.2 * @as(f64, @floatFromInt(positions)));
-    }
-
-    fn frequencyOf(list: *const ResidueList) f64 {
-        var total: f64 = 0;
-        for (list.bytes[0..list.len]) |byte| {
-            if (byte >= 'A' and byte <= 'Z') total += RESIDUE_FREQUENCY[byte - 'A'];
-        }
-        return total;
-    }
-
-    fn members(set: *const residue.Set) u32 {
-        return set.count();
-    }
-
-    fn addSet(into: *residue.Set, from: *const residue.Set) void {
-        into.* = into.with(from.*);
-    }
 };
 
-fn findSitesAnchoredContext(rule: rules.ContextRule, anchor: ContextAnchor, sequence: []const u8, out: []usize) usize {
-    var count: usize = 0;
-    var pos: usize = 0;
-    // A chunk at `pos` covers bonds `pos + 1` to `pos + 32` and reads one residue past them,
-    // so full chunks stop one byte short of the end.
-    while (sequence.len - pos > SIMD_CHUNK) : (pos += SIMD_CHUNK) {
-        var mask = anchor.candidates(sequence, pos);
-        while (mask != 0) : (mask &= mask - 1) {
-            const bond = pos + @ctz(mask) + 1;
-            if (!contextAccepts(rule, sequence, bond)) continue;
-            out[count] = bond;
-            count += 1;
-        }
-    }
-    return findSitesGenericContext(rule, sequence, out, pos + 1, count);
+pub fn checkFormat(set: *const Definition, format: Format) error{ ModificationsNeedForms, FixedModsWithoutMass }!void {
+    const plan = &set.modifications;
+    if (plan.isEmpty() or format == .forms or format == .count) return;
+    if (!plan.onlyResidueFixed()) return error.ModificationsNeedForms;
+    if (set.mass == null) return error.FixedModsWithoutMass;
 }
 
-fn findSitesGenericContext(rule: rules.ContextRule, sequence: []const u8, out: []usize, from: usize, already: usize) usize {
-    return findSitesGenericContextBetween(rule, sequence, out, from, sequence.len, already);
+pub fn runReader(
+    allocator: std.mem.Allocator,
+    reader: *fasta.Reader,
+    set: *const Definition,
+    format: Format,
+    writer: *std.Io.Writer,
+) !Counts {
+    try checkFormat(set, format);
+    const modified = !set.modifications.onlyResidueFixed();
+    if (format == .forms or (format == .count and modified)) return runForms(allocator, reader, set, format, writer);
+    var spans = Spans.init(allocator, set, .all);
+    defer spans.deinit();
+
+    var counts: Counts = .{};
+    var emitter = Emitter{ .format = format, .writer = writer, .counts = &counts, .set = set };
+
+    while (try reader.next()) |record| {
+        if (!try prepareRecord(&counts, &spans, record)) continue;
+        try addCounter(&counts.skipped, try spans.skipped());
+
+        if (format == .count) {
+            try addCounter(&counts.occurrences, try spans.count());
+            continue;
+        }
+
+        try emitter.beginRecord(record);
+        var cursor = try spans.cursor();
+        switch (cursor) {
+            inline else => |*inner| try emitter.writeRecord(record, inner),
+        }
+    }
+
+    if (format == .count) try writeCount(writer, counts, set, false);
+    return counts;
 }
 
-fn findSitesGenericContextBetween(rule: rules.ContextRule, sequence: []const u8, out: []usize, from: usize, end: usize, already: usize) usize {
-    var count = already;
-    var bond = @max(from, 1);
-    while (bond < end) : (bond += 1) {
-        if (!contextAccepts(rule, sequence, bond)) continue;
-        out[count] = bond;
-        count += 1;
+fn runForms(
+    allocator: std.mem.Allocator,
+    reader: *fasta.Reader,
+    set: *const Definition,
+    format: Format,
+    writer: *std.Io.Writer,
+) !Counts {
+    const plan = &set.modifications;
+    if (format == .count and set.mass == null and !plan.capped and try plan.formsHaveMass(set.length.min)) return countForms(allocator, reader, set, writer);
+    const window = set.mass orelse mass.Window{};
+    const max = window.max orelse std.math.maxInt(mass.Mass);
+    const bounds = plan.deltaBounds();
+    var spans = Spans.initWindow(allocator, set, .all, .{
+        .min = window.min -| bounds.up,
+        .max = if (window.max) |limit| limit +| bounds.down else null,
+    });
+    defer spans.deinit();
+    var placer = mods.Placer.init(allocator, plan);
+    defer placer.deinit();
+    var counts: Counts = .{};
+    var forms = FormWriter{ .writer = writer, .min = window.min, .max = max, .write = format == .forms, .set = set };
+    while (try reader.next()) |record| {
+        if (!try prepareRecord(&counts, &spans, record)) continue;
+        try addCounter(&counts.skipped, try spans.skipped());
+        try placer.prepare(record.sequence);
+        if (forms.write) try forms.beginRecord(record);
+        const protein_starts_after_initiator = spans.options.initiator_start;
+        var cursor = try spans.cursor();
+        while (cursor.next()) |span| {
+            try placer.select(.{
+                .start = span.start,
+                .end = span.end,
+                .protein_n = startsProtein(span.start, protein_starts_after_initiator),
+                .protein_c = span.end == record.sequence.len,
+            });
+            const base = spans.peptideMass(span);
+            const found = if (forms.write) found: {
+                forms.beginSpan(span, base);
+                try placer.forEach(&forms);
+                break :found forms.rows;
+            } else std.math.cast(usize, try placer.countWithin(base, window.min, max)) orelse return error.CounterOverflow;
+            if (found == 0) continue;
+            try addCounter(&counts.occurrences, 1);
+            try addCounter(&counts.peptidoforms, found);
+            if (placer.candidates.items.len > 0) try addCounter(&counts.modifiable, 1);
+            counts.most_forms = @max(counts.most_forms, found);
+        }
     }
-    return count;
+    if (format == .count) try writeCount(writer, counts, set, true);
+    return counts;
 }
 
-inline fn contextAccepts(rule: rules.ContextRule, sequence: []const u8, bond: usize) bool {
-    var accepted = false;
-    for (rule.alternatives) |alternative| {
-        if (!patternMatches(alternative.match, sequence, bond)) continue;
-        var rejected = false;
-        for (alternative.reject) |pattern| {
-            if (patternMatches(pattern, sequence, bond)) {
-                rejected = true;
-                break;
-            }
-        }
-        if (!rejected) {
-            accepted = true;
-            break;
-        }
+fn countForms(
+    allocator: std.mem.Allocator,
+    reader: *fasta.Reader,
+    set: *const Definition,
+    writer: *std.Io.Writer,
+) !Counts {
+    var spans = Spans.init(allocator, set, .all);
+    defer spans.deinit();
+    var counter = mods.Counter.init(allocator, &set.modifications);
+    defer counter.deinit();
+    var counts: Counts = .{};
+    while (try reader.next()) |record| {
+        if (!try prepareRecord(&counts, &spans, record)) continue;
+        try counter.prepare(record.sequence);
+        var cursor = try spans.cursor();
+        const forms = switch (cursor) {
+            inline else => |*inner| try countRecordForms(&counter, inner, spans.options.initiator_start, record.sequence.len, &counts),
+        };
+        try addCounter(&counts.peptidoforms, std.math.cast(usize, forms) orelse return error.CounterOverflow);
     }
-    if (!accepted) return false;
-    for (rule.reject) |pattern| {
-        if (patternMatches(pattern, sequence, bond)) return false;
+    try writeCount(writer, counts, set, true);
+    return counts;
+}
+
+fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.Record) !bool {
+    try addCounter(&counts.records, 1);
+    try addCounter(&counts.residues, record.sequence.len);
+    if (record.sequence.len == 0) return false;
+    if (spans.definition.rejects(record.sequence)) {
+        try addCounter(&counts.rejected, 1);
+        return false;
     }
+    try spans.prepare(record.sequence);
+    try addCounter(&counts.sites, spans.sites().len);
     return true;
 }
 
-fn patternMatches(pattern: rules.Pattern, sequence: []const u8, bond: usize) bool {
-    if (bond < pattern.before.len or sequence.len - bond < pattern.after.len) return false;
-    if (pattern.anchor == .start and bond != pattern.before.len) return false;
-    for (pattern.before, 0..) |*set, offset| {
-        if (!set.containsLetter(sequence[bond - 1 - offset])) return false;
+noinline fn countRecordForms(counter: *mods.Counter, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) error{CounterOverflow}!u64 {
+    var forms: u64 = 0;
+    const Step = @TypeOf(cursor.*);
+    while (@call(.always_inline, Step.next, .{cursor})) |span| {
+        if (counter.holdsUnknown(span.start, span.end)) {
+            @branchHint(.unlikely);
+            counts.skipped += 1;
+            continue;
+        }
+        const found = try counter.countSpan(.{
+            .start = span.start,
+            .end = span.end,
+            .protein_n = startsProtein(span.start, after_initiator),
+            .protein_c = span.end == len,
+        });
+        counts.occurrences += 1;
+        forms = std.math.add(u64, forms, found.forms) catch return error.CounterOverflow;
+        counts.modifiable += @intFromBool(found.modifiable);
+        counts.most_forms = @max(counts.most_forms, std.math.cast(usize, found.forms) orelse std.math.maxInt(usize));
     }
-    for (pattern.after, 0..) |*set, offset| {
-        if (!set.containsLetter(sequence[bond + offset])) return false;
-    }
-    return true;
+    return forms;
 }
 
-fn findSitesResidueGeneric(rule: rules.PocketRule, sequence: []const u8, out: []usize, from: usize, count: usize) usize {
-    return scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence, out, from, count);
+const FormWriter = struct {
+    writer: *std.Io.Writer,
+    min: mass.Mass,
+    max: mass.Mass,
+    write: bool,
+    set: *const Definition,
+    wrote_header: bool = false,
+    ordinal: NumberField = .{},
+    identifier: []const u8 = "",
+    span: Window = undefined,
+    base: mass.Mass = 0,
+    rows: usize = 0,
+    head_buffer: [256]u8 = undefined,
+    head_len: usize = 0,
+
+    const header = "record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n";
+
+    fn beginRecord(self: *FormWriter, record: fasta.Record) !void {
+        try checkField(record.identifier);
+        self.ordinal.set(record.number);
+        self.identifier = record.identifier;
+    }
+
+    fn beginSpan(self: *FormWriter, span: Window, base: mass.Mass) void {
+        self.span = span;
+        self.base = base;
+        self.rows = 0;
+        self.head_len = 0;
+    }
+
+    inline fn writeHead(self: *FormWriter) !void {
+        const numbers = [_]usize{ self.span.start, self.span.end, self.span.missed };
+        var needed = self.ordinal.len + self.identifier.len + 1;
+        for (numbers) |value| needed += decimalLength(value) + 1;
+        if (needed > self.head_buffer.len) {
+            @branchHint(.unlikely);
+            try self.writer.writeAll(self.ordinal.slice());
+            try self.writer.writeAll(self.identifier);
+            try self.writer.writeByte('\t');
+            for (numbers) |value| try self.writer.print("{d}\t", .{value});
+            return;
+        }
+        if (self.head_len == 0) {
+            var at: usize = 0;
+            for ([_][]const u8{ self.ordinal.slice(), self.identifier, "\t" }) |part| {
+                @memcpy(self.head_buffer[at..][0..part.len], part);
+                at += part.len;
+            }
+            for (numbers) |value| {
+                const digits = decimalLength(value);
+                writeDecimal(self.head_buffer[at..][0..digits], value);
+                at += digits;
+                self.head_buffer[at] = '\t';
+                at += 1;
+            }
+            self.head_len = at;
+        }
+        try self.writer.writeAll(self.head_buffer[0..self.head_len]);
+    }
+
+    pub inline fn form(self: *FormWriter, placer: *mods.Placer, depth: usize, delta: mass.Delta) !void {
+        const total = @as(i128, self.base) + delta;
+        if (total <= 0 or total < self.min or total > self.max) return;
+        self.rows += 1;
+        if (!self.write) return;
+        if (!self.wrote_header) {
+            @branchHint(.unlikely);
+            try writeTableHead(self.writer, self.set, header);
+            self.wrote_header = true;
+        }
+        try self.writeHead();
+        try placer.writeForm(depth, self.writer);
+        try self.writer.writeByte('\t');
+        try mass.formatDaltons(@intCast(total), self.writer);
+        try self.writer.writeByte('\n');
+    }
+};
+
+pub fn addCounter(target: *usize, amount: usize) error{CounterOverflow}!void {
+    target.* = std.math.add(usize, target.*, amount) catch return error.CounterOverflow;
 }
 
-const ResidueList = struct {
-    const capacity = 10;
+const TSV_HEADER = "record\tidentifier\tstart\tend\tmissed\tpeptide\n";
 
-    bytes: [capacity]u8 = undefined,
+noinline fn writeTableHead(writer: *std.Io.Writer, set: *const Definition, header: []const u8) std.Io.Writer.Error!void {
+    try definition.writeLine(set, writer);
+    try writer.writeAll(header);
+}
+
+const Emitter = struct {
+    format: Format,
+    writer: *std.Io.Writer,
+    counts: *Counts,
+    set: *const Definition,
+    ordinal: NumberField = .{},
+    wrote_header: bool = false,
+
+    fn beginRecord(self: *Emitter, record: fasta.Record) !void {
+        if (self.format != .tsv) return;
+        try checkField(record.identifier);
+        self.ordinal.set(record.number);
+    }
+
+    noinline fn writeRecord(self: *Emitter, record: fasta.Record, cursor: anytype) !void {
+        switch (self.format) {
+            inline .tsv, .fasta => |format| try self.writeRows(format, record, cursor),
+            .count, .forms => unreachable,
+        }
+    }
+
+    fn writeRows(self: *Emitter, comptime format: Format, record: fasta.Record, cursor: anytype) !void {
+        var rows: usize = 0;
+        const Step = @TypeOf(cursor.*);
+        while (@call(.always_inline, Step.next, .{cursor})) |window| {
+            const peptide = record.sequence[window.start..window.end];
+            switch (format) {
+                .tsv => {
+                    if (!self.wrote_header) {
+                        @branchHint(.unlikely);
+                        try writeTableHead(self.writer, self.set, TSV_HEADER);
+                        self.wrote_header = true;
+                    }
+                    const head = .{ self.ordinal.slice(), record.identifier, "\t" };
+                    try writeRow(self.writer, 3, head, 3, .{ window.start, window.end, window.missed }, peptide);
+                },
+                .fasta => try writeRow(self.writer, 3, .{ ">", record.identifier, "\n" }, 0, .{}, peptide),
+                .count, .forms => comptime unreachable,
+            }
+            rows += 1;
+        }
+        try addCounter(&self.counts.occurrences, rows);
+    }
+};
+
+fn writeCount(writer: *std.Io.Writer, counts: Counts, set: *const Definition, with_forms: bool) !void {
+    var buffer: [160]u8 = undefined;
+    const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\toccurrences={d}", .{
+        counts.records,
+        counts.residues,
+        counts.sites,
+        counts.occurrences,
+    });
+    try writer.writeAll(line);
+    if (set.mass != null or with_forms) try writer.print("\tskipped={d}", .{counts.skipped});
+    if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
+    if (with_forms) try writer.print("\tpeptidoforms={d}\tmodifiable={d}\tmost_forms={d}", .{ counts.peptidoforms, counts.modifiable, counts.most_forms });
+    try writer.writeAll("\n");
+}
+
+// --- Table output ---
+
+pub fn checkField(bytes: []const u8) error{InvalidField}!void {
+    for (bytes) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return error.InvalidField;
+    }
+}
+
+pub inline fn decimalLength(value: usize) usize {
+    if (value < 100000) {
+        @branchHint(.likely);
+        return 1 + @as(usize, @intFromBool(value >= 10)) + @intFromBool(value >= 100) +
+            @intFromBool(value >= 1000) + @intFromBool(value >= 10000);
+    }
+    var len: usize = 1;
+    var rest = value;
+    while (rest >= 100) : (rest /= 100) len += 2;
+    return if (rest >= 10) len + 1 else len;
+}
+
+pub inline fn writeDecimal(destination: []u8, value: usize) void {
+    std.debug.assert(destination.len == decimalLength(value));
+    var end = destination.len;
+    var rest = value;
+    while (rest >= 100) : (rest /= 100) {
+        end -= 2;
+        destination[end..][0..2].* = std.fmt.digits2(@intCast(rest % 100));
+    }
+    if (rest >= 10) {
+        destination[0..2].* = std.fmt.digits2(@intCast(rest));
+    } else {
+        destination[0] = '0' + @as(u8, @intCast(rest));
+    }
+}
+
+pub const NumberField = struct {
+    bytes: [MAX_DECIMAL_DIGITS + 1]u8 = undefined,
     len: usize = 0,
 
-    fn of(set: residue.Set) ?ResidueList {
-        if (set.count() > capacity) return null;
-        var list: ResidueList = .{};
-        var letters: [26]u8 = undefined;
-        for (set.members(&letters)) |letter| {
-            list.bytes[list.len] = letter;
-            list.len += 1;
-        }
-        return list;
+    pub fn set(self: *NumberField, value: usize) void {
+        const len = decimalLength(value);
+        writeDecimal(self.bytes[0..len], value);
+        self.bytes[len] = '\t';
+        self.len = len + 1;
     }
 
-    inline fn matches(self: *const ResidueList, chunk: SimdBytes) u32 {
-        var found: @Vector(SIMD_CHUNK, bool) = @splat(false);
-        for (self.bytes[0..self.len]) |byte| found = found | (chunk == @as(SimdBytes, @splat(byte)));
-        return laneMask(found);
+    pub inline fn slice(self: *const NumberField) []const u8 {
+        return self.bytes[0..self.len];
     }
 };
 
-inline fn laneMask(lanes: @Vector(SIMD_CHUNK, bool)) u32 {
-    const bits: @Vector(SIMD_CHUNK, u1) = @select(
-        u1,
-        lanes,
-        @as(@Vector(SIMD_CHUNK, u1), @splat(1)),
-        @as(@Vector(SIMD_CHUNK, u1), @splat(0)),
-    );
-    return @bitCast(bits);
-}
-
-fn findSitesSimdSets(rule: rules.PocketRule, cut: ResidueList, restrict: ResidueList, sequence: []const u8, out: []usize) usize {
-    var count: usize = 0;
-    var pos: usize = 0;
-    switch (rule.direction) {
-        .after => {
-            // A chunk at `pos` finds sites `pos + 1` to `pos + 32` and reads the residue after each,
-            // so full chunks stop one byte short of the end.
-            while (sequence.len - pos > SIMD_CHUNK) : (pos += SIMD_CHUNK) {
-                var mask = cut.matches(sequence[pos..][0..SIMD_CHUNK].*);
-                if (mask == 0) continue;
-                if (restrict.len != 0) mask &= ~restrict.matches(sequence[pos + 1 ..][0..SIMD_CHUNK].*);
-                while (mask != 0) : (mask &= mask - 1) {
-                    out[count] = pos + @ctz(mask) + 1;
-                    count += 1;
-                }
-            }
-        },
-        .before => {
-            pos = 1;
-            while (sequence.len >= pos and sequence.len - pos >= SIMD_CHUNK) : (pos += SIMD_CHUNK) {
-                const chunk: SimdBytes = sequence[pos..][0..SIMD_CHUNK].*;
-                var mask = cut.matches(chunk) & ~restrict.matches(chunk);
-                while (mask != 0) : (mask &= mask - 1) {
-                    out[count] = pos + @ctz(mask);
-                    count += 1;
-                }
-            }
-        },
+pub inline fn writeRow(
+    writer: *std.Io.Writer,
+    comptime head_count: usize,
+    head: [head_count][]const u8,
+    comptime number_count: usize,
+    numbers: [number_count]usize,
+    text: []const u8,
+) std.Io.Writer.Error!void {
+    var lengths: [number_count]usize = undefined;
+    var row_len = text.len + 1;
+    inline for (head) |part| row_len += part.len;
+    inline for (numbers, 0..) |value, index| {
+        lengths[index] = decimalLength(value);
+        row_len += lengths[index] + 1;
     }
-    return findSitesResidueGeneric(rule, sequence, out, pos, count);
-}
 
-fn scanResidueSets(direction: rules.Direction, cut: residue.Set, restrict: residue.Set, sequence: []const u8, out: []usize, from: usize, already: usize) usize {
-    var count = already;
-    switch (direction) {
-        .after => {
-            var index = from;
-            while (index < sequence.len) : (index += 1) {
-                if (!cut.contains(sequence[index])) continue;
-                const site = index + 1;
-                if (site >= sequence.len or restrict.contains(sequence[site])) continue;
-                out[count] = site;
-                count += 1;
-            }
-        },
-        .before => {
-            var index = @max(from, 1);
-            while (index < sequence.len) : (index += 1) {
-                if (!cut.contains(sequence[index]) or restrict.contains(sequence[index])) continue;
-                out[count] = index;
-                count += 1;
-            }
-        },
-    }
-    return count;
-}
-
-test "[unit] - [site finder]: plans a fixed scan for K and KR" {
-    try std.testing.expect((SiteFinder.init((try rules.resolve("lys-c")).rule)).plan == .after_k);
-    try std.testing.expect((SiteFinder.init((try rules.resolve("trypsin-no-proline")).rule)).plan == .after_kr);
-    try std.testing.expect((SiteFinder.init((try rules.resolve("no-cleavage")).rule)).plan == .none);
-}
-
-test "[unit] - [context kernel]: applies local rejection before alternatives" {
-    const blocked = [_]rules.Pattern{
-        .{
-            .before = &.{residue.Set.init("K")},
-            .after = &.{residue.Set.init("P")},
-        },
-    };
-    const alternatives = [_]rules.ContextAlternative{
-        .{
-            .match = .{ .before = &.{residue.Set.init("K")} },
-            .reject = blocked[0..],
-        },
-        .{
-            .match = .{
-                .before = &.{ residue.Set.init("K"), residue.Set.init("W") },
-                .after = &.{residue.Set.init("P")},
-            },
-        },
-    };
-    const rule = rules.ContextRule{
-        .alternatives = alternatives[0..],
-    };
-    var sites: [16]usize = undefined;
-    const count = findSitesGenericContext(rule, "AKPAWKP", &sites, 1, 0);
-    try std.testing.expectEqualSlices(usize, &.{6}, sites[0..count]);
-}
-
-test "[property] - [context kernel]: shape-specialized evaluation matches generic evaluation" {
-    const resolved = try rules.resolve("trypsin-with-exceptions");
-    const sequence = "WAKRPAKXRMKRPWKRPAKCDKDACKHACRKARRH" ** 4;
-    var specialized_sites: [256]usize = undefined;
-    var generic_sites: [256]usize = undefined;
-    const specialized_count = findSites(resolved.rule, sequence, &specialized_sites);
-    const generic_count = switch (resolved.rule) {
-        .context => |rule| findSitesGenericContext(rule, sequence, &generic_sites, 1, 0),
-        else => unreachable,
-    };
-    try std.testing.expectEqual(generic_count, specialized_count);
-    try std.testing.expectEqualSlices(
-        usize,
-        generic_sites[0..generic_count],
-        specialized_sites[0..specialized_count],
-    );
-}
-
-test "[edge] - [context rules]: Cleaver pepsin preserves start-of-sequence alternatives" {
-    const anchored = try rules.resolve("pepsin-ph2-start-anchored");
-    const pyteomics = try rules.resolve("pepsin-ph2");
-    var anchored_sites: [8]usize = undefined;
-    var pyteomics_sites: [8]usize = undefined;
-
-    const anchored_count = findSites(anchored.rule, "AALQ", &anchored_sites);
-    const pyteomics_count = findSites(pyteomics.rule, "AALQ", &pyteomics_sites);
-
-    try std.testing.expectEqualSlices(usize, &.{2}, anchored_sites[0..anchored_count]);
-    try std.testing.expectEqual(@as(usize, 0), pyteomics_count);
-}
-
-test "[property] - [residue kernel]: chunked set scans match the scalar scan" {
-    var prng = std.Random.DefaultPrng.init(0x51d5);
-    const random = prng.random();
-    const letters = "ACDEFGHIKLMNPQRSTVWY";
-    var sequence: [3 * SIMD_CHUNK + 5]u8 = undefined;
-    var expected: [sequence.len]usize = undefined;
-    var actual: [sequence.len]usize = undefined;
-    for (0..4000) |round| {
-        const alphabet = letters[0 .. 2 + random.uintLessThan(usize, letters.len - 1)];
-        const len = random.uintLessThan(usize, sequence.len + 1);
-        for (sequence[0..len]) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
-
-        var cut_bytes: [ResidueList.capacity + 1]u8 = undefined;
-        var cut_len: usize = undefined;
-        if (round % 8 == 0) {
-            cut_len = ResidueList.capacity + 1;
-            const offset = random.uintLessThan(usize, letters.len - cut_len + 1);
-            @memcpy(cut_bytes[0..cut_len], letters[offset..][0..cut_len]);
-        } else {
-            cut_len = 1 + random.uintLessThan(usize, ResidueList.capacity);
-            for (cut_bytes[0..cut_len]) |*byte| byte.* = letters[random.uintLessThan(usize, letters.len)];
+    if (row_len > writer.buffer.len) {
+        @branchHint(.unlikely);
+        inline for (head) |part| try writer.writeAll(part);
+        var digits: [MAX_DECIMAL_DIGITS]u8 = undefined;
+        inline for (numbers, 0..) |value, index| {
+            writeDecimal(digits[0..lengths[index]], value);
+            try writer.writeAll(digits[0..lengths[index]]);
+            try writer.writeByte('\t');
         }
-        var restrict_bytes: [ResidueList.capacity]u8 = undefined;
-        const restrict_len = random.uintLessThan(usize, ResidueList.capacity + 1);
-        for (restrict_bytes[0..restrict_len]) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        try writer.writeAll(text);
+        try writer.writeByte('\n');
+        return;
+    }
 
-        const rule = rules.PocketRule{
-            .direction = if (random.boolean()) .after else .before,
-            .cut = residue.Set.init(cut_bytes[0..cut_len]),
-            .restrict = residue.Set.init(restrict_bytes[0..restrict_len]),
-        };
-        const want = scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence[0..len], &expected, 0, 0);
-        const got = findSites(.{ .pockets = rule }, sequence[0..len], &actual);
-        try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]);
+    const row = try writer.writableSlice(row_len);
+    var at: usize = 0;
+    inline for (head) |part| {
+        copyShort(row[at..][0..part.len], part);
+        at += part.len;
+    }
+    inline for (numbers, 0..) |value, index| {
+        writeDecimal(row[at..][0..lengths[index]], value);
+        at += lengths[index];
+        row[at] = '\t';
+        at += 1;
+    }
+    copyShort(row[at..][0..text.len], text);
+    row[at + text.len] = '\n';
+}
+
+pub const MAX_DECIMAL_DIGITS = std.fmt.count("{d}", .{std.math.maxInt(usize)});
+
+pub inline fn copyShort(destination: []u8, source: []const u8) void {
+    std.debug.assert(destination.len == source.len);
+    const len = source.len;
+    const to = destination.ptr;
+    const from = source.ptr;
+    if (len >= 16) {
+        var at: usize = 0;
+        while (at + 16 < len) : (at += 16) {
+            const chunk: @Vector(16, u8) = from[at..][0..16].*;
+            to[at..][0..16].* = chunk;
+        }
+        const last: @Vector(16, u8) = from[len - 16 ..][0..16].*;
+        to[len - 16 ..][0..16].* = last;
+    } else if (len >= 8) {
+        const head = std.mem.readInt(u64, from[0..8], .little);
+        const tail = std.mem.readInt(u64, from[len - 8 ..][0..8], .little);
+        std.mem.writeInt(u64, to[0..8], head, .little);
+        std.mem.writeInt(u64, to[len - 8 ..][0..8], tail, .little);
+    } else if (len >= 4) {
+        const head = std.mem.readInt(u32, from[0..4], .little);
+        const tail = std.mem.readInt(u32, from[len - 4 ..][0..4], .little);
+        std.mem.writeInt(u32, to[0..4], head, .little);
+        std.mem.writeInt(u32, to[len - 4 ..][0..4], tail, .little);
+    } else if (len > 0) {
+        to[0] = from[0];
+        to[len / 2] = from[len / 2];
+        to[len - 1] = from[len - 1];
     }
 }
+
+// --- Tests ---
 
 test "[edge] - [spans]: the non-specific count is exact near the limit and reports overflow" {
     const every = SpanOptions{ .specificity = .none, .missed = 0, .min_len = 1, .max_len = std.math.maxInt(usize) };
@@ -1474,52 +1531,108 @@ test "[edge] - [spans]: the non-specific count is exact near the limit and repor
     try std.testing.expectEqual(@as(usize, 0), try countSpans(&.{}, 2, .{ .specificity = .none, .missed = 0, .min_len = 3, .max_len = 5 }));
 }
 
-test "[property] - [context sites]: the chunked, anchored, and per-bond paths agree on every catalog context rule" {
-    var prng = std.Random.DefaultPrng.init(0xc0de);
-    const random = prng.random();
-    var vector_rules: usize = 0;
-    for (rules.catalogIds()) |name| {
-        const profile = rules.resolve(name) catch continue;
-        if (profile.rule != .context) continue;
-        vector_rules += @intFromBool(try expectContextPathsAgree(profile.rule.context, random));
+test "[failure] - [tsv]: rejects control bytes and DEL in fields" {
+    try checkField("sp|P12345|NAME desc");
+    for ([_][]const u8{ "bad\tfield", "two\nlines", "cr\r", "nul\x00", "del\x7f" }) |field| {
+        try std.testing.expectError(error.InvalidField, checkField(field));
     }
-    try std.testing.expectEqual(@as(usize, 31), vector_rules);
-
-    const p_set = [_]residue.Set{residue.Set.init("P")};
-    const not_p = [_]residue.Set{residue.ALL.without(residue.Set.init("P"))};
-    const k_set = [_]residue.Set{residue.Set.init("K")};
-    const r_set = [_]residue.Set{residue.Set.init("R")};
-    const complements = [_]rules.ContextRule{
-        .{ .alternatives = &.{
-            .{ .match = .{ .before = &k_set, .after = &not_p } },
-            .{ .match = .{ .before = &r_set, .after = &p_set } },
-        } },
-        .{ .alternatives = &.{.{ .match = .{ .before = &k_set } }}, .reject = &.{ .{ .after = &not_p }, .{ .before = &p_set } } },
-    };
-    for (complements) |rule| try std.testing.expect(try expectContextPathsAgree(rule, random));
 }
 
-fn expectContextPathsAgree(rule: rules.ContextRule, random: std.Random) !bool {
-    var sequence: [300]u8 = undefined;
-    var expected: [300]usize = undefined;
-    var actual: [300]usize = undefined;
-    const alphabets = [_][]const u8{ residue.LETTERS, "DEKPRGW", "KRPWM", "DEVHQIL", "AFILMVYW" };
-    const vector = VectorContext.of(rule);
-    const anchor = ContextAnchor.of(rule);
-    for (0..300) |_| {
-        const len = random.uintLessThan(usize, sequence.len + 1);
-        const alphabet = alphabets[random.uintLessThan(usize, alphabets.len)];
-        for (sequence[0..len]) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
-        const s = sequence[0..len];
-        const count = findSitesGenericContext(rule, s, &expected, 1, 0);
-        if (vector) |*plan| {
-            const got = findSitesVectorContext(rule, plan, s, &actual);
-            try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..got]);
+test "[property] - [decimal]: matches std formatting at every digit boundary" {
+    var values: std.ArrayList(usize) = .empty;
+    defer values.deinit(std.testing.allocator);
+    for (0..1000) |value| try values.append(std.testing.allocator, value);
+    var power: usize = 1;
+    while (true) {
+        for ([_]usize{ power - 1, power, power + 1 }) |value| try values.append(std.testing.allocator, value);
+        power = std.math.mul(usize, power, 10) catch break;
+    }
+    try values.append(std.testing.allocator, std.math.maxInt(usize));
+    try values.append(std.testing.allocator, std.math.maxInt(usize) - 1);
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    for (0..10_000) |_| try values.append(std.testing.allocator, prng.random().int(usize) >> prng.random().int(u6));
+
+    for (values.items) |value| {
+        var expected: [MAX_DECIMAL_DIGITS]u8 = undefined;
+        const want = try std.fmt.bufPrint(&expected, "{d}", .{value});
+        var actual: [MAX_DECIMAL_DIGITS]u8 = undefined;
+        const len = decimalLength(value);
+        writeDecimal(actual[0..len], value);
+        try std.testing.expectEqualStrings(want, actual[0..len]);
+    }
+}
+
+const Collector = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    writer: std.Io.Writer,
+
+    fn init(buffer: []u8) Collector {
+        return .{ .writer = .{ .buffer = buffer, .vtable = &.{ .drain = drain } } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Collector = @alignCast(@fieldParentPtr("writer", w));
+        self.append(w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var written: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            self.append(slice) catch return error.WriteFailed;
+            written += slice.len;
         }
-        if (anchor) |found| {
-            const got = findSitesAnchoredContext(rule, found, s, &actual);
-            try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..got]);
+        for (0..splat) |_| self.append(data[data.len - 1]) catch return error.WriteFailed;
+        return written + splat * data[data.len - 1].len;
+    }
+
+    fn append(self: *Collector, bytes: []const u8) !void {
+        try self.bytes.appendSlice(std.testing.allocator, bytes);
+    }
+};
+
+test "[property] - [row]: writes the same bytes through every buffer size" {
+    const head = [_][]const u8{ "12\t", "sp|P12345|LONG_IDENTIFIER", "\t" };
+    const prefix = head[0] ++ head[1] ++ head[2];
+    const text = "PEPTIDEK";
+    const expected = prefix ++ "0\t18446744073709551615\t2\t" ++ text ++ "\n" ++ prefix ++ "7\t9\t0\t" ++ text ++ "\n";
+    for ([_]usize{ 1, 2, 7, 16, 40, 63, 64, 65, 128, 4096 }) |capacity| {
+        const buffer = try std.testing.allocator.alloc(u8, capacity);
+        defer std.testing.allocator.free(buffer);
+        var collector = Collector.init(buffer);
+        defer collector.bytes.deinit(std.testing.allocator);
+
+        try writeRow(&collector.writer, 3, head, 3, .{ 0, std.math.maxInt(usize), 2 }, text);
+        try writeRow(&collector.writer, 3, head, 3, .{ 7, 9, 0 }, text);
+        try collector.writer.flush();
+        try std.testing.expectEqualStrings(expected, collector.bytes.items);
+    }
+
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeRow(&writer, 3, .{ ">", "protein", "\n" }, 0, .{}, "PEPTIDEK");
+    try std.testing.expectEqualStrings(">protein\nPEPTIDEK\n", writer.buffered());
+}
+
+test "[failure] - [row]: a full writer fails and keeps a prefix of the rows" {
+    const row = "0\tprotein\t3\t4\t0\tR\n";
+    for (0..row.len * 2) |capacity| {
+        var buffer: [row.len * 2]u8 = undefined;
+        var writer = std.Io.Writer.fixed(buffer[0..capacity]);
+        const first = writeRow(&writer, 3, .{ "0\t", "protein", "\t" }, 3, .{ 3, 4, 0 }, "R");
+        const second = if (first) |_| writeRow(&writer, 3, .{ "0\t", "protein", "\t" }, 3, .{ 3, 4, 0 }, "R") else |err| err;
+        try std.testing.expectError(error.WriteFailed, second);
+        try std.testing.expect(std.mem.startsWith(u8, row ++ row, writer.buffered()));
+    }
+}
+
+test "[property] - [copy]: short copies equal a byte copy at every length" {
+    var source: [200]u8 = undefined;
+    for (&source, 0..) |*byte, index| byte.* = @intCast(index % 251);
+    for (0..source.len) |offset| {
+        for (0..source.len - offset) |len| {
+            var destination: [202]u8 = @splat(0xEE);
+            copyShort(destination[1..][0..len], source[offset..][0..len]);
+            try std.testing.expectEqualSlices(u8, source[offset..][0..len], destination[1..][0..len]);
+            try std.testing.expectEqual(@as(u8, 0xEE), destination[0]);
+            try std.testing.expectEqual(@as(u8, 0xEE), destination[1 + len]);
         }
     }
-    return vector != null;
 }

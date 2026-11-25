@@ -3,21 +3,21 @@
 
 const std = @import("std");
 
-const cleavage = @import("cleavage");
-const definition = @import("definition");
-const cli = @import("cli");
-const command = @import("command");
-const fasta = @import("fasta");
-const identity = @import("identity");
-const InputRole = @import("inputs").Role;
-const Side = @import("inputs").Side;
-const mass = @import("mass");
-const mods = @import("mods");
-const rules = @import("rules");
-const space = @import("space");
-const space_command = @import("space_command");
-const spill = @import("spill");
-const transform = @import("transform");
+const digest = @import("zpx").digest;
+const definition = @import("zpx").definition;
+const cli = @import("main").cli;
+const command = @import("main").command;
+const fasta = @import("zpx").fasta;
+const overlap = @import("zpx").overlap;
+const InputRole = @import("zpx").fasta.Role;
+const Side = @import("zpx").fasta.Side;
+const mass = @import("zpx").mass;
+const mods = @import("zpx").mods;
+const rules = @import("zpx").rules;
+const space = @import("zpx").space;
+const space_command = @import("main").space_command;
+const spill = @import("zpx").spill;
+const decoy = @import("zpx").decoy;
 
 const Row = struct {
     id: u64,
@@ -141,7 +141,7 @@ fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: [
         const sequence = protein.sequence;
         if (sequence.len == 0) continue;
         const sites_buffer = try allocator.alloc(usize, sequence.len);
-        const sites = sites_buffer[0..cleavage.findSites(settings.rule.rule, sequence, sites_buffer)];
+        const sites = sites_buffer[0..rules.findSites(settings.rule.rule, sequence, sites_buffer)];
         const initiator = settings.initiator_met and sequence.len >= 2 and sequence[0] == 'M';
         try placer.prepare(sequence);
         for (0..sequence.len) |start| {
@@ -192,7 +192,7 @@ fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: [
     var collisions: u64 = 0;
     const policy = settings.identity orelse space.DEFAULT_IDENTITY;
     if ((settings.decoys orelse space.DEFAULT_DECOYS).method == .@"enzyme-reverse") {
-        const side = transform.cleavageOf(settings.rule.rule).?.side;
+        const side = decoy.cleavageOf(settings.rule.rule).?.side;
         const targets = try allocator.dupe(Expected, entries.values());
         for (targets) |target| {
             const reversed = try reverseForm(allocator, target.text, side);
@@ -226,7 +226,7 @@ const Visitor = struct {
     }
 };
 
-fn fold(allocator: std.mem.Allocator, residues: []const u8, policy: identity.Policy) ![]const u8 {
+fn fold(allocator: std.mem.Allocator, residues: []const u8, policy: overlap.Policy) ![]const u8 {
     const copy = try allocator.dupe(u8, residues);
     if (policy == .il) for (copy) |*letter| {
         if (letter.* == 'I') letter.* = 'L';
@@ -380,6 +380,8 @@ const POOL = [_]struct { mods.Kind, []const u8 }{
 
 const PROFILES = [_][]const u8{ "trypsin", "lys-c", "asp-n-before-d", "no-cleavage", "trypsin-no-proline" };
 
+// --- Tests ---
+
 test "[property] - [search space]: entries, masses, occurrences, decoys, and collisions equal a plain construction" {
     var prng = std.Random.DefaultPrng.init(0x5ace);
     const random = prng.random();
@@ -416,7 +418,7 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
             try inputs.append(allocator, .{ .role = role, .text = text.items });
         }
 
-        const specificity: cleavage.Specificity = switch (random.uintLessThan(u8, 3)) {
+        const specificity: digest.Specificity = switch (random.uintLessThan(u8, 3)) {
             0 => .full,
             1 => .semi,
             else => .none,

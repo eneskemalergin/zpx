@@ -1,19 +1,330 @@
-//! The decoy job: writes target and decoy protein records, one protein at a time, by one named
-//! method.
+//! Decoys: the generators and transforms a decoy is made with, and the `zpx decoy` job.
+//!
+//! - Seeded generators: named pseudo-random generators, fully specified so a random decoy never
+//!   changes with a library. Seeds come from content: the caller's seed mixed with a record's
+//!   identifier and residues, so a result does not depend on input order or on how the input was
+//!   split.
+//! - Transforms: pure functions from a target protein (with its cleavage sites, a cut table, or a
+//!   generator) to a decoy of the same length and composition. Each writes `out[0..sequence.len]`,
+//!   which must not overlap `sequence`; with `ROOM` bytes or more past that in `out`, some work 32
+//!   bytes at a time and leave those bytes unspecified.
+//! - The decoy job: writes target and decoy protein records, one protein at a time, by one named
+//!   method, with contaminant, entrapment, and decoy inputs, entrapment proteins made of shuffled
+//!   peptides, and the JSON report.
 
 const std = @import("std");
 
-const cleavage = @import("cleavage");
-const fasta = @import("fasta");
-const inputs = @import("inputs");
-const overlap = @import("overlap");
-const random = @import("random");
-const residue = @import("residue");
-const rules = @import("rules");
-const spill = @import("spill");
-const transform = @import("transform");
+const digest = @import("digest.zig");
+const fasta = @import("fasta.zig");
+const overlap = @import("overlap.zig");
+const rules = @import("rules.zig");
+const spill = @import("spill.zig");
+const Definition = @import("definition.zig").Definition;
 
-const Definition = @import("definition").Definition;
+// --- Seeded generators ---
+
+pub fn contentSeed(seed: u64, parts: []const []const u8) u64 {
+    var h = mix(seed);
+    for (parts) |part| {
+        h = mix(h ^ part.len);
+        var i: usize = 0;
+        while (i + 8 <= part.len) : (i += 8) h = mix(h ^ std.mem.readInt(u64, part[i..][0..8], .little));
+        if (i < part.len) {
+            var tail: [8]u8 = @splat(0);
+            @memcpy(tail[0 .. part.len - i], part[i..]);
+            h = mix(h ^ std.mem.readInt(u64, &tail, .little));
+        }
+    }
+    return h;
+}
+
+pub const Generator = struct {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+
+    pub fn init(seed: u64) Generator {
+        var words: [4]u64 = undefined;
+        for (&words, 0..) |*word, k| {
+            word.* = mix(seed +% GOLDEN_GAMMA *% k);
+            std.mem.doNotOptimizeAway(word.*);
+        }
+        return .{ .s0 = words[0], .s1 = words[1], .s2 = words[2], .s3 = words[3] };
+    }
+
+    pub fn next(self: *Generator) u64 {
+        const result = std.math.rotl(u64, self.s1 *% 5, 7) *% 9;
+        const t = self.s1 << 17;
+        self.s2 ^= self.s0;
+        self.s3 ^= self.s1;
+        self.s1 ^= self.s2;
+        self.s0 ^= self.s3;
+        self.s2 ^= t;
+        self.s3 = std.math.rotl(u64, self.s3, 45);
+        return result;
+    }
+
+    pub fn below(self: *Generator, bound: u64) u64 {
+        std.debug.assert(bound > 0);
+        var product = @as(u128, self.next()) * bound;
+        var low: u64 = @truncate(product);
+        if (low < bound) {
+            const threshold = (0 -% bound) % bound;
+            while (low < threshold) {
+                product = @as(u128, self.next()) * bound;
+                low = @truncate(product);
+            }
+        }
+        return @intCast(product >> 64);
+    }
+};
+
+pub fn pieceSeed(protein_seed: u64, piece: u64, attempt: u64) u64 {
+    return mix(mix(protein_seed ^ piece) ^ attempt);
+}
+
+const GOLDEN_GAMMA: u64 = 0x9e3779b97f4a7c15;
+
+fn mix(value: u64) u64 {
+    var z = value +% GOLDEN_GAMMA;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+// --- Transforms ---
+
+pub const Cleavage = struct {
+    side: rules.Direction,
+    residues: fasta.Set,
+};
+
+pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
+    return switch (rule) {
+        .pockets => |pocket_rule| .{ .side = pocket_rule.direction, .residues = pocket_rule.cut },
+        .no_cleavage => .{ .side = .after, .residues = .{} },
+        .context => |context| {
+            var side: ?rules.Direction = null;
+            for (context.alternatives) |alternative| {
+                const before = nearestWidth(alternative.match.before);
+                const after = nearestWidth(alternative.match.after);
+                if (before == after) continue;
+                const this_side: rules.Direction = if (before < after) .after else .before;
+                if (side != null and side.? != this_side) return null;
+                side = this_side;
+            }
+            const chosen = side orelse return null;
+            var residues: fasta.Set = .{};
+            for (context.alternatives) |alternative| {
+                const sets = if (chosen == .after) alternative.match.before else alternative.match.after;
+                if (sets.len == 0) return null;
+                residues = residues.with(sets[0]);
+            }
+            return .{ .side = chosen, .residues = residues };
+        },
+    };
+}
+
+pub const ROOM = 32;
+
+pub const Cut = struct {
+    table: [256]bool,
+    letters: [max_letters]u8,
+    letter_count: u8,
+    vector: bool,
+
+    const max_letters = 8;
+
+    pub fn init(set: fasta.Set) Cut {
+        var cut: Cut = .{ .table = @splat(false), .letters = @splat(0), .letter_count = 0, .vector = true };
+        for (&cut.table, 0..) |*slot, byte| {
+            slot.* = set.contains(@intCast(byte));
+            if (!slot.*) continue;
+            if (cut.letter_count == max_letters) {
+                cut.vector = false;
+                continue;
+            }
+            cut.letters[cut.letter_count] = @intCast(byte);
+            cut.letter_count += 1;
+        }
+        return cut;
+    }
+
+    inline fn mask(self: *const Cut, chunk: *const [32]u8) u32 {
+        const bytes: Chunk = chunk.*;
+        var hits: @Vector(32, u1) = @splat(0);
+        for (self.letters[0..self.letter_count]) |letter| {
+            hits |= @as(@Vector(32, u1), @bitCast(bytes == @as(Chunk, @splat(letter))));
+        }
+        return @bitCast(hits);
+    }
+};
+
+pub fn reverse(out: []u8, sequence: []const u8, keep_initiator: bool) void {
+    const kept = initiatorKept(sequence, keep_initiator);
+    if (kept == 1) out[0] = 'M';
+    reverseInto(out[kept..sequence.len], sequence[kept..]);
+}
+
+pub fn shuffle(out: []u8, sequence: []const u8, keep_initiator: bool, seed: u64) void {
+    var generator = Generator.init(seed);
+    @memcpy(out[0..sequence.len], sequence);
+    const items = out[initiatorKept(sequence, keep_initiator)..sequence.len];
+    var i = items.len;
+    while (i > 1) {
+        i -= 1;
+        std.mem.swap(u8, &items[i], &items[generator.below(i + 1)]);
+    }
+}
+
+pub fn reverseSwitch(out: []u8, sequence: []const u8, cut: *const Cut, side: rules.Direction) void {
+    const n = sequence.len;
+    reverseInto(out[0..n], sequence);
+    switch (side) {
+        .after => {
+            var i: usize = 0;
+            while (i < n and cut.table[out[i]]) i += 1;
+            i += 1;
+            if (cut.vector) {
+                while (i + 32 <= n) : (i += 32) {
+                    var bits = cut.mask(out[i..][0..32]);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const p = i + @ctz(bits);
+                        std.mem.swap(u8, &out[p], &out[p - 1]);
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                if (cut.table[out[i]]) std.mem.swap(u8, &out[i], &out[i - 1]);
+            }
+        },
+        .before => {
+            var i = n;
+            while (i > 0 and cut.table[out[i - 1]]) i -= 1;
+            if (i < 2) return;
+            i -= 1;
+            if (cut.vector) {
+                while (i >= 32) {
+                    i -= 32;
+                    var bits = cut.mask(out[i..][0..32]);
+                    while (bits != 0) {
+                        const top: u5 = @intCast(31 - @clz(bits));
+                        bits ^= @as(u32, 1) << top;
+                        const p = i + top;
+                        std.mem.swap(u8, &out[p], &out[p + 1]);
+                    }
+                }
+            }
+            while (i > 0) {
+                i -= 1;
+                if (cut.table[out[i]]) std.mem.swap(u8, &out[i], &out[i + 1]);
+            }
+        },
+    }
+}
+
+pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize, side: rules.Direction) void {
+    std.debug.assert(boundaries.len >= 2 and boundaries[0] == 0 and boundaries[boundaries.len - 1] == sequence.len);
+    const has_room = out.len >= sequence.len + ROOM;
+    for (boundaries[0 .. boundaries.len - 1], boundaries[1..]) |start, end| {
+        const first = if (side == .before and start > 0) start + 1 else start;
+        const last = if (side == .after and end < sequence.len) end - 1 else end;
+        if (has_room and last - first <= 32 and last >= 32) {
+            const chunk: Chunk = sequence[last - 32 ..][0..32].*;
+            out[first..][0..32].* = @shuffle(u8, chunk, undefined, REVERSED_LANES);
+        } else {
+            reverseInto(out[first..last], sequence[first..last]);
+        }
+        if (last < end) out[last] = sequence[last];
+        if (first > start) out[start] = sequence[start];
+    }
+}
+
+pub const Classes = struct {
+    of: [256]u8,
+
+    const fixed: u8 = 0xff;
+
+    pub fn init(rule: rules.Rule) Classes {
+        const Refinement = struct {
+            of: [26]u8 = @splat(0),
+
+            fn refine(self: *@This(), members: fasta.Set) void {
+                var keys: [26]u8 = undefined;
+                for (&keys, self.of, 0..) |*key, class, letter| key.* = class * 2 + @intFromBool(members.contains(@intCast('A' + letter)));
+                var next: [26]u8 = undefined;
+                for (&next, 0..) |*class, letter| {
+                    class.* = for (0..letter) |earlier| {
+                        if (keys[earlier] == keys[letter]) break next[earlier];
+                    } else @intCast(letter);
+                }
+                self.of = next;
+            }
+        };
+        var refinement: Refinement = .{};
+        rule.forEachSet(&refinement, Refinement.refine);
+        var classes: Classes = .{ .of = @splat(fixed) };
+        for (refinement.of, 0..) |class, letter| classes.of['A' + letter] = class;
+        return classes;
+    }
+};
+
+pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, seed: u64, positions: []u32) void {
+    var present: u32 = 0;
+    for (piece) |byte| {
+        const class = classes.of[byte];
+        if (class != Classes.fixed) present |= @as(u32, 1) << @intCast(class);
+    }
+    var generator = Generator.init(seed);
+    var rest = present;
+    while (rest != 0) : (rest &= rest - 1) {
+        const class: u8 = @ctz(rest);
+        var len: usize = 0;
+        for (piece, 0..) |byte, position| {
+            positions[len] = @intCast(position);
+            len += @intFromBool(classes.of[byte] == class);
+        }
+        const group = positions[0..len];
+        var i = group.len;
+        while (i > 1) {
+            i -= 1;
+            const j = generator.below(i + 1);
+            std.mem.swap(u8, &piece[group[i]], &piece[group[j]]);
+        }
+    }
+}
+
+fn nearestWidth(sets: []const fasta.Set) usize {
+    if (sets.len == 0) return fasta.LETTERS.len + 1;
+    var width: usize = 0;
+    for (fasta.LETTERS) |letter| width += @intFromBool(sets[0].contains(letter));
+    return width;
+}
+
+fn initiatorKept(sequence: []const u8, keep_initiator: bool) usize {
+    return @intFromBool(keep_initiator and sequence.len > 0 and sequence[0] == 'M');
+}
+
+const Chunk = @Vector(32, u8);
+const REVERSED_LANES: @Vector(32, i32) = blk: {
+    var lanes: [32]i32 = undefined;
+    for (&lanes, 0..) |*lane, i| lane.* = 31 - i;
+    break :blk lanes;
+};
+
+fn reverseInto(out: []u8, source: []const u8) void {
+    std.debug.assert(out.len == source.len);
+    const n = source.len;
+    var i: usize = 0;
+    while (i + 32 <= n) : (i += 32) {
+        const chunk: Chunk = source[n - i - 32 ..][0..32].*;
+        out[i..][0..32].* = @shuffle(u8, chunk, undefined, REVERSED_LANES);
+    }
+    while (i < n) : (i += 1) out[i] = source[n - 1 - i];
+}
+
+// --- The decoy job ---
 
 pub const Method = enum {
     reverse,
@@ -72,12 +383,12 @@ pub const EntrapmentCounts = struct {
 };
 
 pub const Counts = struct {
-    read: std.enums.EnumArray(inputs.Role, RoleCounts) = .initFill(.{}),
+    read: std.enums.EnumArray(fasta.Role, RoleCounts) = .initFill(.{}),
     generated_entrapment: RoleCounts = .{},
     tagged: usize = 0,
     entrapment: EntrapmentCounts = .{},
 
-    pub fn of(self: *Counts, role: inputs.Role, provenance: inputs.Provenance) *RoleCounts {
+    pub fn of(self: *Counts, role: fasta.Role, provenance: fasta.Provenance) *RoleCounts {
         return switch (provenance) {
             .read => self.read.getPtr(role),
             .generated => blk: {
@@ -87,7 +398,7 @@ pub const Counts = struct {
         };
     }
 
-    fn add(self: *Counts, role: inputs.Role, provenance: inputs.Provenance, residues: usize) error{CounterOverflow}!void {
+    fn add(self: *Counts, role: fasta.Role, provenance: fasta.Provenance, residues: usize) error{CounterOverflow}!void {
         const counts = self.of(role, provenance);
         counts.records += 1;
         counts.residues = std.math.add(usize, counts.residues, residues) catch return error.CounterOverflow;
@@ -103,9 +414,9 @@ pub const Pass = enum {
 pub const Decoyer = struct {
     allocator: std.mem.Allocator,
     options: Options,
-    cleavage: transform.Cleavage = .{ .side = .after, .residues = .{} },
-    cut: transform.Cut = .init(.{}),
-    finder: cleavage.SiteFinder = .init(.no_cleavage),
+    cleavage: Cleavage = .{ .side = .after, .residues = .{} },
+    cut: Cut = .init(.{}),
+    finder: rules.SiteFinder = .init(.no_cleavage),
     out: std.ArrayList(u8) = .empty,
     boundaries: std.ArrayList(usize) = .empty,
 
@@ -114,7 +425,7 @@ pub const Decoyer = struct {
         var self = Decoyer{ .allocator = allocator, .options = options };
         if (options.method.usesRule()) {
             const profile = options.profile orelse return error.MissingDecoyRule;
-            self.cleavage = transform.cleavageOf(profile.rule) orelse return error.RuleWithoutCleavageSide;
+            self.cleavage = cleavageOf(profile.rule) orelse return error.RuleWithoutCleavageSide;
             self.cut = .init(self.cleavage.residues);
             self.finder = .init(profile.rule);
         }
@@ -128,14 +439,13 @@ pub const Decoyer = struct {
 
     pub fn apply(self: *Decoyer, record: fasta.Record) ![]const u8 {
         const sequence = record.sequence;
-        // The transforms' room past the decoy lets them write 32 bytes at a time.
-        try self.out.resize(self.allocator, std.math.add(usize, sequence.len, transform.ROOM) catch return error.InputTooLarge);
+        try self.out.resize(self.allocator, std.math.add(usize, sequence.len, ROOM) catch return error.InputTooLarge);
         const out = self.out.items;
         switch (self.options.method) {
-            .reverse => transform.reverse(out, sequence, self.options.keep_initiator),
-            .@"reverse-switch" => transform.reverseSwitch(out, sequence, &self.cut, self.cleavage.side),
-            .@"pseudo-reverse" => transform.pseudoReverse(out, sequence, try self.finder.boundaries(self.allocator, &self.boundaries, sequence), self.cleavage.side),
-            .shuffle => transform.shuffle(out, sequence, self.options.keep_initiator, random.contentSeed(self.options.seed, &.{ record.identifier, sequence })),
+            .reverse => reverse(out, sequence, self.options.keep_initiator),
+            .@"reverse-switch" => reverseSwitch(out, sequence, &self.cut, self.cleavage.side),
+            .@"pseudo-reverse" => pseudoReverse(out, sequence, try self.finder.boundaries(self.allocator, &self.boundaries, sequence), self.cleavage.side),
+            .shuffle => shuffle(out, sequence, self.options.keep_initiator, contentSeed(self.options.seed, &.{ record.identifier, sequence })),
         }
         return out[0..sequence.len];
     }
@@ -144,8 +454,8 @@ pub const Decoyer = struct {
 pub const Entrapper = struct {
     allocator: std.mem.Allocator,
     scratch: *spill.Scratch,
-    finder: cleavage.SiteFinder,
-    classes: transform.Classes,
+    finder: rules.SiteFinder,
+    classes: Classes,
     seed: u64,
     copies: u8,
     counts: EntrapmentCounts = .{},
@@ -238,7 +548,6 @@ pub const Entrapper = struct {
         if (self.stage != .target_side) return error.TargetSideAfterEntrapment;
         const sites = try self.findSites(sequence);
         const folded = foldAll(try self.prepare(sequence.len), sequence);
-        // Each piece's bit is fetched first and set after, so the fetches overlap.
         self.pending.clearRetainingCapacity();
         var start: usize = 0;
         for (sites, 0..) |end, k| {
@@ -275,8 +584,6 @@ pub const Entrapper = struct {
                 self.counts.pieces += 1;
                 self.draw(out[start..end], protein_seed, k, 1);
             }
-            // Each first attempt's filter bit is fetched first and tested after, so the fetches
-            // overlap.
             const folded = foldAll(folded_buffer, out);
             self.pending.clearRetainingCapacity();
             start = 0;
@@ -448,7 +755,7 @@ pub const Entrapper = struct {
 
     pub fn proteinSeed(self: *const Entrapper, record: fasta.Record, copy: u8) u64 {
         const copy_part = [_]u8{copy};
-        return random.contentSeed(self.seed, &.{ "entrapment", &copy_part, record.identifier, record.sequence });
+        return contentSeed(self.seed, &.{ "entrapment", &copy_part, record.identifier, record.sequence });
     }
 
     fn redraw(self: *Entrapper, piece: []u8, target: []const u8, protein_seed: u64, k: usize, attempt: u8) void {
@@ -457,7 +764,7 @@ pub const Entrapper = struct {
     }
 
     fn draw(self: *Entrapper, piece: []u8, protein_seed: u64, k: usize, attempt: u8) void {
-        transform.shuffleWithinClasses(piece, &self.classes, random.pieceSeed(protein_seed, k, attempt), self.positions.items);
+        shuffleWithinClasses(piece, &self.classes, pieceSeed(protein_seed, k, attempt), self.positions.items);
     }
 
     fn prepare(self: *Entrapper, len: usize) ![]u8 {
@@ -484,14 +791,14 @@ pub const Entrapper = struct {
     fn foldAll(out: []u8, sequence: []const u8) []u8 {
         var at: usize = 0;
         while (at + 8 <= sequence.len) : (at += 8) {
-            std.mem.writeInt(u64, out[at..][0..8], residue.foldWord(std.mem.readInt(u64, sequence[at..][0..8], .little)), .little);
+            std.mem.writeInt(u64, out[at..][0..8], fasta.foldWord(std.mem.readInt(u64, sequence[at..][0..8], .little)), .little);
         }
-        for (out[at..sequence.len], sequence[at..]) |*into, letter| into.* = residue.foldLetter(letter);
+        for (out[at..sequence.len], sequence[at..]) |*into, letter| into.* = fasta.foldLetter(letter);
         return out[0..sequence.len];
     }
 
     fn fold(out: []u8, piece: []const u8) []u8 {
-        for (out, piece) |*into, letter| into.* = residue.foldLetter(letter);
+        for (out, piece) |*into, letter| into.* = fasta.foldLetter(letter);
         return out;
     }
 
@@ -539,7 +846,7 @@ pub const Entrapper = struct {
     }
 };
 
-fn targetSideBytes(io: std.Io, list: *const inputs.Inputs) u64 {
+fn targetSideBytes(io: std.Io, list: *const fasta.Inputs) u64 {
     var total: u64 = 0;
     for (list.items()) |input| {
         if (input.role == .decoy) continue;
@@ -590,8 +897,6 @@ pub const COMMON_TAGS = [_]Tag{
     .{ .text = "_random", .position = .suffix },
 };
 
-// Each table holds, per byte, the common tags whose first (prefix) or last (suffix) byte it is,
-// so an identifier is compared only with the tags its own first and last bytes can match.
 const common_by_byte = blk: {
     var starting: [256]u16 = @splat(0);
     var ending: [256]u16 = @splat(0);
@@ -623,7 +928,7 @@ pub const Output = struct {
     counts: *Counts,
     analysis: ?*overlap.Analysis = null,
 
-    fn analyze(self: Output, role: inputs.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
+    fn analyze(self: Output, role: fasta.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
         if (self.analysis) |analysis| try analysis.add(role, prefix, identifier, sequence);
     }
 };
@@ -632,7 +937,7 @@ pub fn writeReader(
     decoyer: *Decoyer,
     entrapper: ?*Entrapper,
     reader: *fasta.Reader,
-    role: inputs.Role,
+    role: fasta.Role,
     pass: Pass,
     output: Output,
     failed: ?*TaggedRecord,
@@ -684,7 +989,7 @@ pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !
 pub const Job = struct {
     options: Options,
     order: Order = .interleaved,
-    inputs: *const inputs.Inputs,
+    inputs: *const fasta.Inputs,
     analysis: ?*overlap.Analysis = null,
     scratch: *spill.Scratch,
 };
@@ -695,7 +1000,7 @@ pub const Result = struct {
     duplicates: ?overlap.DuplicateCounts = null,
 };
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *inputs.Failure) !Result {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *fasta.Failure) !Result {
     if (job.options.entrapment_copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
     const stdin_inputs = job.inputs.standardInputs();
     if (stdin_inputs > 0 and job.order == .@"targets-first") return error.TargetsFirstFromStdin;
@@ -717,7 +1022,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         for ([_]bool{ true, false }) |target_side| {
             for (job.inputs.items(), 0..) |input, index| {
                 if (input.role == .decoy or (!target_side and input.role != .target)) continue;
-                var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
+                var opened = try fasta.open(allocator, io, job.inputs, index, .strict, failure);
                 defer opened.deinit();
                 while (opened.reader.next() catch |err| {
                     if (opened.failure(index)) |found| failure.* = found;
@@ -745,7 +1050,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         if (entrapper) |*generator| try generator.begin();
         for (job.inputs.items(), 0..) |input, index| {
             if (input.role == .decoy) continue;
-            var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
+            var opened = try fasta.open(allocator, io, job.inputs, index, .strict, failure);
             defer opened.deinit();
             var failed: TaggedRecord = .{};
             writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed) catch |err| {
@@ -757,7 +1062,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     }
     for (job.inputs.items(), 0..) |input, index| {
         if (input.role != .decoy) continue;
-        var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
+        var opened = try fasta.open(allocator, io, job.inputs, index, .strict, failure);
         defer opened.deinit();
         writeDecoyInput(&opened.reader, job.options.tag, output) catch |err| {
             if (opened.failure(index)) |found| failure.* = found;
@@ -772,12 +1077,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     return result;
 }
 
-pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, options: Options, order: Order, overlap_definition: ?[]const u8, set: ?*const Definition, result: Result) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
+pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, options: Options, order: Order, overlap_definition: ?[]const u8, set: ?*const Definition, result: Result) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
     const counts = result.counts;
     const uses_rule = options.method.usesRule() or options.entrapment_copies > 0;
     const rule = if (uses_rule) (options.profile orelse return error.MissingDecoyRule).canonical_id else null;
     const ReportInput = struct { path: []const u8, role: []const u8 };
-    var listed: [inputs.MAX_INPUTS]ReportInput = undefined;
+    var listed: [fasta.MAX_INPUTS]ReportInput = undefined;
     for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
         .schema = "zpx.decoy-report.v4",
@@ -837,4 +1142,89 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Recor
             counts.of(.entrapment, .generated).decoys += 1;
         }
     }
+}
+
+// --- Tests ---
+
+test "[unit] - [random]: SplitMix64 and xoshiro256** equal their reference outputs" {
+    try std.testing.expectEqual(@as(u64, 0xe220a8397b1dcdaf), mix(0));
+    try std.testing.expectEqual(@as(u64, 0x6e789e6aa1b965f4), mix(GOLDEN_GAMMA));
+    try std.testing.expectEqual(@as(u64, 0x06c45d188009454f), mix(GOLDEN_GAMMA *% 2));
+
+    var generator = Generator{ .s0 = 1, .s1 = 2, .s2 = 3, .s3 = 4 };
+    try std.testing.expectEqual(@as(u64, 11520), generator.next());
+    try std.testing.expectEqual(@as(u64, 0), generator.next());
+    try std.testing.expectEqual(@as(u64, 1509978240), generator.next());
+    try std.testing.expectEqual(@as(u64, 1215971899390074240), generator.next());
+
+    const seeded = Generator.init(0);
+    try std.testing.expectEqual(Generator{ .s0 = 0xe220a8397b1dcdaf, .s1 = 0x6e789e6aa1b965f4, .s2 = 0x06c45d188009454f, .s3 = 0xf88bb8a8724c81ec }, seeded);
+}
+
+test "[unit] - [random]: bounded draws are the high word of the product, redrawn below the threshold" {
+    for ([_]u64{ 1, 2, 3, 7, 26, 1000, (1 << 63) + 1, std.math.maxInt(u64) }) |bound| {
+        var generator = Generator.init(bound);
+        var reference = generator;
+        for (0..2000) |_| {
+            const threshold = (0 -% bound) % bound;
+            const expected = while (true) {
+                const product = @as(u128, reference.next()) * bound;
+                if (@as(u64, @truncate(product)) >= threshold) break @as(u64, @intCast(product >> 64));
+            };
+            try std.testing.expectEqual(expected, generator.below(bound));
+        }
+    }
+}
+
+test "[unit] - [random]: content seeds read each part's length and padded words" {
+    var h = mix(7);
+    h = mix(h ^ 2);
+    h = mix(h ^ std.mem.readInt(u64, "P1\x00\x00\x00\x00\x00\x00", .little));
+    h = mix(h ^ 9);
+    h = mix(h ^ std.mem.readInt(u64, "MKVLAAGI", .little));
+    h = mix(h ^ std.mem.readInt(u64, "L\x00\x00\x00\x00\x00\x00\x00", .little));
+    try std.testing.expectEqual(h, contentSeed(7, &.{ "P1", "MKVLAAGIL" }));
+
+    try std.testing.expect(contentSeed(7, &.{ "P1", "MKV" }) != contentSeed(7, &.{ "P1M", "KV" }));
+    try std.testing.expect(contentSeed(7, &.{ "P1", "MKV" }) != contentSeed(8, &.{ "P1", "MKV" }));
+    try std.testing.expect(contentSeed(7, &.{ "A", "" }) != contentSeed(7, &.{"A"}));
+}
+
+test "[unit] - [transform]: reverse keeps the initiator only when asked and present" {
+    var out: [8]u8 = undefined;
+    reverse(&out, "MKWVTFIS", false);
+    try std.testing.expectEqualStrings("SIFTVWKM", &out);
+    reverse(&out, "MKWVTFIS", true);
+    try std.testing.expectEqualStrings("MSIFTVWK", &out);
+    reverse(&out, "AKWVTFIS", true);
+    try std.testing.expectEqualStrings("SIFTVWKA", &out);
+    reverse(out[0..0], "", true);
+}
+
+test "[unit] - [transform]: reverse-switch moves cleavage residues to their rule's side" {
+    var out: [10]u8 = undefined;
+    const kr = Cut.init(fasta.Set.init("KR"));
+    reverseSwitch(&out, "AAKCCRDDEK", &kr, .after);
+    try std.testing.expectEqualStrings("KEDRDCKCAA", &out);
+
+    const d = Cut.init(fasta.Set.init("D"));
+    reverseSwitch(out[0..8], "DAACDEEG", &d, .before);
+    try std.testing.expectEqualStrings("GEECDAAD", out[0..8]);
+}
+
+test "[unit] - [transform]: pseudo-reverse keeps each site's residue and reverses protein-end segments whole" {
+    var out: [12]u8 = undefined;
+    pseudoReverse(&out, "PEPTIDEKAAAR", &.{ 0, 8, 12 }, .after);
+    try std.testing.expectEqualStrings("EDITPEPKRAAA", &out);
+    pseudoReverse(&out, "DPEPTIDEDAAA", &.{ 0, 8, 12 }, .before);
+    try std.testing.expectEqualStrings("EDITPEPDDAAA", &out);
+}
+
+test "[unit] - [transform]: shuffle draws Fisher-Yates swaps from the end" {
+    var out: [5]u8 = undefined;
+    shuffle(&out, "ACDEF", false, 3);
+    var reference = Generator.init(3);
+    var expected = "ACDEF".*;
+    for ([_]usize{ 4, 3, 2, 1 }) |i| std.mem.swap(u8, &expected[i], &expected[reference.below(i + 1)]);
+    try std.testing.expectEqualStrings(&expected, &out);
 }

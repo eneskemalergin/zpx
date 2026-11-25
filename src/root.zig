@@ -7,27 +7,19 @@ const std = @import("std");
 pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("build_options").version) catch
     @compileError("build.zig.zon's version is not a semantic version");
 
-pub const fasta = @import("fasta");
-pub const inputs = @import("inputs");
-pub const rules = @import("rules");
-pub const rules_job = @import("rules_job");
-pub const cleavage = @import("cleavage");
-pub const digest = @import("digest");
-pub const compare = @import("compare");
-pub const definition = @import("definition");
-pub const mass = @import("mass");
-pub const catalog = @import("catalog");
-pub const mods = @import("mods");
-pub const mods_job = @import("mods_job");
-pub const residue = @import("residue");
-pub const random = @import("random");
-pub const transform = @import("transform");
-pub const decoy = @import("decoy");
-pub const identity = @import("identity");
-pub const overlap = @import("overlap");
-pub const check = @import("check");
-pub const space = @import("space");
-pub const spill = @import("spill");
+pub const fasta = @import("fasta.zig");
+pub const rules = @import("rules.zig");
+pub const digest = @import("digest.zig");
+pub const definition = @import("definition.zig");
+pub const mass = @import("mass.zig");
+pub const mods = @import("mods.zig");
+pub const decoy = @import("decoy.zig");
+pub const overlap = @import("overlap.zig");
+pub const check = @import("check.zig");
+pub const space = @import("space.zig");
+pub const spill = @import("spill.zig");
+
+// --- Tests ---
 
 test "[integration] - [package]: every module the root lists resolves in the package" {
     std.testing.refAllDecls(@This());

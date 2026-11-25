@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
 
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
+    var input = try zpx.fasta.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
 
     const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
