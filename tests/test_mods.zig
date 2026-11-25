@@ -4,18 +4,18 @@
 
 const std = @import("std");
 
-const catalog = @import("catalog");
-const cli = @import("cli");
-const command = @import("command");
-const document = @import("document");
-const digest = @import("digest");
-const digest_command = @import("digest_command");
-const fasta = @import("fasta");
+const catalog = @import("zpx").catalog;
+const cli = @import("main").cli;
+const command = @import("main").command;
+const document = @import("zpx").document;
+const digest = @import("zpx").digest;
+const digest_command = @import("main").digest_command;
+const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
-const mass = @import("mass");
-const mods = @import("mods");
-const mods_command = @import("mods_command");
-const rules = @import("rules");
+const mass = @import("zpx").mass;
+const mods = @import("zpx").mods;
+const mods_command = @import("main").mods_command;
+const rules = @import("zpx").rules;
 
 fn rowsOf(output: []const u8) []const u8 {
     if (output.len == 0 or output[0] != '#') return output;
@@ -467,7 +467,7 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
         .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "unknown field" },
         .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed\":[]}", .field = "schema", .message = "zpx.definition.v1 is no longer read; write zpx.definition.v3" },
     };
-    const definition = @import("definition");
+    const definition = @import("zpx").definition;
     for (cases) |case| {
         var detail: document.Diagnostic = .{};
         try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, case.document, &detail));

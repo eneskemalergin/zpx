@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-const fasta = @import("fasta");
+const fasta = @import("fasta.zig");
 
 pub const Role = enum {
     target,

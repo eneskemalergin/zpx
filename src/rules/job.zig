@@ -3,11 +3,11 @@
 
 const std = @import("std");
 
-const Definition = @import("definition").Definition;
-const mass = @import("mass");
-const mods = @import("mods");
-const residue = @import("residue");
-const rules = @import("rules");
+const Definition = @import("../definition.zig").Definition;
+const mass = @import("../mass.zig");
+const mods = @import("../mods/mods.zig");
+const residue = @import("../residue.zig");
+const rules = @import("rules.zig");
 
 pub fn writeCatalog(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll("name\tkind\tsummary\tsources\n");
@@ -224,7 +224,7 @@ test "[unit] - [profile inspection]: a catalog profile explains with its summary
 }
 
 test "[unit] - [profile inspection]: a definition's settings follow, with its decoys and identity when it states them" {
-    const definition = @import("definition");
+    const definition = @import("../definition.zig");
     const trypsin = try rules.resolve("trypsin");
     var buffer: [4096]u8 = undefined;
     const open = try definition.init(.{ .rule = trypsin, .missed = 2, .length = .{ .min = 7 } }, null);

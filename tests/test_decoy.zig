@@ -2,22 +2,22 @@
 
 const std = @import("std");
 
-const cli = @import("cli");
-const cleavage = @import("cleavage");
-const command = @import("command");
-const decoy = @import("decoy");
-const decoy_command = @import("decoy_command");
-const definition = @import("definition");
-const digest = @import("digest");
-const mass = @import("mass");
-const fasta = @import("fasta");
-const inputs = @import("inputs");
-const overlap = @import("overlap");
-const random = @import("random");
-const residue = @import("residue");
-const rules = @import("rules");
-const spill = @import("spill");
-const transform = @import("transform");
+const cli = @import("main").cli;
+const cleavage = @import("zpx").cleavage;
+const command = @import("main").command;
+const decoy = @import("zpx").decoy;
+const decoy_command = @import("main").decoy_command;
+const definition = @import("zpx").definition;
+const digest = @import("zpx").digest;
+const mass = @import("zpx").mass;
+const fasta = @import("zpx").fasta;
+const inputs = @import("zpx").inputs;
+const overlap = @import("zpx").overlap;
+const random = @import("zpx").random;
+const residue = @import("zpx").residue;
+const rules = @import("zpx").rules;
+const spill = @import("zpx").spill;
+const transform = @import("zpx").transform;
 
 const FIXTURE_PATH = "tests/data/decoy.fa";
 

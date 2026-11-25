@@ -2,19 +2,19 @@
 
 const std = @import("std");
 
-const check = @import("check");
-const check_command = @import("check_command");
-const cli = @import("cli");
-const command = @import("command");
-const decoy = @import("decoy");
-const definition = @import("definition");
-const digest = @import("digest");
-const fasta = @import("fasta");
-const inputs = @import("inputs");
-const overlap = @import("overlap");
-const random = @import("random");
-const rules = @import("rules");
-const spill = @import("spill");
+const check = @import("zpx").check;
+const check_command = @import("main").check_command;
+const cli = @import("main").cli;
+const command = @import("main").command;
+const decoy = @import("zpx").decoy;
+const definition = @import("zpx").definition;
+const digest = @import("zpx").digest;
+const fasta = @import("zpx").fasta;
+const inputs = @import("zpx").inputs;
+const overlap = @import("zpx").overlap;
+const random = @import("zpx").random;
+const rules = @import("zpx").rules;
+const spill = @import("zpx").spill;
 
 const Record = struct { identifier: []const u8, sequence: []const u8, role: inputs.Role };
 

@@ -6,9 +6,9 @@
 
 const std = @import("std");
 
-const random = @import("random");
-const residue = @import("residue");
-const rules = @import("rules");
+const random = @import("random.zig");
+const residue = @import("residue.zig");
+const rules = @import("rules/rules.zig");
 
 pub const Cleavage = struct {
     side: rules.Direction,

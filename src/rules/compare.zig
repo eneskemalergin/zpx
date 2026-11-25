@@ -2,11 +2,11 @@
 
 const std = @import("std");
 
-const fasta = @import("fasta");
-const output = @import("output");
-const rules = @import("rules");
-const cleavage = @import("cleavage");
-const digest = @import("digest");
+const fasta = @import("../fasta.zig");
+const output = @import("../output.zig");
+const rules = @import("rules.zig");
+const cleavage = @import("../digest/cleavage.zig");
+const digest = @import("../digest/digest.zig");
 
 pub const Format = enum {
     tsv,

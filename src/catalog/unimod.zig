@@ -7,7 +7,7 @@
 //! under the Design Science License (DSL.txt); see NOTICE. This derivative keeps five fields
 //! of each record and drops everything else.
 
-const mass = @import("mass");
+const mass = @import("../mass.zig");
 
 const catalog = @import("catalog.zig");
 

@@ -3,9 +3,9 @@
 
 const std = @import("std");
 
-const catalog = @import("catalog");
-const mass = @import("mass");
-const mods = @import("mods");
+const catalog = @import("../catalog/catalog.zig");
+const mass = @import("../mass.zig");
+const mods = @import("mods.zig");
 
 /// The mass search's tolerance when the request names none: 0.01 Da.
 pub const DEFAULT_TOLERANCE: mass.Mass = 10_000_000;

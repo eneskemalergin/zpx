@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-const residue = @import("residue");
+const residue = @import("residue.zig");
 
 pub const Policy = enum {
     exact,

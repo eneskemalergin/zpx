@@ -3,17 +3,17 @@
 
 const std = @import("std");
 
-const cleavage = @import("cleavage");
-const fasta = @import("fasta");
-const inputs = @import("inputs");
-const overlap = @import("overlap");
-const random = @import("random");
-const residue = @import("residue");
-const rules = @import("rules");
-const spill = @import("spill");
-const transform = @import("transform");
+const cleavage = @import("../digest/cleavage.zig");
+const fasta = @import("../fasta.zig");
+const inputs = @import("../inputs.zig");
+const overlap = @import("../overlap.zig");
+const random = @import("../random.zig");
+const residue = @import("../residue.zig");
+const rules = @import("../rules/rules.zig");
+const spill = @import("../spill.zig");
+const transform = @import("../transform.zig");
 
-const Definition = @import("definition").Definition;
+const Definition = @import("../definition.zig").Definition;
 
 pub const Method = enum {
     reverse,

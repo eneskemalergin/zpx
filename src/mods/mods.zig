@@ -10,8 +10,8 @@
 
 const std = @import("std");
 
-const mass = @import("mass");
-const catalog = @import("catalog");
+const mass = @import("../mass.zig");
+const catalog = @import("../catalog/catalog.zig");
 
 pub const MAX_DECLARATIONS = 32;
 pub const MAX_VARIABLE_LIMIT = 5;

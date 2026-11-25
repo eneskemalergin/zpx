@@ -4,12 +4,12 @@
 
 const std = @import("std");
 
-const Definition = @import("definition").Definition;
-const digest = @import("digest");
-const identity = @import("identity");
-const inputs = @import("inputs");
-const residue = @import("residue");
-const spill = @import("spill");
+const Definition = @import("definition.zig").Definition;
+const digest = @import("digest/digest.zig");
+const identity = @import("identity.zig");
+const inputs = @import("inputs.zig");
+const residue = @import("residue.zig");
+const spill = @import("spill.zig");
 
 pub const Analysis = struct {
     allocator: std.mem.Allocator,

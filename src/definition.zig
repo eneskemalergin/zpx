@@ -6,13 +6,13 @@
 
 const std = @import("std");
 
-const cleavage = @import("cleavage");
-const document = @import("document");
-const identity = @import("identity");
-const mass = @import("mass");
-const mods = @import("mods");
-const rules = @import("rules");
-const transform = @import("transform");
+const cleavage = @import("digest/cleavage.zig");
+const document = @import("document.zig");
+const identity = @import("identity.zig");
+const mass = @import("mass.zig");
+const mods = @import("mods/mods.zig");
+const rules = @import("rules/rules.zig");
+const transform = @import("transform.zig");
 
 pub const SCHEMA = "zpx.definition.v3";
 pub const SCHEMA_V2 = "zpx.definition.v2";

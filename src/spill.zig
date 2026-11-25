@@ -7,7 +7,7 @@
 
 const std = @import("std");
 
-const sort = @import("sort");
+const sort = @import("sort.zig");
 
 pub const BUFFER_BYTES = 16 << 20;
 pub const FAN_IN = 512;

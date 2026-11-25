@@ -3,8 +3,8 @@
 
 const std = @import("std");
 
-const document = @import("document");
-const residue = @import("residue");
+const document = @import("../document.zig");
+const residue = @import("../residue.zig");
 const rules = @import("rules.zig");
 
 pub fn compile(

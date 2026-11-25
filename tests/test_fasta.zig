@@ -3,10 +3,10 @@
 
 const std = @import("std");
 
-const fasta = @import("fasta");
+const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
-const inputs = @import("inputs");
-const residue = @import("residue");
+const inputs = @import("zpx").inputs;
+const residue = @import("zpx").residue;
 
 test "[property] - [protein reader]: preserves records across buffered and unbuffered short reads" {
     const input = ">first description\r\n aaK \r\n\n>second\nRRk";

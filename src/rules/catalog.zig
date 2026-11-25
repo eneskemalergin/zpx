@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const residue = @import("residue");
+const residue = @import("../residue.zig");
 const rules = @import("rules.zig");
 
 pub const CUSTOM = RuleDefinition{

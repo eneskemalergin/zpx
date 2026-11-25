@@ -3,8 +3,8 @@
 
 const std = @import("std");
 
-const document = @import("document");
-const residue = @import("residue");
+const document = @import("../document.zig");
+const residue = @import("../residue.zig");
 pub const file = @import("file.zig");
 const catalog = @import("catalog.zig");
 

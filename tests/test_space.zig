@@ -3,21 +3,21 @@
 
 const std = @import("std");
 
-const cleavage = @import("cleavage");
-const definition = @import("definition");
-const cli = @import("cli");
-const command = @import("command");
-const fasta = @import("fasta");
-const identity = @import("identity");
-const InputRole = @import("inputs").Role;
-const Side = @import("inputs").Side;
-const mass = @import("mass");
-const mods = @import("mods");
-const rules = @import("rules");
-const space = @import("space");
-const space_command = @import("space_command");
-const spill = @import("spill");
-const transform = @import("transform");
+const cleavage = @import("zpx").cleavage;
+const definition = @import("zpx").definition;
+const cli = @import("main").cli;
+const command = @import("main").command;
+const fasta = @import("zpx").fasta;
+const identity = @import("zpx").identity;
+const InputRole = @import("zpx").inputs.Role;
+const Side = @import("zpx").inputs.Side;
+const mass = @import("zpx").mass;
+const mods = @import("zpx").mods;
+const rules = @import("zpx").rules;
+const space = @import("zpx").space;
+const space_command = @import("main").space_command;
+const spill = @import("zpx").spill;
+const transform = @import("zpx").transform;
 
 const Row = struct {
     id: u64,

@@ -7,21 +7,21 @@
 
 const std = @import("std");
 
-const catalog = @import("catalog");
-const cleavage = @import("cleavage");
-const definition = @import("definition");
-const digest = @import("digest");
-const fasta = @import("fasta");
-const identity = @import("identity");
-const inputs = @import("inputs");
-const mass = @import("mass");
-const mods = @import("mods");
-const output = @import("output");
-const residue = @import("residue");
-const rules = @import("rules");
-const sort = @import("sort");
-const spill = @import("spill");
-const transform = @import("transform");
+const catalog = @import("../catalog/catalog.zig");
+const cleavage = @import("../digest/cleavage.zig");
+const definition = @import("../definition.zig");
+const digest = @import("../digest/digest.zig");
+const fasta = @import("../fasta.zig");
+const identity = @import("../identity.zig");
+const inputs = @import("../inputs.zig");
+const mass = @import("../mass.zig");
+const mods = @import("../mods/mods.zig");
+const output = @import("../output.zig");
+const residue = @import("../residue.zig");
+const rules = @import("../rules/rules.zig");
+const sort = @import("../sort.zig");
+const spill = @import("../spill.zig");
+const transform = @import("../transform.zig");
 
 const Definition = definition.Definition;
 

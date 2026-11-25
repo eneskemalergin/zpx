@@ -8,7 +8,7 @@
 
 const std = @import("std");
 
-const mass = @import("mass");
+const mass = @import("../mass.zig");
 const unimod = @import("unimod.zig");
 
 pub const Position = enum(u3) {

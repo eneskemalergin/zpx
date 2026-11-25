@@ -4,12 +4,12 @@
 
 const std = @import("std");
 
-const cleavage = @import("cleavage");
-const definition = @import("definition");
-const fasta = @import("fasta");
-const output = @import("output");
-const mass = @import("mass");
-const mods = @import("mods");
+const cleavage = @import("cleavage.zig");
+const definition = @import("../definition.zig");
+const fasta = @import("../fasta.zig");
+const output = @import("../output.zig");
+const mass = @import("../mass.zig");
+const mods = @import("../mods/mods.zig");
 
 pub const Format = enum {
     tsv,

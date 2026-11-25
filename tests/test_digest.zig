@@ -2,22 +2,22 @@
 
 const std = @import("std");
 
-const cli = @import("cli");
-const fasta = @import("fasta");
+const cli = @import("main").cli;
+const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
-const DocumentDiagnostic = @import("document").Diagnostic;
-const digest = @import("digest");
-const digest_command = @import("digest_command");
-const command = @import("command");
-const compare = @import("compare");
-const definition = @import("definition");
-const cleavage = @import("cleavage");
-const mods = @import("mods");
-const ResidueSet = @import("residue").Set;
-const rules_command = @import("rules_command");
-const rules_job = @import("rules_job");
-const rules = @import("rules");
-const mass = @import("mass");
+const DocumentDiagnostic = @import("zpx").document.Diagnostic;
+const digest = @import("zpx").digest;
+const digest_command = @import("main").digest_command;
+const command = @import("main").command;
+const compare = @import("zpx").compare;
+const definition = @import("zpx").definition;
+const cleavage = @import("zpx").cleavage;
+const mods = @import("zpx").mods;
+const ResidueSet = @import("zpx").residue.Set;
+const rules_command = @import("main").rules_command;
+const rules_job = @import("zpx").rules_job;
+const rules = @import("zpx").rules;
+const mass = @import("zpx").mass;
 
 fn rowsOf(output: []const u8) []const u8 {
     if (output.len == 0 or output[0] != '#') return output;

@@ -2,8 +2,8 @@
 
 const std = @import("std");
 
-const residue = @import("residue");
-const rules = @import("rules");
+const residue = @import("../residue.zig");
+const rules = @import("../rules/rules.zig");
 
 pub const Error = error{
     InvalidLength,
