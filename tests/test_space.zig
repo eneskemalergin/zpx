@@ -17,7 +17,7 @@ const rules = @import("zpx").rules;
 const space = @import("zpx").space;
 const space_command = @import("main").space_command;
 const spill = @import("zpx").spill;
-const transform = @import("zpx").transform;
+const decoy = @import("zpx").decoy;
 
 const Row = struct {
     id: u64,
@@ -192,7 +192,7 @@ fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: [
     var collisions: u64 = 0;
     const policy = settings.identity orelse space.DEFAULT_IDENTITY;
     if ((settings.decoys orelse space.DEFAULT_DECOYS).method == .@"enzyme-reverse") {
-        const side = transform.cleavageOf(settings.rule.rule).?.side;
+        const side = decoy.cleavageOf(settings.rule.rule).?.side;
         const targets = try allocator.dupe(Expected, entries.values());
         for (targets) |target| {
             const reversed = try reverseForm(allocator, target.text, side);

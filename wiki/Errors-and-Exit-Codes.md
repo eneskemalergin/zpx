@@ -506,7 +506,7 @@ Status 2. A rule was given with `reverse` or `shuffle` and no `--entrapment-copi
 
 ### `rule has no single cleavage side`
 
-Status 2. `reverse-switch`, `pseudo-reverse`, and the enzyme-reverse decoys of `space` need a rule with one cleavage side. The test (`src/transform.zig`, `cleavageOf`) looks at each context of the rule. A context whose two sides hold the same number of letters is skipped. Each other context leans toward the side with fewer letters, and all of them must lean the same way. If no context is left, or they lean both ways, the rule is refused. `formic-acid` (`after DBX` and `before DBX`) and `hydroxylamine` (N before, G after) have equal sides, and the contexts of `pepsin-ph2` lean both ways. `--entrapment-copies` does not run this test, so `decoy --method reverse --entrapment-copies 1` accepts those rules.
+Status 2. `reverse-switch`, `pseudo-reverse`, and the enzyme-reverse decoys of `space` need a rule with one cleavage side. The test (`src/decoy.zig`, `cleavageOf`) looks at each context of the rule. A context whose two sides hold the same number of letters is skipped. Each other context leans toward the side with fewer letters, and all of them must lean the same way. If no context is left, or they lean both ways, the rule is refused. `formic-acid` (`after DBX` and `before DBX`) and `hydroxylamine` (N before, G after) have equal sides, and the contexts of `pepsin-ph2` lean both ways. `--entrapment-copies` does not run this test, so `decoy --method reverse --entrapment-copies 1` accepts those rules.
 
 ### `invalid output order`
 

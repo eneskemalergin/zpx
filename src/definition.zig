@@ -12,7 +12,7 @@ const identity = @import("identity.zig");
 const mass = @import("mass.zig");
 const mods = @import("mods.zig");
 const rules = @import("rules.zig");
-const transform = @import("transform.zig");
+const decoy = @import("decoy.zig");
 
 pub const SCHEMA = "zpx.definition.v3";
 pub const SCHEMA_V2 = "zpx.definition.v2";
@@ -59,7 +59,7 @@ pub const Definition = struct {
     }
 
     pub fn admits(self: *const Definition, decoys: Decoys, policy: identity.Policy) error{ RuleWithoutCleavageSide, IlMassMismatch }!void {
-        if (decoys.method != .none and transform.cleavageOf(self.rule.rule) == null) return error.RuleWithoutCleavageSide;
+        if (decoys.method != .none and decoy.cleavageOf(self.rule.rule) == null) return error.RuleWithoutCleavageSide;
         if (policy == .il and self.residue_masses.of('I') != self.residue_masses.of('L')) return error.IlMassMismatch;
     }
 

@@ -11,7 +11,6 @@ const definition = @import("zpx").definition;
 const digest = @import("zpx").digest;
 const fasta = @import("zpx").fasta;
 const overlap = @import("zpx").overlap;
-const random = @import("zpx").random;
 const rules = @import("zpx").rules;
 const spill = @import("zpx").spill;
 
@@ -38,7 +37,7 @@ fn naiveDuplicates(items: []const []const u8) usize {
 
 test "[property] - [check]: every count equals a naive recount of the records" {
     const allocator = std.testing.allocator;
-    var generator = random.Generator.init(5);
+    var generator = decoy.Generator.init(5);
     const profile = try rules.resolve("trypsin-low");
     const set = try definition.init(.{ .rule = profile, .missed = 1, .length = .{ .min = 2, .max = 10 } }, null);
     for (0..40) |_| {
@@ -205,7 +204,7 @@ fn summarize(allocator: std.mem.Allocator, set: *const definition.Definition, re
 
 test "[property] - [check]: record order leaves every count unchanged" {
     const allocator = std.testing.allocator;
-    var generator = random.Generator.init(11);
+    var generator = decoy.Generator.init(11);
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 2, .max = 10 } }, null);
     for (0..40) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -435,7 +434,7 @@ fn duplicateCounts(report: []const u8) !struct { identifiers: u64, sequences: u6
 
 test "[property] - [check]: two reads of path inputs count the duplicates a naive recount finds" {
     const allocator = std.testing.allocator;
-    var generator = random.Generator.init(11);
+    var generator = decoy.Generator.init(11);
     for (0..12) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -510,7 +509,7 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
 
 test "[property] - [check]: standard input's copy reads twice like a path, counting the duplicates a naive recount finds" {
     const allocator = std.testing.allocator;
-    var generator = random.Generator.init(23);
+    var generator = decoy.Generator.init(23);
     for (0..10) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();

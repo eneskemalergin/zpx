@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const decoy = @import("../decoy/decoy.zig");
+const decoy = @import("../decoy.zig");
 const fasta = @import("../fasta.zig");
 const overlap = @import("../overlap.zig");
 const spill = @import("../spill.zig");

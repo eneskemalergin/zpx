@@ -16,7 +16,7 @@ const mass = @import("../mass.zig");
 const rules = @import("../rules.zig");
 const sort = @import("../sort.zig");
 const spill = @import("../spill.zig");
-const transform = @import("../transform.zig");
+const decoy = @import("../decoy.zig");
 
 const Definition = definition.Definition;
 
@@ -477,7 +477,7 @@ pub const Space = struct {
         const policy = set.identity orelse DEFAULT_IDENTITY;
         if (set.decoys == null or set.identity == null) try set.admits(decoys, policy);
         const modifications = &set.modifications;
-        const side: rules.Direction = if (decoys.method == .none) .after else transform.cleavageOf(set.rule.rule).?.side;
+        const side: rules.Direction = if (decoys.method == .none) .after else decoy.cleavageOf(set.rule.rule).?.side;
         const window = set.mass orelse mass.Window{};
         const bounds = modifications.deltaBounds();
         const unbounded = std.math.maxInt(mass.Mass);
@@ -1795,10 +1795,10 @@ pub const Iterator = struct {
                 source.forms_start = @intCast(large.run_start);
                 source.forms_len = @intCast(buffered.len);
                 try self.mirrorForms(source, 0, 0);
-                for (self.forms.items[large.run_start + buffered.len ..]) |decoy| {
+                for (self.forms.items[large.run_start + buffered.len ..]) |decoy_form| {
                     var bytes: [8 + FORM_BYTES]u8 = undefined;
-                    std.mem.writeInt(u64, bytes[0..8], decoy.pair, .little);
-                    const form = formBytes(bytes[8..], &decoy.placement, decoy.mass, decoy.mask);
+                    std.mem.writeInt(u64, bytes[0..8], decoy_form.pair, .little);
+                    const form = formBytes(bytes[8..], &decoy_form.placement, decoy_form.mass, decoy_form.mask);
                     _ = try large.decoys.add(&.{}, &.{bytes[0 .. 8 + form.len]});
                 }
                 for (self.forms.items[large.run_start..][0..buffered.len]) |target| {
@@ -2713,14 +2713,14 @@ const LargeGroup = struct {
         _ = try self.forms.add(&.{}, &.{formBytes(&bytes, &form.placement, form.mass, form.mask)});
         if (!(self.spilled and self.with_decoy)) return;
         const run = iterator.runs.items[self.run];
-        const decoy = mirror(form.placement, run.residues_len, iterator.space.side);
+        const decoy_placement = mirror(form.placement, run.residues_len, iterator.space.side);
         var key: [PLACEMENT_BYTES]u8 = undefined;
         var value: [17]u8 = undefined;
         std.mem.writeInt(u64, value[0..8], index, .little);
         std.mem.writeInt(u64, value[8..16], form.mass, .little);
         value[16] = form.mask;
         self.mirrored_used = true;
-        try self.sorter(&self.mirrored).add(&.{placementBytes(&key, &decoy)}, &.{&value});
+        try self.sorter(&self.mirrored).add(&.{placementBytes(&key, &decoy_placement)}, &.{&value});
     }
 
     fn finishRun(self: *LargeGroup, iterator: *Iterator) !void {
