@@ -304,7 +304,6 @@ pub const command = struct {
 
     const digest = zpx.digest;
     const definition = zpx.definition;
-    const document = zpx.document;
     const fasta = zpx.fasta;
     const mass = zpx.mass;
     const mods = zpx.mods;
@@ -319,7 +318,7 @@ pub const command = struct {
         byte: ?u8 = null,
         record: ?usize = null,
         cause: ?anyerror = null,
-        rule: document.Diagnostic = .{},
+        rule: definition.Diagnostic = .{},
         scratch_path: [std.fs.max_path_bytes]u8 = undefined,
     };
 
@@ -1288,7 +1287,7 @@ pub const space_command = struct {
     //! plan.
 
     const definition = zpx.definition;
-    const identity = zpx.identity;
+    const overlap = zpx.overlap;
     const fasta = zpx.fasta;
     const mass = zpx.mass;
     const digest = zpx.digest;
@@ -1405,7 +1404,7 @@ pub const space_command = struct {
     const Request = struct {
         inputs: fasta.Inputs = .{},
         decoys: ?definition.Decoys.Method = null,
-        identity: ?identity.Policy = null,
+        identity: ?overlap.Policy = null,
         format: ?Format = null,
         targets: usize = 0,
         in_memory: bool = false,
@@ -1417,7 +1416,7 @@ pub const space_command = struct {
                 self.decoys = std.meta.stringToEnum(definition.Decoys.Method, try args.requireValue()) orelse return error.InvalidMethod;
             } else if (std.mem.eql(u8, arg, "--identity")) {
                 if (self.identity != null) return error.RepeatedOption;
-                self.identity = std.meta.stringToEnum(identity.Policy, try args.requireValue()) orelse return error.InvalidIdentity;
+                self.identity = std.meta.stringToEnum(overlap.Policy, try args.requireValue()) orelse return error.InvalidIdentity;
             } else if (std.mem.eql(u8, arg, "--format")) {
                 if (self.format != null) return error.RepeatedOption;
                 self.format = std.meta.stringToEnum(Format, try args.requireValue()) orelse return error.InvalidFormat;

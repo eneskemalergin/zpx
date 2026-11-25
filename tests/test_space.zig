@@ -8,7 +8,7 @@ const definition = @import("zpx").definition;
 const cli = @import("main").cli;
 const command = @import("main").command;
 const fasta = @import("zpx").fasta;
-const identity = @import("zpx").identity;
+const overlap = @import("zpx").overlap;
 const InputRole = @import("zpx").fasta.Role;
 const Side = @import("zpx").fasta.Side;
 const mass = @import("zpx").mass;
@@ -226,7 +226,7 @@ const Visitor = struct {
     }
 };
 
-fn fold(allocator: std.mem.Allocator, residues: []const u8, policy: identity.Policy) ![]const u8 {
+fn fold(allocator: std.mem.Allocator, residues: []const u8, policy: overlap.Policy) ![]const u8 {
     const copy = try allocator.dupe(u8, residues);
     if (policy == .il) for (copy) |*letter| {
         if (letter.* == 'I') letter.* = 'L';

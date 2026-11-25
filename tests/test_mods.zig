@@ -7,7 +7,7 @@ const std = @import("std");
 const mods = @import("zpx").mods;
 const cli = @import("main").cli;
 const command = @import("main").command;
-const document = @import("zpx").document;
+const definition = @import("zpx").definition;
 const digest = @import("zpx").digest;
 const digest_command = @import("main").digest_command;
 const fasta = @import("zpx").fasta;
@@ -466,9 +466,8 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
         .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "unknown field" },
         .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed\":[]}", .field = "schema", .message = "zpx.definition.v1 is no longer read; write zpx.definition.v3" },
     };
-    const definition = @import("zpx").definition;
     for (cases) |case| {
-        var detail: document.Diagnostic = .{};
+        var detail: definition.Diagnostic = .{};
         try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, case.document, &detail));
         try std.testing.expectEqualStrings(case.field, detail.field().?);
         try std.testing.expectEqualStrings(case.message, detail.message.?);

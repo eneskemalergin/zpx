@@ -11,14 +11,12 @@ pub const fasta = @import("fasta.zig");
 pub const rules = @import("rules.zig");
 pub const digest = @import("digest.zig");
 pub const definition = @import("definition.zig");
-pub const document = @import("document.zig");
 pub const mass = @import("mass.zig");
 pub const mods = @import("mods.zig");
 pub const decoy = @import("decoy.zig");
-pub const identity = @import("identity.zig");
 pub const overlap = @import("overlap.zig");
-pub const check = @import("check/check.zig");
-pub const space = @import("space/space.zig");
+pub const check = @import("check.zig");
+pub const space = @import("space.zig");
 pub const spill = @import("spill.zig");
 
 test "[integration] - [package]: every module the root lists resolves in the package" {

@@ -7,16 +7,15 @@
 
 const std = @import("std");
 
-const mods = @import("../mods.zig");
-const digest = @import("../digest.zig");
-const definition = @import("../definition.zig");
-const fasta = @import("../fasta.zig");
-const identity = @import("../identity.zig");
-const mass = @import("../mass.zig");
-const rules = @import("../rules.zig");
-const sort = @import("../sort.zig");
-const spill = @import("../spill.zig");
-const decoy = @import("../decoy.zig");
+const mods = @import("mods.zig");
+const digest = @import("digest.zig");
+const definition = @import("definition.zig");
+const fasta = @import("fasta.zig");
+const overlap = @import("overlap.zig");
+const mass = @import("mass.zig");
+const rules = @import("rules.zig");
+const spill = @import("spill.zig");
+const decoy = @import("decoy.zig");
 
 const Definition = definition.Definition;
 
@@ -32,7 +31,7 @@ const SPOOL_BUFFER = 128 << 10;
 const GROUP_FORMS = 1 << 17;
 
 pub const DEFAULT_DECOYS: definition.Decoys = .{};
-pub const DEFAULT_IDENTITY: identity.Policy = .il;
+pub const DEFAULT_IDENTITY: overlap.Policy = .il;
 
 pub const Plan = struct {
     records: u64 = 0,
@@ -430,7 +429,7 @@ pub const Space = struct {
     allocator: std.mem.Allocator,
     definition: *const Definition,
     decoys: definition.Decoys.Method,
-    policy: identity.Policy,
+    policy: overlap.Policy,
     modifications: *const mods.Plan,
     side: rules.Direction,
     span_min: u64,
@@ -1568,7 +1567,7 @@ pub const Iterator = struct {
                 const target = &self.forms.items[source.forms_start + at];
                 pair.* = .{ .key = mirroredKey(&target.placement, source.residues_len, space.side), .target = @intCast(at) };
             }
-            if (pairs.len > 1) sort.introsort(KeyPair, pairs, KeyPairOrder{});
+            if (pairs.len > 1) spill.introsort(KeyPair, pairs, KeyPairOrder{});
             try self.forms.ensureUnusedCapacity(allocator, pairs.len);
             for (pairs, 0..) |pair, at| {
                 const target = &self.forms.items[source.forms_start + pair.target];
@@ -1595,7 +1594,7 @@ pub const Iterator = struct {
             });
         }
         const generated = self.forms.items[first..];
-        if (generated.len > 1) sort.introsort(Form, generated, FormOrder{});
+        if (generated.len > 1) spill.introsort(Form, generated, FormOrder{});
         for (generated, 0..) |*form, at| {
             self.forms.items[source.forms_start + form.pair].pair = decoy_first + at;
             form.pair += target_first;
@@ -1688,7 +1687,7 @@ pub const Iterator = struct {
             run.forms_len = @intCast(forms.len);
             return;
         }
-        sort.introsort(Form, forms, FormOrder{});
+        spill.introsort(Form, forms, FormOrder{});
         var kept: usize = 0;
         for (forms) |form| {
             if (kept > 0 and forms[kept - 1].key == form.key and Placement.order(&forms[kept - 1].placement, &form.placement) == .eq) {
@@ -2305,7 +2304,7 @@ pub const Iterator = struct {
 
     fn foldedOrder(self: *const Iterator, a: *const Run, b: *const Run) std.math.Order {
         if (a.prefix != b.prefix) return std.math.order(a.prefix, b.prefix);
-        return identity.orderFolded(self.residuesOf(a), self.residuesOf(b));
+        return overlap.orderFolded(self.residuesOf(a), self.residuesOf(b));
     }
 
     fn flagCollision(self: *Iterator, run: u32, target_runs: usize) void {
@@ -3009,14 +3008,14 @@ const CollisionWindow = struct {
     }
 
     fn collides(self: *CollisionWindow, targets: *spill.SpoolReader, residues: []const u8) !bool {
-        if (!self.found or identity.orderFolded(self.key.items, residues) != .eq) {
+        if (!self.found or overlap.orderFolded(self.key.items, residues) != .eq) {
             self.key.clearRetainingCapacity();
             try self.key.appendSlice(self.allocator, residues);
             self.residues.clearRetainingCapacity();
             self.lens.clearRetainingCapacity();
             self.found = true;
             while (try self.peek(targets)) |target| {
-                const order = identity.orderFolded(target.residues, residues);
+                const order = overlap.orderFolded(target.residues, residues);
                 if (order == .gt) break;
                 if (order == .eq and target.run.forms > 0) {
                     try self.residues.appendSlice(self.allocator, target.residues);
@@ -3313,7 +3312,7 @@ const Expansion = struct {
 };
 
 fn sortItems(items: []Item, order: ItemOrder) void {
-    if (items.len <= 32) return sort.introsort(Item, items, order);
+    if (items.len <= 32) return spill.introsort(Item, items, order);
     var low: u64 = std.math.maxInt(u64);
     var high: u64 = 0;
     for (items) |item| {
@@ -3325,9 +3324,9 @@ fn sortItems(items: []Item, order: ItemOrder) void {
     const bits: u7 = 64 - @as(u7, @clz(high - low));
     const shift: u6 = if (bits > digit_bits) @intCast(bits - digit_bits) else 0;
     const parts = @as(usize, 1) << @intCast(@min(bits, digit_bits));
-    var tails_buffer: [sort.MAX_PARTS]u32 = undefined;
+    var tails_buffer: [spill.MAX_PARTS]u32 = undefined;
     const tails = tails_buffer[0..parts];
-    sort.distribute(Item, items, tails, struct {
+    spill.distribute(Item, items, tails, struct {
         low: u64,
         shift: u6,
         pub fn of(self: @This(), item: Item) usize {
@@ -3344,7 +3343,7 @@ fn sortItems(items: []Item, order: ItemOrder) void {
 fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
     if (items.len <= 32) return sortSameKey(items, order, 32);
     var tails: [27 * 2]u32 = undefined;
-    sort.distribute(Item, items, &tails, struct {
+    spill.distribute(Item, items, &tails, struct {
         order: ItemOrder,
         depth: usize,
         pub fn of(self: @This(), item: Item) usize {
@@ -3362,7 +3361,7 @@ fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
 
 fn sortSameKey(items: []Item, order: ItemOrder, budget: usize) void {
     if (items.len < 2) return;
-    if (budget == 0) return sort.introsort(Item, items, order);
+    if (budget == 0) return spill.introsort(Item, items, order);
     const pivot = items[items.len / 2];
     const residues = order.residues[pivot.offset..][0..pivot.len];
     var less: usize = 0;
@@ -3382,7 +3381,7 @@ fn sortSameKey(items: []Item, order: ItemOrder, budget: usize) void {
             },
         }
     }
-    sort.introsort(Item, items[less..greater], PlaceOrder{ .order = order });
+    spill.introsort(Item, items[less..greater], PlaceOrder{ .order = order });
     sortSameKey(items[0..less], order, budget - 1);
     sortSameKey(items[greater..], order, budget - 1);
 }
@@ -3396,9 +3395,9 @@ const PlaceOrder = struct {
 };
 
 fn sortDecoyRuns(runs: []u32, order: DecoyRunOrder, depth: usize) void {
-    if (runs.len <= 32) return sort.introsort(u32, runs, order);
+    if (runs.len <= 32) return spill.introsort(u32, runs, order);
     var tails: [27]u32 = undefined;
-    sort.distribute(u32, runs, &tails, struct {
+    spill.distribute(u32, runs, &tails, struct {
         order: DecoyRunOrder,
         depth: usize,
         pub fn of(self: @This(), run: u32) usize {
@@ -3408,7 +3407,7 @@ fn sortDecoyRuns(runs: []u32, order: DecoyRunOrder, depth: usize) void {
     var start: u32 = 0;
     for (tails, 0..) |end, part| {
         if (end - start > 1) {
-            if (part == 0) sort.introsort(u32, runs[start..end], order) else sortDecoyRuns(runs[start..end], order, depth + 1);
+            if (part == 0) spill.introsort(u32, runs[start..end], order) else sortDecoyRuns(runs[start..end], order, depth + 1);
         }
         start = end;
     }
@@ -3419,7 +3418,7 @@ fn samePeptide(store: []const u8, a: *const Item, b: *const Item) bool {
 }
 
 fn orderPeptides(a: []const u8, b: []const u8) std.math.Order {
-    return identity.orderFoldedThenBytes(a, b);
+    return overlap.orderFoldedThenBytes(a, b);
 }
 
 const ItemOrder = struct {
@@ -3617,7 +3616,7 @@ test "[unit] - [search space]: occurrences of one key sort as by comparison" {
     random.shuffle(Item, &items);
     const order = ItemOrder{ .residues = &store, .layout = .store };
     var expected = items;
-    sort.introsort(Item, &expected, order);
+    spill.introsort(Item, &expected, order);
     for ([_]usize{ 32, 1, 0 }) |budget| {
         var actual = items;
         sortSameKey(&actual, order, budget);

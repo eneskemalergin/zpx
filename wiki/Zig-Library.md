@@ -211,8 +211,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - **Decoys**
   - `decoy`: the decoy transforms, as pure functions; the named pseudo-random generators; and the decoy job.
 - **Whole-database jobs**
-  - `identity`: when two peptides are one, and their canonical order.
-  - `overlap`: what the decoy and check reports compare across a whole job.
+  - `overlap`: when two peptides are one, and their canonical order; what the decoy and check reports compare across a whole job.
   - `check`: the check job.
   - `space`: the search space.
   - `spill`: sorting, spooling, and grouping, with runs in a scratch directory or in memory.

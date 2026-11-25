@@ -12,7 +12,7 @@
 
 const std = @import("std");
 
-const document = @import("document.zig");
+const definition = @import("definition.zig");
 const fasta = @import("fasta.zig");
 const catalog = @import("rules_catalog.zig");
 const digest = @import("digest.zig");
@@ -166,12 +166,12 @@ pub fn reservedName(name: []const u8) bool {
 }
 
 pub fn resolve(name: []const u8) ResolveError!Profile {
-    for (catalog.DEFINITIONS[0..]) |*definition| {
-        if (!std.mem.eql(u8, name, definition.canonical_id)) continue;
+    for (catalog.DEFINITIONS[0..]) |*entry| {
+        if (!std.mem.eql(u8, name, entry.canonical_id)) continue;
         return .{
-            .canonical_id = definition.canonical_id,
-            .definition = definition,
-            .rule = definition.rule.?,
+            .canonical_id = entry.canonical_id,
+            .definition = entry,
+            .rule = entry.rule.?,
         };
     }
     return error.UnknownProfile;
@@ -198,7 +198,7 @@ pub fn compileCustom(
 
 const CATALOG_IDS = ids: {
     var ids: [catalog.DEFINITIONS.len][]const u8 = undefined;
-    for (catalog.DEFINITIONS, 0..) |definition, index| ids[index] = definition.canonical_id;
+    for (catalog.DEFINITIONS, 0..) |entry, index| ids[index] = entry.canonical_id;
     break :ids ids;
 };
 
@@ -267,8 +267,8 @@ fn patternsEqlSlices(left: []const Pattern, right: []const Pattern) bool {
 }
 
 fn findDefinition(canonical_id: []const u8) usize {
-    for (catalog.DEFINITIONS, 0..) |definition, index| {
-        if (std.mem.eql(u8, definition.canonical_id, canonical_id)) return index;
+    for (catalog.DEFINITIONS, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.canonical_id, canonical_id)) return index;
     }
     unreachable;
 }
@@ -319,14 +319,14 @@ test "[property] - [rule catalog]: canonical definitions do not duplicate rule r
 }
 
 test "[property] - [profile catalog]: every source mapping identifies its rule" {
-    for (catalog.DEFINITIONS, 0..) |definition, index| {
-        try std.testing.expect(std.mem.indexOfScalar(u8, definition.canonical_id, ':') == null);
-        try std.testing.expect(definition.rule != null);
-        try std.testing.expect(definition.evidence.len > 0);
+    for (catalog.DEFINITIONS, 0..) |entry, index| {
+        try std.testing.expect(std.mem.indexOfScalar(u8, entry.canonical_id, ':') == null);
+        try std.testing.expect(entry.rule != null);
+        try std.testing.expect(entry.evidence.len > 0);
         for (catalog.DEFINITIONS[index + 1 ..]) |other| {
-            try std.testing.expect(!eqlCanonical(definition.canonical_id, other.canonical_id));
+            try std.testing.expect(!eqlCanonical(entry.canonical_id, other.canonical_id));
         }
-        for (definition.evidence) |evidence| {
+        for (entry.evidence) |evidence| {
             try std.testing.expect(evidence.source.len > 0);
             try std.testing.expect(evidence.selector.len > 0);
             try std.testing.expect(evidence.revision.len > 0);
@@ -378,7 +378,7 @@ test "[unit] - [profile catalog]: keeps source rule representations separate" {
 pub fn compile(
     allocator: std.mem.Allocator,
     bytes: []const u8,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) (ResolveError || std.mem.Allocator.Error)!OwnedRule {
     if (diagnostic) |detail| detail.* = .{};
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -416,7 +416,7 @@ pub fn compile(
 pub fn compileValue(
     allocator: std.mem.Allocator,
     value: *const std.json.Value,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) (ResolveError || std.mem.Allocator.Error)!OwnedRule {
     if (diagnostic) |detail| detail.* = .{};
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -564,7 +564,7 @@ const RuleDocument = struct {
 fn compileRuleDocument(
     rule_allocator: std.mem.Allocator,
     value: *const std.json.Value,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) (ResolveError || std.mem.Allocator.Error)!RuleDocument {
     const object = try ruleFileObject(value, "$", diagnostic);
 
@@ -597,12 +597,12 @@ fn compileRuleDocument(
     return .{ .label = label, .rule = rule };
 }
 
-fn invalidRuleField(diagnostic: ?*document.Diagnostic, key: ?[]const u8, message: []const u8) error{InvalidRuleFile} {
-    document.recordField(diagnostic, key, message);
+fn invalidRuleField(diagnostic: ?*definition.Diagnostic, key: ?[]const u8, message: []const u8) error{InvalidRuleFile} {
+    definition.recordField(diagnostic, key, message);
     return error.InvalidRuleFile;
 }
 
-fn ruleFileObject(value: *const std.json.Value, key: ?[]const u8, diagnostic: ?*document.Diagnostic) ResolveError!std.json.ObjectMap {
+fn ruleFileObject(value: *const std.json.Value, key: ?[]const u8, diagnostic: ?*definition.Diagnostic) ResolveError!std.json.ObjectMap {
     return switch (value.*) {
         .object => |object| object,
         else => invalidRuleField(diagnostic, key, "expected an object"),
@@ -612,7 +612,7 @@ fn ruleFileObject(value: *const std.json.Value, key: ?[]const u8, diagnostic: ?*
 fn ruleFileString(
     object: *const std.json.ObjectMap,
     key: []const u8,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) ResolveError![]const u8 {
     const value = object.get(key) orelse return invalidRuleField(diagnostic, key, "required field");
     return switch (value) {
@@ -624,7 +624,7 @@ fn ruleFileString(
 fn ruleFileOptionalString(
     object: *const std.json.ObjectMap,
     key: []const u8,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) ResolveError!?[]const u8 {
     const value = object.get(key) orelse return null;
     return switch (value) {
@@ -637,7 +637,7 @@ fn ruleFileArray(
     object: *const std.json.ObjectMap,
     key: []const u8,
     required: bool,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) ResolveError![]const std.json.Value {
     const value = object.get(key) orelse {
         if (required) return invalidRuleField(diagnostic, key, "required field");
@@ -652,14 +652,14 @@ fn ruleFileArray(
 fn validateRuleFileKeys(
     object: *const std.json.ObjectMap,
     allowed: []const []const u8,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) ResolveError!void {
-    if (document.unknownKey(object, allowed)) |key| return invalidRuleField(diagnostic, key, "unknown field");
+    if (definition.unknownKey(object, allowed)) |key| return invalidRuleField(diagnostic, key, "unknown field");
 }
 
 fn parsePocketRule(
     object: *const std.json.ObjectMap,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) (ResolveError || std.mem.Allocator.Error)!Rule {
     const direction_name = try ruleFileString(object, "direction", diagnostic);
     const direction = if (std.mem.eql(u8, direction_name, "after"))
@@ -679,7 +679,7 @@ fn parsePocketRule(
 fn parseContextRule(
     allocator: std.mem.Allocator,
     object: *const std.json.ObjectMap,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) (ResolveError || std.mem.Allocator.Error)!Rule {
     const alternatives = try ruleFileArray(object, "accept", true, diagnostic);
     if (alternatives.len == 0 or alternatives.len > MAX_RULE_FILE_ALTERNATIVES) {
@@ -689,7 +689,7 @@ fn parseContextRule(
     var parsed_alternatives: std.ArrayList(ContextAlternative) = .empty;
     var pattern_count: usize = 0;
     for (alternatives, 0..) |*alternative_value, index| {
-        errdefer |err| if (err == error.InvalidRuleFile) document.prependKey(diagnostic, "accept", index);
+        errdefer |err| if (err == error.InvalidRuleFile) definition.prependKey(diagnostic, "accept", index);
         const match = try parseRulePattern(allocator, alternative_value, true, diagnostic);
         const alternative_object = try ruleFileObject(alternative_value, null, diagnostic);
         const local_reject = try parseRulePatterns(
@@ -719,14 +719,14 @@ fn parseRulePatterns(
     object: *const std.json.ObjectMap,
     key: []const u8,
     pattern_count: *usize,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) (ResolveError || std.mem.Allocator.Error)![]const Pattern {
     const values = try ruleFileArray(object, key, false, diagnostic);
     if (values.len > MAX_RULE_FILE_PATTERNS) return invalidRuleField(diagnostic, key, "expected at most 128 patterns in the whole rule");
 
     var patterns: std.ArrayList(Pattern) = .empty;
     for (values, 0..) |*value, index| {
-        errdefer |err| if (err == error.InvalidRuleFile) document.prependKey(diagnostic, key, index);
+        errdefer |err| if (err == error.InvalidRuleFile) definition.prependKey(diagnostic, key, index);
         const pattern = try parseRulePattern(allocator, value, false, diagnostic);
         try addRulePattern(pattern_count, diagnostic);
         try patterns.append(allocator, pattern);
@@ -738,7 +738,7 @@ fn parseRulePattern(
     allocator: std.mem.Allocator,
     value: *const std.json.Value,
     allow_reject: bool,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) (ResolveError || std.mem.Allocator.Error)!Pattern {
     const object = try ruleFileObject(value, null, diagnostic);
     const allowed: []const []const u8 = if (allow_reject)
@@ -763,20 +763,20 @@ fn parseRuleSets(
     allocator: std.mem.Allocator,
     object: *const std.json.ObjectMap,
     key: []const u8,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*definition.Diagnostic,
 ) (ResolveError || std.mem.Allocator.Error)![]const fasta.Set {
     const values = try ruleFileArray(object, key, false, diagnostic);
     if (values.len > MAX_RULE_FILE_WIDTH) return invalidRuleField(diagnostic, key, "expected at most 8 positions");
 
     var sets: std.ArrayList(fasta.Set) = .empty;
     for (values, 0..) |*value, index| {
-        errdefer |err| if (err == error.InvalidRuleFile) document.prependKey(diagnostic, key, index);
+        errdefer |err| if (err == error.InvalidRuleFile) definition.prependKey(diagnostic, key, index);
         try sets.append(allocator, try parseRuleSet(value, diagnostic));
     }
     return sets.toOwnedSlice(allocator);
 }
 
-fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*document.Diagnostic) ResolveError!fasta.Set {
+fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*definition.Diagnostic) ResolveError!fasta.Set {
     return switch (value.*) {
         .string => |include| blk: {
             if (include.len == 0) return invalidRuleField(diagnostic, null, "expected a nonempty residue set");
@@ -796,12 +796,12 @@ fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*document.Diagnostic)
     };
 }
 
-fn addRulePattern(pattern_count: *usize, diagnostic: ?*document.Diagnostic) ResolveError!void {
+fn addRulePattern(pattern_count: *usize, diagnostic: ?*definition.Diagnostic) ResolveError!void {
     pattern_count.* += 1;
     if (pattern_count.* > MAX_RULE_FILE_PATTERNS) return invalidRuleField(diagnostic, null, "expected at most 128 patterns in the whole rule");
 }
 
-fn validateRuleResidues(bytes: []const u8, key: ?[]const u8, diagnostic: ?*document.Diagnostic) ResolveError!void {
+fn validateRuleResidues(bytes: []const u8, key: ?[]const u8, diagnostic: ?*definition.Diagnostic) ResolveError!void {
     validateResidues(bytes) catch return invalidRuleField(diagnostic, key, "expected at most 26 uppercase A-Z bytes");
 }
 
@@ -969,7 +969,7 @@ test "[failure] - [custom rule file]: owns diagnostic fields and resets reused d
         \\{"schema":"zpx.rule.v1","name":"diagnostic","kind":"no_cleavage","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal"
     ;
     const long_key = "x" ** 129;
-    var diagnostic: document.Diagnostic = .{};
+    var diagnostic: definition.Diagnostic = .{};
     for ([_]usize{ 0, 128, 129 }) |length| {
         var buffer: [1024]u8 = undefined;
         const text = try std.fmt.bufPrint(&buffer, "{s},\"{s}\":true}}", .{ prefix, long_key[0..length] });
@@ -1367,7 +1367,6 @@ test "[unit] - [profile inspection]: a catalog profile explains with its summary
 }
 
 test "[unit] - [profile inspection]: a definition's settings follow, with its decoys and identity when it states them" {
-    const definition = @import("definition.zig");
     const trypsin = try resolve("trypsin");
     var buffer: [4096]u8 = undefined;
     const open = try definition.init(.{ .rule = trypsin, .missed = 2, .length = .{ .min = 7 } }, null);

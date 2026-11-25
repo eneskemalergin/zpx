@@ -3,12 +3,12 @@
 
 const std = @import("std");
 
-const decoy = @import("../decoy.zig");
-const fasta = @import("../fasta.zig");
-const overlap = @import("../overlap.zig");
-const spill = @import("../spill.zig");
+const decoy = @import("decoy.zig");
+const fasta = @import("fasta.zig");
+const overlap = @import("overlap.zig");
+const spill = @import("spill.zig");
 
-const Definition = @import("../definition.zig").Definition;
+const Definition = @import("definition.zig").Definition;
 
 pub const Tag = decoy.Tag;
 

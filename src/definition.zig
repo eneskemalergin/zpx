@@ -3,12 +3,14 @@
 //! Files are `zpx.definition.v3`; `zpx.definition.v2`, without `decoys` and `identity`, is still
 //! read. Omitted fields take the command line's defaults. `init` takes a rule file's rule from
 //! its fields only when it succeeds; a `Fault` borrows the fields' declaration texts.
+//!
+//! Diagnostics for the JSON documents zpx reads, rule files and definition files: where a
+//! document was refused, by position or by field path, and why.
 
 const std = @import("std");
 
 const digest = @import("digest.zig");
-const document = @import("document.zig");
-const identity = @import("identity.zig");
+const overlap = @import("overlap.zig");
 const mass = @import("mass.zig");
 const mods = @import("mods.zig");
 const rules = @import("rules.zig");
@@ -46,7 +48,7 @@ pub const Definition = struct {
     mass: ?mass.Window = null,
     modifications: mods.Plan = .{},
     decoys: ?Decoys = null,
-    identity: ?identity.Policy = null,
+    identity: ?overlap.Policy = null,
     residue_masses: mass.Residues = .standard(),
     owned_rule: ?rules.OwnedRule = null,
 
@@ -58,12 +60,12 @@ pub const Definition = struct {
         return self.ambiguity == .reject and std.mem.indexOfAny(u8, sequence, AMBIGUITY_CODES) != null;
     }
 
-    pub fn admits(self: *const Definition, decoys: Decoys, policy: identity.Policy) error{ RuleWithoutCleavageSide, IlMassMismatch }!void {
+    pub fn admits(self: *const Definition, decoys: Decoys, policy: overlap.Policy) error{ RuleWithoutCleavageSide, IlMassMismatch }!void {
         if (decoys.method != .none and decoy.cleavageOf(self.rule.rule) == null) return error.RuleWithoutCleavageSide;
         if (policy == .il and self.residue_masses.of('I') != self.residue_masses.of('L')) return error.IlMassMismatch;
     }
 
-    pub fn fill(self: *Definition, decoys: Decoys, policy: identity.Policy) error{ RuleWithoutCleavageSide, IlMassMismatch }!void {
+    pub fn fill(self: *Definition, decoys: Decoys, policy: overlap.Policy) error{ RuleWithoutCleavageSide, IlMassMismatch }!void {
         const used_decoys = self.decoys orelse decoys;
         const used_policy = self.identity orelse policy;
         try self.admits(used_decoys, used_policy);
@@ -155,7 +157,7 @@ pub const Fields = struct {
     max_variable: ?usize = null,
     strict_sites: bool = false,
     decoys: ?Decoys = null,
-    identity: ?identity.Policy = null,
+    identity: ?overlap.Policy = null,
 };
 
 pub const Error = error{
@@ -243,7 +245,7 @@ pub const ParseError = error{InvalidDefinitionFile} || std.mem.Allocator.Error;
 pub fn parse(
     allocator: std.mem.Allocator,
     bytes: []const u8,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*Diagnostic,
 ) ParseError!Definition {
     if (diagnostic) |detail| detail.* = .{};
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -289,7 +291,7 @@ pub fn parse(
             owned_rule = rules.compileValue(allocator, &rule_value, diagnostic) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    document.prependKey(diagnostic, "rule", null);
+                    prependKey(diagnostic, "rule", null);
                     return error.InvalidDefinitionFile;
                 },
             };
@@ -363,7 +365,7 @@ pub fn parse(
         else => return invalid(diagnostic, "decoys", "expected an object or null"),
     };
     if (stated(&object, "identity", current)) |field| switch (field) {
-        .string => |name| fields.identity = std.meta.stringToEnum(identity.Policy, name) orelse
+        .string => |name| fields.identity = std.meta.stringToEnum(overlap.Policy, name) orelse
             return invalid(diagnostic, "identity", "expected exact, il, or null"),
         else => return invalid(diagnostic, "identity", "expected exact, il, or null"),
     };
@@ -399,7 +401,7 @@ fn parseModifications(
     current: bool,
     fields: *Fields,
     declarations: *std.ArrayList(Declaration),
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*Diagnostic,
 ) ParseError!void {
     for ([_]mods.Kind{ .fixed, .variable }) |kind| {
         const value = object.get(@tagName(kind)) orelse continue;
@@ -427,7 +429,7 @@ fn stated(object: *const std.json.ObjectMap, key: []const u8, current: bool) ?st
     return if (current and value == .null) null else value;
 }
 
-fn daltons(value: std.json.Value, key: []const u8, diagnostic: ?*document.Diagnostic) error{InvalidDefinitionFile}!mass.Mass {
+fn daltons(value: std.json.Value, key: []const u8, diagnostic: ?*Diagnostic) error{InvalidDefinitionFile}!mass.Mass {
     const message = "expected a non-negative number of daltons with at most nine decimal places";
     const text = switch (value) {
         .number_string => |text| text,
@@ -441,7 +443,7 @@ fn unsigned(
     parent: ?[]const u8,
     key: []const u8,
     minimum: usize,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*Diagnostic,
 ) error{InvalidDefinitionFile}!usize {
     const message = if (minimum == 0) "expected a non-negative integer" else "expected a positive integer";
     const number = switch (value) {
@@ -459,22 +461,93 @@ fn rejectUnknownKeys(
     object: *const std.json.ObjectMap,
     allowed: []const []const u8,
     parent: ?[]const u8,
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*Diagnostic,
 ) error{InvalidDefinitionFile}!void {
-    if (document.unknownKey(object, allowed)) |key| return invalidIn(diagnostic, parent, key, "unknown field");
+    if (unknownKey(object, allowed)) |key| return invalidIn(diagnostic, parent, key, "unknown field");
 }
 
-fn invalid(diagnostic: ?*document.Diagnostic, key: []const u8, message: []const u8) error{InvalidDefinitionFile} {
+fn invalid(diagnostic: ?*Diagnostic, key: []const u8, message: []const u8) error{InvalidDefinitionFile} {
     return invalidIn(diagnostic, null, key, message);
 }
 
 fn invalidIn(
-    diagnostic: ?*document.Diagnostic,
+    diagnostic: ?*Diagnostic,
     parent: ?[]const u8,
     key: []const u8,
     message: []const u8,
 ) error{InvalidDefinitionFile} {
-    document.recordField(diagnostic, key, message);
-    if (parent) |name| document.prependKey(diagnostic, name, null);
+    recordField(diagnostic, key, message);
+    if (parent) |name| prependKey(diagnostic, name, null);
     return error.InvalidDefinitionFile;
+}
+
+pub const Diagnostic = struct {
+    line: u64 = 0,
+    column: u64 = 0,
+    cause: ?anyerror = null,
+    message: ?[]const u8 = null,
+    field_bytes: [128]u8 = undefined,
+    field_len: ?usize = null,
+    field_truncated: bool = false,
+
+    pub fn field(self: *const Diagnostic) ?[]const u8 {
+        return self.field_bytes[0 .. self.field_len orelse return null];
+    }
+};
+
+pub fn prependKey(diagnostic: ?*Diagnostic, key: []const u8, index: ?usize) void {
+    const detail = diagnostic orelse return;
+    const previous = detail.*;
+    const recorded = previous.field() orelse "";
+    const suffix = if (std.mem.eql(u8, recorded, "$")) "" else recorded;
+    const separator = if (suffix.len != 0 and suffix[0] != '[') "." else "";
+    var writer = std.Io.Writer.fixed(&detail.field_bytes);
+    const written = if (index) |at|
+        writer.print("{s}[{d}]{s}{s}", .{ key, at, separator, suffix })
+    else
+        writer.print("{s}{s}{s}", .{ key, separator, suffix });
+    written catch {
+        detail.field_truncated = true;
+    };
+    detail.field_len = writer.end;
+}
+
+pub fn recordField(diagnostic: ?*Diagnostic, key: ?[]const u8, message: []const u8) void {
+    if (diagnostic) |detail| {
+        detail.message = message;
+        detail.field_len = null;
+        detail.field_truncated = false;
+        if (key) |name| {
+            var writer = std.Io.Writer.fixed(&detail.field_bytes);
+            writeField(&writer, name) catch {
+                detail.field_truncated = true;
+            };
+            detail.field_len = writer.end;
+        }
+    }
+}
+
+pub fn unknownKey(object: *const std.json.ObjectMap, allowed: []const []const u8) ?[]const u8 {
+    var iterator = object.iterator();
+    while (iterator.next()) |entry| {
+        for (allowed) |key| {
+            if (std.mem.eql(u8, entry.key_ptr.*, key)) break;
+        } else return entry.key_ptr.*;
+    }
+    return null;
+}
+
+fn writeField(writer: *std.Io.Writer, key: []const u8) std.Io.Writer.Error!void {
+    const plain = blk: {
+        if (std.mem.eql(u8, key, "$")) break :blk true;
+        if (key.len == 0 or !(std.ascii.isAlphabetic(key[0]) or key[0] == '_')) break :blk false;
+        for (key[1..]) |byte| {
+            if (!(std.ascii.isAlphanumeric(byte) or byte == '_')) break :blk false;
+        }
+        break :blk true;
+    };
+    if (plain) return writer.writeAll(key);
+    try writer.writeByte('[');
+    try std.json.Stringify.value(key, .{}, writer);
+    try writer.writeByte(']');
 }
