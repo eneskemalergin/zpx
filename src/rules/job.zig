@@ -6,7 +6,7 @@ const std = @import("std");
 const Definition = @import("../definition.zig").Definition;
 const mass = @import("../mass.zig");
 const mods = @import("../mods/mods.zig");
-const residue = @import("../residue.zig");
+const fasta = @import("../fasta.zig");
 const rules = @import("rules.zig");
 
 pub fn writeCatalog(writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -128,7 +128,7 @@ fn writePatternExplanation(
     try writer.print(" anchor={s}\n", .{@tagName(pattern.anchor)});
 }
 
-fn writeByteSetList(writer: *std.Io.Writer, sets: []const residue.Set) !void {
+fn writeByteSetList(writer: *std.Io.Writer, sets: []const fasta.Set) !void {
     try writer.writeByte('[');
     for (sets, 0..) |set, index| {
         if (index > 0) try writer.writeByte(',');
@@ -137,7 +137,7 @@ fn writeByteSetList(writer: *std.Io.Writer, sets: []const residue.Set) !void {
     try writer.writeByte(']');
 }
 
-fn writeByteSet(writer: *std.Io.Writer, set: residue.Set) !void {
+fn writeByteSet(writer: *std.Io.Writer, set: fasta.Set) !void {
     try writer.writeByte('[');
     var byte: u8 = 'A';
     while (byte <= 'Z') : (byte += 1) {

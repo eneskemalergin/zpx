@@ -7,15 +7,14 @@ const std = @import("std");
 const Definition = @import("definition.zig").Definition;
 const digest = @import("digest/digest.zig");
 const identity = @import("identity.zig");
-const inputs = @import("inputs.zig");
-const residue = @import("residue.zig");
+const fasta = @import("fasta.zig");
 const spill = @import("spill.zig");
 
 pub const Analysis = struct {
     allocator: std.mem.Allocator,
     spans: digest.Spans,
     peptides: spill.Tally(PeptideState, peptideHash),
-    occurrences: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
+    occurrences: std.enums.EnumArray(fasta.Role, usize) = .initFill(0),
     records: u64 = 0,
     duplicates: ?Repeats = null,
 
@@ -42,7 +41,7 @@ pub const Analysis = struct {
         if (self.duplicates) |*duplicates| duplicates.deinit();
     }
 
-    pub fn add(self: *Analysis, role: inputs.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
+    pub fn add(self: *Analysis, role: fasta.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
         if (self.duplicates) |*duplicates| try duplicates.add(prefix, identifier, sequence);
         const record = self.records;
         if (record >= 1 << 40) return error.InputTooLarge;
@@ -85,9 +84,9 @@ const FOLD_CHUNK = 64;
 fn fold(out: *[FOLD_CHUNK]u8, letters: []const u8) []const u8 {
     var at: usize = 0;
     while (at + 8 <= letters.len) : (at += 8) {
-        std.mem.writeInt(u64, out[at..][0..8], residue.foldWord(std.mem.readInt(u64, letters[at..][0..8], .little)), .little);
+        std.mem.writeInt(u64, out[at..][0..8], fasta.foldWord(std.mem.readInt(u64, letters[at..][0..8], .little)), .little);
     }
-    for (letters[at..], out[at..letters.len]) |letter, *into| into.* = residue.foldLetter(letter);
+    for (letters[at..], out[at..letters.len]) |letter, *into| into.* = fasta.foldLetter(letter);
     return out[0..letters.len];
 }
 
@@ -96,7 +95,7 @@ const PeptideState = struct {
     shared: u8 = 0,
     records: [4][5]u8 = undefined,
 
-    fn init(role: inputs.Role, record: u64) PeptideState {
+    fn init(role: fasta.Role, record: u64) PeptideState {
         var state: PeptideState = .{ .roles = @as(u8, 1) << @intFromEnum(role) };
         std.mem.writeInt(u40, &state.records[@intFromEnum(role)], @intCast(record), .little);
         return state;
@@ -144,16 +143,16 @@ const PeptideState = struct {
     }
 };
 
-const TARGET_SIDE: u8 = 1 << @intFromEnum(inputs.Role.target) | 1 << @intFromEnum(inputs.Role.contaminant) | 1 << @intFromEnum(inputs.Role.entrapment);
-const KNOWN: u8 = 1 << @intFromEnum(inputs.Role.target) | 1 << @intFromEnum(inputs.Role.contaminant);
-const DECOY: u8 = 1 << @intFromEnum(inputs.Role.decoy);
-const ENTRAPMENT: u8 = 1 << @intFromEnum(inputs.Role.entrapment);
+const TARGET_SIDE: u8 = 1 << @intFromEnum(fasta.Role.target) | 1 << @intFromEnum(fasta.Role.contaminant) | 1 << @intFromEnum(fasta.Role.entrapment);
+const KNOWN: u8 = 1 << @intFromEnum(fasta.Role.target) | 1 << @intFromEnum(fasta.Role.contaminant);
+const DECOY: u8 = 1 << @intFromEnum(fasta.Role.decoy);
+const ENTRAPMENT: u8 = 1 << @intFromEnum(fasta.Role.entrapment);
 
 const Counter = struct {
     allocator: std.mem.Allocator,
-    occurrences: std.enums.EnumArray(inputs.Role, usize),
-    distinct: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
-    shared: std.enums.EnumArray(inputs.Role, usize) = .initFill(0),
+    occurrences: std.enums.EnumArray(fasta.Role, usize),
+    distinct: std.enums.EnumArray(fasta.Role, usize) = .initFill(0),
+    shared: std.enums.EnumArray(fasta.Role, usize) = .initFill(0),
     lengths: [2]std.ArrayList(usize) = .{ .empty, .empty },
     target_side: usize = 0,
     decoys: usize = 0,
@@ -207,7 +206,7 @@ const Counter = struct {
             var folded: std.ArrayList(u8) = .empty;
             defer folded.deinit(self.allocator);
             try folded.resize(self.allocator, peptide.len);
-            for (folded.items, peptide) |*into, letter| into.* = residue.foldLetter(letter);
+            for (folded.items, peptide) |*into, letter| into.* = fasta.foldLetter(letter);
             const found = try self.parts.getOrPut(self.allocator, folded.items);
             if (!found.found_existing) {
                 found.key_ptr.* = try folded.toOwnedSlice(self.allocator);
@@ -486,7 +485,7 @@ pub const ByRole = struct {
     entrapment: usize = 0,
     decoy: usize = 0,
 
-    pub fn of(values: std.enums.EnumArray(inputs.Role, usize)) ByRole {
+    pub fn of(values: std.enums.EnumArray(fasta.Role, usize)) ByRole {
         return .{ .target = values.get(.target), .contaminant = values.get(.contaminant), .entrapment = values.get(.entrapment), .decoy = values.get(.decoy) };
     }
 };

@@ -306,7 +306,7 @@ pub const command = struct {
     const definition = zpx.definition;
     const document = zpx.document;
     const digest = zpx.digest;
-    const inputs = zpx.inputs;
+    const fasta = zpx.fasta;
     const mass = zpx.mass;
     const mods = zpx.mods;
     const rules = zpx.rules;
@@ -324,8 +324,8 @@ pub const command = struct {
         scratch_path: [std.fs.max_path_bytes]u8 = undefined,
     };
 
-    pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, input: u16, diagnostic: ?*Diagnostic) !inputs.Opened {
-        return inputs.openPath(allocator, io, path, input, .strict) catch |err| {
+    pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, input: u16, diagnostic: ?*Diagnostic) !fasta.Opened {
+        return fasta.openPath(allocator, io, path, input, .strict) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             describeInput(.{ .input = 0, .cause = err }, path, diagnostic);
             return error.InputOpenFailed;
@@ -344,13 +344,13 @@ pub const command = struct {
         detail.cause = scratch.cause;
     }
 
-    pub fn describeFailure(failure: inputs.Failure, job_inputs: []const inputs.Input, diagnostic: ?*Diagnostic) void {
+    pub fn describeFailure(failure: fasta.Failure, job_inputs: []const fasta.Input, diagnostic: ?*Diagnostic) void {
         const index = failure.input orelse return;
         describeInput(failure, job_inputs[index].path, diagnostic);
     }
 
-    pub fn recordInputFailure(opened: *const inputs.Opened, path: []const u8, err: anyerror, diagnostic: ?*Diagnostic) void {
-        var failure: inputs.Failure = opened.failure(0) orelse .{};
+    pub fn recordInputFailure(opened: *const fasta.Opened, path: []const u8, err: anyerror, diagnostic: ?*Diagnostic) void {
+        var failure: fasta.Failure = opened.failure(0) orelse .{};
         if (failure.input == null and err == error.InputTooLarge and opened.reader.count() > 0) {
             failure = .{ .input = 0, .record = opened.reader.count() - 1 };
         }
@@ -418,8 +418,8 @@ pub const command = struct {
         }
     };
 
-    pub fn takeRoleInput(list: *inputs.Inputs, arg: []const u8, args: *cli.Args) !bool {
-        const role: inputs.Role = if (std.mem.eql(u8, arg, "--contaminants"))
+    pub fn takeRoleInput(list: *fasta.Inputs, arg: []const u8, args: *cli.Args) !bool {
+        const role: fasta.Role = if (std.mem.eql(u8, arg, "--contaminants"))
             .contaminant
         else if (std.mem.eql(u8, arg, "--entrapment"))
             .entrapment
@@ -476,7 +476,7 @@ pub const command = struct {
         return &owned.*.?;
     }
 
-    fn describeInput(failure: inputs.Failure, path: []const u8, diagnostic: ?*Diagnostic) void {
+    fn describeInput(failure: fasta.Failure, path: []const u8, diagnostic: ?*Diagnostic) void {
         if (failure.input == null) return;
         const detail = diagnostic orelse return;
         detail.source = path;
@@ -873,7 +873,6 @@ pub const decoy_command = struct {
     const decoy = zpx.decoy;
     const definition = zpx.definition;
     const fasta = zpx.fasta;
-    const inputs = zpx.inputs;
     const overlap = zpx.overlap;
     const spill = zpx.spill;
     const rules = zpx.rules;
@@ -912,7 +911,7 @@ pub const decoy_command = struct {
             };
         }
 
-        var failure: inputs.Failure = .{};
+        var failure: fasta.Failure = .{};
         const job = decoy.Job{
             .options = request.options,
             .order = request.order,
@@ -965,7 +964,7 @@ pub const decoy_command = struct {
         "Output from a failed command may be partial and must be discarded.\n";
 
     const Request = struct {
-        inputs: inputs.Inputs = .{},
+        inputs: fasta.Inputs = .{},
         options: decoy.Options,
         order: decoy.Order,
         report: ?[]const u8,
@@ -1014,7 +1013,7 @@ pub const decoy_command = struct {
         var entrapment_copies: ?u8 = null;
         var entrapment_tag: ?[]const u8 = null;
         var overlap_path: ?[]const u8 = null;
-        var job_inputs: inputs.Inputs = .{};
+        var job_inputs: fasta.Inputs = .{};
         var in_memory = false;
 
         while (args.next()) |arg| {
@@ -1116,7 +1115,6 @@ pub const check_command = struct {
     const decoy = zpx.decoy;
     const definition = zpx.definition;
     const fasta = zpx.fasta;
-    const inputs = zpx.inputs;
     const overlap = zpx.overlap;
     const spill = zpx.spill;
 
@@ -1131,7 +1129,7 @@ pub const check_command = struct {
         if (diagnostic) |detail| detail.* = .{};
         if (try args.help(writer, HELP_TEXT)) return true;
 
-        var job_inputs: inputs.Inputs = .{};
+        var job_inputs: fasta.Inputs = .{};
         var tags: std.ArrayList([]const u8) = .empty;
         defer tags.deinit(allocator);
         var definition_path: ?[]const u8 = null;
@@ -1183,7 +1181,7 @@ pub const check_command = struct {
             analysis = overlap.Analysis.init(allocator, parsed, &scratch, .{});
         }
 
-        var failure: inputs.Failure = .{};
+        var failure: fasta.Failure = .{};
         return check.run(allocator, io, &job_inputs, tags.items, decoy_tag, if (analysis) |*found| found else null, &scratch, writer, &failure) catch |err| {
             if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, job_inputs.items(), diagnostic);
             return err;
@@ -1295,7 +1293,7 @@ pub const space_command = struct {
 
     const definition = zpx.definition;
     const identity = zpx.identity;
-    const inputs = zpx.inputs;
+    const fasta = zpx.fasta;
     const mass = zpx.mass;
     const output = zpx.output;
     const rules = zpx.rules;
@@ -1395,7 +1393,7 @@ pub const space_command = struct {
 
     const Format = enum { tsv, count, plan };
 
-    fn describe(built: *space.Space, scratch: *const spill.Scratch, job_inputs: *const inputs.Inputs, err: anyerror, diagnostic: ?*command.Diagnostic) anyerror {
+    fn describe(built: *space.Space, scratch: *const spill.Scratch, job_inputs: *const fasta.Inputs, err: anyerror, diagnostic: ?*command.Diagnostic) anyerror {
         if (err == error.ScratchFailed) {
             command.describeScratch(scratch, diagnostic);
             return err;
@@ -1409,7 +1407,7 @@ pub const space_command = struct {
     }
 
     const Request = struct {
-        inputs: inputs.Inputs = .{},
+        inputs: fasta.Inputs = .{},
         decoys: ?definition.Decoys.Method = null,
         identity: ?identity.Policy = null,
         format: ?Format = null,
@@ -1521,12 +1519,12 @@ pub const space_command = struct {
     }
 
     const SOURCE_TEXT = blk: {
-        const roles = std.enums.values(inputs.Role);
+        const roles = std.enums.values(fasta.Role);
         var texts: [1 << roles.len][]const u8 = undefined;
         for (&texts, 0..) |*text, mask| {
             var joined: []const u8 = "";
             for (roles) |role| {
-                var set: std.EnumSet(inputs.Role) = .{};
+                var set: std.EnumSet(fasta.Role) = .{};
                 set.bits.mask = mask;
                 if (!set.contains(role)) continue;
                 joined = if (joined.len == 0) @tagName(role) else joined ++ "," ++ @tagName(role);
@@ -1578,7 +1576,6 @@ pub const space_command = struct {
 
     test "[property] - [space command]: a row renders the same into one slice as a field at a time" {
         const allocator = std.testing.allocator;
-        const fasta = zpx.fasta;
         const set = try definition.init(.{
             .rule = try rules.resolve("trypsin"),
             .missed = 2,
@@ -1589,7 +1586,7 @@ pub const space_command = struct {
         defer scratch.deinit();
         var built = try space.Space.init(allocator, &set, &scratch);
         defer built.deinit();
-        const roles = [_]struct { inputs.Role, []const u8 }{
+        const roles = [_]struct { fasta.Role, []const u8 }{
             .{ .target, ">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>beta\nAAMKLLCGRPEPTIDEK\n" },
             .{ .contaminant, ">contaminant_with_a_long_identifier_that_runs_on_and_on_and_on\nMKCLLAGEPK\n" },
             .{ .entrapment, ">trap\nPEPTIDEKMCMR\n" },

@@ -5,8 +5,6 @@ const std = @import("std");
 
 const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
-const inputs = @import("zpx").inputs;
-const residue = @import("zpx").residue;
 
 test "[property] - [protein reader]: preserves records across buffered and unbuffered short reads" {
     const input = ">first description\r\n aaK \r\n\n>second\nRRk";
@@ -453,7 +451,7 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
 }
 
 fn readPathWithAllocator(allocator: std.mem.Allocator, path: []const u8) !void {
-    var opened = try inputs.openPath(allocator, std.testing.io, path, 0, .strict);
+    var opened = try fasta.openPath(allocator, std.testing.io, path, 0, .strict);
     defer opened.deinit();
     const record = (try opened.reader.next()).?;
     try std.testing.expectEqualStrings("AAK", record.sequence);
@@ -590,7 +588,7 @@ test "[property] - [protein reader]: accepts exactly the alphabet, in either cas
         var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
         defer reader.deinit();
         const upper = std.ascii.toUpper(byte);
-        if (residue.ALL.contains(upper)) {
+        if (fasta.ALL.contains(upper)) {
             const record = (try reader.next()) orelse return error.MissingRecord;
             try std.testing.expectEqualStrings(&.{ 'A', upper, 'A' }, record.sequence);
         } else {

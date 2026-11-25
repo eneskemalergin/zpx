@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
     var space = try zpx.space.Space.init(init.gpa, &set, &scratch);
     defer space.deinit();
-    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
+    var input = try zpx.fasta.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
     try space.add(&input.reader, .target);
 

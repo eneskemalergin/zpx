@@ -66,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
 
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
+    var input = try zpx.fasta.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
 
     const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
@@ -76,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
 ```
 
 - `zpx.rules.resolve` takes the name of a profile, one of the enzyme rules that `zpx rules --list` shows, such as `trypsin` ([Enzyme rules](Enzyme-Rules)).
-- `zpx.inputs.openPath` opens a path as a FASTA reader, or standard input for `-`; `.strict` stops at the first malformed record.
+- `zpx.fasta.openPath` opens a path as a FASTA reader, or standard input for `-`; `.strict` stops at the first malformed record.
 - `zpx.definition.init` makes a set definition, the settings that decide which peptides a set holds: among its fields, the rule, specificity, missed cleavages, length, a mass window (`mass`, the lowest and highest peptide mass, in nanodaltons), modifications, decoys, and identity. Fields left out take the command's defaults, except `decoys` and `identity`, which stay unset until a space applies its defaults. A refused field is named in the `Fault` given as its second argument: declare `var fault: zpx.definition.Fault = .{};` and pass `&fault`. After a refusal it holds `parent`, `key`, and `message`; for `.length = .{ .min = 0 }`, they are `length`, `min`, and `expected a positive integer`. The file form is in [Definition files](Definition-Files).
 
 The program takes a FASTA path and a profile name. Here is a one-protein input:
@@ -125,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
     const set = try zpx.definition.init(.{ .rule = try zpx.rules.resolve(args[2]) }, null);
     var space = try zpx.space.Space.init(init.gpa, &set, &scratch);
     defer space.deinit();
-    var input = try zpx.inputs.openPath(init.gpa, init.io, args[1], 0, .strict);
+    var input = try zpx.fasta.openPath(init.gpa, init.io, args[1], 0, .strict);
     defer input.deinit();
     try space.add(&input.reader, .target);
 
@@ -200,9 +200,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 `src/root.zig` lists what the package exports.
 
 - **Reading**
-  - `fasta`: the protein reader, strict or lenient, and the record writer.
-  - `inputs`: a job's inputs with their roles, and opening one as a reader.
-  - `residue`: the alphabet, residue sets, and I read as L.
+  - `fasta`: the protein reader, strict or lenient, and the record writer; a job's inputs with their roles, and opening one as a reader; the alphabet, residue sets, and I read as L.
 - **Rules and digestion**
   - `rules`: the profile catalog, custom rules, and rule files.
   - `cleavage`: cleavage sites, and the spans of a protein under a digest's limits.

@@ -5,10 +5,8 @@ const std = @import("std");
 
 const cleavage = @import("../digest/cleavage.zig");
 const fasta = @import("../fasta.zig");
-const inputs = @import("../inputs.zig");
 const overlap = @import("../overlap.zig");
 const random = @import("../random.zig");
-const residue = @import("../residue.zig");
 const rules = @import("../rules/rules.zig");
 const spill = @import("../spill.zig");
 const transform = @import("../transform.zig");
@@ -72,12 +70,12 @@ pub const EntrapmentCounts = struct {
 };
 
 pub const Counts = struct {
-    read: std.enums.EnumArray(inputs.Role, RoleCounts) = .initFill(.{}),
+    read: std.enums.EnumArray(fasta.Role, RoleCounts) = .initFill(.{}),
     generated_entrapment: RoleCounts = .{},
     tagged: usize = 0,
     entrapment: EntrapmentCounts = .{},
 
-    pub fn of(self: *Counts, role: inputs.Role, provenance: inputs.Provenance) *RoleCounts {
+    pub fn of(self: *Counts, role: fasta.Role, provenance: fasta.Provenance) *RoleCounts {
         return switch (provenance) {
             .read => self.read.getPtr(role),
             .generated => blk: {
@@ -87,7 +85,7 @@ pub const Counts = struct {
         };
     }
 
-    fn add(self: *Counts, role: inputs.Role, provenance: inputs.Provenance, residues: usize) error{CounterOverflow}!void {
+    fn add(self: *Counts, role: fasta.Role, provenance: fasta.Provenance, residues: usize) error{CounterOverflow}!void {
         const counts = self.of(role, provenance);
         counts.records += 1;
         counts.residues = std.math.add(usize, counts.residues, residues) catch return error.CounterOverflow;
@@ -484,14 +482,14 @@ pub const Entrapper = struct {
     fn foldAll(out: []u8, sequence: []const u8) []u8 {
         var at: usize = 0;
         while (at + 8 <= sequence.len) : (at += 8) {
-            std.mem.writeInt(u64, out[at..][0..8], residue.foldWord(std.mem.readInt(u64, sequence[at..][0..8], .little)), .little);
+            std.mem.writeInt(u64, out[at..][0..8], fasta.foldWord(std.mem.readInt(u64, sequence[at..][0..8], .little)), .little);
         }
-        for (out[at..sequence.len], sequence[at..]) |*into, letter| into.* = residue.foldLetter(letter);
+        for (out[at..sequence.len], sequence[at..]) |*into, letter| into.* = fasta.foldLetter(letter);
         return out[0..sequence.len];
     }
 
     fn fold(out: []u8, piece: []const u8) []u8 {
-        for (out, piece) |*into, letter| into.* = residue.foldLetter(letter);
+        for (out, piece) |*into, letter| into.* = fasta.foldLetter(letter);
         return out;
     }
 
@@ -539,7 +537,7 @@ pub const Entrapper = struct {
     }
 };
 
-fn targetSideBytes(io: std.Io, list: *const inputs.Inputs) u64 {
+fn targetSideBytes(io: std.Io, list: *const fasta.Inputs) u64 {
     var total: u64 = 0;
     for (list.items()) |input| {
         if (input.role == .decoy) continue;
@@ -623,7 +621,7 @@ pub const Output = struct {
     counts: *Counts,
     analysis: ?*overlap.Analysis = null,
 
-    fn analyze(self: Output, role: inputs.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
+    fn analyze(self: Output, role: fasta.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
         if (self.analysis) |analysis| try analysis.add(role, prefix, identifier, sequence);
     }
 };
@@ -632,7 +630,7 @@ pub fn writeReader(
     decoyer: *Decoyer,
     entrapper: ?*Entrapper,
     reader: *fasta.Reader,
-    role: inputs.Role,
+    role: fasta.Role,
     pass: Pass,
     output: Output,
     failed: ?*TaggedRecord,
@@ -684,7 +682,7 @@ pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !
 pub const Job = struct {
     options: Options,
     order: Order = .interleaved,
-    inputs: *const inputs.Inputs,
+    inputs: *const fasta.Inputs,
     analysis: ?*overlap.Analysis = null,
     scratch: *spill.Scratch,
 };
@@ -695,7 +693,7 @@ pub const Result = struct {
     duplicates: ?overlap.DuplicateCounts = null,
 };
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *inputs.Failure) !Result {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *fasta.Failure) !Result {
     if (job.options.entrapment_copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
     const stdin_inputs = job.inputs.standardInputs();
     if (stdin_inputs > 0 and job.order == .@"targets-first") return error.TargetsFirstFromStdin;
@@ -717,7 +715,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         for ([_]bool{ true, false }) |target_side| {
             for (job.inputs.items(), 0..) |input, index| {
                 if (input.role == .decoy or (!target_side and input.role != .target)) continue;
-                var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
+                var opened = try fasta.open(allocator, io, job.inputs, index, .strict, failure);
                 defer opened.deinit();
                 while (opened.reader.next() catch |err| {
                     if (opened.failure(index)) |found| failure.* = found;
@@ -745,7 +743,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         if (entrapper) |*generator| try generator.begin();
         for (job.inputs.items(), 0..) |input, index| {
             if (input.role == .decoy) continue;
-            var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
+            var opened = try fasta.open(allocator, io, job.inputs, index, .strict, failure);
             defer opened.deinit();
             var failed: TaggedRecord = .{};
             writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed) catch |err| {
@@ -757,7 +755,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     }
     for (job.inputs.items(), 0..) |input, index| {
         if (input.role != .decoy) continue;
-        var opened = try inputs.open(allocator, io, job.inputs, index, .strict, failure);
+        var opened = try fasta.open(allocator, io, job.inputs, index, .strict, failure);
         defer opened.deinit();
         writeDecoyInput(&opened.reader, job.options.tag, output) catch |err| {
             if (opened.failure(index)) |found| failure.* = found;
@@ -772,12 +770,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     return result;
 }
 
-pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const inputs.Input, options: Options, order: Order, overlap_definition: ?[]const u8, set: ?*const Definition, result: Result) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
+pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, options: Options, order: Order, overlap_definition: ?[]const u8, set: ?*const Definition, result: Result) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
     const counts = result.counts;
     const uses_rule = options.method.usesRule() or options.entrapment_copies > 0;
     const rule = if (uses_rule) (options.profile orelse return error.MissingDecoyRule).canonical_id else null;
     const ReportInput = struct { path: []const u8, role: []const u8 };
-    var listed: [inputs.MAX_INPUTS]ReportInput = undefined;
+    var listed: [fasta.MAX_INPUTS]ReportInput = undefined;
     for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
         .schema = "zpx.decoy-report.v4",

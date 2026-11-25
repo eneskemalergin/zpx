@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-const residue = @import("../residue.zig");
+const fasta = @import("../fasta.zig");
 const rules = @import("../rules/rules.zig");
 
 pub const Error = error{
@@ -89,8 +89,8 @@ pub const SiteFinder = struct {
 
 const SIMD_CHUNK: usize = 32;
 const SimdBytes = @Vector(SIMD_CHUNK, u8);
-const K_SET = residue.Set.init("K");
-const KR_SET = residue.Set.init("KR");
+const K_SET = fasta.Set.init("K");
+const KR_SET = fasta.Set.init("KR");
 
 pub const Window = struct {
     start: usize,
@@ -1042,11 +1042,11 @@ const VectorContext = struct {
         return @intCast(self.pattern_count - 1);
     }
 
-    fn addSet(self: *VectorContext, set: residue.Set, shift: isize) ?u4 {
+    fn addSet(self: *VectorContext, set: fasta.Set, shift: isize) ?u4 {
         var negate = false;
         const list = ResidueList.of(set) orelse blk: {
             negate = true;
-            break :blk ResidueList.of(residue.ALL.without(set)) orelse return null;
+            break :blk ResidueList.of(fasta.ALL.without(set)) orelse return null;
         };
         var compares: u32 = 0;
         for (list.bytes[0..list.len]) |letter| compares |= @as(u32, 1) << (self.addCompare(shift, letter) orelse return null);
@@ -1153,8 +1153,8 @@ const ContextAnchor = struct {
     after: ResidueList,
 
     fn of(rule: rules.ContextRule) ?ContextAnchor {
-        var before = residue.Set{};
-        var after = residue.Set{};
+        var before = fasta.Set{};
+        var after = fasta.Set{};
         for (rule.alternatives) |alternative| {
             const match = &alternative.match;
             if (match.before.len == 0 and match.after.len == 0) return null;
@@ -1194,11 +1194,11 @@ const ContextAnchor = struct {
         return total;
     }
 
-    fn members(set: *const residue.Set) u32 {
+    fn members(set: *const fasta.Set) u32 {
         return set.count();
     }
 
-    fn addSet(into: *residue.Set, from: *const residue.Set) void {
+    fn addSet(into: *fasta.Set, from: *const fasta.Set) void {
         into.* = into.with(from.*);
     }
 };
@@ -1280,7 +1280,7 @@ const ResidueList = struct {
     bytes: [capacity]u8 = undefined,
     len: usize = 0,
 
-    fn of(set: residue.Set) ?ResidueList {
+    fn of(set: fasta.Set) ?ResidueList {
         if (set.count() > capacity) return null;
         var list: ResidueList = .{};
         var letters: [26]u8 = undefined;
@@ -1340,7 +1340,7 @@ fn findSitesSimdSets(rule: rules.PocketRule, cut: ResidueList, restrict: Residue
     return findSitesResidueGeneric(rule, sequence, out, pos, count);
 }
 
-fn scanResidueSets(direction: rules.Direction, cut: residue.Set, restrict: residue.Set, sequence: []const u8, out: []usize, from: usize, already: usize) usize {
+fn scanResidueSets(direction: rules.Direction, cut: fasta.Set, restrict: fasta.Set, sequence: []const u8, out: []usize, from: usize, already: usize) usize {
     var count = already;
     switch (direction) {
         .after => {
@@ -1374,19 +1374,19 @@ test "[unit] - [site finder]: plans a fixed scan for K and KR" {
 test "[unit] - [context kernel]: applies local rejection before alternatives" {
     const blocked = [_]rules.Pattern{
         .{
-            .before = &.{residue.Set.init("K")},
-            .after = &.{residue.Set.init("P")},
+            .before = &.{fasta.Set.init("K")},
+            .after = &.{fasta.Set.init("P")},
         },
     };
     const alternatives = [_]rules.ContextAlternative{
         .{
-            .match = .{ .before = &.{residue.Set.init("K")} },
+            .match = .{ .before = &.{fasta.Set.init("K")} },
             .reject = blocked[0..],
         },
         .{
             .match = .{
-                .before = &.{ residue.Set.init("K"), residue.Set.init("W") },
-                .after = &.{residue.Set.init("P")},
+                .before = &.{ fasta.Set.init("K"), fasta.Set.init("W") },
+                .after = &.{fasta.Set.init("P")},
             },
         },
     };
@@ -1457,8 +1457,8 @@ test "[property] - [residue kernel]: chunked set scans match the scalar scan" {
 
         const rule = rules.PocketRule{
             .direction = if (random.boolean()) .after else .before,
-            .cut = residue.Set.init(cut_bytes[0..cut_len]),
-            .restrict = residue.Set.init(restrict_bytes[0..restrict_len]),
+            .cut = fasta.Set.init(cut_bytes[0..cut_len]),
+            .restrict = fasta.Set.init(restrict_bytes[0..restrict_len]),
         };
         const want = scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence[0..len], &expected, 0, 0);
         const got = findSites(.{ .pockets = rule }, sequence[0..len], &actual);
@@ -1485,10 +1485,10 @@ test "[property] - [context sites]: the chunked, anchored, and per-bond paths ag
     }
     try std.testing.expectEqual(@as(usize, 31), vector_rules);
 
-    const p_set = [_]residue.Set{residue.Set.init("P")};
-    const not_p = [_]residue.Set{residue.ALL.without(residue.Set.init("P"))};
-    const k_set = [_]residue.Set{residue.Set.init("K")};
-    const r_set = [_]residue.Set{residue.Set.init("R")};
+    const p_set = [_]fasta.Set{fasta.Set.init("P")};
+    const not_p = [_]fasta.Set{fasta.ALL.without(fasta.Set.init("P"))};
+    const k_set = [_]fasta.Set{fasta.Set.init("K")};
+    const r_set = [_]fasta.Set{fasta.Set.init("R")};
     const complements = [_]rules.ContextRule{
         .{ .alternatives = &.{
             .{ .match = .{ .before = &k_set, .after = &not_p } },
@@ -1503,7 +1503,7 @@ fn expectContextPathsAgree(rule: rules.ContextRule, random: std.Random) !bool {
     var sequence: [300]u8 = undefined;
     var expected: [300]usize = undefined;
     var actual: [300]usize = undefined;
-    const alphabets = [_][]const u8{ residue.LETTERS, "DEKPRGW", "KRPWM", "DEVHQIL", "AFILMVYW" };
+    const alphabets = [_][]const u8{ fasta.LETTERS, "DEKPRGW", "KRPWM", "DEVHQIL", "AFILMVYW" };
     const vector = VectorContext.of(rule);
     const anchor = ContextAnchor.of(rule);
     for (0..300) |_| {

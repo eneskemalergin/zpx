@@ -8,7 +8,6 @@ pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("buil
     @compileError("build.zig.zon's version is not a semantic version");
 
 pub const fasta = @import("fasta.zig");
-pub const inputs = @import("inputs.zig");
 pub const rules = @import("rules/rules.zig");
 pub const rules_job = @import("rules/job.zig");
 pub const cleavage = @import("digest/cleavage.zig");
@@ -21,7 +20,6 @@ pub const mass = @import("mass.zig");
 pub const catalog = @import("catalog/catalog.zig");
 pub const mods = @import("mods/mods.zig");
 pub const mods_job = @import("mods/job.zig");
-pub const residue = @import("residue.zig");
 pub const random = @import("random.zig");
 pub const transform = @import("transform.zig");
 pub const decoy = @import("decoy/decoy.zig");

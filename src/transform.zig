@@ -7,12 +7,12 @@
 const std = @import("std");
 
 const random = @import("random.zig");
-const residue = @import("residue.zig");
+const fasta = @import("fasta.zig");
 const rules = @import("rules/rules.zig");
 
 pub const Cleavage = struct {
     side: rules.Direction,
-    residues: residue.Set,
+    residues: fasta.Set,
 };
 
 pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
@@ -30,7 +30,7 @@ pub fn cleavageOf(rule: rules.Rule) ?Cleavage {
                 side = this_side;
             }
             const chosen = side orelse return null;
-            var residues: residue.Set = .{};
+            var residues: fasta.Set = .{};
             for (context.alternatives) |alternative| {
                 const sets = if (chosen == .after) alternative.match.before else alternative.match.after;
                 if (sets.len == 0) return null;
@@ -51,7 +51,7 @@ pub const Cut = struct {
 
     const max_letters = 8;
 
-    pub fn init(set: residue.Set) Cut {
+    pub fn init(set: fasta.Set) Cut {
         var cut: Cut = .{ .table = @splat(false), .letters = @splat(0), .letter_count = 0, .vector = true };
         for (&cut.table, 0..) |*slot, byte| {
             slot.* = set.contains(@intCast(byte));
@@ -170,7 +170,7 @@ pub const Classes = struct {
         const Refinement = struct {
             of: [26]u8 = @splat(0),
 
-            fn refine(self: *@This(), members: residue.Set) void {
+            fn refine(self: *@This(), members: fasta.Set) void {
                 var keys: [26]u8 = undefined;
                 for (&keys, self.of, 0..) |*key, class, letter| key.* = class * 2 + @intFromBool(members.contains(@intCast('A' + letter)));
                 var next: [26]u8 = undefined;
@@ -215,10 +215,10 @@ pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, seed: u64, pos
     }
 }
 
-fn nearestWidth(sets: []const residue.Set) usize {
-    if (sets.len == 0) return residue.LETTERS.len + 1;
+fn nearestWidth(sets: []const fasta.Set) usize {
+    if (sets.len == 0) return fasta.LETTERS.len + 1;
     var width: usize = 0;
-    for (residue.LETTERS) |letter| width += @intFromBool(sets[0].contains(letter));
+    for (fasta.LETTERS) |letter| width += @intFromBool(sets[0].contains(letter));
     return width;
 }
 
@@ -257,11 +257,11 @@ test "[unit] - [transform]: reverse keeps the initiator only when asked and pres
 
 test "[unit] - [transform]: reverse-switch moves cleavage residues to their rule's side" {
     var out: [10]u8 = undefined;
-    const kr = Cut.init(residue.Set.init("KR"));
+    const kr = Cut.init(fasta.Set.init("KR"));
     reverseSwitch(&out, "AAKCCRDDEK", &kr, .after);
     try std.testing.expectEqualStrings("KEDRDCKCAA", &out);
 
-    const d = Cut.init(residue.Set.init("D"));
+    const d = Cut.init(fasta.Set.init("D"));
     reverseSwitch(out[0..8], "DAACDEEG", &d, .before);
     try std.testing.expectEqualStrings("GEECDAAD", out[0..8]);
 }

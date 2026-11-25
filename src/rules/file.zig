@@ -4,7 +4,7 @@
 const std = @import("std");
 
 const document = @import("../document.zig");
-const residue = @import("../residue.zig");
+const fasta = @import("../fasta.zig");
 const rules = @import("rules.zig");
 
 pub fn compile(
@@ -127,7 +127,7 @@ fn writePatterns(jw: anytype, patterns: []const Pattern) !void {
 }
 
 fn writePatternFields(jw: anytype, pattern: Pattern) !void {
-    for ([_][]const u8{ "before", "after" }, [_][]const residue.Set{ pattern.before, pattern.after }) |key, sets| {
+    for ([_][]const u8{ "before", "after" }, [_][]const fasta.Set{ pattern.before, pattern.after }) |key, sets| {
         try jw.objectField(key);
         try jw.beginArray();
         for (sets) |set| {
@@ -139,14 +139,14 @@ fn writePatternFields(jw: anytype, pattern: Pattern) !void {
     try jw.write(@tagName(pattern.anchor));
 }
 
-fn writeSet(jw: anytype, set: residue.Set) !void {
+fn writeSet(jw: anytype, set: fasta.Set) !void {
     var buffer: [26]u8 = undefined;
     var letters = std.Io.Writer.fixed(&buffer);
     writeLetters(&letters, set) catch unreachable;
     try jw.write(letters.buffered());
 }
 
-fn writeLetters(writer: *std.Io.Writer, set: residue.Set) std.Io.Writer.Error!void {
+fn writeLetters(writer: *std.Io.Writer, set: fasta.Set) std.Io.Writer.Error!void {
     var letter: u8 = 'A';
     while (letter <= 'Z') : (letter += 1) {
         if (set.contains(letter)) try writer.writeByte(letter);
@@ -162,7 +162,7 @@ const ResolveError = rules.ResolveError;
 const Rule = rules.Rule;
 
 const RULE_FILE_SCHEMA = "zpx.rule.v1";
-const RULE_FILE_ALPHABET = residue.LETTERS;
+const RULE_FILE_ALPHABET = fasta.LETTERS;
 const MAX_RULE_FILE_ALTERNATIVES: usize = 64;
 const MAX_RULE_FILE_PATTERNS: usize = 128;
 const MAX_RULE_FILE_WIDTH: usize = 8;
@@ -313,7 +313,7 @@ fn parsePocketRule(
     if (cut.len == 0) return invalidRuleField(diagnostic, "cut", "expected a nonempty residue set");
     try validateRuleResidues(cut, "cut", diagnostic);
     try validateRuleResidues(restrict, "restrict", diagnostic);
-    return .{ .pockets = .{ .direction = direction, .cut = residue.Set.init(cut), .restrict = residue.Set.init(restrict) } };
+    return .{ .pockets = .{ .direction = direction, .cut = fasta.Set.init(cut), .restrict = fasta.Set.init(restrict) } };
 }
 
 fn parseContextRule(
@@ -404,11 +404,11 @@ fn parseRuleSets(
     object: *const std.json.ObjectMap,
     key: []const u8,
     diagnostic: ?*document.Diagnostic,
-) (ResolveError || std.mem.Allocator.Error)![]const residue.Set {
+) (ResolveError || std.mem.Allocator.Error)![]const fasta.Set {
     const values = try ruleFileArray(object, key, false, diagnostic);
     if (values.len > MAX_RULE_FILE_WIDTH) return invalidRuleField(diagnostic, key, "expected at most 8 positions");
 
-    var sets: std.ArrayList(residue.Set) = .empty;
+    var sets: std.ArrayList(fasta.Set) = .empty;
     for (values, 0..) |*value, index| {
         errdefer |err| if (err == error.InvalidRuleFile) document.prependKey(diagnostic, key, index);
         try sets.append(allocator, try parseRuleSet(value, diagnostic));
@@ -416,12 +416,12 @@ fn parseRuleSets(
     return sets.toOwnedSlice(allocator);
 }
 
-fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*document.Diagnostic) ResolveError!residue.Set {
+fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*document.Diagnostic) ResolveError!fasta.Set {
     return switch (value.*) {
         .string => |include| blk: {
             if (include.len == 0) return invalidRuleField(diagnostic, null, "expected a nonempty residue set");
             try validateRuleResidues(include, null, diagnostic);
-            break :blk residue.Set.init(include);
+            break :blk fasta.Set.init(include);
         },
         .object => |object| blk: {
             try validateRuleFileKeys(&object, &.{ "include", "exclude" }, diagnostic);
@@ -430,7 +430,7 @@ fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*document.Diagnostic)
             if (include.len == 0) return invalidRuleField(diagnostic, "include", "expected a nonempty residue set");
             try validateRuleResidues(include, "include", diagnostic);
             try validateRuleResidues(exclude, "exclude", diagnostic);
-            break :blk residue.Set.init(include).without(residue.Set.init(exclude));
+            break :blk fasta.Set.init(include).without(fasta.Set.init(exclude));
         },
         else => invalidRuleField(diagnostic, null, "expected a residue string or an include/exclude object"),
     };
@@ -532,7 +532,7 @@ test "[unit] - [custom rule file]: compiles pockets into the canonical rule" {
     defer owned.deinit();
 
     try std.testing.expectEqualStrings("openms-trypsin", owned.profile().canonical_id);
-    try std.testing.expectEqualDeep(Rule{ .pockets = .{ .direction = .after, .cut = residue.Set.init("KRX"), .restrict = residue.Set.init("P") } }, owned.rule);
+    try std.testing.expectEqualDeep(Rule{ .pockets = .{ .direction = .after, .cut = fasta.Set.init("KRX"), .restrict = fasta.Set.init("P") } }, owned.rule);
 }
 
 test "[unit] - [custom rule file]: compiles fixed-width alternatives and exclusions" {
@@ -567,7 +567,7 @@ test "[unit] - [custom rule file]: compiles fixed-width alternatives and exclusi
             try std.testing.expectEqual(@as(usize, 1), context.alternatives[0].match.after.len);
             try std.testing.expect(
                 context.alternatives[0].match.after[0].eql(
-                    residue.ALL.without(residue.Set.init("PEDQKR")),
+                    fasta.ALL.without(fasta.Set.init("PEDQKR")),
                 ),
             );
         },

@@ -4,7 +4,7 @@
 const std = @import("std");
 
 const document = @import("../document.zig");
-const residue = @import("../residue.zig");
+const fasta = @import("../fasta.zig");
 pub const file = @import("file.zig");
 const catalog = @import("catalog.zig");
 
@@ -15,8 +15,8 @@ pub const Direction = enum {
 
 pub const PocketRule = struct {
     direction: Direction,
-    cut: residue.Set,
-    restrict: residue.Set = .{},
+    cut: fasta.Set,
+    restrict: fasta.Set = .{},
 };
 
 pub const PatternAnchor = enum {
@@ -25,8 +25,8 @@ pub const PatternAnchor = enum {
 };
 
 pub const Pattern = struct {
-    before: []const residue.Set = &.{},
-    after: []const residue.Set = &.{},
+    before: []const fasta.Set = &.{},
+    after: []const fasta.Set = &.{},
     anchor: PatternAnchor = .none,
 };
 
@@ -45,7 +45,7 @@ pub const Rule = union(enum) {
     context: ContextRule,
     no_cleavage,
 
-    pub fn forEachSet(self: Rule, context: anytype, comptime visit: fn (@TypeOf(context), residue.Set) void) void {
+    pub fn forEachSet(self: Rule, context: anytype, comptime visit: fn (@TypeOf(context), fasta.Set) void) void {
         switch (self) {
             .no_cleavage => {},
             .pockets => |rule| {
@@ -62,7 +62,7 @@ pub const Rule = union(enum) {
         }
     }
 
-    fn visitPattern(pattern: Pattern, context: anytype, comptime visit: fn (@TypeOf(context), residue.Set) void) void {
+    fn visitPattern(pattern: Pattern, context: anytype, comptime visit: fn (@TypeOf(context), fasta.Set) void) void {
         for (pattern.before) |set| visit(context, set);
         for (pattern.after) |set| visit(context, set);
     }
@@ -214,7 +214,7 @@ fn patternsEql(left: Pattern, right: Pattern) bool {
         setsEql(left.before, right.before) and setsEql(left.after, right.after);
 }
 
-fn setsEql(left: []const residue.Set, right: []const residue.Set) bool {
+fn setsEql(left: []const fasta.Set, right: []const fasta.Set) bool {
     if (left.len != right.len) return false;
     for (left, right) |left_set, right_set| {
         if (!left_set.eql(right_set)) return false;

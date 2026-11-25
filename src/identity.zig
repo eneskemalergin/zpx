@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-const residue = @import("residue.zig");
+const fasta = @import("fasta.zig");
 
 pub const Policy = enum {
     exact,
@@ -19,7 +19,7 @@ pub fn writeKey(out: []u8, peptide: []const u8) []const u8 {
     var bits = KeyBits{ .out = out, .at = peptide.len + 1 };
     var at: usize = 0;
     while (at + 8 <= peptide.len) : (at += 8) {
-        const folded = residue.foldWord(std.mem.readInt(u64, peptide[at..][0..8], .little));
+        const folded = fasta.foldWord(std.mem.readInt(u64, peptide[at..][0..8], .little));
         std.mem.writeInt(u64, out[at..][0..8], folded, .little);
         const differ = folded ^ (@as(u64, 'L') * 0x0101010101010101);
         const low7: u64 = 0x7f7f7f7f7f7f7f7f;
@@ -27,7 +27,7 @@ pub fn writeKey(out: []u8, peptide: []const u8) []const u8 {
         while (leucines != 0) : (leucines &= leucines - 1) bits.push(peptide[at + @ctz(leucines) / 8] == 'L');
     }
     for (peptide[at..], out[at..peptide.len]) |letter, *folded| {
-        folded.* = residue.foldLetter(letter);
+        folded.* = fasta.foldLetter(letter);
         if (folded.* == 'L') bits.push(letter == 'L');
     }
     out[peptide.len] = 0;
@@ -77,13 +77,13 @@ pub fn orderFolded(a: []const u8, b: []const u8) std.math.Order {
     const n = @min(a.len, b.len);
     var at: usize = 0;
     while (at + 8 <= n) : (at += 8) {
-        const x = residue.foldWord(std.mem.readInt(u64, a[at..][0..8], .big));
-        const y = residue.foldWord(std.mem.readInt(u64, b[at..][0..8], .big));
+        const x = fasta.foldWord(std.mem.readInt(u64, a[at..][0..8], .big));
+        const y = fasta.foldWord(std.mem.readInt(u64, b[at..][0..8], .big));
         if (x != y) return std.math.order(x, y);
     }
     while (at < n) : (at += 1) {
-        const x = residue.foldLetter(a[at]);
-        const y = residue.foldLetter(b[at]);
+        const x = fasta.foldLetter(a[at]);
+        const y = fasta.foldLetter(b[at]);
         if (x != y) return std.math.order(x, y);
     }
     return std.math.order(a.len, b.len);
@@ -97,15 +97,15 @@ pub fn orderFoldedThenBytes(a: []const u8, b: []const u8) std.math.Order {
         const x = std.mem.readInt(u64, a[at..][0..8], .big);
         const y = std.mem.readInt(u64, b[at..][0..8], .big);
         if (x == y) continue;
-        const fx = residue.foldWord(x);
-        const fy = residue.foldWord(y);
+        const fx = fasta.foldWord(x);
+        const fy = fasta.foldWord(y);
         if (fx != fy) return std.math.order(fx, fy);
         if (variant == .eq) variant = std.math.order(x, y);
     }
     while (at < n) : (at += 1) {
         if (a[at] == b[at]) continue;
-        const fx = residue.foldLetter(a[at]);
-        const fy = residue.foldLetter(b[at]);
+        const fx = fasta.foldLetter(a[at]);
+        const fy = fasta.foldLetter(b[at]);
         if (fx != fy) return std.math.order(fx, fy);
         if (variant == .eq) variant = std.math.order(a[at], b[at]);
     }
@@ -176,8 +176,8 @@ test "[unit] - [identity]: folded order reads I as L, by words and by bytes alik
     for (cases) |case| {
         var fa: [16]u8 = undefined;
         var fb: [16]u8 = undefined;
-        for (case[0], 0..) |letter, at| fa[at] = residue.foldLetter(letter);
-        for (case[1], 0..) |letter, at| fb[at] = residue.foldLetter(letter);
+        for (case[0], 0..) |letter, at| fa[at] = fasta.foldLetter(letter);
+        for (case[1], 0..) |letter, at| fb[at] = fasta.foldLetter(letter);
         const want = std.mem.order(u8, fa[0..case[0].len], fb[0..case[1].len]);
         try std.testing.expectEqual(want, orderFolded(case[0], case[1]));
         try std.testing.expectEqual(want.invert(), orderFolded(case[1], case[0]));
