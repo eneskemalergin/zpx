@@ -141,7 +141,7 @@ fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: [
         const sequence = protein.sequence;
         if (sequence.len == 0) continue;
         const sites_buffer = try allocator.alloc(usize, sequence.len);
-        const sites = sites_buffer[0..cleavage.findSites(settings.rule.rule, sequence, sites_buffer)];
+        const sites = sites_buffer[0..rules.findSites(settings.rule.rule, sequence, sites_buffer)];
         const initiator = settings.initiator_met and sequence.len >= 2 and sequence[0] == 'M';
         try placer.prepare(sequence);
         for (0..sequence.len) |start| {

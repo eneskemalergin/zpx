@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const fasta = @import("../fasta.zig");
+const fasta = @import("fasta.zig");
 const rules = @import("rules.zig");
 
 pub const CUSTOM = RuleDefinition{

@@ -11,7 +11,7 @@ const document = @import("document.zig");
 const identity = @import("identity.zig");
 const mass = @import("mass.zig");
 const mods = @import("mods.zig");
-const rules = @import("rules/rules.zig");
+const rules = @import("rules.zig");
 const transform = @import("transform.zig");
 
 pub const SCHEMA = "zpx.definition.v3";
@@ -286,7 +286,7 @@ pub fn parse(
     const profile = switch (rule_value) {
         .string => |name| rules.resolve(name) catch return invalid(diagnostic, "rule", "expected a supported profile name"),
         .object => blk: {
-            owned_rule = rules.file.compileValue(allocator, &rule_value, diagnostic) catch |err| switch (err) {
+            owned_rule = rules.compileValue(allocator, &rule_value, diagnostic) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     document.prependKey(diagnostic, "rule", null);

@@ -8,6 +8,7 @@ const cleavage = @import("cleavage.zig");
 const definition = @import("../definition.zig");
 const fasta = @import("../fasta.zig");
 const output = @import("../output.zig");
+const rules = @import("../rules.zig");
 const mass = @import("../mass.zig");
 const mods = @import("../mods.zig");
 
@@ -37,7 +38,7 @@ pub const Spans = struct {
     definition: *const Definition,
     window: ?mass.Window,
     sites_found: Sites,
-    finder: cleavage.SiteFinder,
+    finder: rules.SiteFinder,
     boundaries_buffer: std.ArrayList(usize) = .empty,
     end_boundaries: [2]usize = undefined,
     boundaries: []const usize = &.{},

@@ -8,7 +8,7 @@ const std = @import("std");
 
 const random = @import("random.zig");
 const fasta = @import("fasta.zig");
-const rules = @import("rules/rules.zig");
+const rules = @import("rules.zig");
 
 pub const Cleavage = struct {
     side: rules.Direction,

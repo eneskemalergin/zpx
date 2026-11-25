@@ -450,7 +450,7 @@ pub const command = struct {
         };
         const bytes = try readDocument(allocator, io, path, .rule_file, diagnostic);
         defer allocator.free(bytes);
-        owned.* = rules.file.compile(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
+        owned.* = rules.compile(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
             notePosition(diagnostic);
             return err;
         };
@@ -766,10 +766,8 @@ pub const rules_command = struct {
     //! Parses `zpx rules` arguments: list the profile catalog, explain one rule, or compare two rules
     //! on a FASTA input.
 
-    const compare = zpx.compare;
-    const definition = zpx.definition;
-    const job = zpx.rules_job;
     const rules = zpx.rules;
+    const definition = zpx.definition;
 
     pub fn run(
         allocator: std.mem.Allocator,
@@ -783,7 +781,7 @@ pub const rules_command = struct {
         const request = args.next() orelse return error.MissingRulesMode;
         if (std.mem.eql(u8, request, "--list")) {
             try args.requireEnd();
-            return job.writeCatalog(writer);
+            return rules.writeCatalog(writer);
         }
         if (std.mem.eql(u8, request, "--explain")) return explain(allocator, io, args, writer, diagnostic);
         if (std.mem.eql(u8, request, "--compare")) return compareRules(allocator, io, args, writer, diagnostic);
@@ -816,11 +814,11 @@ pub const rules_command = struct {
         const next = args.peek() orelse return error.MissingOptionValue;
         if (std.mem.startsWith(u8, next, "--")) {
             const request = try command.parseInspection(allocator, io, args, &owned_definition, diagnostic);
-            return job.writeExplanation(writer, request.definition.rule, if (request.from_file) request.definition else null);
+            return rules.writeExplanation(writer, request.definition.rule, if (request.from_file) request.definition else null);
         }
         const name = try args.requireValue();
         try args.requireEnd();
-        try job.writeExplanation(writer, try resolve(name, diagnostic), null);
+        try rules.writeExplanation(writer, try resolve(name, diagnostic), null);
     }
 
     fn compareRules(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *std.Io.Writer, diagnostic: ?*command.Diagnostic) !void {
@@ -838,11 +836,11 @@ pub const rules_command = struct {
         }
 
         var input: ?[]const u8 = null;
-        var format: ?compare.Format = null;
+        var format: ?rules.Format = null;
         while (args.next()) |arg| {
             if (std.mem.eql(u8, arg, "--format")) {
                 if (format != null) return error.RepeatedOption;
-                format = std.meta.stringToEnum(compare.Format, try args.requireValue()) orelse return error.InvalidFormat;
+                format = std.meta.stringToEnum(rules.Format, try args.requireValue()) orelse return error.InvalidFormat;
             } else if (arg.len > 1 and arg[0] == '-') {
                 return error.UnknownOption;
             } else {
@@ -853,7 +851,7 @@ pub const rules_command = struct {
         const path = input orelse return error.MissingInput;
         var opened = try command.openInput(allocator, io, path, 0, diagnostic);
         defer opened.deinit();
-        _ = compare.compareReader(allocator, &opened.reader, profiles[0], profiles[1], format orelse .tsv, writer) catch |err| {
+        _ = rules.compareReader(allocator, &opened.reader, profiles[0], profiles[1], format orelse .tsv, writer) catch |err| {
             command.recordInputFailure(&opened, path, err, diagnostic);
             return err;
         };

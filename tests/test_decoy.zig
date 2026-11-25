@@ -172,7 +172,7 @@ test "[property] - [decoy transforms]: random proteins keep length and compositi
             if (!keep or (len > 0 and s[0] == 'M')) try std.testing.expectEqualStrings(s, again[0..len]);
         }
 
-        const count = if (len == 0) 0 else cleavage.findSites(trypsin.rule, s, boundaries[1..]);
+        const count = if (len == 0) 0 else rules.findSites(trypsin.rule, s, boundaries[1..]);
         boundaries[0] = 0;
         boundaries[count + 1] = len;
         transform.pseudoReverse(&decoy_bytes, s, boundaries[0 .. count + 2], .after);
@@ -311,7 +311,7 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *random.Generator) !v
     defer scratch.deinit();
     var entrapper = try decoy.Entrapper.init(allocator, rule, 9, 1, &scratch, decoy.Entrapper.BLOOM_MAX_BITS);
     defer entrapper.deinit();
-    const finder = cleavage.SiteFinder.init(rule);
+    const finder = rules.SiteFinder.init(rule);
     var sequences: [80][400]u8 = undefined;
     var lens: [80]usize = undefined;
     for (&sequences, &lens, 0..) |*protein, *len, number| {
@@ -376,7 +376,7 @@ test "[regression] - [entrapment]: a rule file with more than 128 residue sets s
         break :blk text;
     };
     const document = "{\"schema\": \"zpx.rule.v1\", \"name\": \"many-sets\", \"kind\": \"context\", \"alphabet\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ\", \"boundary\": \"internal\", \"accept\": [" ++ accept ++ "], \"reject\": [{\"after\": [\"D\"]}]}";
-    var owned = try rules.file.compile(allocator, document, null);
+    var owned = try rules.compile(allocator, document, null);
     defer owned.deinit();
 
     const target = "MSGTAVLDEKPGHRLPWNQSTYVACDEFGIKPLMNPRSTVWYAGKLPDEMRSTVAGLPEKTGSAVNLLRDPWEQSKPLAHVTG";
@@ -390,7 +390,7 @@ test "[regression] - [entrapment]: a rule file with more than 128 residue sets s
     try entrapper.begin();
     const made = try entrapper.make(record, 1);
     try std.testing.expect(!std.mem.eql(u8, target, made));
-    const finder = cleavage.SiteFinder.init(owned.rule);
+    const finder = rules.SiteFinder.init(owned.rule);
     var target_sites: [target.len]usize = undefined;
     var made_sites: [target.len]usize = undefined;
     const target_count = finder.find(target, &target_sites);
@@ -521,7 +521,7 @@ fn shuffleWithinClassesWith(piece: []u8, classes: *const transform.Classes, gene
 }
 
 fn referenceEntrapment(rule: rules.Rule, seed: u64, target_side: *const NaiveSet, record: fasta.Record, copy: u8, out: []u8, counts: *decoy.EntrapmentCounts) !void {
-    const finder = cleavage.SiteFinder.init(rule);
+    const finder = rules.SiteFinder.init(rule);
     const classes = transform.Classes.init(rule);
     var sites: [200]usize = undefined;
     var positions: [200]u32 = undefined;
@@ -571,7 +571,7 @@ test "[property] - [entrapment]: every generated protein and count equals the se
         defer for (&files) |*file| file.deinit();
         var target_side: NaiveSet = .{};
         defer target_side.deinit(allocator);
-        var finder = cleavage.SiteFinder.init(profile.rule);
+        var finder = rules.SiteFinder.init(profile.rule);
         for (&files, 0..) |*file, which| {
             for (0..@as(usize, @intCast(generator.below(25)))) |number| {
                 var sequence: [60]u8 = undefined;

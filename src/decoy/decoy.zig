@@ -7,7 +7,7 @@ const cleavage = @import("../digest/cleavage.zig");
 const fasta = @import("../fasta.zig");
 const overlap = @import("../overlap.zig");
 const random = @import("../random.zig");
-const rules = @import("../rules/rules.zig");
+const rules = @import("../rules.zig");
 const spill = @import("../spill.zig");
 const transform = @import("../transform.zig");
 
@@ -103,7 +103,7 @@ pub const Decoyer = struct {
     options: Options,
     cleavage: transform.Cleavage = .{ .side = .after, .residues = .{} },
     cut: transform.Cut = .init(.{}),
-    finder: cleavage.SiteFinder = .init(.no_cleavage),
+    finder: rules.SiteFinder = .init(.no_cleavage),
     out: std.ArrayList(u8) = .empty,
     boundaries: std.ArrayList(usize) = .empty,
 
@@ -142,7 +142,7 @@ pub const Decoyer = struct {
 pub const Entrapper = struct {
     allocator: std.mem.Allocator,
     scratch: *spill.Scratch,
-    finder: cleavage.SiteFinder,
+    finder: rules.SiteFinder,
     classes: transform.Classes,
     seed: u64,
     copies: u8,
