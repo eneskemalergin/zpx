@@ -100,6 +100,15 @@ fn sortedCopy(buffer: []u8, bytes: []const u8) []u8 {
 
 // --- Tests ---
 
+fn findSites(finder: rules.SiteFinder, sequence: []const u8, out: []usize) usize {
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(std.testing.allocator);
+    const boundaries = finder.boundaries(std.testing.allocator, &found, sequence) catch @panic("out of memory");
+    const sites = boundaries[1 .. boundaries.len - 1];
+    @memcpy(out[0..sites.len], sites);
+    return sites.len;
+}
+
 test "[property] - [decoy transforms]: every rule-free and residue-set method equals its oracle on every short sequence" {
     const alphabet = "AKRDM";
     const max_len = 7;
@@ -156,7 +165,8 @@ test "[property] - [decoy transforms]: random proteins keep length and compositi
     var again: [600]u8 = undefined;
     var sorted_a: [600]u8 = undefined;
     var sorted_b: [600]u8 = undefined;
-    var boundaries: [602]usize = undefined;
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(std.testing.allocator);
     const trypsin = try rules.resolve("trypsin");
     const table = decoy.Cut.init(fasta.Set.init("KR"));
     for (0..3000) |_| {
@@ -171,13 +181,11 @@ test "[property] - [decoy transforms]: random proteins keep length and compositi
             if (!keep or (len > 0 and s[0] == 'M')) try std.testing.expectEqualStrings(s, again[0..len]);
         }
 
-        const count = if (len == 0) 0 else rules.findSites(trypsin.rule, s, boundaries[1..]);
-        boundaries[0] = 0;
-        boundaries[count + 1] = len;
-        decoy.pseudoReverse(&decoy_bytes, s, boundaries[0 .. count + 2], .after);
-        decoy.pseudoReverse(&again, decoy_bytes[0..len], boundaries[0 .. count + 2], .after);
+        const boundaries = try rules.SiteFinder.init(trypsin.rule).boundaries(std.testing.allocator, &found, s);
+        decoy.pseudoReverse(&decoy_bytes, s, boundaries, .after);
+        decoy.pseudoReverse(&again, decoy_bytes[0..len], boundaries, .after);
         try std.testing.expectEqualStrings(s, again[0..len]);
-        for (boundaries[1 .. count + 1]) |site| try std.testing.expectEqual(s[site - 1], decoy_bytes[site - 1]);
+        for (boundaries[1 .. boundaries.len - 1]) |site| try std.testing.expectEqual(s[site - 1], decoy_bytes[site - 1]);
 
         decoy.reverseSwitch(&decoy_bytes, s, &table, .after);
         try std.testing.expectEqualStrings(sortedCopy(&sorted_a, s), sortedCopy(&sorted_b, decoy_bytes[0..len]));
@@ -329,8 +337,8 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *decoy.Generator) !vo
         const record = fasta.Record{ .input = 0, .number = @intCast(number), .identifier = "P1", .description = "", .sequence = sequence[0..len] };
         const made = try entrapper.make(record, 1);
         try std.testing.expectEqual(len, made.len);
-        const a = if (len == 0) 0 else finder.find(sequence[0..len], &target_sites);
-        const b = if (len == 0) 0 else finder.find(made, &entrapment_sites);
+        const a = if (len == 0) 0 else findSites(finder, sequence[0..len], &target_sites);
+        const b = if (len == 0) 0 else findSites(finder, made, &entrapment_sites);
         try std.testing.expectEqualSlices(usize, target_sites[0..a], entrapment_sites[0..b]);
         var start: usize = 0;
         for (0..a + 1) |index| {
@@ -392,8 +400,8 @@ test "[regression] - [entrapment]: a rule file with more than 128 residue sets s
     const finder = rules.SiteFinder.init(owned.rule);
     var target_sites: [target.len]usize = undefined;
     var made_sites: [target.len]usize = undefined;
-    const target_count = finder.find(target, &target_sites);
-    try std.testing.expectEqualSlices(usize, target_sites[0..target_count], made_sites[0..finder.find(made, &made_sites)]);
+    const target_count = findSites(finder, target, &target_sites);
+    try std.testing.expectEqualSlices(usize, target_sites[0..target_count], made_sites[0..findSites(finder, made, &made_sites)]);
     var target_letters: [26]u32 = @splat(0);
     var made_letters: [26]u32 = @splat(0);
     for (target) |byte| target_letters[byte - 'A'] += 1;
@@ -525,7 +533,7 @@ fn referenceEntrapment(rule: rules.Rule, seed: u64, target_side: *const NaiveSet
     var sites: [200]usize = undefined;
     var positions: [200]u32 = undefined;
     const sequence = record.sequence;
-    const site_count = if (sequence.len == 0) 0 else finder.find(sequence, &sites);
+    const site_count = if (sequence.len == 0) 0 else findSites(finder, sequence, &sites);
     sites[site_count] = sequence.len;
     const copy_part = [_]u8{copy};
     const protein_seed = decoy.contentSeed(seed, &.{ "entrapment", &copy_part, record.identifier, sequence });
@@ -570,7 +578,7 @@ test "[property] - [entrapment]: every generated protein and count equals the se
         defer for (&files) |*file| file.deinit();
         var target_side: NaiveSet = .{};
         defer target_side.deinit(allocator);
-        var finder = rules.SiteFinder.init(profile.rule);
+        const finder = rules.SiteFinder.init(profile.rule);
         for (&files, 0..) |*file, which| {
             for (0..@as(usize, @intCast(generator.below(25)))) |number| {
                 var sequence: [60]u8 = undefined;
@@ -578,7 +586,7 @@ test "[property] - [entrapment]: every generated protein and count equals the se
                 for (sequence[0..len]) |*byte| byte.* = "AAGGLIK"[@intCast(generator.below(7))];
                 try file.writer.print(">{c}{d}\n{s}\n", .{ "TE"[which], number, sequence[0..len] });
                 var sites: [60]usize = undefined;
-                const count = if (len == 0) 0 else finder.find(sequence[0..len], &sites);
+                const count = if (len == 0) 0 else findSites(finder, sequence[0..len], &sites);
                 sites[count] = len;
                 var start: usize = 0;
                 for (sites[0 .. count + @intFromBool(len > 0)]) |end| {

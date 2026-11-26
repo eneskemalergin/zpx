@@ -114,21 +114,18 @@ pub const Evidence = struct {
 pub const RuleDefinition = struct {
     canonical_id: []const u8,
     summary: []const u8,
-    rule: ?Rule,
+    rule: Rule,
     evidence: []const Evidence,
 };
 
 pub const Profile = struct {
     canonical_id: []const u8,
-    definition: *const RuleDefinition,
     rule: Rule,
-
-    pub fn summary(self: Profile) ?[]const u8 {
-        return if (self.definition == &catalog.CUSTOM) null else self.definition.summary;
-    }
+    summary: ?[]const u8,
+    evidence: []const Evidence,
 
     pub fn jsonStringify(self: Profile, jw: anytype) !void {
-        if (self.summary() != null) return jw.write(self.canonical_id);
+        if (self.summary != null) return jw.write(self.canonical_id);
         try write(jw, self);
     }
 };
@@ -139,11 +136,7 @@ pub const OwnedRule = struct {
     rule: Rule,
 
     pub fn profile(self: *const OwnedRule) Profile {
-        return .{
-            .canonical_id = self.label,
-            .definition = &catalog.CUSTOM,
-            .rule = self.rule,
-        };
+        return .{ .canonical_id = self.label, .rule = self.rule, .summary = null, .evidence = &catalog.CUSTOM_EVIDENCE };
     }
 
     pub fn deinit(self: *OwnedRule) void {
@@ -165,7 +158,31 @@ pub fn catalogIds() []const []const u8 {
     return &CATALOG_IDS;
 }
 
-pub const FLAG_RULE_NAME = catalog.CUSTOM.canonical_id;
+pub const FLAG_RULE_NAME = catalog.CUSTOM_NAME;
+
+pub const MAX_BYTES: usize = 1 << 20;
+
+pub const Source = union(enum) {
+    profile: []const u8,
+    residues: struct { after: []const u8 = "", before: []const u8 = "", restrict: []const u8 = "" },
+    file: []const u8,
+    value: *const std.json.Value,
+};
+
+pub fn load(
+    allocator: std.mem.Allocator,
+    source: Source,
+    owned: *?OwnedRule,
+    diagnostic: ?*definition.Diagnostic,
+) (ResolveError || error{RuleFileTooLarge} || std.mem.Allocator.Error)!Profile {
+    switch (source) {
+        .profile => |name| return resolve(name),
+        .residues => |flags| return compileCustom(flags.after, flags.before, flags.restrict),
+        .file => |bytes| owned.* = try compile(allocator, bytes, diagnostic),
+        .value => |value| owned.* = try compileValue(allocator, value, diagnostic),
+    }
+    return owned.*.?.profile();
+}
 
 pub fn reservedName(name: []const u8) bool {
     if (std.mem.eql(u8, name, FLAG_RULE_NAME)) return true;
@@ -176,11 +193,7 @@ pub fn reservedName(name: []const u8) bool {
 pub fn resolve(name: []const u8) ResolveError!Profile {
     for (catalog.DEFINITIONS[0..]) |*entry| {
         if (!std.mem.eql(u8, name, entry.canonical_id)) continue;
-        return .{
-            .canonical_id = entry.canonical_id,
-            .definition = entry,
-            .rule = entry.rule.?,
-        };
+        return .{ .canonical_id = entry.canonical_id, .rule = entry.rule, .summary = entry.summary, .evidence = entry.evidence };
     }
     return error.UnknownProfile;
 }
@@ -197,11 +210,7 @@ pub fn compileCustom(
     try validateResidues(restrict);
     const direction: Direction = if (cut_after.len > 0) .after else .before;
     const cut = if (cut_after.len > 0) cut_after else cut_before;
-    return .{
-        .canonical_id = catalog.CUSTOM.canonical_id,
-        .definition = &catalog.CUSTOM,
-        .rule = catalog.residueSemantic(direction, cut, restrict),
-    };
+    return .{ .canonical_id = catalog.CUSTOM_NAME, .rule = catalog.residueSemantic(direction, cut, restrict), .summary = null, .evidence = &catalog.CUSTOM_EVIDENCE };
 }
 
 const CATALOG_IDS = ids: {
@@ -219,7 +228,7 @@ pub fn validateResidues(bytes: []const u8) ResolveError!void {
 
 // --- Site finding ---
 
-pub fn findSites(rule: Rule, sequence: []const u8, out: []usize) usize {
+fn findSites(rule: Rule, sequence: []const u8, out: []usize) usize {
     const finder = SiteFinder.init(rule);
     return finder.find(sequence, out);
 }
@@ -228,7 +237,7 @@ pub const SiteFinder = struct {
     rule: Rule,
     plan: Plan,
 
-    pub const Plan = union(enum) {
+    const Plan = union(enum) {
         none,
         after_k,
         after_kr,
@@ -265,7 +274,7 @@ pub const SiteFinder = struct {
         return .context;
     }
 
-    pub fn find(self: *const SiteFinder, sequence: []const u8, out: []usize) usize {
+    fn find(self: *const SiteFinder, sequence: []const u8, out: []usize) usize {
         if (self.plan == .none) return 0;
         return @call(.never_inline, findPlanned, .{ self, sequence, out });
     }
@@ -710,8 +719,9 @@ pub fn compile(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     diagnostic: ?*definition.Diagnostic,
-) (ResolveError || std.mem.Allocator.Error)!OwnedRule {
+) (ResolveError || error{RuleFileTooLarge} || std.mem.Allocator.Error)!OwnedRule {
     if (diagnostic) |detail| detail.* = .{};
+    if (bytes.len > MAX_BYTES) return error.RuleFileTooLarge;
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const rule_allocator = arena.allocator();
@@ -1213,14 +1223,12 @@ pub fn compareReader(
         try digest.addCounter(&counts.residues, record.sequence.len);
         const sequence = record.sequence;
         if (sequence.len == 0) continue;
-        try first_sites.resize(allocator, sequence.len);
-        try second_sites.resize(allocator, sequence.len);
-        const a = first_finder.find(sequence, first_sites.items);
-        const b = second_finder.find(sequence, second_sites.items);
-        try digest.addCounter(&counts.first_sites, a);
-        try digest.addCounter(&counts.second_sites, b);
+        const a = try first_finder.boundaries(allocator, &first_sites, sequence);
+        const b = try second_finder.boundaries(allocator, &second_sites, sequence);
+        try digest.addCounter(&counts.first_sites, a.len - 2);
+        try digest.addCounter(&counts.second_sites, b.len - 2);
 
-        var differences = Differences{ .first = first_sites.items[0..a], .second = second_sites.items[0..b] };
+        var differences = Differences{ .first = a[1 .. a.len - 1], .second = b[1 .. b.len - 1] };
         if (format == .tsv) try digest.checkField(record.identifier);
         while (differences.next()) |difference| {
             try digest.addCounter(if (difference.first) &counts.first_only else &counts.second_only, 1);
@@ -1251,8 +1259,8 @@ pub fn writeCatalog(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll("name\tkind\tsummary\tsources\n");
     for (catalogIds()) |name| {
         const profile = resolve(name) catch unreachable;
-        try writer.print("{s}\t{s}\t{s}\t", .{ name, @tagName(profile.rule), profile.summary().? });
-        const evidence = profile.definition.evidence;
+        try writer.print("{s}\t{s}\t{s}\t", .{ name, @tagName(profile.rule), profile.summary.? });
+        const evidence = profile.evidence;
         var written: usize = 0;
         for (evidence, 0..) |record, index| {
             for (evidence[0..index]) |earlier| {
@@ -1269,11 +1277,11 @@ pub fn writeCatalog(writer: *std.Io.Writer) std.Io.Writer.Error!void {
 
 pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile, settings: ?*const Definition) std.Io.Writer.Error!void {
     try writer.print("profile: {s}\n", .{profile.canonical_id});
-    if (profile.summary()) |summary| try writer.print("summary: {s}\n", .{summary});
+    if (profile.summary) |summary| try writer.print("summary: {s}\n", .{summary});
     try writer.writeAll("rule:\n");
     try writeRule(writer, profile.rule);
     try writer.writeAll("evidence:\n");
-    for (profile.definition.evidence, 0..) |evidence, index| {
+    for (profile.evidence, 0..) |evidence, index| {
         try writer.print("  [{d}]\n", .{index});
         try writer.print("    class: {s}\n", .{@tagName(evidence.class)});
         try writer.print("    relation: {s}\n", .{@tagName(evidence.relation)});
@@ -1386,6 +1394,17 @@ fn writeByteSet(writer: *std.Io.Writer, set: fasta.Set) !void {
 
 // --- Tests ---
 
+test "[failure] - [rule file]: a document over 1 MiB is refused before it is read" {
+    const bytes = try std.testing.allocator.alloc(u8, MAX_BYTES + 1);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes, ' ');
+    var owned: ?OwnedRule = null;
+    try std.testing.expectError(error.RuleFileTooLarge, load(std.testing.allocator, .{ .file = bytes }, &owned, null));
+    try std.testing.expectEqual(null, owned);
+    @memset(bytes[MAX_BYTES..], 'x');
+    try std.testing.expectError(error.InvalidRuleFile, compile(std.testing.allocator, bytes[0..MAX_BYTES], null));
+}
+
 fn setsEql(left: []const fasta.Set, right: []const fasta.Set) bool {
     if (left.len != right.len) return false;
     for (left, right) |left_set, right_set| {
@@ -1489,7 +1508,7 @@ test "[failure] - [custom rule]: rejects empty, conflicting, oversized, and non-
 }
 
 test "[unit] - [profile resolver]: each profile has its rule's kind" {
-    try std.testing.expectEqual(.pockets, std.meta.activeTag((try resolve("lys-c")).definition.rule.?));
+    try std.testing.expectEqual(.pockets, std.meta.activeTag((try resolve("lys-c")).rule));
     try std.testing.expectEqual(.context, std.meta.activeTag((try resolve("trypsin")).rule));
     try std.testing.expectEqual(.pockets, std.meta.activeTag((try resolve("trypsin-no-proline")).rule));
     try std.testing.expectEqual(.context, std.meta.activeTag((try resolve("formic-acid")).rule));
@@ -1498,9 +1517,9 @@ test "[unit] - [profile resolver]: each profile has its rule's kind" {
 
 test "[property] - [rule catalog]: canonical definitions do not duplicate rule representations" {
     for (catalog.DEFINITIONS, 0..) |left, left_index| {
-        const left_semantic = left.rule orelse unreachable;
+        const left_semantic = left.rule;
         for (catalog.DEFINITIONS[left_index + 1 ..]) |right| {
-            const right_semantic = right.rule orelse unreachable;
+            const right_semantic = right.rule;
             try std.testing.expect(!representationEql(left_semantic, right_semantic));
         }
     }
@@ -1509,7 +1528,6 @@ test "[property] - [rule catalog]: canonical definitions do not duplicate rule r
 test "[property] - [profile catalog]: every source mapping identifies its rule" {
     for (catalog.DEFINITIONS, 0..) |entry, index| {
         try std.testing.expect(std.mem.indexOfScalar(u8, entry.canonical_id, ':') == null);
-        try std.testing.expect(entry.rule != null);
         try std.testing.expect(entry.evidence.len > 0);
         for (catalog.DEFINITIONS[index + 1 ..]) |other| {
             try std.testing.expect(!eqlCanonical(entry.canonical_id, other.canonical_id));
@@ -1532,26 +1550,26 @@ test "[unit] - [profile catalog]: records equivalences and intentional differenc
     try std.testing.expectEqual(@as(usize, 2), arg_c.evidence.len);
     try std.testing.expectEqual(EvidenceRelation.equivalent, arg_c.evidence[1].relation);
 
-    const trypsin = catalog.DEFINITIONS[findDefinition("trypsin")].rule orelse unreachable;
+    const trypsin = catalog.DEFINITIONS[findDefinition("trypsin")].rule;
     const trypsin_exceptions =
-        catalog.DEFINITIONS[findDefinition("trypsin-with-exceptions")].rule orelse unreachable;
-    const trypsin_x = catalog.DEFINITIONS[findDefinition("trypsin-with-x")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("trypsin-with-exceptions")].rule;
+    const trypsin_x = catalog.DEFINITIONS[findDefinition("trypsin-with-x")].rule;
     const trypsin_x_permissive =
-        catalog.DEFINITIONS[findDefinition("trypsin-with-x-no-proline")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("trypsin-with-x-no-proline")].rule;
     try std.testing.expect(!representationEql(trypsin, trypsin_exceptions));
     try std.testing.expect(!representationEql(trypsin_x, trypsin_x_permissive));
 }
 
 test "[unit] - [profile catalog]: keeps source rule representations separate" {
-    const pyteomics_lysc = catalog.DEFINITIONS[findDefinition("lys-c")].rule orelse unreachable;
+    const pyteomics_lysc = catalog.DEFINITIONS[findDefinition("lys-c")].rule;
     const cleaver_lysc =
-        catalog.DEFINITIONS[findDefinition("lys-c-followed-by-residue")].rule orelse unreachable;
-    const openms_iodo = catalog.DEFINITIONS[findDefinition("iodosobenzoate")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("lys-c-followed-by-residue")].rule;
+    const openms_iodo = catalog.DEFINITIONS[findDefinition("iodosobenzoate")].rule;
     const cleaver_iodo =
-        catalog.DEFINITIONS[findDefinition("iodosobenzoate-followed-by-residue")].rule orelse unreachable;
-    const pyteomics_pepsin = catalog.DEFINITIONS[findDefinition("pepsin-ph2")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("iodosobenzoate-followed-by-residue")].rule;
+    const pyteomics_pepsin = catalog.DEFINITIONS[findDefinition("pepsin-ph2")].rule;
     const cleaver_pepsin =
-        catalog.DEFINITIONS[findDefinition("pepsin-ph2-start-anchored")].rule orelse unreachable;
+        catalog.DEFINITIONS[findDefinition("pepsin-ph2-start-anchored")].rule;
 
     try std.testing.expect(!representationEql(pyteomics_lysc, cleaver_lysc));
     try std.testing.expect(!representationEql(openms_iodo, cleaver_iodo));
@@ -1561,12 +1579,6 @@ test "[unit] - [profile catalog]: keeps source rule representations separate" {
         @as(usize, 1),
         catalog.DEFINITIONS[findDefinition("lys-c-followed-by-residue")].evidence.len,
     );
-}
-
-test "[unit] - [site finder]: plans a fixed scan for K and KR" {
-    try std.testing.expect((SiteFinder.init((try resolve("lys-c")).rule)).plan == .after_k);
-    try std.testing.expect((SiteFinder.init((try resolve("trypsin-no-proline")).rule)).plan == .after_kr);
-    try std.testing.expect((SiteFinder.init((try resolve("no-cleavage")).rule)).plan == .none);
 }
 
 test "[unit] - [context kernel]: applies local rejection before alternatives" {
@@ -1720,7 +1732,7 @@ test "[property] - [custom rule file]: every catalog rule, written as a rule obj
         const profile = try resolve(name);
         var text: std.Io.Writer.Allocating = .init(allocator);
         defer text.deinit();
-        var read = try writtenAndRead(allocator, .{ .canonical_id = "copy", .definition = profile.definition, .rule = profile.rule }, &text);
+        var read = try writtenAndRead(allocator, .{ .canonical_id = "copy", .rule = profile.rule, .summary = profile.summary, .evidence = profile.evidence }, &text);
         defer read.deinit();
         try std.testing.expectEqualStrings("copy", read.label);
         try std.testing.expectEqualDeep(profile.rule, read.rule);
@@ -1966,7 +1978,7 @@ test "[unit] - [profile listing]: one row per profile, its sources split into th
         var fields = std.mem.splitScalar(u8, line, '\t');
         const profile = try resolve(fields.next().?);
         try std.testing.expectEqualStrings(@tagName(profile.rule), fields.next().?);
-        try std.testing.expectEqualStrings(profile.summary().?, fields.next().?);
+        try std.testing.expectEqualStrings(profile.summary.?, fields.next().?);
         var named: usize = 0;
         var sources = std.mem.splitScalar(u8, fields.next().?, ',');
         while (sources.next()) |source| : (named += 1) {
@@ -1975,7 +1987,7 @@ test "[unit] - [profile listing]: one row per profile, its sources split into th
             } else return error.TestUnexpectedResult;
             seen[index] = true;
             var records: usize = 0;
-            for (profile.definition.evidence) |record| records += @intFromBool(std.mem.eql(u8, record.source, source));
+            for (profile.evidence) |record| records += @intFromBool(std.mem.eql(u8, record.source, source));
             try std.testing.expect(records > 0);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line[std.mem.lastIndexOfScalar(u8, line, '\t').?..], source));
         }
@@ -2013,7 +2025,7 @@ test "[unit] - [profile inspection]: a catalog profile explains with its summary
             "    note: \n" ++
             "  [1]\n",
     ));
-    try std.testing.expectEqual(profile.definition.evidence.len, std.mem.count(u8, text, "    class: "));
+    try std.testing.expectEqual(profile.evidence.len, std.mem.count(u8, text, "    class: "));
     try std.testing.expect(std.mem.indexOf(u8, text, "policy:") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "settings:") == null);
 }

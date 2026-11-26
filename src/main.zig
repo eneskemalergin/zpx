@@ -416,10 +416,10 @@ pub const command = struct {
             }
             if (self.custom()) {
                 if (self.profile_name != null) return error.ConflictingProfileRule;
-                return try rules.compileCustom(self.cut_after orelse "", self.cut_before orelse "", self.restrict orelse "");
+                return try rules.load(allocator, .{ .residues = .{ .after = self.cut_after orelse "", .before = self.cut_before orelse "", .restrict = self.restrict orelse "" } }, owned, null);
             }
             const name = self.profile_name orelse return null;
-            return rules.resolve(name) catch |err| {
+            return rules.load(allocator, .{ .profile = name }, owned, null) catch |err| {
                 if (diagnostic) |detail| detail.value = name;
                 return err;
             };
@@ -458,11 +458,10 @@ pub const command = struct {
         };
         const bytes = try readDocument(allocator, io, path, .rule_file, diagnostic);
         defer allocator.free(bytes);
-        owned.* = rules.compile(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
+        return rules.load(allocator, .{ .file = bytes }, owned, if (diagnostic) |detail| &detail.rule else null) catch |err| {
             notePosition(diagnostic);
             return err;
         };
-        return owned.*.?.profile();
     }
 
     pub fn loadDefinition(
@@ -622,8 +621,6 @@ pub const command = struct {
         return std.fmt.parseUnsigned(T, text, 10) catch error.InvalidValue;
     }
 
-    const MAX_RULE_FILE_BYTES: usize = 1 << 20;
-
     const Document = enum { rule_file, definition };
 
     fn readDocument(
@@ -641,7 +638,7 @@ pub const command = struct {
         DefinitionFileTooLarge,
     } || std.mem.Allocator.Error)![]u8 {
         const limit = switch (kind) {
-            .rule_file => MAX_RULE_FILE_BYTES,
+            .rule_file => rules.MAX_BYTES,
             .definition => definition.MAX_BYTES,
         };
         const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
@@ -805,7 +802,7 @@ pub const rules_command = struct {
         "\n" ++
         "--list writes the profile catalog as TSV: name; kind, as a rule file names it (pockets: cuts at listed residues, with optional blocking residues; context: cuts by patterns of several positions; no_cleavage); a one-line summary; and sources, the names of the sources the profile was checked against, separated by commas.\n" ++
         "--explain writes the compiled rule and one record per source: what the source says and how the rule agrees with it. A catalog profile also has a summary. With --definition, every digestion setting follows, defaults included, except that the mass window appears only when set, the fixed and variable modifications only when declared, max_variable only with a variable modification, and strict_sites only with any modification.\n" ++
-        "--compare reports the bonds of INPUT where exactly one of the two rules cuts. Each rule is a profile name, or a zpx.rule.v1 file path when it contains a slash or ends in .json; the two need different names.\n" ++
+        "--compare reports the bonds of INPUT where exactly one of the two rules cuts. Each rule is a profile name, or a zpx.rule.v1 file path when it ends in .json; the two need different names.\n" ++
         "INPUT is a FASTA path or - for standard input. --format defaults to tsv.\n" ++
         "TSV rows give the record, the identifier, the bond (zero-based: between residues bond - 1 and bond), the rule that cuts it, and up to four residues on each side of it.\n" ++
         "--format count writes one line: records, residues, first_sites and second_sites (each rule's sites), and first_only and second_only (the bonds only that rule cuts).\n" ++
@@ -834,7 +831,7 @@ pub const rules_command = struct {
         var profiles: [2]rules.Profile = undefined;
         for (&profiles, &owned) |*profile, *slot| {
             const text = args.next() orelse return error.MissingComparedRules;
-            profile.* = if (std.mem.indexOfScalar(u8, text, '/') != null or std.mem.endsWith(u8, text, ".json"))
+            profile.* = if (std.mem.endsWith(u8, text, ".json"))
                 try command.loadRuleFile(allocator, io, text, slot, diagnostic)
             else
                 try resolve(text, diagnostic);
@@ -2281,6 +2278,7 @@ test "[cli] - [rule comparison]: rejects incomplete and unknown requests with us
         .{ .args = &.{ "rules", "--compare", "trypsin" }, .message = "error: --compare takes two rules, then INPUT\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low" }, .message = "error: missing FASTA input\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "Trypsin", "tests/data/digest.fa" }, .message = "error: unknown digest profile: \"Trypsin\"\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "tests/data/digest.fa" }, .message = "error: unknown digest profile: \"tests/data/digest.fa\"\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "fasta" }, .message = "error: invalid output format\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "tsv", "--format", "count" }, .message = "error: repeated option: \"--format\"\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "tests/data/digest.fa" }, .message = "error: unexpected argument: \"tests/data/digest.fa\"\n" },

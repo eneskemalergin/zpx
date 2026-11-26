@@ -288,16 +288,13 @@ pub fn parse(
     var owned_rule: ?rules.OwnedRule = null;
     errdefer if (owned_rule) |*rule| rule.deinit();
     const profile = switch (rule_value) {
-        .string => |name| rules.resolve(name) catch return invalid(diagnostic, "rule", "expected a supported profile name"),
-        .object => blk: {
-            owned_rule = rules.compileValue(allocator, &rule_value, diagnostic) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    prependKey(diagnostic, "rule", null);
-                    return error.InvalidDefinitionFile;
-                },
-            };
-            break :blk owned_rule.?.profile();
+        .string => |name| rules.load(allocator, .{ .profile = name }, &owned_rule, null) catch return invalid(diagnostic, "rule", "expected a supported profile name"),
+        .object => rules.load(allocator, .{ .value = &rule_value }, &owned_rule, diagnostic) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                prependKey(diagnostic, "rule", null);
+                return error.InvalidDefinitionFile;
+            },
         },
         else => return invalid(diagnostic, "rule", "expected a profile name or a zpx.rule.v1 object"),
     };

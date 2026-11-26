@@ -6,20 +6,17 @@ const std = @import("std");
 const fasta = @import("fasta.zig");
 const rules = @import("rules.zig");
 
-pub const CUSTOM = RuleDefinition{
-    .canonical_id = "custom",
-    .summary = "user-supplied bounded rule",
-    .rule = null,
-    .evidence = &.{.{
-        .class = .project_owned,
-        .relation = .exact,
-        .source = "project",
-        .selector = "custom",
-        .revision = "zpx",
-        .expression = "bounded pockets, contexts, or no cleavage",
-        .note = "executable custom input; no comparator is implied",
-    }},
-};
+pub const CUSTOM_NAME = "custom";
+
+pub const CUSTOM_EVIDENCE = [_]Evidence{.{
+    .class = .project_owned,
+    .relation = .exact,
+    .source = "project",
+    .selector = "custom",
+    .revision = "zpx",
+    .expression = "bounded pockets, contexts, or no cleavage",
+    .note = "executable custom input; no comparator is implied",
+}};
 
 const ContextAlternative = rules.ContextAlternative;
 const Direction = rules.Direction;
@@ -498,7 +495,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
                 "pyteomics:trypsin",
                 "([KR](?=[^P]))|((?<=W)K(?=P))|((?<=M)R(?=P))",
                 .equivalent,
-                "root terminal policy is separate from Pyteomics wrapper behavior",
+                "zpx's terminal policy is separate from Pyteomics wrapper behavior",
             ),
             sageEvidence(
                 "sage:trypsin",
@@ -542,7 +539,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
                 "Trypsin/P",
                 "5.0.2",
                 "(?<=[KR])",
-                "root terminal policy is explicit",
+                "zpx's terminal policy is explicit",
             ),
             sageEvidence(
                 "sage:trypsin_p",
@@ -600,7 +597,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
                 "Lys-C",
                 "5.0.2",
                 "(?<=K)(?!P)",
-                "root terminal policy is explicit",
+                "zpx's terminal policy is explicit",
             ),
             sageEvidence(
                 "sage:lysc",
@@ -634,7 +631,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         "after R; no next-residue restriction",
         ARG_C_AFTER_R_SEMANTIC,
         &.{
-            cleaverEvidence("cleaver:arg-c proteinase", "R(?=\\w)", "root internal boundary normalizes \\w to A-Z"),
+            cleaverEvidence("cleaver:arg-c proteinase", "R(?=\\w)", "zpx's internal boundary normalizes \\w to A-Z"),
             cleaverEvidence("cleaver:clostripain", "R(?=\\w)", "same normalized semantic rule"),
         },
     ),
@@ -642,7 +639,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         "asp-n-before-d",
         "before D; no residue restriction",
         ASP_N_BEFORE_D_SEMANTIC,
-        &.{cleaverEvidence("cleaver:asp-n endopeptidase", "\\w(?=D)", "root internal boundary is explicit")},
+        &.{cleaverEvidence("cleaver:asp-n endopeptidase", "\\w(?=D)", "zpx's internal boundary is explicit")},
     ),
     define(
         "chymotrypsin-high",
@@ -663,7 +660,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         "cnbr-after-m",
         "after M; no next-residue restriction",
         CNBR_AFTER_M_SEMANTIC,
-        &.{cleaverEvidence("cleaver:cnbr", "M(?=\\w)", "root internal boundary normalizes \\w to A-Z")},
+        &.{cleaverEvidence("cleaver:cnbr", "M(?=\\w)", "zpx's internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "enterokinase",
@@ -705,7 +702,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         "lys-n-before-k",
         "before K; no residue restriction",
         LYSN_BEFORE_K_SEMANTIC,
-        &.{cleaverEvidence("cleaver:lysn", "\\w(?=K)", "root internal boundary is explicit")},
+        &.{cleaverEvidence("cleaver:lysn", "\\w(?=K)", "zpx's internal boundary is explicit")},
     ),
     define(
         "lysarginase",
@@ -717,7 +714,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         "neutrophil-elastase-after-av",
         "after A or V; no next-residue restriction",
         NEUTROPHIL_ELASTASE_AFTER_AV_SEMANTIC,
-        &.{cleaverEvidence("cleaver:neutrophil elastase", "[AV](?=\\w)", "root internal boundary normalizes \\w to A-Z")},
+        &.{cleaverEvidence("cleaver:neutrophil elastase", "[AV](?=\\w)", "zpx's internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "ntcb-before-c",
@@ -763,7 +760,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         "proteinase-k-after-aefiltvwy",
         "after AEFILTVWY; no next-residue restriction",
         PROTEINASE_K_AFTER_AEFILTVWY_SEMANTIC,
-        &.{cleaverEvidence("cleaver:proteinase k", "[AEFILTVWY](?=\\w)", "root internal boundary normalizes \\w to A-Z")},
+        &.{cleaverEvidence("cleaver:proteinase k", "[AEFILTVWY](?=\\w)", "zpx's internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "staphylococcal-peptidase-after-non-e",
@@ -796,7 +793,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         "caspase-1",
         "after D with FWYL-HAT context; block PEDQKR",
         CASPASE_1_SEMANTIC,
-        &.{cleaverEvidence("cleaver:caspase1", "(?<=[FWYL]\\w[HAT])D(?=[^PEDQKR])", "root internal boundary normalizes \\w to A-Z")},
+        &.{cleaverEvidence("cleaver:caspase1", "(?<=[FWYL]\\w[HAT])D(?=[^PEDQKR])", "zpx's internal boundary normalizes \\w to A-Z")},
     ),
     define(
         "caspase-2",
@@ -1050,7 +1047,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
             "unspecific cleavage",
             "(?<=[A-Z])",
             .exact,
-            "cutting sites match the enzyme table; root honors --missed, while OpenMS unspecific digestion allows all internal positions to be skipped",
+            "cutting sites match the enzyme table; zpx honors --missed, while OpenMS unspecific digestion allows all internal positions to be skipped",
         )},
     ),
     define(
@@ -1143,7 +1140,7 @@ fn peptideCutterEvidence(selector: []const u8, expression: []const u8) Evidence 
         .equivalent,
         "ExPASy PeptideCutter",
         selector,
-        "unversioned",
+        "live:2026-09-24",
         expression,
         "terminal cuts are excluded by the internal-boundary policy",
     );

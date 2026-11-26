@@ -98,7 +98,7 @@ fn expectSitePrefixes(resolved: rules.Profile, sequence: []const u8) !void {
         errdefer std.debug.print("profile={s}, length={d}, sequence={s}\n", .{
             resolved.canonical_id, length, sequence[0..length],
         });
-        const optimized_count = rules.findSites(resolved.rule, sequence[0..length], &optimized);
+        const optimized_count = findSites(resolved.rule, sequence[0..length], &optimized);
         const expected_count = scalarSites(resolved, sequence[0..length], &expected);
         try std.testing.expectEqualSlices(usize, expected[0..expected_count], optimized[0..optimized_count]);
     }
@@ -146,7 +146,7 @@ fn expectResiduePrefixes(
     var expected: [128]usize = undefined;
     for (0..sequence.len + 1) |length| {
         const prefix = sequence[0..length];
-        const optimized_count = rules.findSites(resolved.rule, prefix, &optimized);
+        const optimized_count = findSites(resolved.rule, prefix, &optimized);
         const expected_count = scalarResidueSites(direction, cut, restrict, prefix, &expected);
         try std.testing.expectEqualSlices(
             usize,
@@ -190,7 +190,7 @@ fn expectContextPrefixes(
     var expected: [128]usize = undefined;
     for (0..sequence.len + 1) |length| {
         const prefix = sequence[0..length];
-        const optimized_count = rules.findSites(resolved.rule, prefix, &optimized);
+        const optimized_count = findSites(resolved.rule, prefix, &optimized);
         const expected_count = scalar(prefix, &expected);
         try std.testing.expectEqualSlices(
             usize,
@@ -248,6 +248,15 @@ fn spanLessThan(_: void, left: digest.Window, right: digest.Window) bool {
 }
 
 // --- Tests ---
+
+fn findSites(rule: rules.Rule, sequence: []const u8, out: []usize) usize {
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(std.testing.allocator);
+    const boundaries = rules.SiteFinder.init(rule).boundaries(std.testing.allocator, &found, sequence) catch @panic("out of memory");
+    const sites = boundaries[1 .. boundaries.len - 1];
+    @memcpy(out[0..sites.len], sites);
+    return sites.len;
+}
 
 test "[integration] - [digest]: emits ordered coordinates and borrowed peptides" {
     var reader = std.Io.Reader.fixed(">protein description\nAAKRR\n");
@@ -1356,7 +1365,7 @@ test "[integration] - [digest profiles]: preserves semantic rule differences" {
     for (cases) |case| {
         var sites: [32]usize = undefined;
         const profile = try rules.resolve(case.name);
-        const count = rules.findSites(profile.rule, case.sequence, &sites);
+        const count = findSites(profile.rule, case.sequence, &sites);
         try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
     }
 }
@@ -1489,7 +1498,7 @@ test "[integration] - [digest profiles]: executes promoted source rules" {
     for (cases) |case| {
         const profile = try rules.resolve(case.name);
         var sites: [32]usize = undefined;
-        const count = rules.findSites(profile.rule, case.sequence, &sites);
+        const count = findSites(profile.rule, case.sequence, &sites);
         try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
     }
 }
@@ -1540,16 +1549,16 @@ test "[edge] - [digest profiles]: rejects excluded residues and incomplete conte
         errdefer std.debug.print("profile={s}, positive={s}\n", .{ case.name, case.positive });
         const profile = try rules.resolve(case.name);
         var sites: [8]usize = undefined;
-        const count = rules.findSites(profile.rule, case.positive, &sites);
+        const count = findSites(profile.rule, case.positive, &sites);
         try std.testing.expectEqualSlices(usize, &.{case.site}, sites[0..count]);
         for (case.negative) |sequence| {
-            try std.testing.expectEqual(@as(usize, 0), rules.findSites(profile.rule, sequence, &sites));
+            try std.testing.expectEqual(@as(usize, 0), findSites(profile.rule, sequence, &sites));
         }
         for (0..case.positive.len) |length| {
-            try std.testing.expectEqual(@as(usize, 0), rules.findSites(profile.rule, case.positive[0..length], &sites));
+            try std.testing.expectEqual(@as(usize, 0), findSites(profile.rule, case.positive[0..length], &sites));
         }
         for (1..case.positive.len) |start| {
-            try std.testing.expectEqual(@as(usize, 0), rules.findSites(profile.rule, case.positive[start..], &sites));
+            try std.testing.expectEqual(@as(usize, 0), findSites(profile.rule, case.positive[start..], &sites));
         }
     }
 }
@@ -1562,7 +1571,7 @@ test "[integration] - [caspase-8]: blocks the source rule excluded following res
         for ('A'..'Z' + 1) |residue| {
             sequence[4] = @intCast(residue);
             var sites: [5]usize = undefined;
-            const found = rules.findSites(profile.rule, &sequence, &sites);
+            const found = findSites(profile.rule, &sequence, &sites);
             const expected: []const usize = if (std.mem.indexOfScalar(u8, "PEDQKR", sequence[4]) == null) &.{4} else &.{};
             try std.testing.expectEqualSlices(usize, expected, sites[0..found]);
         }
@@ -1642,7 +1651,7 @@ fn expectGeneratedContext(
         count += 1;
     }
     var actual: [64]usize = undefined;
-    const found = rules.findSites(compiled, sequence, &actual);
+    const found = findSites(compiled, sequence, &actual);
     try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..found]);
 }
 
@@ -1728,7 +1737,7 @@ test "[integration] - [custom rule file]: documented examples produce the stated
         var owned = try rules.compile(std.testing.allocator, case.document, null);
         defer owned.deinit();
         var sites: [16]usize = undefined;
-        const count = rules.findSites(owned.rule, case.sequence, &sites);
+        const count = findSites(owned.rule, case.sequence, &sites);
         try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
     }
 }
@@ -1759,7 +1768,7 @@ test "[integration] - [custom rule file]: fixed contexts execute through the dig
 
     const profile = owned.profile();
     var sites: [16]usize = undefined;
-    const count = rules.findSites(profile.rule, "DMQDA", &sites);
+    const count = findSites(profile.rule, "DMQDA", &sites);
     try std.testing.expectEqualSlices(usize, &.{4}, sites[0..count]);
 }
 
@@ -1777,10 +1786,10 @@ test "[integration] - [custom rule file]: distinguishes local and global rejecti
         var owned = try rules.compile(std.testing.allocator, document, null);
         defer owned.deinit();
         var sites: [3]usize = undefined;
-        const count = rules.findSites(owned.rule, "WKP", &sites);
+        const count = findSites(owned.rule, "WKP", &sites);
         try std.testing.expectEqualSlices(usize, case.wkp_sites, sites[0..count]);
-        try std.testing.expectEqual(@as(usize, 0), rules.findSites(owned.rule, "AKP", &sites));
-        const ordinary_count = rules.findSites(owned.rule, "AKA", &sites);
+        try std.testing.expectEqual(@as(usize, 0), findSites(owned.rule, "AKP", &sites));
+        const ordinary_count = findSites(owned.rule, "AKA", &sites);
         try std.testing.expectEqualSlices(usize, &.{2}, sites[0..ordinary_count]);
     }
 }
@@ -1832,7 +1841,7 @@ test "[integration] - [custom rule file]: owns its label and contexts after inpu
     @memset(&document, 0xdd);
 
     var sites: [8]usize = undefined;
-    const count = rules.findSites(owned.rule, "AKADKA", &sites);
+    const count = findSites(owned.rule, "AKADKA", &sites);
     try std.testing.expectEqualSlices(usize, &.{2}, sites[0..count]);
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -2123,8 +2132,8 @@ test "[property] - [rule catalog]: source variants share internal cuts on litera
                     residue.* = 'A' + @as(u8, @intCast(value % 26));
                     value /= 26;
                 }
-                const left_count = rules.findSites(left.rule, sequence[0..length], &left_sites);
-                const right_count = rules.findSites(right.rule, sequence[0..length], &right_sites);
+                const left_count = findSites(left.rule, sequence[0..length], &left_sites);
+                const right_count = findSites(right.rule, sequence[0..length], &right_sites);
                 try std.testing.expectEqualSlices(usize, left_sites[0..left_count], right_sites[0..right_count]);
             }
         }
@@ -2193,17 +2202,17 @@ test "[integration] - [rule catalog]: fixed context and no-cleavage rules preser
     var sites: [64]usize = undefined;
     for (0..6) |length| {
         const sequence = "AKRPA"[0..@min(length, 5)];
-        const count = rules.findSites(no_cleavage.rule, sequence, &sites);
+        const count = findSites(no_cleavage.rule, sequence, &sites);
         try std.testing.expectEqual(@as(usize, 0), count);
     }
 
-    var count = rules.findSites(formic.rule, "ADBXXDPA", &sites);
+    var count = findSites(formic.rule, "ADBXXDPA", &sites);
     try std.testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5 }, sites[0..count]);
 
-    count = rules.findSites(proline.rule, "AKPAPHRXAP", &sites);
+    count = findSites(proline.rule, "AKPAPHRXAP", &sites);
     try std.testing.expectEqualSlices(usize, &.{ 3, 8 }, sites[0..count]);
 
-    count = rules.findSites(no_cleavage.rule, "AKRPA", &sites);
+    count = findSites(no_cleavage.rule, "AKRPA", &sites);
     try std.testing.expectEqual(@as(usize, 0), count);
 }
 
@@ -2252,8 +2261,8 @@ test "[unit] - [trypsin rules]: positive branches and exception precedence are d
     for (cases) |case| {
         var plain_sites: [8]usize = undefined;
         var exception_sites: [8]usize = undefined;
-        const plain_count = rules.findSites(plain.rule, case.sequence, &plain_sites);
-        const exception_count = rules.findSites(exceptions.rule, case.sequence, &exception_sites);
+        const plain_count = findSites(plain.rule, case.sequence, &plain_sites);
+        const exception_count = findSites(exceptions.rule, case.sequence, &exception_sites);
         try std.testing.expectEqualSlices(usize, case.plain_sites, plain_sites[0..plain_count]);
         try std.testing.expectEqualSlices(usize, case.exception_sites, exception_sites[0..exception_count]);
     }
@@ -2262,12 +2271,12 @@ test "[unit] - [trypsin rules]: positive branches and exception precedence are d
 test "[integration] - [custom rule]: compiles after and before residue programs" {
     const after = try rules.compileCustom("KR", "", "P");
     var after_sites: [16]usize = undefined;
-    const after_count = rules.findSites(after.rule, "AKPRAKR", &after_sites);
+    const after_count = findSites(after.rule, "AKPRAKR", &after_sites);
     try std.testing.expectEqualSlices(usize, &.{ 4, 6 }, after_sites[0..after_count]);
 
     const before = try rules.compileCustom("", "DP", "P");
     var before_sites: [16]usize = undefined;
-    const before_count = rules.findSites(before.rule, "ADPA", &before_sites);
+    const before_count = findSites(before.rule, "ADPA", &before_sites);
     try std.testing.expectEqualSlices(usize, &.{1}, before_sites[0..before_count]);
     try std.testing.expectEqualStrings("custom", before.canonical_id);
 }
@@ -2360,7 +2369,7 @@ test "[property] - [every profile]: sites match the definition on random sequenc
                     'A' + random.uintLessThan(u8, 26);
             }
             const want = oracleSites(profile.rule, sequence[0..len], &expected);
-            const got = rules.findSites(profile.rule, sequence[0..len], &actual);
+            const got = findSites(profile.rule, sequence[0..len], &actual);
             std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]) catch |err| {
                 std.debug.print("profile {s}, sequence {s}\n", .{ name, sequence[0..len] });
                 return err;
@@ -2974,7 +2983,7 @@ fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
     var actual: [MAX_FUZZ_SEQUENCE]usize = undefined;
     const rule = owned.profile().rule;
     const want = oracleSites(rule, sequence, &expected);
-    try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..rules.findSites(rule, sequence, &actual)]);
+    try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..findSites(rule, sequence, &actual)]);
 }
 
 fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {

@@ -140,8 +140,9 @@ fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: [
     for (proteins, 0..) |protein, record| {
         const sequence = protein.sequence;
         if (sequence.len == 0) continue;
-        const sites_buffer = try allocator.alloc(usize, sequence.len);
-        const sites = sites_buffer[0..rules.findSites(settings.rule.rule, sequence, sites_buffer)];
+        var site_buffer: std.ArrayList(usize) = .empty;
+        const bounds = try rules.SiteFinder.init(settings.rule.rule).boundaries(allocator, &site_buffer, sequence);
+        const sites = bounds[1 .. bounds.len - 1];
         const initiator = settings.initiator_met and sequence.len >= 2 and sequence[0] == 'M';
         try placer.prepare(sequence);
         for (0..sequence.len) |start| {

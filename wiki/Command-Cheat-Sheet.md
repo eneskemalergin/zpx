@@ -76,7 +76,7 @@ zpx rules --compare RULE RULE INPUT [--format tsv|count]
 | `--compare`           | the bonds where exactly one of two rules cuts |         |
 | `--format tsv\|count` | for `--compare`: the bonds, or the totals     | `tsv`   |
 
-`--explain --definition PATH` also prints the digestion settings; `mass`, `fixed`, `variable`, `max_variable`, and `strict_sites` print only when the file sets them. In `--compare`, each RULE is a profile name, or a rule file's path when it contains a slash or ends in `.json`.
+`--explain --definition PATH` also prints the digestion settings; `mass`, `fixed`, `variable`, `max_variable`, and `strict_sites` print only when the file sets them. In `--compare`, each RULE is a profile name, or a rule file's path when it ends in `.json`.
 
 - `--explain` refuses digestion options, such as `--missed` and `--format`.
 - The two rules of `--compare` need different names: `trypsin trypsin` is refused.

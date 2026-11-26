@@ -99,7 +99,7 @@ evidence:
     selector: pyteomics:trypsin
     revision: 5.0.2
     expression: ([KR](?=[^P]))|((?<=W)K(?=P))|((?<=M)R(?=P))
-    note: root terminal policy is separate from Pyteomics wrapper behavior
+    note: zpx's terminal policy is separate from Pyteomics wrapper behavior
   [1]
     class: peer_comparator
     relation: variant
