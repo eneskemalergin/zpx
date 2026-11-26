@@ -27,7 +27,6 @@ const Evidence = rules.Evidence;
 const EvidenceClass = rules.EvidenceClass;
 const EvidenceRelation = rules.EvidenceRelation;
 const Pattern = rules.Pattern;
-const PatternAnchor = rules.PatternAnchor;
 const Rule = rules.Rule;
 const RuleDefinition = rules.RuleDefinition;
 

@@ -217,70 +217,6 @@ pub fn validateResidues(bytes: []const u8) ResolveError!void {
     }
 }
 
-fn eqlCanonical(left: []const u8, right: []const u8) bool {
-    if (left.len != right.len) return false;
-    for (left, right) |left_byte, right_byte| {
-        if (std.ascii.toLower(left_byte) != std.ascii.toLower(right_byte)) return false;
-    }
-    return true;
-}
-
-fn patternsEql(left: Pattern, right: Pattern) bool {
-    return left.anchor == right.anchor and
-        setsEql(left.before, right.before) and setsEql(left.after, right.after);
-}
-
-fn setsEql(left: []const fasta.Set, right: []const fasta.Set) bool {
-    if (left.len != right.len) return false;
-    for (left, right) |left_set, right_set| {
-        if (!left_set.eql(right_set)) return false;
-    }
-    return true;
-}
-
-fn alternativesEql(left: []const ContextAlternative, right: []const ContextAlternative) bool {
-    if (left.len != right.len) return false;
-    for (left, right) |left_alternative, right_alternative| {
-        if (!patternsEql(left_alternative.match, right_alternative.match)) return false;
-        if (left_alternative.reject.len != right_alternative.reject.len) return false;
-        for (left_alternative.reject, right_alternative.reject) |left_pattern, right_pattern| {
-            if (!patternsEql(left_pattern, right_pattern)) return false;
-        }
-    }
-    return true;
-}
-
-fn representationEql(left: Rule, right: Rule) bool {
-    return switch (left) {
-        .no_cleavage => right == .no_cleavage,
-        .pockets => |left_rule| switch (right) {
-            .pockets => |right_rule| left_rule.direction == right_rule.direction and
-                left_rule.cut.eql(right_rule.cut) and left_rule.restrict.eql(right_rule.restrict),
-            else => false,
-        },
-        .context => |left_rule| switch (right) {
-            .context => |right_rule| alternativesEql(left_rule.alternatives, right_rule.alternatives) and
-                patternsEqlSlices(left_rule.reject, right_rule.reject),
-            else => false,
-        },
-    };
-}
-
-fn patternsEqlSlices(left: []const Pattern, right: []const Pattern) bool {
-    if (left.len != right.len) return false;
-    for (left, right) |left_pattern, right_pattern| {
-        if (!patternsEql(left_pattern, right_pattern)) return false;
-    }
-    return true;
-}
-
-fn findDefinition(canonical_id: []const u8) usize {
-    for (catalog.DEFINITIONS, 0..) |entry, index| {
-        if (std.mem.eql(u8, entry.canonical_id, canonical_id)) return index;
-    }
-    unreachable;
-}
-
 // --- Site finding ---
 
 pub fn findSites(rule: Rule, sequence: []const u8, out: []usize) usize {
@@ -1205,12 +1141,6 @@ fn validateRuleLabel(label: []const u8) ResolveError!void {
     }
 }
 
-fn writtenAndRead(allocator: std.mem.Allocator, profile: Profile, text: *std.Io.Writer.Allocating) !OwnedRule {
-    var jw: std.json.Stringify = .{ .writer = &text.writer };
-    try write(&jw, profile);
-    return compile(allocator, text.written(), null);
-}
-
 // --- Comparison ---
 
 pub const Format = enum {
@@ -1454,12 +1384,82 @@ fn writeByteSet(writer: *std.Io.Writer, set: fasta.Set) !void {
     try writer.writeByte(']');
 }
 
+// --- Tests ---
+
+fn setsEql(left: []const fasta.Set, right: []const fasta.Set) bool {
+    if (left.len != right.len) return false;
+    for (left, right) |left_set, right_set| {
+        if (!left_set.eql(right_set)) return false;
+    }
+    return true;
+}
+
+fn patternsEql(left: Pattern, right: Pattern) bool {
+    return left.anchor == right.anchor and
+        setsEql(left.before, right.before) and setsEql(left.after, right.after);
+}
+
+fn alternativesEql(left: []const ContextAlternative, right: []const ContextAlternative) bool {
+    if (left.len != right.len) return false;
+    for (left, right) |left_alternative, right_alternative| {
+        if (!patternsEql(left_alternative.match, right_alternative.match)) return false;
+        if (left_alternative.reject.len != right_alternative.reject.len) return false;
+        for (left_alternative.reject, right_alternative.reject) |left_pattern, right_pattern| {
+            if (!patternsEql(left_pattern, right_pattern)) return false;
+        }
+    }
+    return true;
+}
+
+fn patternsEqlSlices(left: []const Pattern, right: []const Pattern) bool {
+    if (left.len != right.len) return false;
+    for (left, right) |left_pattern, right_pattern| {
+        if (!patternsEql(left_pattern, right_pattern)) return false;
+    }
+    return true;
+}
+
+fn eqlCanonical(left: []const u8, right: []const u8) bool {
+    if (left.len != right.len) return false;
+    for (left, right) |left_byte, right_byte| {
+        if (std.ascii.toLower(left_byte) != std.ascii.toLower(right_byte)) return false;
+    }
+    return true;
+}
+
+fn representationEql(left: Rule, right: Rule) bool {
+    return switch (left) {
+        .no_cleavage => right == .no_cleavage,
+        .pockets => |left_rule| switch (right) {
+            .pockets => |right_rule| left_rule.direction == right_rule.direction and
+                left_rule.cut.eql(right_rule.cut) and left_rule.restrict.eql(right_rule.restrict),
+            else => false,
+        },
+        .context => |left_rule| switch (right) {
+            .context => |right_rule| alternativesEql(left_rule.alternatives, right_rule.alternatives) and
+                patternsEqlSlices(left_rule.reject, right_rule.reject),
+            else => false,
+        },
+    };
+}
+
+fn findDefinition(canonical_id: []const u8) usize {
+    for (catalog.DEFINITIONS, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.canonical_id, canonical_id)) return index;
+    }
+    unreachable;
+}
+
+fn writtenAndRead(allocator: std.mem.Allocator, profile: Profile, text: *std.Io.Writer.Allocating) !OwnedRule {
+    var jw: std.json.Stringify = .{ .writer = &text.writer };
+    try write(&jw, profile);
+    return compile(allocator, text.written(), null);
+}
+
 const SOURCES = [_][]const u8{
     "Bioconductor cleaver",  "ExPASy PeptideCutter", "OpenMS Enzymes.xml", "Pyteomics expasy_rules",
     "Pyteomics psims_rules", "Sage adapter",         "project",
 };
-
-// --- Tests ---
 
 test "[failure] - [profile resolver]: rejects source-qualified selectors" {
     for ([_][]const u8{

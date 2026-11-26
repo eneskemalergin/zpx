@@ -1,8 +1,8 @@
 //! What the decoy and check reports compare across a whole job, and when two peptides are one.
 //!
 //! - Peptide identity: the policies that decide when two peptides are one (`exact`, or `il`, which
-//!   reads I as L), and the canonical order of peptides under both. Peptides are compared by their residues,
-//!   never by hashes.
+//!   reads I as L), and the canonical order of peptides under both. Peptides are compared by their
+//!   residues, never by hashes.
 //! - Overlap and duplicates: the peptides of each role, every record digested under a set
 //!   definition and its distinct peptides grouped exactly in a `spill.Tally`, and the records
 //!   whose identifier or sequence repeats an earlier one's.
@@ -20,68 +20,6 @@ pub const Policy = enum {
     exact,
     il,
 };
-
-pub fn keyBytes(len: usize) usize {
-    return len + 1 + (len + 7) / 8;
-}
-
-pub fn writeKey(out: []u8, peptide: []const u8) []const u8 {
-    var bits = KeyBits{ .out = out, .at = peptide.len + 1 };
-    var at: usize = 0;
-    while (at + 8 <= peptide.len) : (at += 8) {
-        const folded = fasta.foldWord(std.mem.readInt(u64, peptide[at..][0..8], .little));
-        std.mem.writeInt(u64, out[at..][0..8], folded, .little);
-        const differ = folded ^ (@as(u64, 'L') * 0x0101010101010101);
-        const low7: u64 = 0x7f7f7f7f7f7f7f7f;
-        var leucines = ~(((differ & low7) +% low7) | differ) & 0x8080808080808080;
-        while (leucines != 0) : (leucines &= leucines - 1) bits.push(peptide[at + @ctz(leucines) / 8] == 'L');
-    }
-    for (peptide[at..], out[at..peptide.len]) |letter, *folded| {
-        folded.* = fasta.foldLetter(letter);
-        if (folded.* == 'L') bits.push(letter == 'L');
-    }
-    out[peptide.len] = 0;
-    return out[0..bits.finish()];
-}
-
-const KeyBits = struct {
-    out: []u8,
-    at: usize,
-    bits: u8 = 0,
-    bit: u8 = 0x80,
-
-    fn push(self: *KeyBits, leucine: bool) void {
-        if (leucine) self.bits |= self.bit;
-        self.bit >>= 1;
-        if (self.bit == 0) {
-            self.out[self.at] = self.bits;
-            self.at += 1;
-            self.bits = 0;
-            self.bit = 0x80;
-        }
-    }
-
-    fn finish(self: *KeyBits) usize {
-        if (self.bit != 0x80) {
-            self.out[self.at] = self.bits;
-            self.at += 1;
-        }
-        return self.at;
-    }
-};
-
-pub fn comparedLen(key: []const u8, policy: Policy) usize {
-    if (policy == .exact) return key.len;
-    var at: usize = 0;
-    while (at + 8 <= key.len) : (at += 8) {
-        const word = std.mem.readInt(u64, key[at..][0..8], .little);
-        const low7: u64 = 0x7f7f7f7f7f7f7f7f;
-        const zeros = ~(((word & low7) +% low7) | word) & 0x8080808080808080;
-        if (zeros != 0) return at + @ctz(zeros) / 8 + 1;
-    }
-    while (key[at] != 0) at += 1;
-    return at + 1;
-}
 
 pub fn orderFolded(a: []const u8, b: []const u8) std.math.Order {
     const n = @min(a.len, b.len);
@@ -121,20 +59,6 @@ pub fn orderFoldedThenBytes(a: []const u8, b: []const u8) std.math.Order {
     }
     if (a.len != b.len) return std.math.order(a.len, b.len);
     return variant;
-}
-
-pub fn orderBytes(a: []const u8, b: []const u8) std.math.Order {
-    const n = @min(a.len, b.len);
-    var at: usize = 0;
-    while (at + 8 <= n) : (at += 8) {
-        const x = std.mem.readInt(u64, a[at..][0..8], .big);
-        const y = std.mem.readInt(u64, b[at..][0..8], .big);
-        if (x != y) return std.math.order(x, y);
-    }
-    while (at < n) : (at += 1) {
-        if (a[at] != b[at]) return std.math.order(a[at], b[at]);
-    }
-    return std.math.order(a.len, b.len);
 }
 
 // --- Overlap and duplicates ---
@@ -201,23 +125,14 @@ pub const Analysis = struct {
 
 fn peptideHash(peptide: []const u8) u64 {
     var folded: [FOLD_CHUNK]u8 = undefined;
-    if (peptide.len <= FOLD_CHUNK) return std.hash.Wyhash.hash(0, fold(&folded, peptide));
+    if (peptide.len <= FOLD_CHUNK) return std.hash.Wyhash.hash(0, fasta.foldInto(&folded, peptide));
     var hasher = std.hash.Wyhash.init(0);
     var at: usize = 0;
-    while (at < peptide.len) : (at += FOLD_CHUNK) hasher.update(fold(&folded, peptide[at..@min(at + FOLD_CHUNK, peptide.len)]));
+    while (at < peptide.len) : (at += FOLD_CHUNK) hasher.update(fasta.foldInto(&folded, peptide[at..@min(at + FOLD_CHUNK, peptide.len)]));
     return hasher.final();
 }
 
 const FOLD_CHUNK = 64;
-
-fn fold(out: *[FOLD_CHUNK]u8, letters: []const u8) []const u8 {
-    var at: usize = 0;
-    while (at + 8 <= letters.len) : (at += 8) {
-        std.mem.writeInt(u64, out[at..][0..8], fasta.foldWord(std.mem.readInt(u64, letters[at..][0..8], .little)), .little);
-    }
-    for (letters[at..], out[at..letters.len]) |letter, *into| into.* = fasta.foldLetter(letter);
-    return out[0..letters.len];
-}
 
 const PeptideState = struct {
     roles: u8 = 0,
@@ -641,43 +556,23 @@ fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: u
 
 // --- Tests ---
 
-test "[property] - [identity]: key order is the canonical order, and each policy's compared bytes decide its equality" {
+test "[property] - [identity]: the folded order is the order of the residues with I read as L" {
     var prng = std.Random.DefaultPrng.init(0x1d3);
     const random = prng.random();
-    var peptides: [300][12]u8 = undefined;
-    var lens: [300]usize = undefined;
-    var keys: [300][keyBytes(12)]u8 = undefined;
-    var key_lens: [300]usize = undefined;
-    for (&peptides, &lens, &keys, &key_lens) |*peptide, *len, *key, *key_len| {
-        len.* = random.uintAtMost(usize, 12);
-        for (peptide[0..len.*]) |*letter| letter.* = "IILLAKY"[random.uintLessThan(usize, 7)];
-        key_len.* = writeKey(key, peptide[0..len.*]).len;
-    }
-    for (0..peptides.len) |i| {
-        const a = peptides[i][0..lens[i]];
-        const a_key = keys[i][0..key_lens[i]];
-        for (0..peptides.len) |j| {
-            const b = peptides[j][0..lens[j]];
-            const b_key = keys[j][0..key_lens[j]];
-            const folded = orderFolded(a, b);
-            const canonical = if (folded != .eq) folded else orderBytes(a, b);
-            try std.testing.expectEqual(canonical, std.mem.order(u8, a_key, b_key));
-            const il_len = comparedLen(a_key, .il);
-            try std.testing.expectEqual(folded == .eq, il_len == comparedLen(b_key, .il) and std.mem.eql(u8, a_key[0..il_len], b_key[0..il_len]));
-            try std.testing.expectEqual(std.mem.eql(u8, a, b), std.mem.eql(u8, a_key[0..comparedLen(a_key, .exact)], b_key[0..comparedLen(b_key, .exact)]));
+    var a: [24]u8 = undefined;
+    var b: [24]u8 = undefined;
+    var folded_a: [24]u8 = undefined;
+    var folded_b: [24]u8 = undefined;
+    for (0..20_000) |_| {
+        const a_len = random.uintAtMost(usize, a.len);
+        const b_len = random.uintAtMost(usize, b.len);
+        for (a[0..a_len]) |*letter| letter.* = "IILLAKY"[random.uintLessThan(usize, 7)];
+        for (b[0..b_len], 0..) |*letter, at| {
+            letter.* = if (at < a_len and random.uintLessThan(u8, 8) != 0) a[at] else "IILLAKY"[random.uintLessThan(usize, 7)];
         }
-    }
-}
-
-test "[unit] - [identity]: byte order compares by words and by bytes alike" {
-    const cases = [_][2][]const u8{
-        .{ "", "" },                 .{ "A", "" },                 .{ "PEPTIDEK", "PEPTIDEK" },
-        .{ "PEPTIDEK", "PEPTIDER" }, .{ "PEPTIDEKA", "PEPTIDEK" }, .{ "AAAAAAAAAAAB", "AAAAAAAAAAAA" },
-        .{ "Z", "AAAAAAAAA" },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqual(std.mem.order(u8, case[0], case[1]), orderBytes(case[0], case[1]));
-        try std.testing.expectEqual(std.mem.order(u8, case[1], case[0]), orderBytes(case[1], case[0]));
+        for (a[0..a_len], folded_a[0..a_len]) |letter, *into| into.* = fasta.foldLetter(letter);
+        for (b[0..b_len], folded_b[0..b_len]) |letter, *into| into.* = fasta.foldLetter(letter);
+        try std.testing.expectEqual(std.mem.order(u8, folded_a[0..a_len], folded_b[0..b_len]), orderFolded(a[0..a_len], b[0..b_len]));
     }
 }
 
@@ -711,7 +606,7 @@ test "[property] - [identity]: the one-pass order is the folded order, then the 
             letter.* = if (at < a_len and random.uintLessThan(u8, 8) != 0) a[at] else "ILKA"[random.uintLessThan(usize, 4)];
         }
         const folded = orderFolded(a[0..a_len], b[0..b_len]);
-        const expected = if (folded != .eq) folded else orderBytes(a[0..a_len], b[0..b_len]);
+        const expected = if (folded != .eq) folded else std.mem.order(u8, a[0..a_len], b[0..b_len]);
         try std.testing.expectEqual(expected, orderFoldedThenBytes(a[0..a_len], b[0..b_len]));
     }
 }

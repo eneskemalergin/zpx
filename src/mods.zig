@@ -305,25 +305,6 @@ fn run(comptime T: type, items: []const T, run_ends: []const u16, index: usize) 
     return items[start..run_ends[index]];
 }
 
-fn scaledTenths(text: []const u8) i128 {
-    var rest = text;
-    const negative = rest[0] == '-';
-    if (negative) rest = rest[1..];
-    var value: i128 = 0;
-    var decimals: ?usize = null;
-    for (rest) |byte| {
-        if (byte == '.') {
-            decimals = 0;
-            continue;
-        }
-        value = value * 10 + (byte - '0');
-        if (decimals) |*places| places.* += 1;
-    }
-    var places = decimals orelse 0;
-    while (places < 10) : (places += 1) value *= 10;
-    return if (negative) -value else value;
-}
-
 // --- Modifications ---
 
 fn sameEnd(position: Position) [2]Position {
@@ -1348,6 +1329,25 @@ fn writeSites(record: Record, writer: *std.Io.Writer) std.Io.Writer.Error!void {
 }
 
 // --- Tests ---
+
+fn scaledTenths(text: []const u8) i128 {
+    var rest = text;
+    const negative = rest[0] == '-';
+    if (negative) rest = rest[1..];
+    var value: i128 = 0;
+    var decimals: ?usize = null;
+    for (rest) |byte| {
+        if (byte == '.') {
+            decimals = 0;
+            continue;
+        }
+        value = value * 10 + (byte - '0');
+        if (decimals) |*places| places.* += 1;
+    }
+    var places = decimals orelse 0;
+    while (places < 10) : (places += 1) value *= 10;
+    return if (negative) -value else value;
+}
 
 test "[unit] - [unimod]: Unimod's element table holds every element zpx's table names" {
     for (std.enums.values(mass.Element)) |element| {

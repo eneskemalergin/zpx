@@ -84,6 +84,15 @@ pub inline fn foldWord(word: u64) u64 {
     return word ^ ((is_i >> 7) * ('I' ^ 'L'));
 }
 
+pub fn foldInto(out: []u8, letters: []const u8) []u8 {
+    var at: usize = 0;
+    while (at + 8 <= letters.len) : (at += 8) {
+        std.mem.writeInt(u64, out[at..][0..8], foldWord(std.mem.readInt(u64, letters[at..][0..8], .little)), .little);
+    }
+    for (out[at..letters.len], letters[at..]) |*into, letter| into.* = foldLetter(letter);
+    return out[0..letters.len];
+}
+
 // --- Records ---
 
 pub const Record = struct {
@@ -796,6 +805,20 @@ pub fn open(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index
 const READ_BYTES = 64 << 10;
 
 // --- Tests ---
+
+test "[property] - [residue folding]: foldInto folds every letter as foldLetter does, at every length" {
+    var prng = std.Random.DefaultPrng.init(0xf01d);
+    const random = prng.random();
+    var letters: [40]u8 = undefined;
+    var out: [40]u8 = undefined;
+    for (0..2_000) |_| {
+        const len = random.uintAtMost(usize, letters.len);
+        for (letters[0..len]) |*letter| letter.* = "ILKAIJ"[random.uintLessThan(usize, 6)];
+        const folded = foldInto(&out, letters[0..len]);
+        try std.testing.expectEqual(len, folded.len);
+        for (letters[0..len], folded) |letter, into| try std.testing.expectEqual(foldLetter(letter), into);
+    }
+}
 
 test "[property] - [residue]: a word folds as its letters do" {
     var prng = std.Random.DefaultPrng.init(0xf01d);

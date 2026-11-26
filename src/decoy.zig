@@ -547,7 +547,7 @@ pub const Entrapper = struct {
     pub fn addTargetSide(self: *Entrapper, sequence: []const u8) !void {
         if (self.stage != .target_side) return error.TargetSideAfterEntrapment;
         const sites = try self.findSites(sequence);
-        const folded = foldAll(try self.prepare(sequence.len), sequence);
+        const folded = fasta.foldInto(try self.prepare(sequence.len), sequence);
         self.pending.clearRetainingCapacity();
         var start: usize = 0;
         for (sites, 0..) |end, k| {
@@ -584,7 +584,7 @@ pub const Entrapper = struct {
                 self.counts.pieces += 1;
                 self.draw(out[start..end], protein_seed, k, 1);
             }
-            const folded = foldAll(folded_buffer, out);
+            const folded = fasta.foldInto(folded_buffer, out);
             self.pending.clearRetainingCapacity();
             start = 0;
             for (sites, 0..) |end, k| {
@@ -786,15 +786,6 @@ pub const Entrapper = struct {
         position[6] = copy;
         std.mem.writeInt(u32, position[7..11], @intCast(k), .big);
         return position;
-    }
-
-    fn foldAll(out: []u8, sequence: []const u8) []u8 {
-        var at: usize = 0;
-        while (at + 8 <= sequence.len) : (at += 8) {
-            std.mem.writeInt(u64, out[at..][0..8], fasta.foldWord(std.mem.readInt(u64, sequence[at..][0..8], .little)), .little);
-        }
-        for (out[at..sequence.len], sequence[at..]) |*into, letter| into.* = fasta.foldLetter(letter);
-        return out[0..sequence.len];
     }
 
     fn fold(out: []u8, piece: []const u8) []u8 {

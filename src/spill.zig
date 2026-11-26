@@ -85,14 +85,6 @@ pub fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: a
 
 pub const SMALL_RADIX = 32;
 
-pub fn radixAlloc(allocator: std.mem.Allocator, comptime T: type, comptime digit_bits: comptime_int, items: []T, comptime keyOf: anytype) error{OutOfMemory}!void {
-    const scratch = try allocator.alloc(T, items.len);
-    defer allocator.free(scratch);
-    const counts = try allocator.alloc(u32, 1 << digit_bits);
-    defer allocator.free(counts);
-    radix(T, digit_bits, items, scratch, counts, keyOf);
-}
-
 pub fn introsort(comptime T: type, items: []T, ordering: anytype) void {
     if (items.len < 2) return;
     introsortDepth(T, items, ordering, 2 * std.math.log2_int(usize, items.len));
@@ -546,7 +538,7 @@ pub const Reader = struct {
             if (cursor.done) continue;
             self.heap[self.size] = @intCast(index);
             self.size += 1;
-            self.siftUp(self.size - 1);
+            siftUp(self, self.size - 1);
         }
         return self;
     }
@@ -579,7 +571,7 @@ pub const Reader = struct {
                 self.size -= 1;
                 self.heap[0] = self.heap[self.size];
             }
-            if (self.size > 0) self.siftDown(0);
+            if (self.size > 0) siftDown(self, 0);
         }
         if (self.size == 0) return null;
         const top = self.heap[0];
@@ -592,29 +584,6 @@ pub const Reader = struct {
         const second = self.prefixes[b];
         if (first != second) return first < second;
         return order(self.cursors[a].record, self.cursors[b].record) == .lt;
-    }
-
-    fn siftUp(self: *Reader, start: usize) void {
-        var at = start;
-        while (at > 0) {
-            const parent = (at - 1) / 2;
-            if (!self.less(self.heap[at], self.heap[parent])) break;
-            std.mem.swap(u32, &self.heap[at], &self.heap[parent]);
-            at = parent;
-        }
-    }
-
-    fn siftDown(self: *Reader, start: usize) void {
-        var at = start;
-        while (true) {
-            var smallest = at;
-            for ([_]usize{ 2 * at + 1, 2 * at + 2 }) |child| {
-                if (child < self.size and self.less(self.heap[child], self.heap[smallest])) smallest = child;
-            }
-            if (smallest == at) return;
-            std.mem.swap(u32, &self.heap[at], &self.heap[smallest]);
-            at = smallest;
-        }
     }
 };
 
@@ -769,7 +738,7 @@ pub const PairReader = struct {
             if (cursor.done) continue;
             self.heap[self.size] = @intCast(index);
             self.size += 1;
-            self.siftUp(self.size - 1);
+            siftUp(self, self.size - 1);
         }
         return self;
     }
@@ -798,7 +767,7 @@ pub const PairReader = struct {
             self.size -= 1;
             self.heap[0] = self.heap[self.size];
         }
-        if (self.size > 0) self.siftDown(0);
+        if (self.size > 0) siftDown(self, 0);
         return pair;
     }
 
@@ -806,29 +775,6 @@ pub const PairReader = struct {
         const first = self.cursors[a].pair.key;
         const second = self.cursors[b].pair.key;
         return first < second or (first == second and a < b);
-    }
-
-    fn siftUp(self: *PairReader, start: usize) void {
-        var at = start;
-        while (at > 0) {
-            const parent = (at - 1) / 2;
-            if (!self.less(self.heap[at], self.heap[parent])) break;
-            std.mem.swap(u32, &self.heap[at], &self.heap[parent]);
-            at = parent;
-        }
-    }
-
-    fn siftDown(self: *PairReader, start: usize) void {
-        var at = start;
-        while (true) {
-            var smallest = at;
-            for ([_]usize{ 2 * at + 1, 2 * at + 2 }) |child| {
-                if (child < self.size and self.less(self.heap[child], self.heap[smallest])) smallest = child;
-            }
-            if (smallest == at) return;
-            std.mem.swap(u32, &self.heap[at], &self.heap[smallest]);
-            at = smallest;
-        }
     }
 };
 
@@ -883,25 +829,10 @@ pub const Spool = struct {
                 self.len += len;
                 return offset;
             }
-            try self.openRun();
+            try openRun(self);
         }
         self.len += try self.run.?.parts(key, value);
         return offset;
-    }
-
-    fn openRun(self: *Spool) Error!void {
-        const used: usize = @intCast(self.len);
-        var run = try RunWriter.open(self.scratch, self.buffer);
-        if (run.file != null) {
-            run.writer().advance(used);
-        } else {
-            run.writer().writeAll(self.buffer[0..used]) catch {
-                run.abandon();
-                return error.OutOfMemory;
-            };
-        }
-        self.scratch.written += used;
-        self.run = run;
     }
 
     pub fn finish(self: *Spool) Error!void {
@@ -962,7 +893,7 @@ pub const Log = struct {
                 self.len += len;
                 return self.buffer[used..][0..len];
             }
-            try self.openRun();
+            try openRun(self);
         }
         const run = &self.run.?;
         const room = run.writer().writableSlice(len) catch return run.failed();
@@ -973,26 +904,11 @@ pub const Log = struct {
 
     pub fn append(self: *Log, bytes: []const u8) Error!void {
         if (bytes.len <= self.buffer.len) return @memcpy(try self.writable(bytes.len), bytes);
-        if (self.run == null) try self.openRun();
+        if (self.run == null) try openRun(self);
         const run = &self.run.?;
         run.writer().writeAll(bytes) catch return run.failed();
         self.len += bytes.len;
         self.scratch.written += bytes.len;
-    }
-
-    fn openRun(self: *Log) Error!void {
-        const used: usize = @intCast(self.len);
-        var run = try RunWriter.open(self.scratch, self.buffer);
-        if (run.file != null) {
-            run.writer().advance(used);
-        } else {
-            run.writer().writeAll(self.buffer[0..used]) catch {
-                run.abandon();
-                return error.OutOfMemory;
-            };
-        }
-        self.scratch.written += used;
-        self.run = run;
     }
 
     pub fn finish(self: *Log) Error!void {
@@ -1828,6 +1744,46 @@ const Cursor = struct {
     }
 };
 
+fn siftUp(reader: anytype, start: usize) void {
+    var at = start;
+    while (at > 0) {
+        const parent = (at - 1) / 2;
+        if (!reader.less(reader.heap[at], reader.heap[parent])) break;
+        std.mem.swap(u32, &reader.heap[at], &reader.heap[parent]);
+        at = parent;
+    }
+}
+
+fn siftDown(reader: anytype, start: usize) void {
+    var at = start;
+    while (true) {
+        var smallest = at;
+        for ([_]usize{ 2 * at + 1, 2 * at + 2 }) |child| {
+            if (child < reader.size and reader.less(reader.heap[child], reader.heap[smallest])) smallest = child;
+        }
+        if (smallest == at) return;
+        std.mem.swap(u32, &reader.heap[at], &reader.heap[smallest]);
+        at = smallest;
+    }
+}
+
+fn openRun(owner: anytype) Error!void {
+    const used: usize = @intCast(owner.len);
+    var run = try RunWriter.open(owner.scratch, owner.buffer);
+    if (run.file != null) {
+        run.writer().advance(used);
+    } else {
+        run.writer().writeAll(owner.buffer[0..used]) catch {
+            run.abandon();
+            return error.OutOfMemory;
+        };
+    }
+    owner.scratch.written += used;
+    owner.run = run;
+}
+
+// --- Tests ---
+
 fn sortInMemory(allocator: std.mem.Allocator) !void {
     var scratch = Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
@@ -1855,8 +1811,6 @@ fn sortInMemory(allocator: std.mem.Allocator) !void {
     while (try spooled.next()) |_| count += 1;
     try std.testing.expectEqual(@as(usize, 48), count);
 }
-
-// --- Tests ---
 
 test "[property] - [radix sort]: sorts as a stable comparison sort does" {
     const Entry = struct { key: u32, index: u32 };
