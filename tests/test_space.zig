@@ -148,7 +148,7 @@ fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: [
         for (0..sequence.len) |start| {
             for (start + 1..sequence.len + 1) |end| {
                 const len = end - start;
-                if (len < settings.length.min or len > settings.length.max) continue;
+                if (len < settings.length.min or len > settings.length.max orelse len) continue;
                 var inside: usize = 0;
                 var at_start = start == 0 or (initiator and start == 1);
                 var at_end = end == sequence.len;
@@ -429,7 +429,7 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
             .rule = try rules.resolve(PROFILES[random.uintLessThan(usize, PROFILES.len)]),
             .specificity = specificity,
             .missed = random.uintLessThan(usize, 3),
-            .length = .{ .min = min_len, .max = if (random.boolean()) std.math.maxInt(usize) else min_len + random.uintLessThan(usize, 8) },
+            .length = .{ .min = min_len, .max = if (random.boolean()) null else min_len + random.uintLessThan(usize, 8) },
             .initiator_met = random.boolean(),
             .modifications = declarations.items,
             .max_variable = max_variable,

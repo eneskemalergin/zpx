@@ -31,7 +31,7 @@ pub const AMBIGUITY_CODES = "BJXZ";
 
 pub const Length = struct {
     min: usize = 1,
-    max: usize = std.math.maxInt(usize),
+    max: ?usize = null,
 };
 
 pub const Decoys = struct {
@@ -88,7 +88,7 @@ pub const Definition = struct {
         try jw.objectField("missed");
         try jw.write(if (self.specificity == .none) null else @as(?usize, self.missed));
         try jw.objectField("length");
-        try jw.write(.{ .min = self.length.min, .max = if (self.length.max == std.math.maxInt(usize)) null else @as(?usize, self.length.max) });
+        try jw.write(.{ .min = self.length.min, .max = self.length.max });
         try jw.objectField("initiator_met");
         try jw.write(self.initiator_met);
         try jw.objectField("ambiguity");
@@ -190,7 +190,7 @@ pub fn init(fields: Fields, fault: ?*Fault) Error!Definition {
     if (fault) |detail| detail.* = .{};
     if (fields.missed != null and fields.specificity == .none) return refuse(fault, error.MissedWithNonSpecific, null, "missed", "does not apply to specificity none", null);
     if (fields.length.min == 0) return refuse(fault, error.InvalidLength, "length", "min", "expected a positive integer", null);
-    if (fields.length.max < fields.length.min) return refuse(fault, error.InvalidLength, "length", "max", "expected null or at least min", null);
+    if (fields.length.max) |max| if (max < fields.length.min) return refuse(fault, error.InvalidLength, "length", "max", "expected null or at least min", null);
     if (fields.mass) |window| {
         if (window.max) |max| if (max < window.min) return refuse(fault, error.InvalidMass, "mass", "max", "expected null or at least min", null);
     }

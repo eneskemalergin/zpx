@@ -208,7 +208,7 @@ fn scalarSpans(
     missed: usize,
     min_len: usize,
     max_len: usize,
-    out: []digest.Window,
+    out: []digest.Span,
 ) usize {
     if (sequence_len == 0 or min_len == 0 or min_len > max_len) return 0;
 
@@ -236,14 +236,14 @@ fn scalarSpans(
     return count;
 }
 
-fn containsSpan(spans: []const digest.Window, start: usize, end: usize) bool {
+fn containsSpan(spans: []const digest.Span, start: usize, end: usize) bool {
     for (spans) |span| {
         if (span.start == start and span.end == end) return true;
     }
     return false;
 }
 
-fn spanLessThan(_: void, left: digest.Window, right: digest.Window) bool {
+fn spanLessThan(_: void, left: digest.Span, right: digest.Span) bool {
     return left.start < right.start or (left.start == right.start and left.end < right.end);
 }
 
@@ -347,67 +347,13 @@ test "[integration] - [no-cleavage]: emits records without allocating site scrat
     }
 }
 
-test "[property] - [windows]: every short site layout matches independent spans" {
-    var sites: [8]usize = undefined;
-    var expected: [64]digest.Window = undefined;
-    for (0..9) |length| {
-        const layouts = @as(usize, 1) << @intCast(length -| 1);
-        for (0..layouts) |layout| {
-            var site_count: usize = 0;
-            for (1..@max(length, 1)) |site| {
-                if (layout & (@as(usize, 1) << @intCast(site - 1)) != 0) {
-                    sites[site_count] = site;
-                    site_count += 1;
-                }
-            }
-            const internal_sites = sites[0..site_count];
-            var boundaries: [10]usize = undefined;
-            boundaries[0] = 0;
-            @memcpy(boundaries[1..][0..site_count], internal_sites);
-            boundaries[site_count + 1] = length;
-            for ([_]bool{ false, true }) |initiator| for ([_]usize{ 0, 1, 2, 6, 7, 8, std.math.maxInt(usize) }) |missed| {
-                for (1..10) |min_len| {
-                    for (min_len..10) |max_len| {
-                        const count = if (initiator)
-                            scalarSpans(.full, true, internal_sites, length, missed, min_len, max_len, &expected)
-                        else
-                            scalarSpans(.full, false, internal_sites, length, missed, min_len, max_len, &expected);
-                        if (initiator) {
-                            var cursor = try digest.InitiatorWindowCursor.init(internal_sites, length, missed, min_len, max_len);
-                            for (expected[0..count]) |window| {
-                                try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
-                            }
-                            try std.testing.expect(cursor.next() == null);
-                            try std.testing.expect(cursor.next() == null);
-                        } else {
-                            var cursor = try digest.WindowCursor.init(internal_sites, length, missed, min_len, max_len);
-                            for (expected[0..count]) |window| {
-                                try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
-                            }
-                            try std.testing.expect(cursor.next() == null);
-                            try std.testing.expect(cursor.next() == null);
-                        }
-                        try std.testing.expectEqual(count, try digest.countBoundaryWindows(
-                            boundaries[0 .. site_count + 2],
-                            missed,
-                            min_len,
-                            max_len,
-                            initiator,
-                        ));
-                    }
-                }
-            };
-        }
-    }
-}
-
 test "[property] - [windows]: semi and non-specific oracles match independent constructions" {
     var sites: [8]usize = undefined;
-    var full: [36]digest.Window = undefined;
-    var semi: [36]digest.Window = undefined;
-    var none: [36]digest.Window = undefined;
-    var constructed: [36]digest.Window = undefined;
-    var filtered: [36]digest.Window = undefined;
+    var full: [36]digest.Span = undefined;
+    var semi: [36]digest.Span = undefined;
+    var none: [36]digest.Span = undefined;
+    var constructed: [36]digest.Span = undefined;
+    var filtered: [36]digest.Span = undefined;
     for (0..9) |length| {
         const layouts = @as(usize, 1) << @intCast(length -| 1);
         for (0..layouts) |layout| {
@@ -431,7 +377,7 @@ test "[property] - [windows]: semi and non-specific oracles match independent co
                         }
                     }
                 }
-                std.mem.sort(digest.Window, constructed[0..constructed_count], {}, spanLessThan);
+                std.mem.sort(digest.Span, constructed[0..constructed_count], {}, spanLessThan);
 
                 for (1..10) |min_len| {
                     for (min_len..10) |max_len| {
@@ -458,50 +404,6 @@ test "[property] - [windows]: semi and non-specific oracles match independent co
                         const full_count = scalarSpans(.full, false, internal_sites, length, missed, min_len, max_len, &full);
                         for (full[0..full_count]) |span| try std.testing.expect(containsSpan(semi[0..semi_count], span.start, span.end));
                         for (semi[0..semi_count]) |span| try std.testing.expect(containsSpan(none[0..none_count], span.start, span.end));
-                    }
-                }
-            }
-        }
-    }
-}
-
-test "[property] - [spans]: span cursor and count match the reference for every specificity" {
-    var sites: [8]usize = undefined;
-    var expected: [36]digest.Window = undefined;
-    for (0..9) |length| {
-        const layouts = @as(usize, 1) << @intCast(length -| 1);
-        for (0..layouts) |layout| {
-            var site_count: usize = 0;
-            for (1..@max(length, 1)) |site| {
-                if (layout & (@as(usize, 1) << @intCast(site - 1)) != 0) {
-                    sites[site_count] = site;
-                    site_count += 1;
-                }
-            }
-            const internal_sites = sites[0..site_count];
-            for ([_]digest.Specificity{ .full, .semi, .none }) |specificity| {
-                for ([_]bool{ false, true }) |initiator| {
-                    for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |missed| {
-                        for (1..10) |min_len| {
-                            for ([_]usize{ min_len, min_len + 1, min_len + 3, 9, std.math.maxInt(usize) }) |max_len| {
-                                if (max_len < min_len) continue;
-                                const count = scalarSpans(specificity, initiator, internal_sites, length, missed, min_len, max_len, &expected);
-                                const options = digest.SpanOptions{
-                                    .specificity = specificity,
-                                    .missed = missed,
-                                    .min_len = min_len,
-                                    .max_len = max_len,
-                                    .initiator_start = initiator,
-                                };
-                                var cursor = try digest.SpanCursor.init(internal_sites, length, options);
-                                for (expected[0..count]) |span| {
-                                    try std.testing.expectEqual(span, cursor.next() orelse return error.MissingSpan);
-                                }
-                                try std.testing.expect(cursor.next() == null);
-                                try std.testing.expect(cursor.next() == null);
-                                try std.testing.expectEqual(count, try digest.countSpans(internal_sites, length, options));
-                            }
-                        }
                     }
                 }
             }
@@ -559,7 +461,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     try std.testing.expectEqual(digest.Specificity.full, minimal.specificity);
     try std.testing.expectEqual(@as(usize, 0), minimal.missed);
     try std.testing.expectEqual(@as(usize, 1), minimal.length.min);
-    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), minimal.length.max);
+    try std.testing.expectEqual(null, minimal.length.max);
     try std.testing.expect(!minimal.initiator_met);
     try std.testing.expectEqual(definition.Ambiguity.skip, minimal.ambiguity);
     try std.testing.expect(minimal.owned_rule == null);
@@ -582,7 +484,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     try std.testing.expectEqualStrings("inline-k", inline_rule.rule.canonical_id);
     try std.testing.expectEqual(digest.Specificity.none, inline_rule.specificity);
     try std.testing.expectEqual(@as(usize, 3), inline_rule.length.min);
-    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), inline_rule.length.max);
+    try std.testing.expectEqual(null, inline_rule.length.max);
     try std.testing.expect(inline_rule.mass == null);
 
     var rejecting = try definition.parse(std.testing.allocator,
@@ -875,7 +777,7 @@ test "[property] - [definition]: options, a file, and fields give the same defin
             .rule = try rules.resolve(rule_name),
             .specificity = specificity,
             .missed = if ((specificity == .none) == rarely(random)) random.uintLessThan(usize, 4) else null,
-            .length = .{ .min = min_len, .max = if (random.boolean()) std.math.maxInt(usize) else if (rarely(random)) 1 else @max(min_len, 1) + random.uintLessThan(usize, 5) },
+            .length = .{ .min = min_len, .max = if (random.boolean()) null else if (rarely(random)) 1 else @max(min_len, 1) + random.uintLessThan(usize, 5) },
             .initiator_met = random.boolean(),
             .ambiguity = random.enumValue(definition.Ambiguity),
             .modifications = declarations.items,
@@ -897,10 +799,10 @@ test "[property] - [definition]: options, a file, and fields give the same defin
             try args.appendSlice(allocator, &.{ "--missed", try std.fmt.allocPrint(allocator, "{d}", .{missed}) });
             try file.print(",\"missed\":{d}", .{missed});
         }
-        const unbounded = fields.length.max == std.math.maxInt(usize);
-        try args.appendSlice(allocator, &.{ "--length", if (unbounded) try std.fmt.allocPrint(allocator, "{d}:", .{fields.length.min}) else try std.fmt.allocPrint(allocator, "{d}:{d}", .{ fields.length.min, fields.length.max }) });
+        const max = fields.length.max;
+        try args.appendSlice(allocator, &.{ "--length", if (max) |m| try std.fmt.allocPrint(allocator, "{d}:{d}", .{ fields.length.min, m }) else try std.fmt.allocPrint(allocator, "{d}:", .{fields.length.min}) });
         try file.print(",\"length\":{{\"min\":{d}", .{fields.length.min});
-        if (!unbounded) try file.print(",\"max\":{d}", .{fields.length.max});
+        if (max) |m| try file.print(",\"max\":{d}", .{m});
         try file.writeAll("}");
         if (fields.mass) |window| {
             const open = window.max == null;
@@ -1031,10 +933,12 @@ test "[integration] - [digest]: a definition file reproduces the rows of the equ
     }
 }
 
-test "[unit] - [windows]: emits the expected window order with length filtering" {
-    const sites = [_]usize{ 3, 6, 9 };
-    var cursor = try digest.WindowCursor.init(&sites, 12, 2, 3, 9);
-    const expected = [_]digest.Window{
+test "[unit] - [spans]: full spans come in output order, filtered by length" {
+    const set = try definition.init(.{ .rule = try rules.compileCustom("K", "", ""), .missed = 2, .length = .{ .min = 3, .max = 9 } }, null);
+    var spans = digest.Spans.init(std.testing.allocator, &set, .all);
+    defer spans.deinit();
+    try spans.prepare("AAKAAKAAKAAA");
+    const expected = [_]digest.Span{
         .{ .start = 0, .end = 3, .missed = 0 },
         .{ .start = 0, .end = 6, .missed = 1 },
         .{ .start = 0, .end = 9, .missed = 2 },
@@ -1045,45 +949,10 @@ test "[unit] - [windows]: emits the expected window order with length filtering"
         .{ .start = 6, .end = 12, .missed = 1 },
         .{ .start = 9, .end = 12, .missed = 0 },
     };
-    for (expected) |window| {
-        try std.testing.expectEqual(window, cursor.next() orelse return error.MissingWindow);
-    }
+    var cursor = spans.cursor();
+    for (expected) |span| try std.testing.expectEqual(span, cursor.next() orelse return error.MissingSpan);
     try std.testing.expect(cursor.next() == null);
-    try std.testing.expectEqual(expected.len, try digest.countBoundaryWindows(&.{ 0, 3, 6, 9, 12 }, 2, 3, 9, false));
-}
-
-test "[failure] - [windows]: rejects zero and inverted length filters" {
-    const cases = [_]struct { min: usize, max: usize }{
-        .{ .min = 0, .max = 1 },
-        .{ .min = 2, .max = 1 },
-    };
-    for (cases) |case| {
-        try std.testing.expectError(error.InvalidLength, digest.WindowCursor.init(&.{}, 1, 0, case.min, case.max));
-        try std.testing.expectError(error.InvalidLength, digest.countBoundaryWindows(&.{ 0, 1 }, 0, case.min, case.max, false));
-    }
-}
-
-test "[edge] - [windows]: preserves spans near the coordinate limit" {
-    const limit = std.math.maxInt(usize);
-    const sites = [_]usize{ limit - 3, limit - 1 };
-    const cases = [_]struct {
-        min: usize,
-        max: usize,
-        expected: []const digest.Window,
-    }{
-        .{ .min = 2, .max = 2, .expected = &.{.{ .start = limit - 3, .end = limit - 1, .missed = 0 }} },
-        .{ .min = limit, .max = limit, .expected = &.{.{ .start = 0, .end = limit, .missed = 2 }} },
-        .{ .min = limit - 2, .max = limit - 1, .expected = &.{.{ .start = 0, .end = limit - 1, .missed = 1 }} },
-    };
-    for (cases) |case| {
-        var cursor = try digest.WindowCursor.init(&sites, limit, limit, case.min, case.max);
-        for (case.expected) |expected| {
-            try std.testing.expectEqual(expected, cursor.next() orelse return error.MissingWindow);
-        }
-        try std.testing.expect(cursor.next() == null);
-        try std.testing.expect(cursor.next() == null);
-        try std.testing.expectEqual(case.expected.len, try digest.countBoundaryWindows(&.{ 0, sites[0], sites[1], limit }, limit, case.min, case.max, false));
-    }
+    try std.testing.expectEqual(expected.len, spans.count());
 }
 
 test "[integration] - [digest]: preserves duplicate records and normalizes sequence lines" {
@@ -2380,11 +2249,11 @@ test "[property] - [every profile]: sites match the definition on random sequenc
     try std.testing.expectEqual(@as(usize, 73), checked);
 }
 
-test "[property] - [span API]: prepare, sites, count, and cursor match the reference for every sequence" {
+test "[property] - [spans]: prepare, sites, count, and cursor match the reference for every short sequence" {
     const profile = try rules.compileCustom("K", "", "");
     var sequence: [6]u8 = undefined;
     var expected_sites: [6]usize = undefined;
-    var expected: [64]digest.Window = undefined;
+    var expected: [64]digest.Span = undefined;
     for (0..7) |length| {
         var code: usize = 0;
         while (code < std.math.pow(usize, 3, length)) : (code += 1) {
@@ -2402,8 +2271,9 @@ test "[property] - [span API]: prepare, sites, count, and cursor match the refer
             }
             for ([_]digest.Specificity{ .full, .semi, .none }) |specificity| {
                 for ([_]bool{ false, true }) |initiator_met| {
-                    for ([_]usize{ 0, 1, 2 }) |missed| {
-                        for ([_][2]usize{ .{ 1, std.math.maxInt(usize) }, .{ 1, 1 }, .{ 2, 3 }, .{ 3, 6 } }) |window| {
+                    for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |missed| {
+                        if (specificity == .none and missed != 0) continue;
+                        for ([_]struct { usize, ?usize }{ .{ 1, null }, .{ 1, 1 }, .{ 2, 3 }, .{ 3, 6 }, .{ 2, null }, .{ 4, 4 }, .{ 6, null } }) |window| {
                             const set = try definition.init(.{
                                 .rule = profile,
                                 .specificity = specificity,
@@ -2415,10 +2285,10 @@ test "[property] - [span API]: prepare, sites, count, and cursor match the refer
                             defer spans.deinit();
                             try spans.prepare(sequence[0..length]);
                             try std.testing.expectEqualSlices(usize, expected_sites[0..site_count], spans.sites());
-                            const initiator = digest.initiatorStart(initiator_met, sequence[0..length]);
-                            const count = scalarSpans(specificity, initiator, expected_sites[0..site_count], length, missed, window[0], window[1], &expected);
-                            try std.testing.expectEqual(count, try spans.count());
-                            var cursor = try spans.cursor();
+                            const initiator = initiator_met and length >= 2 and sequence[0] == 'M';
+                            const count = scalarSpans(specificity, initiator, expected_sites[0..site_count], length, missed, window[0], window[1] orelse std.math.maxInt(usize), &expected);
+                            try std.testing.expectEqual(count, spans.count());
+                            var cursor = spans.cursor();
                             for (expected[0..count]) |span| {
                                 try std.testing.expectEqual(span, cursor.next() orelse return error.MissingSpan);
                             }
@@ -2438,12 +2308,12 @@ test "[unit] - [span API]: one engine reuses one buffer across proteins" {
     try spans.prepare("AAKAAKAAR");
     try std.testing.expectEqualSlices(usize, &.{ 3, 6 }, spans.sites());
     try spans.prepare("");
-    try std.testing.expectEqual(@as(usize, 0), try spans.count());
-    var empty = try spans.cursor();
+    try std.testing.expectEqual(@as(usize, 0), spans.count());
+    var empty = spans.cursor();
     try std.testing.expect(empty.next() == null);
     try spans.prepare("PEPK");
     try std.testing.expectEqual(@as(usize, 0), spans.sites().len);
-    try std.testing.expectEqual(@as(usize, 1), try spans.count());
+    try std.testing.expectEqual(@as(usize, 1), spans.count());
 }
 
 test "[property] - [mass window]: spans and counts match the reference filtered by summed masses" {
@@ -2453,8 +2323,8 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
     const fixed = try residuesWith("[+57.021464]@C");
     var sequence: [14]u8 = undefined;
     var sites: [14]usize = undefined;
-    var reference: [128]digest.Window = undefined;
-    var expected: [128]digest.Window = undefined;
+    var reference: [128]digest.Span = undefined;
+    var expected: [128]digest.Span = undefined;
     for (0..6000) |round| {
         const length = random.uintLessThan(usize, sequence.len + 1);
         const alphabet: []const u8 = if (round % 3 == 0) "GKMCWX" else "GKMCW";
@@ -2474,7 +2344,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
         const missed = missed_limits[random.uintLessThan(usize, missed_limits.len)];
         const min_len = 1 + random.uintLessThan(usize, 3);
         const max_len = if (random.boolean()) std.math.maxInt(usize) else min_len + random.uintLessThan(usize, 8);
-        const initiator = digest.initiatorStart(initiator_met, sequence[0..length]);
+        const initiator = initiator_met and length >= 2 and sequence[0] == 'M';
         const reference_count = scalarSpans(specificity, initiator, sites[0..site_count], length, missed, min_len, max_len, &reference);
 
         const window = mass_window: {
@@ -2517,12 +2387,12 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
         var spans = digest.Spans.init(std.testing.allocator, &set, .all);
         defer spans.deinit();
         try spans.prepare(sequence[0..length]);
-        try std.testing.expectEqual(skipped, try spans.skipped());
-        std.testing.expectEqual(count, try spans.count()) catch |err| {
+        try std.testing.expectEqual(skipped, spans.skipped());
+        std.testing.expectEqual(count, spans.count()) catch |err| {
             std.debug.print("{s} {s} missed {d} length {d}:{d} mass {d}:{d}\n", .{ sequence[0..length], @tagName(specificity), missed, min_len, max_len, window.min, window.max.? });
             return err;
         };
-        var cursor = try spans.cursor();
+        var cursor = spans.cursor();
         for (expected[0..count]) |span| {
             const got = cursor.next() orelse return error.MissingSpan;
             try std.testing.expectEqual(span, got);
@@ -2534,9 +2404,9 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
             var siteless = digest.Spans.init(std.testing.allocator, &set, .bounding);
             defer siteless.deinit();
             try siteless.prepare(sequence[0..length]);
-            try std.testing.expectEqual(skipped, try siteless.skipped());
-            try std.testing.expectEqual(count, try siteless.count());
-            var spans_cursor = try siteless.cursor();
+            try std.testing.expectEqual(skipped, siteless.skipped());
+            try std.testing.expectEqual(count, siteless.count());
+            var spans_cursor = siteless.cursor();
             for (expected[0..count]) |span| {
                 const got = spans_cursor.next() orelse return error.MissingSpan;
                 try std.testing.expectEqual(span.start, got.start);
@@ -2544,13 +2414,36 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
                 try std.testing.expectEqual(@as(usize, 0), got.missed);
             }
             try std.testing.expect(spans_cursor.next() == null);
-            var ends = try siteless.massEndCursor();
-            var at: usize = 0;
-            while (ends.next()) |starts| at += starts.last + 1 - starts.first;
-            try std.testing.expectEqual(count, at);
+            var visited: [128]digest.Span = undefined;
+            var collector = SpanCollector{ .spans = visited[0..count], .residues = residues, .sequence = sequence[0..length] };
+            try siteless.forEach(&collector);
+            try collector.expectSpans(expected[0..count]);
         }
     }
 }
+
+const SpanCollector = struct {
+    spans: []digest.Span,
+    residues: mass.Residues,
+    sequence: []const u8,
+    len: usize = 0,
+
+    pub fn span(self: *SpanCollector, start: usize, end: usize, peptide_mass: mass.Mass) !void {
+        if (self.len == self.spans.len) return error.ExtraSpan;
+        try std.testing.expectEqual(summedMass(self.residues, self.sequence[start..end]).?, peptide_mass);
+        self.spans[self.len] = .{ .start = start, .end = end, .missed = 0 };
+        self.len += 1;
+    }
+
+    fn expectSpans(self: *SpanCollector, expected: []const digest.Span) !void {
+        try std.testing.expectEqual(expected.len, self.len);
+        std.mem.sort(digest.Span, self.spans[0..self.len], {}, spanLessThan);
+        for (expected, self.spans[0..self.len]) |want, got| {
+            try std.testing.expectEqual(want.start, got.start);
+            try std.testing.expectEqual(want.end, got.end);
+        }
+    }
+};
 
 fn residuesWith(declaration: []const u8) !mass.Residues {
     var plan = mods.Plan{};
@@ -2580,12 +2473,12 @@ test "[failure] - [mass window]: refuses proteins too heavy to sum exactly, and 
     var open = digest.Spans.init(std.testing.allocator, &unbounded, .all);
     defer open.deinit();
     try open.prepare("PEPTIDEKXAK");
-    try std.testing.expectEqual(@as(usize, 1), try open.count());
+    try std.testing.expectEqual(@as(usize, 1), open.count());
     const below_water = try definition.init(.{ .rule = profile, .mass = .{ .max = mass.WATER - 1 } }, null);
     var empty = digest.Spans.init(std.testing.allocator, &below_water, .all);
     defer empty.deinit();
     try empty.prepare("PEPTIDEK");
-    try std.testing.expectEqual(@as(usize, 0), try empty.count());
+    try std.testing.expectEqual(@as(usize, 0), empty.count());
 }
 
 fn filterRowsByMass(tsv: []const u8, window: mass.Window, residues: mass.Residues, out: *std.Io.Writer, skipped: *usize) !usize {
@@ -2741,132 +2634,87 @@ test "[failure] - [mass window]: rejects malformed mass options" {
     try std.testing.expectEqualStrings("", writer.buffered());
 }
 
-test "[property] - [mass spans]: every mass kernel matches the reference on long proteins with equal masses" {
+test "[property] - [mass spans]: spans, counts, and forEach match the reference on long proteins with equal masses" {
+    const profile = try rules.compileCustom("FGHIJ", "", "");
+    var residues = mass.Residues{ .masses = @splat(0) };
+    for ("ACDMFGHI", 0..) |letter, index| residues.masses[letter - 'A'] = 1 + index % 4;
     var prng = std.Random.DefaultPrng.init(0x6a11);
     const random = prng.random();
-    var masses: [61]u64 = undefined;
-    var running: [62]u64 = undefined;
-    var unknown: [61]usize = undefined;
-    var boundaries: [62]usize = undefined;
-    var reference: [2048]digest.Window = undefined;
-    var expected: [2048]digest.Window = undefined;
+    var sequence: [60]u8 = undefined;
+    var sites: [60]usize = undefined;
+    var reference: [2048]digest.Span = undefined;
+    var expected: [2048]digest.Span = undefined;
+    var found: [2048]digest.Span = undefined;
     const specificities = [_]digest.Specificity{ .full, .semi, .none };
     const missed_limits = [_]usize{ 0, 1, 2, std.math.maxInt(usize) };
     for (0..20000) |round| {
-        const length = 1 + random.uintLessThan(usize, 60);
+        const length = 1 + random.uintLessThan(usize, sequence.len);
         const with_unknown = round % 4 == 0;
-        var unknown_count: usize = 0;
-        running[0] = 0;
-        for (masses[0..length], 0..) |*residue, position| {
-            residue.* = if (with_unknown and random.uintLessThan(u8, 12) == 0) 0 else 1 + random.uintLessThan(u64, 4);
-            if (residue.* == 0) {
-                unknown[unknown_count] = position;
-                unknown_count += 1;
-            }
-            running[position + 1] = running[position] + residue.*;
-        }
         const density = 1 + random.uintLessThan(usize, 8);
+        const initiator_met = random.boolean();
         var site_count: usize = 0;
-        boundaries[0] = 0;
-        for (1..length) |bond| {
-            if (random.uintLessThan(usize, density) == 0) {
-                site_count += 1;
-                boundaries[site_count] = bond;
-            }
+        for (sequence[0..length], 1..) |*residue, bond| {
+            const cut = bond < length and random.uintLessThan(usize, density) == 0;
+            const letters = if (with_unknown and random.uintLessThan(u8, 12) == 0) (if (cut) "J" else "X") else if (cut) "FGHI" else if (bond == 1 and initiator_met) "M" else "ACDM";
+            residue.* = letters[random.uintLessThan(usize, letters.len)];
+            if (!cut) continue;
+            sites[site_count] = bond;
+            site_count += 1;
         }
-        boundaries[site_count + 1] = length;
-        const sites = boundaries[1 .. site_count + 1];
-        const protein = boundaries[0 .. site_count + 2];
-
         const specificity = specificities[round % 3];
-        const initiator = random.boolean();
         const missed = missed_limits[random.uintLessThan(usize, missed_limits.len)];
         const min_len = 1 + random.uintLessThan(usize, 4);
         const max_len = if (random.uintLessThan(u8, 3) == 0) std.math.maxInt(usize) else min_len + random.uintLessThan(usize, 20);
-        const total = running[length];
+        var total: u64 = 0;
+        for (sequence[0..length]) |residue| total += residues.of(residue);
         const low: u64 = if (random.uintLessThan(u8, 4) == 0) 0 else random.uintLessThan(u64, total + 2);
-        const high: u64 = switch (random.uintLessThan(u8, 4)) {
-            0 => std.math.maxInt(u64),
+        const high: ?u64 = switch (random.uintLessThan(u8, 4)) {
+            0 => null,
             1 => low,
             else => low + random.uintLessThan(u64, 12),
         };
-        const bounds = digest.MassBounds{ .running = running[0 .. length + 1], .unknown = unknown[0..unknown_count], .min = low, .max = high };
-        const options = digest.SpanOptions{ .specificity = specificity, .missed = missed, .min_len = min_len, .max_len = max_len, .initiator_start = initiator, .mass = bounds };
 
-        const reference_count = scalarSpans(specificity, initiator, sites, length, missed, min_len, max_len, &reference);
+        const initiator = initiator_met and length >= 2 and sequence[0] == 'M';
+        const reference_count = scalarSpans(specificity, initiator, sites[0..site_count], length, missed, min_len, max_len, &reference);
         var count: usize = 0;
+        var skipped: usize = 0;
         for (reference[0..reference_count]) |span| {
-            if (std.mem.indexOfScalar(u64, masses[span.start..span.end], 0) != null) continue;
-            const span_mass = running[span.end] - running[span.start];
-            if (span_mass < low or span_mass > high) continue;
+            const span_mass = (summedMass(residues, sequence[span.start..span.end]) orelse {
+                skipped += 1;
+                continue;
+            }) - mass.WATER;
+            if (span_mass < low or span_mass > high orelse span_mass) continue;
             expected[count] = span;
             count += 1;
         }
 
-        var cursor = try digest.MassSpanCursor.init(protein, options);
+        var set = try definition.init(.{
+            .rule = profile,
+            .specificity = specificity,
+            .missed = if (specificity == .none) null else missed,
+            .length = .{ .min = min_len, .max = max_len },
+            .initiator_met = initiator_met,
+            .mass = .{ .min = low + mass.WATER, .max = if (high) |value| value + mass.WATER else null },
+        }, null);
+        set.residue_masses = residues;
+        var spans = digest.Spans.init(std.testing.allocator, &set, .all);
+        defer spans.deinit();
+        try spans.prepare(sequence[0..length]);
+        try std.testing.expectEqual(count, spans.count());
+        try std.testing.expectEqual(skipped, spans.skipped());
+        var cursor = spans.cursor();
         for (expected[0..count]) |span| {
             const got = cursor.next() orelse return error.MissingSpan;
             std.testing.expectEqual(span, got) catch |err| {
-                std.debug.print("round {d}: {s} initiator {} missed {d} length {d}:{d} mass {d}:{d} residues {d} sites {any} masses {any}\n", .{ round, @tagName(specificity), initiator, missed, min_len, max_len, low, high, length, sites, masses[0..length] });
+                std.debug.print("round {d}: {s} {s} missed {d} length {d}:{d} mass {d}:{?d}\n", .{ round, sequence[0..length], @tagName(specificity), missed, min_len, max_len, low, high });
                 return err;
             };
+            try std.testing.expectEqual(summedMass(residues, sequence[span.start..span.end]).?, spans.peptideMass(got));
         }
         try std.testing.expect(cursor.next() == null);
-        try std.testing.expect(cursor.next() == null);
-        try std.testing.expectEqual(count, try digest.countMassSpans(protein, options));
-        if (specificity == .semi) {
-            var by_site: [4096]digest.Window = undefined;
-            var found: usize = 0;
-            var runs = try digest.MassSiteCursor.init(protein, options);
-            while (runs.next()) |run| {
-                for (run.first..run.last + 1) |other| {
-                    if (found == count) return error.ExtraSpan;
-                    by_site[found] = if (run.by_start) .{ .start = run.anchor, .end = other, .missed = 0 } else .{ .start = other, .end = run.anchor, .missed = 0 };
-                    found += 1;
-                }
-            }
-            try std.testing.expectEqual(count, found);
-            std.mem.sort(digest.Window, by_site[0..found], {}, struct {
-                fn lessThan(_: void, a: digest.Window, b: digest.Window) bool {
-                    return a.start < b.start or (a.start == b.start and a.end < b.end);
-                }
-            }.lessThan);
-            for (expected[0..count], by_site[0..found]) |want, got| {
-                std.testing.expectEqual(want.start, got.start) catch |err| {
-                    std.debug.print("round {d}: initiator {} missed {d} length {d}:{d} mass {d}:{d} sites {any}\n", .{ round, initiator, missed, min_len, max_len, low, high, sites });
-                    return err;
-                };
-                try std.testing.expectEqual(want.end, got.end);
-            }
-        }
-        if (specificity == .none) {
-            var by_end: [4096]digest.Window = undefined;
-            var found: usize = 0;
-            var ends = try digest.MassEndCursor.init(protein, options);
-            while (ends.next()) |starts| {
-                for (starts.first..starts.last + 1) |start| {
-                    if (found == count) return error.ExtraSpan;
-                    by_end[found] = .{ .start = start, .end = starts.end, .missed = 0 };
-                    found += 1;
-                }
-            }
-            try std.testing.expectEqual(count, found);
-            std.mem.sort(digest.Window, by_end[0..found], {}, struct {
-                fn lessThan(_: void, a: digest.Window, b: digest.Window) bool {
-                    return a.start < b.start or (a.start == b.start and a.end < b.end);
-                }
-            }.lessThan);
-            for (expected[0..count], by_end[0..found]) |want, got| {
-                try std.testing.expectEqual(want.start, got.start);
-                try std.testing.expectEqual(want.end, got.end);
-            }
-        }
-        if (specificity == .full) {
-            var windows = try digest.MassWindowCursor.init(protein, missed, min_len, max_len, initiator, bounds);
-            for (expected[0..count]) |span| try std.testing.expectEqual(span, windows.next() orelse return error.MissingSpan);
-            try std.testing.expect(windows.next() == null);
-            try std.testing.expectEqual(count, try digest.countMassWindows(protein, missed, min_len, max_len, initiator, bounds));
-        }
+        var collector = SpanCollector{ .spans = found[0..count], .residues = residues, .sequence = sequence[0..length] };
+        try spans.forEach(&collector);
+        try collector.expectSpans(expected[0..count]);
     }
 }
 
@@ -3013,11 +2861,11 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
     var spans = digest.Spans.init(allocator, &parsed, .all);
     defer spans.deinit();
     try spans.prepare(sequence);
-    var cursor = try spans.cursor();
+    var cursor = spans.cursor();
     while (cursor.next()) |window| {
         const len = window.end - window.start;
         try std.testing.expect(window.start < window.end and window.end <= sequence.len);
-        try std.testing.expect(len >= parsed.length.min and len <= parsed.length.max);
+        try std.testing.expect(len >= parsed.length.min and len <= parsed.length.max orelse len);
     }
 }
 

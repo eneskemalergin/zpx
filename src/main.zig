@@ -681,10 +681,7 @@ pub const command = struct {
         const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidLength;
         if (colon == 0) return error.InvalidLength;
         const min = parseDecimal(usize, text[0..colon]) catch return error.InvalidLength;
-        const max = if (colon + 1 == text.len)
-            std.math.maxInt(usize)
-        else
-            parseDecimal(usize, text[colon + 1 ..]) catch return error.InvalidLength;
+        const max = if (colon + 1 == text.len) null else parseDecimal(usize, text[colon + 1 ..]) catch return error.InvalidLength;
         return .{ .min = min, .max = max };
     }
 };

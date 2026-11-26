@@ -1159,12 +1159,12 @@ pub const Format = enum {
 };
 
 pub const Counts = struct {
-    records: usize = 0,
-    residues: usize = 0,
-    first_sites: usize = 0,
-    second_sites: usize = 0,
-    first_only: usize = 0,
-    second_only: usize = 0,
+    records: u64 = 0,
+    residues: u64 = 0,
+    first_sites: u64 = 0,
+    second_sites: u64 = 0,
+    first_only: u64 = 0,
+    second_only: u64 = 0,
 };
 
 const CONTEXT_WIDTH = 4;
@@ -1302,10 +1302,10 @@ fn writeSettings(writer: *std.Io.Writer, set: *const Definition) !void {
     } else {
         try writer.print("  missed: {d}\n", .{set.missed});
     }
-    if (set.length.max == std.math.maxInt(usize)) {
-        try writer.print("  length: {d}:\n", .{set.length.min});
+    if (set.length.max) |max| {
+        try writer.print("  length: {d}:{d}\n", .{ set.length.min, max });
     } else {
-        try writer.print("  length: {d}:{d}\n", .{ set.length.min, set.length.max });
+        try writer.print("  length: {d}:\n", .{set.length.min});
     }
     try writer.print("  initiator_met: {}\n", .{set.initiator_met});
     try writer.print("  ambiguity: {s}\n", .{@tagName(set.ambiguity)});

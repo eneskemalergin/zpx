@@ -103,7 +103,7 @@ pub const Analysis = struct {
         try self.spans.prepare(sequence);
         const state = PeptideState.init(role, record);
         const count = self.occurrences.getPtr(role);
-        var cursor = try self.spans.cursor();
+        var cursor = self.spans.cursor();
         while (cursor.next()) |window| {
             const peptide = sequence[window.start..window.end];
             count.* += 1;

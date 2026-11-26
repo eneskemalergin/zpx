@@ -743,7 +743,7 @@ pub const Space = struct {
             const protein = stored.residues;
             if (protein.len == 0) continue;
             try spans.prepare(protein);
-            if (binned) self.plan_counts.skipped += try spans.skipped();
+            if (binned) self.plan_counts.skipped += spans.skipped();
             if (with_placer) {
                 if (self.every_form) try form_counter.prepare(protein) else try placer.prepare(protein);
             }
@@ -757,7 +757,7 @@ pub const Space = struct {
                 .residue_histogram = if (binned and self.layout == .arena) self.bin_residues else null,
                 .count_forms = count_forms,
             };
-            try eachSpan(&spans, self.definition.specificity, &counter);
+            try spans.forEach(&counter);
         }
     }
 
@@ -818,7 +818,7 @@ pub const Space = struct {
                 if (protein.len == 0) continue;
                 try spans.prepare(protein);
                 var counter = PartCounter{ .parts = parts, .residues = part_residues, .low = low, .shift = shift };
-                try eachSpan(&spans, self.definition.specificity, &counter);
+                try spans.forEach(&counter);
             }
             break :blk owned.?;
         };
@@ -869,7 +869,7 @@ pub const Space = struct {
             if (protein.len == 0) continue;
             try spans.prepare(protein);
             var counter = CrowdedCounter{ .crowded_bins = crowded_bins };
-            try eachSpan(&spans, self.definition.specificity, &counter);
+            try spans.forEach(&counter);
         }
     }
 
@@ -1301,7 +1301,7 @@ pub const Iterator = struct {
                 .role = fasta.sideOf(stored.role),
                 .initiator = spans.options.initiator_start,
             };
-            try eachSpan(spans, space.definition.specificity, &collector);
+            try spans.forEach(&collector);
         }
         for (0..buckets) |bucket| {
             if (self.cursors[bucket] != self.starts[bucket + 1]) return error.PlanMismatch;
@@ -1344,7 +1344,7 @@ pub const Iterator = struct {
                 .role = stored.role,
                 .initiator = spans.options.initiator_start,
             };
-            try eachSpan(&spans, space.definition.specificity, &distributor);
+            try spans.forEach(&distributor);
         }
         for (self.spools.items) |*slot| try slot.*.?.finish();
     }
@@ -1901,7 +1901,7 @@ pub const Iterator = struct {
                 .initiator = spans.options.initiator_start,
                 .ends_used = space.ends_used,
             };
-            try eachSpan(&spans, space.definition.specificity, &sorter);
+            try spans.forEach(&sorter);
         }
     }
 
@@ -2323,35 +2323,6 @@ pub const Iterator = struct {
     }
 };
 
-inline fn eachSpan(spans: *const digest.Spans, specificity: digest.Specificity, visitor: anytype) !void {
-    const running = spans.options.mass.?.running;
-    switch (specificity) {
-        .full => {
-            var cursor = try spans.massWindowCursor();
-            while (cursor.next()) |span| try visitor.span(span.start, span.end, running[span.end] - running[span.start] + mass.WATER);
-        },
-        .none => {
-            var cursor = try spans.massEndCursor();
-            while (cursor.next()) |starts| {
-                const top = running[starts.end] + mass.WATER;
-                for (starts.first..starts.last + 1) |start| try visitor.span(start, starts.end, top - running[start]);
-            }
-        },
-        .semi => {
-            var cursor = try spans.massSiteCursor();
-            while (cursor.next()) |run| {
-                if (run.by_start) {
-                    const from = running[run.anchor];
-                    for (run.first..run.last + 1) |end| try visitor.span(run.anchor, end, running[end] - from + mass.WATER);
-                } else {
-                    const top = running[run.anchor] + mass.WATER;
-                    for (run.first..run.last + 1) |start| try visitor.span(start, run.anchor, top - running[start]);
-                }
-            }
-        },
-    }
-}
-
 const Stored = struct {
     index: usize,
     residues: []const u8,
@@ -2401,13 +2372,13 @@ const PlanCounter = struct {
     residue_histogram: ?[]u64,
     count_forms: bool,
 
-    fn span(self: *PlanCounter, start: usize, end: usize, base: u64) !void {
+    pub fn span(self: *PlanCounter, start: usize, end: usize, base: u64) !void {
         const space = self.space;
         if (end - start > MAX_PEPTIDE_LEN) return error.PeptideTooLong;
         if (self.histogram) |histogram| histogram[binOf(base)] += 1;
         if (self.residue_histogram) |residues| residues[binOf(base)] += end - start;
         if (!self.count_forms) return;
-        const window = digest.Window{ .start = start, .end = end, .missed = 0 };
+        const window = digest.Span{ .start = start, .end = end, .missed = 0 };
         const forms: u64 = if (space.single_form) 1 else if (space.every_form) (try self.form_counter.countSpan(spanContext(self.spans, window, self.protein_len))).forms else blk: {
             try self.placer.select(spanContext(self.spans, window, self.protein_len));
             break :blk try self.placer.countWithin(base, space.entry_min, space.entry_max);
@@ -2491,7 +2462,7 @@ const CrowdedBins = struct {
 const CrowdedCounter = struct {
     crowded_bins: *CrowdedBins,
 
-    inline fn span(self: *CrowdedCounter, start: usize, end: usize, base: u64) !void {
+    pub inline fn span(self: *CrowdedCounter, start: usize, end: usize, base: u64) !void {
         const slot = self.crowded_bins.slots[binOf(base)];
         if (slot == CrowdedBins.NO_SLOT) return;
         const division = self.crowded_bins.bins[slot];
@@ -2507,7 +2478,7 @@ const PartCounter = struct {
     low: u64,
     shift: u6,
 
-    inline fn span(self: *PartCounter, start: usize, end: usize, base: u64) !void {
+    pub inline fn span(self: *PartCounter, start: usize, end: usize, base: u64) !void {
         const part: usize = @intCast((base - self.low) >> self.shift);
         self.parts[part] += 1;
         if (self.residues.len != 0) self.residues[part] += end - start;
@@ -2523,7 +2494,7 @@ const Collector = struct {
     role: fasta.Side,
     initiator: bool,
 
-    inline fn span(self: *Collector, start: usize, end: usize, base: u64) !void {
+    pub inline fn span(self: *Collector, start: usize, end: usize, base: u64) !void {
         const iterator = self.iterator;
         const slice = self.slice;
         const bucket = bucketOf(slice, base);
@@ -2548,7 +2519,7 @@ const Distributor = struct {
     role: fasta.Role,
     initiator: bool,
 
-    inline fn span(self: *Distributor, start: usize, end: usize, base: u64) !void {
+    pub inline fn span(self: *Distributor, start: usize, end: usize, base: u64) !void {
         const iterator = self.iterator;
         var at: usize = iterator.slice_of[binOf(base)];
         if (at & DIVIDED != 0) {
@@ -3089,7 +3060,7 @@ const CrowdSorter = struct {
     initiator: bool,
     ends_used: u8,
 
-    inline fn span(self: *CrowdSorter, start: usize, end: usize, base: u64) !void {
+    pub inline fn span(self: *CrowdSorter, start: usize, end: usize, base: u64) !void {
         if (base != self.mass) return error.PlanMismatch;
         const residues = self.protein[start..end];
         const len = residues.len;

@@ -127,7 +127,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
                 const record_group: usize = if (declared or record.role == .decoy) 3 else @intFromEnum(record.role);
                 if (record_group != group) continue;
                 try spans.prepare(record.sequence);
-                var cursor = try spans.cursor();
+                var cursor = spans.cursor();
                 while (cursor.next()) |window| {
                     occurrences += 1;
                     try peptides.append(scratch, record.sequence[window.start..window.end]);

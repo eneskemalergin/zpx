@@ -721,7 +721,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
             try sequences.add(allocator, sequence[0..len], false);
             name_count += 1;
             try spans.prepare(sequence[0..len]);
-            var cursor = try spans.cursor();
+            var cursor = spans.cursor();
             var in_record: NaiveSet = .{};
             defer in_record.deinit(allocator);
             const role = @intFromEnum(group);
