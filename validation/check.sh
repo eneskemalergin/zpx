@@ -29,7 +29,7 @@ cd -- "$root_dir"
 
 # --- Toolchain and build checks ---
 
-"$ZIG" fmt --check src tests examples build.zig build.zig.zon
+"$ZIG" fmt --check src tests examples tools/unimod.zig validation/oracle.zig bench/lib/zexec.zig build.zig build.zig.zon
 "$ZIG" build test --summary all
 "$ZIG" build test -Doptimize=ReleaseFast --summary all
 set +e

@@ -21,12 +21,12 @@ $ zig build test --summary all
 
 The repository is laid out by what a file is for:
 
-- **`src/`**: the library and the command line, with one folder per command.
+- **`src/`**: the library and the command line, one file per job or shared subject.
 - **`tests/`**: tests of the commands and of some internal modules, small fixtures, and expected outputs.
 - **`examples/`**: programs on the package, built and run by the tests.
 - **`validation/`**: the checks beyond `zig build test`: the quick check, and the long checks on whole proteomes. Not part of the package.
 - **`bench/`**: the benchmark suites and their reports.
-- **`tools/`**: the installer and adapters for the tools zpx is compared with.
+- **`tools/`**: the installer and adapters for the tools zpx is compared with, and the Unimod generator.
 - **`wiki/`**: these pages, and the script that draws their figures.
 
 ## Three levels of checking
