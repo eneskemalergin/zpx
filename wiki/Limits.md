@@ -25,7 +25,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 - A peptide section is what `decoy --overlap` and `check --definition` count; its records include the decoys and entrapment proteins `decoy` writes.
 - The mass of one protein, its residues and one water, summed when a job needs masses, ends near 1.8 × 10^10 Da: one record of 90 million W passes `digest --mass`, and one of 100 million fails with `input too large`. `space` always sums masses.
 - Spaces and tabs at either end of a sequence line, and a carriage return before its line feed, are dropped. Any other byte in a sequence line that is not a letter fails the job, except in `check`, which logs it, drops it, and reads on ([Checking a database](Checking-a-Database#malformed-records)).
-- Standard input cannot be read twice, so `decoy --order targets-first` and `decoy --entrapment-copies` need paths. `check` copies standard input to scratch first, and `space` reads each input once, so both accept it.
+- Standard input cannot be read twice, so `check`, `decoy --order targets-first`, and `decoy --entrapment-copies` copy it to scratch first and read the copy. `space` reads each input once.
 - A byte-order mark at the very start of an input is skipped.
 - Lowercase residues are read as uppercase. Every letter is literal: B, J, X, and Z are not expanded into the residues they stand for.
 

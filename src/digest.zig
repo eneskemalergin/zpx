@@ -878,7 +878,7 @@ pub const Format = enum {
 
 const Definition = definition.Definition;
 
-pub const Counts = struct {
+pub const Summary = struct {
     records: u64 = 0,
     residues: u64 = 0,
     sites: u64 = 0,
@@ -1062,13 +1062,13 @@ pub const Spans = struct {
             },
             .semi => {
                 var runs = MassSiteCursor.init(self.boundaries, self.options);
-                while (runs.next()) |run| {
-                    if (run.by_start) {
-                        const from = running[run.anchor];
-                        for (run.first..run.last + 1) |end| try visitor.span(run.anchor, end, running[end] - from + mass.WATER);
+                while (runs.next()) |site_run| {
+                    if (site_run.by_start) {
+                        const from = running[site_run.anchor];
+                        for (site_run.first..site_run.last + 1) |end| try visitor.span(site_run.anchor, end, running[end] - from + mass.WATER);
                     } else {
-                        const top = running[run.anchor] + mass.WATER;
-                        for (run.first..run.last + 1) |start| try visitor.span(start, run.anchor, top - running[start]);
+                        const top = running[site_run.anchor] + mass.WATER;
+                        for (site_run.first..site_run.last + 1) |start| try visitor.span(start, site_run.anchor, top - running[start]);
                     }
                 }
             },
@@ -1097,20 +1097,35 @@ pub fn checkFormat(set: *const Definition, format: Format) error{ ModificationsN
     if (set.mass == null) return error.FixedModsWithoutMass;
 }
 
+pub const Request = struct {
+    input: []const u8,
+    definition: *const Definition,
+    format: Format = .tsv,
+};
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *fasta.Failure) !Summary {
+    var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);
+    defer opened.deinit();
+    return runReader(allocator, &opened.reader, request.definition, request.format, writer) catch |err| {
+        failure.* = opened.stopped(0, err == error.InputTooLarge or err == error.PeptideTooLong);
+        return err;
+    };
+}
+
 pub fn runReader(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
     set: *const Definition,
     format: Format,
     writer: *std.Io.Writer,
-) !Counts {
+) !Summary {
     try checkFormat(set, format);
     const modified = !set.modifications.onlyResidueFixed();
     if (format == .forms or (format == .count and modified)) return runForms(allocator, reader, set, format, writer);
     var spans = Spans.init(allocator, set, .all);
     defer spans.deinit();
 
-    var counts: Counts = .{};
+    var counts: Summary = .{};
     var emitter = Emitter{ .format = format, .writer = writer, .counts = &counts, .set = set };
 
     while (try reader.next()) |record| {
@@ -1139,7 +1154,7 @@ fn runForms(
     set: *const Definition,
     format: Format,
     writer: *std.Io.Writer,
-) !Counts {
+) !Summary {
     const plan = &set.modifications;
     if (format == .count and set.mass == null) {
         if (mods.Counter.init(allocator, plan, set.length.min)) |counter| return countForms(allocator, reader, set, counter, writer);
@@ -1154,7 +1169,7 @@ fn runForms(
     defer spans.deinit();
     var placer = mods.Placer.init(allocator, plan);
     defer placer.deinit();
-    var counts: Counts = .{};
+    var counts: Summary = .{};
     var forms = FormWriter{ .writer = writer, .min = window.min, .max = max, .write = format == .forms, .set = set };
     while (try reader.next()) |record| {
         if (!try prepareRecord(&counts, &spans, record)) continue;
@@ -1193,12 +1208,12 @@ fn countForms(
     set: *const Definition,
     prefix_sums: mods.Counter,
     writer: *std.Io.Writer,
-) !Counts {
+) !Summary {
     var spans = Spans.init(allocator, set, .all);
     defer spans.deinit();
     var counter = prefix_sums;
     defer counter.deinit();
-    var counts: Counts = .{};
+    var counts: Summary = .{};
     while (try reader.next()) |record| {
         if (!try prepareRecord(&counts, &spans, record)) continue;
         try counter.prepare(record.sequence);
@@ -1212,7 +1227,7 @@ fn countForms(
     return counts;
 }
 
-fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.Record) !bool {
+fn prepareRecord(counts: *Summary, spans: *Spans, record: fasta.Record) !bool {
     try addCounter(&counts.records, 1);
     try addCounter(&counts.residues, record.sequence.len);
     if (record.sequence.len == 0) return false;
@@ -1225,7 +1240,7 @@ fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.Record) !bool {
     return true;
 }
 
-noinline fn countRecordForms(counter: *mods.Counter, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) error{ CounterOverflow, PeptideTooLong }!u64 {
+noinline fn countRecordForms(counter: *mods.Counter, cursor: anytype, after_initiator: bool, len: usize, counts: *Summary) error{ CounterOverflow, PeptideTooLong }!u64 {
     var forms: u64 = 0;
     const Step = @TypeOf(cursor.*);
     while (@call(.always_inline, Step.next, .{cursor})) |span| {
@@ -1340,7 +1355,7 @@ noinline fn writeTableHead(writer: *std.Io.Writer, set: *const Definition, heade
 const Emitter = struct {
     format: Format,
     writer: *std.Io.Writer,
-    counts: *Counts,
+    counts: *Summary,
     set: *const Definition,
     ordinal: NumberField = .{},
     wrote_header: bool = false,
@@ -1382,7 +1397,7 @@ const Emitter = struct {
     }
 };
 
-fn writeCount(writer: *std.Io.Writer, counts: Counts, set: *const Definition, with_forms: bool) !void {
+fn writeCount(writer: *std.Io.Writer, counts: Summary, set: *const Definition, with_forms: bool) !void {
     var buffer: [160]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\toccurrences={d}", .{
         counts.records,
@@ -1636,7 +1651,7 @@ test "[property] - [mass spans]: the mass window paths and run cursors give the 
             },
             .semi => {
                 var runs = MassSiteCursor.init(protein, options);
-                while (runs.next()) |run| fast += run.last + 1 - run.first;
+                while (runs.next()) |site_run| fast += site_run.last + 1 - site_run.first;
             },
             .none => {
                 var ends = MassEndCursor.init(protein, options);

@@ -192,12 +192,10 @@ const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.RuleWithoutCleavageSide, .usage, "rule has no single cleavage side" },
     .{ error.SeedWithoutShuffle, .usage, "--seed applies only to shuffle and entrapment generation" },
     .{ error.InitiatorNotKept, .usage, "--keep-initiator applies only to reverse and shuffle" },
-    .{ error.TargetsFirstFromStdin, .usage, "targets-first reads its input twice and needs a path" },
     .{ error.RepeatedStandardInput, .usage, "standard input given for more than one input" },
     .{ error.TooManyInputs, .usage, "too many inputs" },
     .{ error.InvalidEntrapmentCopies, .usage, "entrapment copies must be 1 to 16" },
     .{ error.EntrapmentTagWithoutCopies, .usage, "--entrapment-tag needs --entrapment-copies" },
-    .{ error.EntrapmentFromStdin, .usage, "entrapment generation reads its inputs twice and needs paths" },
     .{ error.OverlapWithoutReport, .usage, "--overlap needs --report" },
     .{ error.TooManyTags, .usage, "too many tags" },
     .{ error.InvalidIdentity, .usage, "invalid identity policy" },
@@ -355,14 +353,6 @@ pub const command = struct {
     pub fn describeFailure(failure: fasta.Failure, job_inputs: []const fasta.Input, diagnostic: ?*Diagnostic) void {
         const index = failure.input orelse return;
         describeInput(failure, job_inputs[index].path, diagnostic);
-    }
-
-    pub fn recordInputFailure(opened: *const fasta.Opened, path: []const u8, err: anyerror, diagnostic: ?*Diagnostic) void {
-        var failure: fasta.Failure = opened.failure(0) orelse .{};
-        if (failure.input == null and (err == error.InputTooLarge or err == error.PeptideTooLong) and opened.reader.count() > 0) {
-            failure = .{ .input = 0, .record = opened.reader.count() - 1 };
-        }
-        describeInput(failure, path, diagnostic);
     }
 
     pub fn parseInspection(
@@ -689,6 +679,7 @@ pub const command = struct {
 // --- zpx digest ---
 
 pub const digest_command = struct {
+    const fasta = zpx.fasta;
     const definition = zpx.definition;
     const digest = zpx.digest;
 
@@ -698,7 +689,7 @@ pub const digest_command = struct {
         args: *cli.Args,
         writer: *std.Io.Writer,
         diagnostic: ?*command.Diagnostic,
-    ) !digest.Counts {
+    ) !digest.Summary {
         if (diagnostic) |detail| detail.* = .{};
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
@@ -708,10 +699,9 @@ pub const digest_command = struct {
         var set = command.SetOptions{};
         while (args.next()) |arg| try set.take(arg, args, diagnostic);
         const request = try set.finish(allocator, io, &owned_definition, .digest, diagnostic);
-        var opened = try command.openInput(allocator, io, request.input, 0, diagnostic);
-        defer opened.deinit();
-        return digest.runReader(allocator, &opened.reader, request.definition, request.format, writer) catch |err| {
-            command.recordInputFailure(&opened, request.input, err, diagnostic);
+        var failure: fasta.Failure = .{};
+        return digest.run(allocator, io, .{ .input = request.input, .definition = request.definition, .format = request.format }, writer, &failure) catch |err| {
+            command.describeFailure(failure, &.{.{ .path = request.input, .role = .target }}, diagnostic);
             return err;
         };
     }
@@ -765,6 +755,7 @@ pub const digest_command = struct {
 // --- zpx rules ---
 
 pub const rules_command = struct {
+    const fasta = zpx.fasta;
     const rules = zpx.rules;
     const definition = zpx.definition;
 
@@ -848,10 +839,9 @@ pub const rules_command = struct {
             }
         }
         const path = input orelse return error.MissingInput;
-        var opened = try command.openInput(allocator, io, path, 0, diagnostic);
-        defer opened.deinit();
-        _ = rules.compareReader(allocator, &opened.reader, profiles[0], profiles[1], format orelse .tsv, writer) catch |err| {
-            command.recordInputFailure(&opened, path, err, diagnostic);
+        var failure: fasta.Failure = .{};
+        _ = rules.compare(allocator, io, .{ .input = path, .first = profiles[0], .second = profiles[1], .format = format orelse .tsv }, writer, &failure) catch |err| {
+            command.describeFailure(failure, &.{.{ .path = path, .role = .target }}, diagnostic);
             return err;
         };
     }
@@ -870,7 +860,6 @@ pub const decoy_command = struct {
     const decoy = zpx.decoy;
     const definition = zpx.definition;
     const fasta = zpx.fasta;
-    const overlap = zpx.overlap;
     const spill = zpx.spill;
     const rules = zpx.rules;
 
@@ -893,12 +882,7 @@ pub const decoy_command = struct {
         defer scratch.deinit();
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
-        var analysis: ?overlap.Analysis = null;
-        defer if (analysis) |*found| found.deinit();
-        if (request.overlap) |path| {
-            const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-            analysis = overlap.Analysis.init(allocator, parsed, &scratch, .{ .duplicates = true });
-        }
+        const set = if (request.overlap) |path| try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic) else null;
 
         const entrapment_tag = if (request.options.entrapment) |entrapment| entrapment.tag else null;
         const tags = [_][]const u8{ request.options.tag, entrapment_tag orelse "" };
@@ -910,21 +894,24 @@ pub const decoy_command = struct {
         }
 
         var failure: fasta.Failure = .{};
-        const job = decoy.Job{
-            .options = request.options,
-            .order = request.order,
+        var report: std.Io.Writer.Allocating = .init(allocator);
+        defer report.deinit();
+        const job = decoy.Request{
             .inputs = &request.inputs,
-            .analysis = if (analysis) |*found| found else null,
+            .settings = request.options,
+            .order = request.order,
+            .overlap = set,
+            .overlap_path = request.overlap,
             .scratch = &scratch,
         };
-        const result = decoy.run(allocator, io, job, writer, &failure) catch |err| {
+        _ = decoy.run(allocator, io, job, .{ .data = writer, .report = if (request.report != null) &report.writer else null }, &failure) catch |err| {
             if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, request.inputs.items(), diagnostic);
             if (err == error.TaggedInput) if (diagnostic) |detail| {
                 detail.value = failure.tag orelse request.options.tag;
             };
             return err;
         };
-        if (request.report) |path| try writeReportFile(io, path, &request, if (analysis) |*found| found.definition() else null, result, diagnostic);
+        if (request.report) |path| try writeReportFile(io, path, report.written(), diagnostic);
     }
 
     const HELP_TEXT =
@@ -951,7 +938,7 @@ pub const decoy_command = struct {
         "Records are written as >IDENTIFIER, a space and the description when there is one, then the uppercase sequence on one line.\n" ++
         "\n" ++
         "--entrapment-copies N (1 to 16) writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 draws in all, else left as the target's.\n" ++
-        "--order targets-first and --entrapment-copies read the target-side inputs more than once, so they need paths, not -.\n" ++
+        "--order targets-first and --entrapment-copies read the target-side inputs more than once: standard input is first copied to scratch disk, as many bytes as it holds (in memory with --in-memory), and each pass reads the copy.\n" ++
         "Entrapment generation sorts the target side's pieces, and the shuffles that may equal one, on scratch disk in about 55 MiB of memory on a typical proteome, less for a small target side (its filter of the target side's pieces takes two bits per input byte, up to 16 MiB), and more with one very long protein: about 1 byte per target-side residue, and 1 to 1.6 bytes per target residue for each copy, in a directory under $TMPDIR, else /var/tmp, removed at exit (a killed job leaves it behind); --in-memory keeps them in memory instead.\n" ++
         "\n" ++
         "--report PATH writes a zpx.decoy-report.v4 JSON document: the set definition of --overlap, written out whole, or null; the settings; per role, the records and residues read and the decoys written; the tagged records passed; the entrapment pieces shuffled; and with --overlap, the peptide and duplicates sections.\n" ++
@@ -970,23 +957,12 @@ pub const decoy_command = struct {
         in_memory: bool = false,
     };
 
-    fn writeReportFile(io: std.Io, path: []const u8, request: *const Request, set: ?*const definition.Definition, result: decoy.Result, diagnostic: ?*command.Diagnostic) !void {
-        errdefer if (diagnostic) |detail| {
-            detail.source = path;
-        };
-        const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
-            if (diagnostic) |detail| detail.cause = err;
-            return error.ReportWriteFailed;
-        };
-        defer file.close(io);
-        var buffer: [4096]u8 = undefined;
-        var file_writer = file.writer(io, &buffer);
-        decoy.writeReport(&file_writer.interface, request.inputs.items(), request.options, request.order, request.overlap, set, result) catch {
-            if (diagnostic) |detail| detail.cause = file_writer.err;
-            return error.ReportWriteFailed;
-        };
-        file_writer.interface.flush() catch {
-            if (diagnostic) |detail| detail.cause = file_writer.err;
+    fn writeReportFile(io: std.Io, path: []const u8, report: []const u8, diagnostic: ?*command.Diagnostic) !void {
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = report }) catch |err| {
+            if (diagnostic) |detail| {
+                detail.source = path;
+                detail.cause = err;
+            }
             return error.ReportWriteFailed;
         };
     }
@@ -1088,10 +1064,7 @@ pub const decoy_command = struct {
 
         if (overlap_path != null and report == null) return error.OverlapWithoutReport;
         var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = job_inputs, .in_memory = in_memory };
-        const stdin_inputs = job_inputs.standardInputs();
-        if (stdin_inputs > 0 and chosen_order == .@"targets-first") return error.TargetsFirstFromStdin;
-        if (stdin_inputs > 0 and generates_entrapment) return error.EntrapmentFromStdin;
-        if (stdin_inputs > 1) return error.RepeatedStandardInput;
+        if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
         const profile = try rule.resolve(allocator, io, owned_rule, diagnostic);
 
@@ -1179,18 +1152,15 @@ pub const check_command = struct {
         defer scratch.deinit();
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
-        var analysis: ?overlap.Analysis = null;
-        defer if (analysis) |*found| found.deinit();
-        if (definition_path) |path| {
-            const parsed = try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic);
-            analysis = overlap.Analysis.init(allocator, parsed, &scratch, .{});
-        }
+        const set = if (definition_path) |path| try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic) else null;
 
         var failure: fasta.Failure = .{};
-        return check.run(allocator, io, &job_inputs, tags.items, decoy_tag, if (analysis) |*found| found else null, &scratch, writer, &failure) catch |err| {
+        const request = check.Request{ .inputs = &job_inputs, .extra_tags = tags.items, .decoy_tag = decoy_tag, .definition = set, .scratch = &scratch };
+        const summary = check.run(allocator, io, request, writer, &failure) catch |err| {
             if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, job_inputs.items(), diagnostic);
             return err;
         };
+        return summary.valid();
     }
 
     const HELP_TEXT =
@@ -1348,7 +1318,7 @@ pub const space_command = struct {
             var opened = try command.openInput(allocator, io, input.path, @intCast(index), diagnostic);
             defer opened.deinit();
             built.add(&opened.reader, input.role) catch |err| {
-                if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.recordInputFailure(&opened, input.path, err, diagnostic);
+                if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(opened.stopped(index, err == error.InputTooLarge or err == error.PeptideTooLong), request.inputs.items(), diagnostic);
                 return err;
             };
         }
@@ -1828,7 +1798,6 @@ test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
         .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--digest", "trypsin" }, .message = "error: decoy method takes no rule\n" },
         .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--method", "reverse-switch", "--digest", "formic-acid" }, .message = "error: rule has no single cleavage side\n" },
         .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--tag", "rev " }, .message = "error: invalid decoy tag: \"rev \"\n" },
-        .{ .args = &.{ "decoy", "-", "--order", "targets-first" }, .message = "error: targets-first reads its input twice and needs a path\n" },
     };
     for (usage_cases) |case| {
         var stdout_buffer: [256]u8 = undefined;

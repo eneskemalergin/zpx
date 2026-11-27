@@ -339,6 +339,17 @@ IFS= read -r space_definition <"$check_dir/space.tsv"
 [[ $(awk -F '\t' '$2 == "decoy"' "$check_dir/space.tsv" | wc -l) -eq $space_decoys ]]
 "$binary" "${space_args[@]}" --in-memory | cmp -- "$check_dir/space.tsv" -
 
+# Standard input read twice: targets-first and entrapment generation read its copy, on scratch
+# disk or in memory, and write what the run on the path writes.
+for twice in '--order targets-first' '--digest trypsin --entrapment-copies 1'; do
+    read -ra twice_args <<<"$twice"
+    "$binary" decoy "$check_dir/space.fa" "${twice_args[@]}" > "$check_dir/twice-path.fa"
+    "$binary" decoy - "${twice_args[@]}" < "$check_dir/space.fa" 2> "$check_dir/twice.err" | cmp -- "$check_dir/twice-path.fa" -
+    [[ ! -s $check_dir/twice.err ]]
+    "$binary" decoy - "${twice_args[@]}" --in-memory < "$check_dir/space.fa" 2> "$check_dir/twice.err" | cmp -- "$check_dir/twice-path.fa" -
+    [[ ! -s $check_dir/twice.err ]]
+done
+
 # One peptide at one exact mass, 1,599,994 times, past what a slice holds: sorted on scratch, it
 # gives its counts, and the rows the proteins held in memory give.
 awk 'BEGIN { printf ">r\n"; for (i = 0; i < 1600000; i++) printf "A"; printf "\n" }' > "$check_dir/poly-a.fa"

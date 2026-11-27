@@ -11,7 +11,10 @@
 //!   is one permutation: the residues reversed, the cleavage-side residue kept in place.
 //! - The decoy job: writes target and decoy protein records, one protein at a time, by one named
 //!   method, with contaminant, entrapment, and decoy inputs, entrapment proteins made of shuffled
-//!   peptides, and the JSON report.
+//!   peptides, and the JSON report. `run` writes the records to the data writer, then the report,
+//!   given a report writer, and returns the report's counts as a `Summary`. With a set definition
+//!   it counts the peptide and duplicates sections; the definition's path, when it was read from
+//!   a file, is the one the report's settings name.
 
 const std = @import("std");
 
@@ -81,7 +84,7 @@ pub const Generator = struct {
     }
 };
 
-pub fn pieceSeed(protein_seed: u64, piece: u64, attempt: u64) u64 {
+fn pieceSeed(protein_seed: u64, piece: u64, attempt: u64) u64 {
     return mix(mix(protein_seed ^ piece) ^ attempt);
 }
 
@@ -242,12 +245,12 @@ pub fn pseudoReverse(out: []u8, sequence: []const u8, boundaries: []const usize,
     }
 }
 
-pub const Classes = struct {
+const Classes = struct {
     of: [256]u8,
 
     const fixed: u8 = 0xff;
 
-    pub fn init(rule: rules.Rule) Classes {
+    fn init(rule: rules.Rule) Classes {
         const Refinement = struct {
             of: [26]u8 = @splat(0),
 
@@ -271,7 +274,7 @@ pub const Classes = struct {
     }
 };
 
-pub fn shuffleWithinClasses(piece: []u8, classes: *const Classes, seed: u64, positions: []u32) void {
+fn shuffleWithinClasses(piece: []u8, classes: *const Classes, seed: u64, positions: []u32) void {
     var present: u32 = 0;
     for (piece) |byte| {
         const class = classes.of[byte];
@@ -417,21 +420,21 @@ pub const Options = struct {
 pub const MAX_ENTRAPMENT_COPIES = 16;
 
 pub const RoleCounts = struct {
-    records: usize = 0,
-    residues: usize = 0,
-    decoys: usize = 0,
+    records: u64 = 0,
+    residues: u64 = 0,
+    decoys: u64 = 0,
 };
 
 pub const EntrapmentCounts = struct {
-    pieces: usize = 0,
-    pieces_reshuffled: usize = 0,
-    pieces_kept: usize = 0,
+    pieces: u64 = 0,
+    pieces_reshuffled: u64 = 0,
+    pieces_kept: u64 = 0,
 };
 
 pub const Counts = struct {
     read: std.enums.EnumArray(fasta.Role, RoleCounts) = .initFill(.{}),
     generated_entrapment: RoleCounts = .{},
-    tagged: usize = 0,
+    tagged: u64 = 0,
     entrapment: EntrapmentCounts = .{},
 
     pub fn of(self: *Counts, role: fasta.Role, provenance: fasta.Provenance) *RoleCounts {
@@ -447,17 +450,17 @@ pub const Counts = struct {
     fn add(self: *Counts, role: fasta.Role, provenance: fasta.Provenance, residues: usize) error{CounterOverflow}!void {
         const counts = self.of(role, provenance);
         counts.records += 1;
-        counts.residues = std.math.add(usize, counts.residues, residues) catch return error.CounterOverflow;
+        counts.residues = std.math.add(u64, counts.residues, residues) catch return error.CounterOverflow;
     }
 };
 
-pub const Pass = enum {
+const Pass = enum {
     interleaved,
     targets,
     decoys,
 };
 
-pub const Decoyer = struct {
+const Decoyer = struct {
     allocator: std.mem.Allocator,
     options: Options,
     cleavage: Cleavage = .{ .side = .after, .residues = .{} },
@@ -466,7 +469,7 @@ pub const Decoyer = struct {
     out: std.ArrayList(u8) = .empty,
     boundaries: std.ArrayList(usize) = .empty,
 
-    pub fn init(allocator: std.mem.Allocator, options: Options) error{ RuleWithoutCleavageSide, InvalidTag }!Decoyer {
+    fn init(allocator: std.mem.Allocator, options: Options) error{ RuleWithoutCleavageSide, InvalidTag }!Decoyer {
         try checkTag(options.tag);
         var self = Decoyer{ .allocator = allocator, .options = options };
         if (options.method.rule()) |profile| {
@@ -477,12 +480,12 @@ pub const Decoyer = struct {
         return self;
     }
 
-    pub fn deinit(self: *Decoyer) void {
+    fn deinit(self: *Decoyer) void {
         self.out.deinit(self.allocator);
         self.boundaries.deinit(self.allocator);
     }
 
-    pub fn apply(self: *Decoyer, record: fasta.Record) ![]const u8 {
+    fn apply(self: *Decoyer, record: fasta.Record) ![]const u8 {
         const sequence = record.sequence;
         try self.out.resize(self.allocator, std.math.add(usize, sequence.len, ROOM) catch return error.InputTooLarge);
         const out = self.out.items;
@@ -496,7 +499,7 @@ pub const Decoyer = struct {
     }
 };
 
-pub const Entrapper = struct {
+const Entrapper = struct {
     allocator: std.mem.Allocator,
     scratch: *spill.Scratch,
     finder: rules.SiteFinder,
@@ -526,13 +529,13 @@ pub const Entrapper = struct {
     drawn: std.ArrayList(u8) = .empty,
     pending: std.ArrayList(Pending) = .empty,
 
-    pub const checked_len = 5;
-    pub const attempts = 20;
+    const checked_len = 5;
+    const attempts = 20;
 
     const POSITION_LEN = 11;
     const KEPT: u8 = 0xff;
     const FIVES = 26 * 26 * 26 * 26 * 26;
-    pub const BLOOM_MAX_BITS = 1 << 27;
+    const BLOOM_MAX_BITS = 1 << 27;
     const BLOOM_MIN_BITS = 1 << 19;
     const BLOCK_WORDS = 8;
     const BLOOM_PROBES = 6;
@@ -540,12 +543,12 @@ pub const Entrapper = struct {
 
     const Pending = struct { k: u32, start: u32, end: u32, hash: u64, five: bool };
 
-    pub fn bloomBits(bytes: u64) usize {
+    fn bloomBits(bytes: u64) usize {
         const wanted = std.math.ceilPowerOfTwo(u64, @max(bytes, 1) *| 2) catch BLOOM_MAX_BITS;
         return @intCast(std.math.clamp(wanted, BLOOM_MIN_BITS, BLOOM_MAX_BITS));
     }
 
-    pub fn init(allocator: std.mem.Allocator, rule: rules.Rule, seed: u64, copies: u8, scratch: *spill.Scratch, bloom_bits: usize) error{OutOfMemory}!Entrapper {
+    fn init(allocator: std.mem.Allocator, rule: rules.Rule, seed: u64, copies: u8, scratch: *spill.Scratch, bloom_bits: usize) error{OutOfMemory}!Entrapper {
         std.debug.assert(std.math.isPowerOfTwo(bloom_bits) and bloom_bits >= 512);
         const fives = try allocator.alloc(u64, (FIVES + 63) / 64);
         errdefer allocator.free(fives);
@@ -568,7 +571,7 @@ pub const Entrapper = struct {
         };
     }
 
-    pub fn deinit(self: *Entrapper) void {
+    fn deinit(self: *Entrapper) void {
         if (self.reader) |*reader| reader.deinit();
         if (self.retried_reader) |*reader| reader.deinit();
         if (self.retried) |*retried| retried.deinit();
@@ -589,7 +592,7 @@ pub const Entrapper = struct {
         self.pending.deinit(self.allocator);
     }
 
-    pub fn addTargetSide(self: *Entrapper, sequence: []const u8) !void {
+    fn addTargetSide(self: *Entrapper, sequence: []const u8) !void {
         if (self.stage != .target_side) return error.TargetSideAfterEntrapment;
         const sites = try self.findSites(sequence);
         const folded = fasta.foldInto(try self.prepare(sequence.len), sequence);
@@ -610,7 +613,7 @@ pub const Entrapper = struct {
         }
     }
 
-    pub fn addTarget(self: *Entrapper, record: fasta.Record) !void {
+    fn addTarget(self: *Entrapper, record: fasta.Record) !void {
         switch (self.stage) {
             .target_side => try self.startTargets(),
             .targets => {},
@@ -702,7 +705,7 @@ pub const Entrapper = struct {
         try self.finals.add(&.{ &position, &[_]u8{settled} }, &.{&place});
     }
 
-    pub fn finish(self: *Entrapper) !void {
+    fn finish(self: *Entrapper) !void {
         if (self.stage == .writing) return;
         if (self.stage == .target_side) try self.startTargets();
         self.stage = .writing;
@@ -739,7 +742,7 @@ pub const Entrapper = struct {
         }
     }
 
-    pub fn begin(self: *Entrapper) !void {
+    fn begin(self: *Entrapper) !void {
         try self.finish();
         try self.openPass();
     }
@@ -755,7 +758,7 @@ pub const Entrapper = struct {
         try self.advanceRetried(null);
     }
 
-    pub fn make(self: *Entrapper, record: fasta.Record, copy: u8) ![]const u8 {
+    fn make(self: *Entrapper, record: fasta.Record, copy: u8) ![]const u8 {
         const reader = if (self.reader) |*found| found else return error.EntrapmentBeforeBegin;
         const sequence = record.sequence;
         const spooled = (try reader.next()) orelse return error.EntrapmentOutOfOrder;
@@ -798,7 +801,7 @@ pub const Entrapper = struct {
         }
     }
 
-    pub fn proteinSeed(self: *const Entrapper, record: fasta.Record, copy: u8) u64 {
+    fn proteinSeed(self: *const Entrapper, record: fasta.Record, copy: u8) u64 {
         const copy_part = [_]u8{copy};
         return contentSeed(self.seed, &.{ "entrapment", &copy_part, record.identifier, record.sequence });
     }
@@ -882,10 +885,16 @@ pub const Entrapper = struct {
     }
 };
 
-fn targetSideBytes(io: std.Io, list: *const fasta.Inputs) u64 {
+fn targetSideBytes(io: std.Io, list: *const fasta.Inputs, spooled: ?*const spill.Log) u64 {
     var total: u64 = 0;
     for (list.items()) |input| {
         if (input.role == .decoy) continue;
+        if (spooled) |log| {
+            if (std.mem.eql(u8, input.path, "-")) {
+                total +|= log.len;
+                continue;
+            }
+        }
         const file = std.Io.Dir.cwd().openFile(io, input.path, .{}) catch return std.math.maxInt(u64);
         defer file.close(io);
         const stat = file.stat(io) catch return std.math.maxInt(u64);
@@ -943,7 +952,7 @@ const common_by_byte = blk: {
     break :blk .{ starting, ending };
 };
 
-pub fn alreadyTagged(tag: []const u8, identifier: []const u8) ?[]const u8 {
+fn alreadyTagged(tag: []const u8, identifier: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, identifier, tag)) return tag;
     if (identifier.len == 0) return null;
     var candidates = common_by_byte[0][identifier[0]] | common_by_byte[1][identifier[identifier.len - 1]];
@@ -954,12 +963,12 @@ pub fn alreadyTagged(tag: []const u8, identifier: []const u8) ?[]const u8 {
     return null;
 }
 
-pub const TaggedRecord = struct {
+const TaggedRecord = struct {
     record: u32 = 0,
     tag: []const u8 = "",
 };
 
-pub const Output = struct {
+const Output = struct {
     writer: *std.Io.Writer,
     counts: *Counts,
     analysis: ?*overlap.Analysis = null,
@@ -969,7 +978,7 @@ pub const Output = struct {
     }
 };
 
-pub fn writeReader(
+fn writeReader(
     decoyer: *Decoyer,
     entrapper: ?*Entrapper,
     reader: *fasta.Reader,
@@ -1012,7 +1021,7 @@ pub fn writeReader(
     }
 }
 
-pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !void {
+fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !void {
     while (try reader.next()) |record| {
         try output.counts.add(.decoy, .read, record.sequence.len);
         output.counts.of(.decoy, .read).decoys += 1;
@@ -1022,47 +1031,55 @@ pub fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !
     }
 }
 
-pub const Job = struct {
-    options: Options,
-    order: Order = .interleaved,
+pub const Request = struct {
     inputs: *const fasta.Inputs,
-    analysis: ?*overlap.Analysis = null,
+    settings: Options,
+    order: Order = .interleaved,
+    overlap: ?*const Definition = null,
+    overlap_path: ?[]const u8 = null,
     scratch: *spill.Scratch,
 };
 
-pub const Result = struct {
+pub const Outputs = struct {
+    data: *std.Io.Writer,
+    report: ?*std.Io.Writer = null,
+};
+
+pub const Summary = struct {
     counts: Counts = .{},
     peptides: ?overlap.Peptides = null,
     duplicates: ?overlap.DuplicateCounts = null,
 };
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *fasta.Failure) !Result {
-    if (job.options.entrapment) |entrapment| {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: Outputs, failure: *fasta.Failure) !Summary {
+    const settings = request.settings;
+    const job_inputs = request.inputs;
+    if (settings.entrapment) |entrapment| {
         if (entrapment.copies == 0 or entrapment.copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
-        const same_rule = if (job.options.method.rule()) |profile| sameProfile(profile, entrapment.rule) else true;
-        const same_seed = if (job.options.method.seed()) |method_seed| method_seed == entrapment.seed else true;
+        try checkTag(entrapment.tag);
+        const same_rule = if (settings.method.rule()) |profile| sameProfile(profile, entrapment.rule) else true;
+        const same_seed = if (settings.method.seed()) |method_seed| method_seed == entrapment.seed else true;
         if (!same_rule or !same_seed) return error.ConflictingDecoySettings;
     }
-    const stdin_inputs = job.inputs.standardInputs();
-    if (stdin_inputs > 0 and job.order == .@"targets-first") return error.TargetsFirstFromStdin;
-    if (stdin_inputs > 0 and job.options.entrapment != null) return error.EntrapmentFromStdin;
-    if (stdin_inputs > 1) return error.RepeatedStandardInput;
-    if (job.analysis) |analysis| {
-        if (analysis.duplicates == null) return error.AnalysisWithoutDuplicates;
-    }
-    var decoyer = try Decoyer.init(allocator, job.options);
+    if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
+    var decoyer = try Decoyer.init(allocator, settings);
     defer decoyer.deinit();
+    var analysis: ?overlap.Analysis = if (request.overlap) |set| overlap.Analysis.init(allocator, set, request.scratch, .{ .duplicates = true }) else null;
+    defer if (analysis) |*found| found.deinit();
+    const reads_twice = request.order == .@"targets-first" or settings.entrapment != null;
+    var spool = if (reads_twice) try fasta.spoolStandardInput(allocator, io, job_inputs, request.scratch, failure) else null;
+    defer if (spool) |*log| log.deinit();
+    const spooled: ?*const spill.Log = if (spool) |*log| log else null;
 
     var entrapper: ?Entrapper = null;
     defer if (entrapper) |*generator| generator.deinit();
-    if (job.options.entrapment) |entrapment| {
-        try checkTag(entrapment.tag);
-        entrapper = try Entrapper.init(allocator, entrapment.rule.rule, entrapment.seed, entrapment.copies, job.scratch, Entrapper.bloomBits(targetSideBytes(io, job.inputs)));
+    if (settings.entrapment) |entrapment| {
+        entrapper = try Entrapper.init(allocator, entrapment.rule.rule, entrapment.seed, entrapment.copies, request.scratch, Entrapper.bloomBits(targetSideBytes(io, job_inputs, spooled)));
         const generator = &entrapper.?;
         for ([_]bool{ true, false }) |target_side| {
-            for (job.inputs.items(), 0..) |input, index| {
+            for (job_inputs.items(), 0..) |input, index| {
                 if (input.role == .decoy or (!target_side and input.role != .target)) continue;
-                var opened = try fasta.open(allocator, io, job.inputs, index, .strict, failure);
+                var opened = try fasta.open(allocator, io, job_inputs, index, .strict, spooled, failure);
                 defer opened.deinit();
                 while (opened.reader.next() catch |err| {
                     if (opened.failure(index)) |found| failure.* = found;
@@ -1070,7 +1087,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
                 }) |record| {
                     if (target_side) {
                         try generator.addTargetSide(record.sequence);
-                    } else if (alreadyTagged(job.options.tag, record.identifier) == null) {
+                    } else if (alreadyTagged(settings.tag, record.identifier) == null) {
                         try generator.addTarget(record);
                     }
                 }
@@ -1079,18 +1096,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
         try generator.finish();
     }
 
-    var result: Result = .{};
-    const output = Output{ .writer = writer, .counts = &result.counts, .analysis = job.analysis };
-    const passes: []const Pass = switch (job.order) {
+    var summary: Summary = .{};
+    const output = Output{ .writer = outputs.data, .counts = &summary.counts, .analysis = if (analysis) |*found| found else null };
+    const passes: []const Pass = switch (request.order) {
         .interleaved => &.{.interleaved},
         .@"targets-first" => &.{ .targets, .decoys },
         .@"decoys-only" => &.{.decoys},
     };
     for (passes) |pass| {
         if (entrapper) |*generator| try generator.begin();
-        for (job.inputs.items(), 0..) |input, index| {
+        for (job_inputs.items(), 0..) |input, index| {
             if (input.role == .decoy) continue;
-            var opened = try fasta.open(allocator, io, job.inputs, index, .strict, failure);
+            var opened = try fasta.open(allocator, io, job_inputs, index, .strict, spooled, failure);
             defer opened.deinit();
             var failed: TaggedRecord = .{};
             writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed) catch |err| {
@@ -1100,35 +1117,38 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
             };
         }
     }
-    for (job.inputs.items(), 0..) |input, index| {
+    for (job_inputs.items(), 0..) |input, index| {
         if (input.role != .decoy) continue;
-        var opened = try fasta.open(allocator, io, job.inputs, index, .strict, failure);
+        var opened = try fasta.open(allocator, io, job_inputs, index, .strict, spooled, failure);
         defer opened.deinit();
-        writeDecoyInput(&opened.reader, job.options.tag, output) catch |err| {
+        writeDecoyInput(&opened.reader, settings.tag, output) catch |err| {
             if (opened.failure(index)) |found| failure.* = found;
             return err;
         };
     }
-    if (entrapper) |*generator| result.counts.entrapment = generator.counts;
-    if (job.analysis) |analysis| {
-        result.peptides = try analysis.finish();
-        result.duplicates = try analysis.duplicateCounts();
+    if (entrapper) |*generator| summary.counts.entrapment = generator.counts;
+    if (analysis) |*found| {
+        summary.peptides = try found.finish();
+        summary.duplicates = try found.duplicateCounts();
     }
-    return result;
+    if (outputs.report) |report| try writeReport(report, request, summary);
+    return summary;
 }
 
 fn sameProfile(a: rules.Profile, b: rules.Profile) bool {
     return std.mem.eql(u8, a.canonical_id, b.canonical_id) and std.meta.eql(a.rule, b.rule);
 }
 
-pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, options: Options, order: Order, overlap_definition: ?[]const u8, set: ?*const Definition, result: Result) std.Io.Writer.Error!void {
-    const counts = result.counts;
+fn writeReport(writer: *std.Io.Writer, request: Request, summary: Summary) std.Io.Writer.Error!void {
+    const options = request.settings;
+    const counts = summary.counts;
+    const job_inputs = request.inputs.items();
     const ReportInput = struct { path: []const u8, role: []const u8 };
     var listed: [fasta.MAX_INPUTS]ReportInput = undefined;
     for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
         .schema = "zpx.decoy-report.v4",
-        .definition = set,
+        .definition = request.overlap,
         .settings = .{
             .inputs = listed[0..job_inputs.len],
             .method = @tagName(options.method),
@@ -1137,11 +1157,11 @@ pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, opti
             .keep_initiator = options.method.keepsInitiator(),
             .tag = options.tag,
             .tagged = @tagName(options.tagged),
-            .order = @tagName(order),
+            .order = @tagName(request.order),
             .contaminant_decoys = options.contaminant_decoys,
             .entrapment_copies = if (options.entrapment) |entrapment| entrapment.copies else 0,
             .entrapment_tag = if (options.entrapment) |entrapment| entrapment.tag else null,
-            .overlap = overlap_definition,
+            .overlap = request.overlap_path,
         },
         .roles = .{
             .target = counts.read.get(.target),
@@ -1152,8 +1172,8 @@ pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, opti
         },
         .tagged_records = counts.tagged,
         .entrapment = if (options.entrapment != null) counts.entrapment else null,
-        .peptides = result.peptides,
-        .duplicates = result.duplicates,
+        .peptides = summary.peptides,
+        .duplicates = summary.duplicates,
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
 }
@@ -1294,4 +1314,460 @@ test "[unit] - [transform]: shuffle draws Fisher-Yates swaps from the end" {
     var expected = "ACDEF".*;
     for ([_]usize{ 4, 3, 2, 1 }) |i| std.mem.swap(u8, &expected[i], &expected[reference.below(i + 1)]);
     try std.testing.expectEqualStrings(&expected, &out);
+}
+
+test "[unit] - [decoy job]: the report names the rule entrapment generation uses" {
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const listed = try fasta.Inputs.init(&.{.{ .path = "in.fa", .role = .target }});
+    const settings: Options = .{ .entrapment = .{ .copies = 1, .rule = try rules.resolve("trypsin"), .seed = 9 } };
+    try writeReport(&writer, .{ .inputs = &listed, .settings = settings, .scratch = &scratch }, .{});
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"rule\": \"trypsin\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"seed\": 9") != null);
+}
+
+test "[unit] - [decoy job]: the report names every setting and count" {
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const settings: Options = .{ .method = .{ .@"reverse-switch" = try rules.resolve("trypsin") }, .contaminant_decoys = false };
+    var counts: Counts = .{ .tagged = 1 };
+    counts.read.set(.target, .{ .records = 4, .residues = 9, .decoys = 3 });
+    counts.read.set(.contaminant, .{ .records = 1, .residues = 2 });
+    const listed = try fasta.Inputs.init(&.{ .{ .path = "in\"put.fa", .role = .target }, .{ .path = "crap.fa", .role = .contaminant } });
+    try writeReport(&writer, .{ .inputs = &listed, .settings = settings, .order = .@"targets-first", .scratch = &scratch }, .{ .counts = counts });
+    try std.testing.expectEqualStrings(
+        \\{
+        \\  "schema": "zpx.decoy-report.v4",
+        \\  "definition": null,
+        \\  "settings": {
+        \\    "inputs": [
+        \\      {
+        \\        "path": "in\"put.fa",
+        \\        "role": "target"
+        \\      },
+        \\      {
+        \\        "path": "crap.fa",
+        \\        "role": "contaminant"
+        \\      }
+        \\    ],
+        \\    "method": "reverse-switch",
+        \\    "rule": "trypsin",
+        \\    "seed": null,
+        \\    "keep_initiator": false,
+        \\    "tag": "rev_",
+        \\    "tagged": "fail",
+        \\    "order": "targets-first",
+        \\    "contaminant_decoys": false,
+        \\    "entrapment_copies": 0,
+        \\    "entrapment_tag": null,
+        \\    "overlap": null
+        \\  },
+        \\  "roles": {
+        \\    "target": {
+        \\      "records": 4,
+        \\      "residues": 9,
+        \\      "decoys": 3
+        \\    },
+        \\    "contaminant": {
+        \\      "records": 1,
+        \\      "residues": 2,
+        \\      "decoys": 0
+        \\    },
+        \\    "entrapment": {
+        \\      "records": 0,
+        \\      "residues": 0,
+        \\      "decoys": 0
+        \\    },
+        \\    "generated_entrapment": {
+        \\      "records": 0,
+        \\      "residues": 0,
+        \\      "decoys": 0
+        \\    },
+        \\    "decoy": {
+        \\      "records": 0,
+        \\      "residues": 0,
+        \\      "decoys": 0
+        \\    }
+        \\  },
+        \\  "tagged_records": 1,
+        \\  "entrapment": null,
+        \\  "peptides": null,
+        \\  "duplicates": null
+        \\}
+        \\
+    , writer.buffered());
+}
+
+fn testSites(finder: rules.SiteFinder, sequence: []const u8, out: []usize) usize {
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(std.testing.allocator);
+    const boundaries = finder.boundaries(std.testing.allocator, &found, sequence) catch @panic("out of memory");
+    const sites = boundaries[1 .. boundaries.len - 1];
+    @memcpy(out[0..sites.len], sites);
+    return sites.len;
+}
+
+test "[property] - [entrapment]: entrapment proteins keep every rule's sites, piece lengths, and composition" {
+    var generator = Generator.init(15);
+    var rule_count: usize = 0;
+    for (rules.catalogIds()) |name| {
+        const profile = rules.resolve(name) catch continue;
+        rule_count += 1;
+        try expectEntrapmentKeepsSites(profile.rule, &generator);
+    }
+    try std.testing.expect(rule_count > 60);
+    const k_set = [_]fasta.Set{fasta.Set.init("K")};
+    const p_set = [_]fasta.Set{fasta.Set.init("P")};
+    const local = rules.Rule{ .context = .{ .alternatives = &.{.{ .match = .{ .before = &k_set }, .reject = &.{.{ .after = &p_set }} }} } };
+    try expectEntrapmentKeepsSites(local, &generator);
+}
+
+fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *Generator) !void {
+    const allocator = std.testing.allocator;
+    var sequence: [400]u8 = undefined;
+    var target_sites: [400]usize = undefined;
+    var entrapment_sites: [400]usize = undefined;
+    var named: [28]u8 = undefined;
+    const alphabets = [_][]const u8{ fasta.LETTERS, namedLetters(rule, &named) };
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var entrapper = try Entrapper.init(allocator, rule, 9, 1, &scratch, Entrapper.BLOOM_MAX_BITS);
+    defer entrapper.deinit();
+    const finder = rules.SiteFinder.init(rule);
+    var sequences: [80][400]u8 = undefined;
+    var lens: [80]usize = undefined;
+    for (&sequences, &lens, 0..) |*protein, *len, number| {
+        len.* = @intCast(generator.below(protein.len + 1));
+        const alphabet = alphabets[@intCast(generator.below(alphabets.len))];
+        for (protein[0..len.*]) |*byte| byte.* = alphabet[@intCast(generator.below(alphabet.len))];
+        try entrapper.addTargetSide(protein[0..len.*]);
+        _ = number;
+    }
+    for (&sequences, lens, 0..) |*protein, len, number| {
+        try entrapper.addTarget(.{ .input = 0, .number = @intCast(number), .identifier = "P1", .description = "", .sequence = protein[0..len] });
+    }
+    try entrapper.begin();
+    for (&sequences, lens, 0..) |*protein, len, number| {
+        @memcpy(sequence[0..len], protein[0..len]);
+        const record = fasta.Record{ .input = 0, .number = @intCast(number), .identifier = "P1", .description = "", .sequence = sequence[0..len] };
+        const made = try entrapper.make(record, 1);
+        try std.testing.expectEqual(len, made.len);
+        const a = if (len == 0) 0 else testSites(finder, sequence[0..len], &target_sites);
+        const b = if (len == 0) 0 else testSites(finder, made, &entrapment_sites);
+        try std.testing.expectEqualSlices(usize, target_sites[0..a], entrapment_sites[0..b]);
+        var start: usize = 0;
+        for (0..a + 1) |index| {
+            const end = if (index < a) target_sites[index] else len;
+            var want: [26]u32 = @splat(0);
+            var got: [26]u32 = @splat(0);
+            for (sequence[start..end]) |byte| want[byte - 'A'] += 1;
+            for (made[start..end]) |byte| got[byte - 'A'] += 1;
+            try std.testing.expectEqualSlices(u32, &want, &got);
+            start = end;
+        }
+    }
+}
+
+fn namedLetters(rule: rules.Rule, buffer: *[28]u8) []const u8 {
+    var seen: [26]bool = @splat(false);
+    rule.forEachSet(&seen, struct {
+        fn set(into: *[26]bool, members: fasta.Set) void {
+            var count: usize = 0;
+            for (fasta.LETTERS) |letter| count += @intFromBool(members.contains(letter));
+            for (fasta.LETTERS, 0..) |letter, index| {
+                if (members.contains(letter) == (count <= 13)) into[index] = true;
+            }
+        }
+    }.set);
+    var len: usize = 0;
+    for (fasta.LETTERS, seen) |letter, named| {
+        if (!named) continue;
+        buffer[len] = letter;
+        len += 1;
+    }
+    buffer[len] = 'G';
+    buffer[len + 1] = 'A';
+    return buffer[0 .. len + 2];
+}
+
+test "[regression] - [entrapment]: a rule file with more than 128 residue sets still shuffles within its exact groups" {
+    const allocator = std.testing.allocator;
+    const accept = comptime blk: {
+        var text: []const u8 = "";
+        for (0..64) |index| text = text ++ std.fmt.comptimePrint("{s}{{\"before\": [\"K\"], \"after\": [\"P\"]}}", .{if (index == 0) "" else ", "});
+        break :blk text;
+    };
+    const document = "{\"schema\": \"zpx.rule.v1\", \"name\": \"many-sets\", \"kind\": \"context\", \"alphabet\": \"ABCDEFGHIJKLMNOPQRSTUVWXYZ\", \"boundary\": \"internal\", \"accept\": [" ++ accept ++ "], \"reject\": [{\"after\": [\"D\"]}]}";
+    var owned = try rules.compile(allocator, document, null);
+    defer owned.deinit();
+
+    const target = "MSGTAVLDEKPGHRLPWNQSTYVACDEFGIKPLMNPRSTVWYAGKLPDEMRSTVAGLPEKTGSAVNLLRDPWEQSKPLAHVTG";
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var entrapper = try Entrapper.init(allocator, owned.rule, 6, 1, &scratch, Entrapper.BLOOM_MAX_BITS);
+    defer entrapper.deinit();
+    try entrapper.addTargetSide(target);
+    const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = target };
+    try entrapper.addTarget(record);
+    try entrapper.begin();
+    const made = try entrapper.make(record, 1);
+    try std.testing.expect(!std.mem.eql(u8, target, made));
+    const finder = rules.SiteFinder.init(owned.rule);
+    var target_sites: [target.len]usize = undefined;
+    var made_sites: [target.len]usize = undefined;
+    const target_count = testSites(finder, target, &target_sites);
+    try std.testing.expectEqualSlices(usize, target_sites[0..target_count], made_sites[0..testSites(finder, made, &made_sites)]);
+    var target_letters: [26]u32 = @splat(0);
+    var made_letters: [26]u32 = @splat(0);
+    for (target) |byte| target_letters[byte - 'A'] += 1;
+    for (made) |byte| made_letters[byte - 'A'] += 1;
+    try std.testing.expectEqualSlices(u32, &target_letters, &made_letters);
+
+    var generator = Generator.init(21);
+    try expectEntrapmentKeepsSites(owned.rule, &generator);
+}
+
+test "[unit] - [entrapment]: a piece whose every arrangement is a target piece stays the target's" {
+    const allocator = std.testing.allocator;
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var entrapper = try Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4, 1, &scratch, Entrapper.BLOOM_MAX_BITS);
+    defer entrapper.deinit();
+    for ([_][]const u8{ "AAGGGK", "AGAGGK", "AGGAGK", "AGGGAK", "GAAGGK", "GAGAGK", "GAGGAK", "GGAAGK", "GGAGAK", "GGGAAK", "AAAAG", "AAAGA", "AAGAA", "AGAAA", "GAAAA" }) |piece| {
+        try entrapper.addTargetSide(piece);
+    }
+    const records = [_]fasta.Record{
+        .{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = "GAGGAK" },
+        .{ .input = 0, .number = 1, .identifier = "P2", .description = "", .sequence = "AAGAA" },
+    };
+    for (records) |record| try entrapper.addTarget(record);
+    try entrapper.begin();
+    for (records) |record| try std.testing.expectEqualStrings(record.sequence, try entrapper.make(record, 1));
+    try std.testing.expectEqual(EntrapmentCounts{ .pieces = 2, .pieces_reshuffled = 2, .pieces_kept = 2 }, entrapper.counts);
+}
+
+test "[failure] - [entrapment]: refuses work out of order: the target side after the targets, a target after finishing, a protein before a pass" {
+    const allocator = std.testing.allocator;
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var entrapper = try Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 4, 2, &scratch, Entrapper.BLOOM_MAX_BITS);
+    defer entrapper.deinit();
+    try entrapper.addTargetSide("PEPTIDEKAAAAAK");
+    const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEK" };
+    try std.testing.expectError(error.EntrapmentBeforeBegin, entrapper.make(record, 1));
+    try entrapper.addTarget(record);
+    try std.testing.expectError(error.TargetSideAfterEntrapment, entrapper.addTargetSide("GLLR"));
+    try entrapper.finish();
+    try std.testing.expectError(error.TargetAfterFinish, entrapper.addTarget(record));
+    try entrapper.begin();
+    _ = try entrapper.make(record, 1);
+    _ = try entrapper.make(record, 2);
+    try std.testing.expectError(error.EntrapmentOutOfOrder, entrapper.make(record, 1));
+}
+
+test "[property] - [entrapment]: the Bloom filter's size changes no protein and no count" {
+    const allocator = std.testing.allocator;
+    var generator = Generator.init(91);
+    const rule = (try rules.resolve("trypsin-low")).rule;
+    var sequences: [60][80]u8 = undefined;
+    var lens: [60]usize = undefined;
+    for (&sequences, &lens) |*protein, *len| {
+        len.* = @intCast(generator.below(protein.len + 1));
+        for (protein[0..len.*]) |*byte| byte.* = "AAGGLIKVV"[@intCast(generator.below(9))];
+    }
+    var made: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    defer for (&made) |*list| list.deinit(allocator);
+    var counts: [2]EntrapmentCounts = undefined;
+    for ([_]usize{ Entrapper.BLOOM_MAX_BITS, 512 }, &made, &counts) |bits, *out, *count| {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var entrapper = try Entrapper.init(allocator, rule, 5, 2, &scratch, bits);
+        defer entrapper.deinit();
+        for (sequences, lens) |protein, len| try entrapper.addTargetSide(protein[0..len]);
+        for (&sequences, lens, 0..) |*protein, len, number| {
+            try entrapper.addTarget(.{ .input = 0, .number = @intCast(number), .identifier = "P", .description = "", .sequence = protein[0..len] });
+        }
+        try entrapper.begin();
+        for (&sequences, lens, 0..) |*protein, len, number| {
+            const record = fasta.Record{ .input = 0, .number = @intCast(number), .identifier = "P", .description = "", .sequence = protein[0..len] };
+            for (1..3) |copy| try out.appendSlice(allocator, try entrapper.make(record, @intCast(copy)));
+        }
+        count.* = entrapper.counts;
+    }
+    try std.testing.expectEqualStrings(made[0].items, made[1].items);
+    try std.testing.expectEqual(counts[0], counts[1]);
+    try std.testing.expect(counts[0].pieces_reshuffled > 0);
+}
+
+test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies differ" {
+    const allocator = std.testing.allocator;
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var entrapper = try Entrapper.init(allocator, (try rules.resolve("trypsin-low")).rule, 3, 2, &scratch, Entrapper.BLOOM_MAX_BITS);
+    defer entrapper.deinit();
+    try entrapper.addTargetSide("PEPTIDEKAAAAAKGLLR");
+    try entrapper.addTargetSide("PEPTLDEK");
+    const record = fasta.Record{ .input = 0, .number = 0, .identifier = "P1", .description = "", .sequence = "PEPTIDEKAAAAAKGLLR" };
+    try entrapper.addTarget(record);
+    try entrapper.begin();
+    var first: [18]u8 = undefined;
+    @memcpy(&first, try entrapper.make(record, 1));
+    try std.testing.expectEqualStrings("AAAAAK", first[8..14]);
+    try std.testing.expect(!std.mem.eql(u8, "PEPTIDEK", first[0..8]) and !std.mem.eql(u8, "PEPTLDEK", first[0..8]));
+    var second: [18]u8 = undefined;
+    @memcpy(&second, try entrapper.make(record, 2));
+    try std.testing.expect(!std.mem.eql(u8, &first, &second));
+    try std.testing.expectEqual(@as(usize, 6), entrapper.counts.pieces);
+    try std.testing.expectEqual(@as(usize, 2), entrapper.counts.pieces_kept);
+
+    try entrapper.begin();
+    try std.testing.expectEqualStrings(&first, try entrapper.make(record, 1));
+    try std.testing.expectEqualStrings(&second, try entrapper.make(record, 2));
+}
+
+fn shuffleWithinClassesWith(piece: []u8, classes: *const Classes, generator: *Generator, positions: []u32) void {
+    for (0..26) |class| {
+        var len: usize = 0;
+        for (piece, 0..) |byte, position| {
+            if (classes.of[byte] != class) continue;
+            positions[len] = @intCast(position);
+            len += 1;
+        }
+        var i = len;
+        while (i > 1) {
+            i -= 1;
+            const j = generator.below(i + 1);
+            std.mem.swap(u8, &piece[positions[i]], &piece[positions[j]]);
+        }
+    }
+}
+
+fn referenceEntrapment(rule: rules.Rule, seed: u64, target_side: *const std.StringHashMapUnmanaged(void), record: fasta.Record, copy: u8, out: []u8, counts: *EntrapmentCounts) !void {
+    const finder = rules.SiteFinder.init(rule);
+    const classes = Classes.init(rule);
+    var sites: [200]usize = undefined;
+    var positions: [200]u32 = undefined;
+    const sequence = record.sequence;
+    const site_count = if (sequence.len == 0) 0 else testSites(finder, sequence, &sites);
+    sites[site_count] = sequence.len;
+    const copy_part = [_]u8{copy};
+    const protein_seed = contentSeed(seed, &.{ "entrapment", &copy_part, record.identifier, sequence });
+    var start: usize = 0;
+    const ends = if (sequence.len == 0) sites[0..0] else sites[0 .. site_count + 1];
+    for (ends, 0..) |end, k| {
+        const piece = out[start..end];
+        counts.pieces += 1;
+        var attempt: u8 = 1;
+        while (attempt <= Entrapper.attempts) : (attempt += 1) {
+            @memcpy(piece, sequence[start..end]);
+            var generator = Generator.init(pieceSeed(protein_seed, k, attempt));
+            shuffleWithinClassesWith(piece, &classes, &generator, &positions);
+            var folded: [200]u8 = undefined;
+            for (piece, folded[0..piece.len]) |byte, *into| into.* = fasta.foldLetter(byte);
+            if (piece.len < Entrapper.checked_len or !target_side.contains(folded[0..piece.len])) break;
+        }
+        if (attempt > 1) counts.pieces_reshuffled += 1;
+        if (attempt > Entrapper.attempts) {
+            @memcpy(piece, sequence[start..end]);
+            counts.pieces_kept += 1;
+        }
+        start = end;
+    }
+}
+
+test "[property] - [entrapment]: every generated protein and count equals the sequential reference with a plain set" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    const target_path = try std.fs.path.join(allocator, &.{ parent, "targets.fa" });
+    defer allocator.free(target_path);
+    const extra_path = try std.fs.path.join(allocator, &.{ parent, "entrapment.fa" });
+    defer allocator.free(extra_path);
+    const profile = try rules.resolve("trypsin-low");
+    var generator = Generator.init(77);
+    for (0..12) |round| {
+        var files: [2]std.Io.Writer.Allocating = .{ .init(allocator), .init(allocator) };
+        defer for (&files) |*file| file.deinit();
+        var pieces = std.heap.ArenaAllocator.init(allocator);
+        defer pieces.deinit();
+        var target_side: std.StringHashMapUnmanaged(void) = .empty;
+        const finder = rules.SiteFinder.init(profile.rule);
+        for (&files, 0..) |*file, which| {
+            for (0..@as(usize, @intCast(generator.below(25)))) |number| {
+                var sequence: [60]u8 = undefined;
+                const len: usize = @intCast(generator.below(sequence.len));
+                for (sequence[0..len]) |*byte| byte.* = "AAGGLIK"[@intCast(generator.below(7))];
+                try file.writer.print(">{c}{d}\n{s}\n", .{ "TE"[which], number, sequence[0..len] });
+                var sites: [60]usize = undefined;
+                const count = if (len == 0) 0 else testSites(finder, sequence[0..len], &sites);
+                sites[count] = len;
+                var start: usize = 0;
+                for (sites[0 .. count + @intFromBool(len > 0)]) |end| {
+                    if (end - start >= Entrapper.checked_len) {
+                        const folded = try pieces.allocator().alloc(u8, end - start);
+                        for (sequence[start..end], folded) |byte, *into| into.* = fasta.foldLetter(byte);
+                        try target_side.put(pieces.allocator(), folded, {});
+                    }
+                    start = end;
+                }
+            }
+        }
+        try directory.dir.writeFile(io, .{ .sub_path = "targets.fa", .data = files[0].written() });
+        try directory.dir.writeFile(io, .{ .sub_path = "entrapment.fa", .data = files[1].written() });
+
+        const copies: u8 = @intCast(1 + round % 3);
+        const seed = generator.next();
+        const job_inputs = try fasta.Inputs.init(&.{ .{ .path = target_path, .role = .target }, .{ .path = extra_path, .role = .entrapment } });
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        var failure: fasta.Failure = .{};
+        var scratch = spill.Scratch.init(allocator, io, .{ .disk = parent });
+        defer scratch.deinit();
+        const summary = try run(allocator, io, .{ .inputs = &job_inputs, .settings = .{ .entrapment = .{ .copies = copies, .rule = profile, .seed = seed } }, .scratch = &scratch }, .{ .data = &output.writer }, &failure);
+
+        var expected_counts: EntrapmentCounts = .{};
+        var targets = std.Io.Reader.fixed(files[0].written());
+        var target_reader = fasta.Reader.init(allocator, &targets, 0, .strict);
+        defer target_reader.deinit();
+        var written = std.Io.Reader.fixed(output.written());
+        var written_reader = fasta.Reader.init(allocator, &written, 0, .strict);
+        defer written_reader.deinit();
+        while (try target_reader.next()) |record| {
+            _ = (try written_reader.next()).?;
+            _ = (try written_reader.next()).?;
+            for (1..@as(usize, copies) + 1) |copy| {
+                var expected: [60]u8 = undefined;
+                try referenceEntrapment(profile.rule, seed, &target_side, record, @intCast(copy), expected[0..record.sequence.len], &expected_counts);
+                const made = (try written_reader.next()).?;
+                try std.testing.expectEqualStrings(expected[0..record.sequence.len], made.sequence);
+                _ = (try written_reader.next()).?;
+            }
+        }
+        try std.testing.expectEqual(expected_counts, summary.counts.entrapment);
+    }
+}
+
+test "[edge] - [decoy job]: an entrapment generator under settings without entrapment writes no copies" {
+    const allocator = std.testing.allocator;
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var entrapper = try Entrapper.init(allocator, (try rules.resolve("trypsin")).rule, 1, 1, &scratch, Entrapper.BLOOM_MAX_BITS);
+    defer entrapper.deinit();
+    var decoyer = try Decoyer.init(allocator, .{});
+    defer decoyer.deinit();
+    var source = std.Io.Reader.fixed(">P1\nMAARKAAGGLLIIKR\n");
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var counts: Counts = .{};
+    try writeReader(&decoyer, &entrapper, &reader, .target, .interleaved, .{ .writer = &writer, .counts = &counts }, null);
+    try std.testing.expectEqualStrings(">P1\nMAARKAAGGLLIIKR\n>rev_P1\nRKIILLGGAAKRAAM\n", writer.buffered());
 }

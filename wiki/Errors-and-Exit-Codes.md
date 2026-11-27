@@ -95,8 +95,6 @@ The table lists the 86 messages of the error table in `src/main.zig`, with the s
 | `unexpected argument` | 2 | command line |
 | `unknown option` | 2 | command line |
 | `standard input given for more than one input` | 2 | command line |
-| `targets-first reads its input twice and needs a path` | 2 | command line |
-| `entrapment generation reads its inputs twice and needs paths` | 2 | command line |
 | `--decoy-input needs --decoys none` | 2 | command line |
 | `--overlap needs --report` | 2 | command line |
 | `--decoy-tag needs --definition` | 2 | command line |
@@ -203,10 +201,6 @@ Usage: zpx COMMAND [OPTIONS]
 ...
 $ zpx check - --decoy-input -
 error: standard input given for more than one input
-$ zpx decoy - --order targets-first
-error: targets-first reads its input twice and needs a path
-$ zpx decoy - --entrapment-copies 1 --digest trypsin
-error: entrapment generation reads its inputs twice and needs paths
 $ zpx space example.fasta --digest trypsin --decoy-input example.fasta
 error: --decoy-input needs --decoys none
 $ zpx decoy example.fasta --overlap overlap.tsv
@@ -264,14 +258,6 @@ Status 2. The first argument is not one of the six commands, `--help`, or `--ver
 ### `standard input given for more than one input`
 
 Status 2. `-` was given for two inputs, and standard input can be read once. Give a path for all but one.
-
-### `targets-first reads its input twice and needs a path`
-
-Status 2. `decoy --order targets-first` reads the target-side inputs twice, so each one needs a path. Target-side inputs are the targets, and any `--contaminants` or `--entrapment` inputs. The order sets what is written: `interleaved`, the default, writes each target and then its decoy; `targets-first` writes all targets and then all decoys; `decoys-only` writes only the decoys ([Decoys](Decoys#tags-and-order)).
-
-### `entrapment generation reads its inputs twice and needs paths`
-
-Status 2. `decoy --entrapment-copies` reads the target inputs twice, so each one needs a path.
 
 ### `--decoy-input needs --decoys none`
 

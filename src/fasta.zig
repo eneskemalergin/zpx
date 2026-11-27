@@ -10,9 +10,13 @@
 //!   both modes, and the input reads as without it.
 //! - Inputs: FASTA paths, or `-` for standard input, each with the role it is declared with, kept
 //!   in reading order, and opening one as a FASTA reader. Commands open their inputs here, except
-//!   `check`, which opens its own for its two reads, and `decoy`, which sizes them.
+//!   `check`, which opens its own for its two reads, and `decoy`, which sizes them. A job that
+//!   reads its inputs more than once copies standard input to scratch once
+//!   (`spoolStandardInput`), and `open`, given that copy, reads it for `-`.
 
 const std = @import("std");
+
+const spill = @import("spill.zig");
 
 // --- Residues ---
 
@@ -754,14 +758,31 @@ pub const Opened = struct {
     io: std.Io,
     file: ?std.Io.File,
     buffer: []u8,
-    file_reader: *std.Io.File.Reader,
+    source: Source,
     reader: Reader,
+
+    const Source = union(enum) {
+        file: *std.Io.File.Reader,
+        spooled: *spill.LogReader,
+    };
 
     pub fn deinit(self: *Opened) void {
         self.reader.deinit();
-        self.allocator.destroy(self.file_reader);
+        switch (self.source) {
+            .file => |file_reader| self.allocator.destroy(file_reader),
+            .spooled => |log_reader| {
+                log_reader.deinit();
+                self.allocator.destroy(log_reader);
+            },
+        }
         self.allocator.free(self.buffer);
         if (self.file) |file| file.close(self.io);
+    }
+
+    pub fn stopped(self: *const Opened, index: usize, at_record: bool) Failure {
+        if (self.failure(index)) |found| return found;
+        const count = self.reader.count();
+        return if (at_record and count > 0) .{ .input = index, .record = count - 1 } else .{};
     }
 
     pub fn failure(self: *const Opened, index: usize) ?Failure {
@@ -771,7 +792,10 @@ pub const Opened = struct {
             .line = location.line,
             .column = location.column,
             .byte = location.byte,
-            .cause = self.file_reader.err,
+            .cause = switch (self.source) {
+                .file => |file_reader| file_reader.err,
+                .spooled => null,
+            },
         };
     }
 };
@@ -789,13 +813,65 @@ pub fn openPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, inpu
         .io = io,
         .file = if (is_stdin) null else file,
         .buffer = buffer,
-        .file_reader = file_reader,
+        .source = .{ .file = file_reader },
         .reader = Reader.init(allocator, &file_reader.interface, input, mode),
     };
 }
 
-pub fn open(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, mode: Mode, failure: *Failure) error{ OutOfMemory, InputOpenFailed }!Opened {
-    return openPath(allocator, io, list.items()[index].path, @intCast(index), mode) catch |err| {
+pub fn open(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, mode: Mode, spooled: ?*const spill.Log, failure: *Failure) (spill.Error || error{InputOpenFailed})!Opened {
+    const path = list.items()[index].path;
+    if (spooled) |log| {
+        if (std.mem.eql(u8, path, "-")) return openSpooled(allocator, io, log, @intCast(index), mode);
+    }
+    return openInput(allocator, io, path, @intCast(index), mode, failure);
+}
+
+fn openSpooled(allocator: std.mem.Allocator, io: std.Io, log: *const spill.Log, input: u16, mode: Mode) spill.Error!Opened {
+    const buffer = try allocator.alloc(u8, READ_BYTES);
+    errdefer allocator.free(buffer);
+    const log_reader = try allocator.create(spill.LogReader);
+    errdefer allocator.destroy(log_reader);
+    log_reader.* = try log.reader(buffer);
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .file = null,
+        .buffer = buffer,
+        .source = .{ .spooled = log_reader },
+        .reader = Reader.init(allocator, log_reader.interface(), input, mode),
+    };
+}
+
+pub fn spoolStandardInput(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, scratch: *spill.Scratch, failure: *Failure) (spill.Error || error{ReadFailed})!?spill.Log {
+    const index = for (list.items(), 0..) |input, at| {
+        if (std.mem.eql(u8, input.path, "-")) break at;
+    } else return null;
+    var log = try spill.Log.init(allocator, scratch, READ_BYTES);
+    errdefer log.deinit();
+    const buffer = try allocator.alloc(u8, READ_BYTES);
+    defer allocator.free(buffer);
+    var stdin = std.Io.File.stdin().readerStreaming(io, buffer);
+    spool(&stdin.interface, &log) catch |err| {
+        if (err == error.ReadFailed) failure.* = .{ .input = index, .cause = stdin.err };
+        return err;
+    };
+    return log;
+}
+
+fn spool(source: *std.Io.Reader, log: *spill.Log) (spill.Error || error{ReadFailed})!void {
+    while (true) {
+        const bytes = source.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        try log.append(bytes);
+        source.toss(bytes.len);
+    }
+    try log.finish();
+}
+
+pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, index: u16, mode: Mode, failure: *Failure) error{ OutOfMemory, InputOpenFailed }!Opened {
+    return openPath(allocator, io, path, index, mode) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         failure.* = .{ .input = index, .cause = err };
         return error.InputOpenFailed;
@@ -858,4 +934,49 @@ test "[unit] - [inputs]: inputs keep reading order by role, each role in the ord
     try std.testing.expectError(error.TooManyInputs, list.add(.{ .path = "x.fa", .role = .target }));
     const many = [_]Input{.{ .path = "x.fa", .role = .target }} ** (MAX_INPUTS + 1);
     try std.testing.expectError(error.TooManyInputs, Inputs.init(&many));
+}
+
+test "[property] - [inputs]: spooled standard input reads back as its records, written once to scratch past its buffer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(0x5b001);
+    const random = prng.random();
+    for (0..4_000) |index| {
+        try text.print(allocator, ">p{d} protein {d}\n", .{ index, random.int(u16) });
+        for (0..random.uintLessThan(usize, 90)) |_| try text.append(allocator, "ACDEFGHIKLMNPQRSTVWY"[random.uintLessThan(usize, 20)]);
+        try text.append(allocator, '\n');
+    }
+    const list = try Inputs.init(&.{.{ .path = "-", .role = .target }});
+    for ([_]usize{ 0, 1_000, READ_BYTES, text.items.len }) |wanted| {
+        const len = std.mem.indexOfScalarPos(u8, text.items, wanted, '>') orelse text.items.len;
+        for ([_]spill.Place{ .memory, .{ .disk = parent } }) |place| {
+            var scratch = spill.Scratch.init(allocator, io, place);
+            defer scratch.deinit();
+            var log = try spill.Log.init(allocator, &scratch, READ_BYTES);
+            defer log.deinit();
+            var source = std.Io.Reader.fixed(text.items[0..len]);
+            try spool(&source, &log);
+            try std.testing.expectEqual(@as(u64, if (len > READ_BYTES) len else 0), scratch.written);
+
+            var direct_source = std.Io.Reader.fixed(text.items[0..len]);
+            var direct = Reader.init(allocator, &direct_source, 0, .strict);
+            defer direct.deinit();
+            var failure: Failure = .{};
+            var opened = try open(allocator, io, &list, 0, .strict, &log, &failure);
+            defer opened.deinit();
+            while (try direct.next()) |expected| {
+                const record = (try opened.reader.next()).?;
+                try std.testing.expectEqualStrings(expected.identifier, record.identifier);
+                try std.testing.expectEqualStrings(expected.description, record.description);
+                try std.testing.expectEqualStrings(expected.sequence, record.sequence);
+            }
+            try std.testing.expect((try opened.reader.next()) == null);
+        }
+    }
 }

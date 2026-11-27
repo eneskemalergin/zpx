@@ -444,8 +444,8 @@ const VectorContext = struct {
             chunks[index] = sequence[@as(usize, @intCast(@as(isize, @intCast(pos)) + shift))..][0..SIMD_CHUNK].*;
         }
         var equal: [max_compares]u32 = undefined;
-        for (self.compares[0..self.compare_count], 0..) |compare, index| {
-            equal[index] = laneMask(chunks[compare.shift] == @as(SimdBytes, @splat(compare.letter)));
+        for (self.compares[0..self.compare_count], 0..) |letter_compare, index| {
+            equal[index] = laneMask(chunks[letter_compare.shift] == @as(SimdBytes, @splat(letter_compare.letter)));
         }
         var set_masks: [max_sets]u32 = undefined;
         for (self.sets[0..self.set_count], 0..) |set, index| {
@@ -1158,7 +1158,7 @@ pub const Format = enum {
     count,
 };
 
-pub const Counts = struct {
+pub const Summary = struct {
     records: u64 = 0,
     residues: u64 = 0,
     first_sites: u64 = 0,
@@ -1200,6 +1200,22 @@ const Differences = struct {
     }
 };
 
+pub const CompareRequest = struct {
+    input: []const u8,
+    first: Profile,
+    second: Profile,
+    format: Format = .tsv,
+};
+
+pub fn compare(allocator: std.mem.Allocator, io: std.Io, request: CompareRequest, writer: *std.Io.Writer, failure: *fasta.Failure) !Summary {
+    var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);
+    defer opened.deinit();
+    return compareReader(allocator, &opened.reader, request.first, request.second, request.format, writer) catch |err| {
+        failure.* = opened.stopped(0, err == error.InputTooLarge);
+        return err;
+    };
+}
+
 pub fn compareReader(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
@@ -1207,7 +1223,7 @@ pub fn compareReader(
     second: Profile,
     format: Format,
     writer: *std.Io.Writer,
-) !Counts {
+) !Summary {
     if (std.mem.eql(u8, first.canonical_id, second.canonical_id)) return error.SameRuleNames;
     var first_sites: std.ArrayList(usize) = .empty;
     defer first_sites.deinit(allocator);
@@ -1216,7 +1232,7 @@ pub fn compareReader(
 
     const first_finder = SiteFinder.init(first.rule);
     const second_finder = SiteFinder.init(second.rule);
-    var counts: Counts = .{};
+    var counts: Summary = .{};
     var wrote_header = false;
     while (try reader.next()) |record| {
         try digest.addCounter(&counts.records, 1);

@@ -344,7 +344,7 @@ pub const Repeats = struct {
         try self.names.finish(&names, countRepeats);
         var sequences: u64 = 0;
         try self.sequences.finish(&sequences, countRepeats);
-        return .{ .identifiers = @intCast(names), .sequences = @intCast(sequences) };
+        return .{ .identifiers = names, .sequences = sequences };
     }
 
     fn countRepeats(total: *u64, entries: []const spill.Tally(Count, wholeHash).Entry, _: []const u8, _: bool) spill.Error!void {
@@ -513,28 +513,28 @@ pub const Peptides = struct {
     distinct: ByRole = .{},
     shared: ByRole = .{},
     unique: ByRole = .{},
-    target_side: usize = 0,
-    decoys: usize = 0,
-    collisions_exact: usize = 0,
-    collisions_il: usize = 0,
+    target_side: u64 = 0,
+    decoys: u64 = 0,
+    collisions_exact: u64 = 0,
+    collisions_il: u64 = 0,
     distinct_ratio: Fixed = .of(0),
     length_distance: Fixed = .of(0),
-    entrapment_known_il: ?usize = null,
+    entrapment_known_il: ?u64 = null,
     entrapment_ratio: ?Fixed = null,
 };
 
 pub const ByRole = struct {
-    target: usize = 0,
-    contaminant: usize = 0,
-    entrapment: usize = 0,
-    decoy: usize = 0,
+    target: u64 = 0,
+    contaminant: u64 = 0,
+    entrapment: u64 = 0,
+    decoy: u64 = 0,
 
     pub fn of(values: std.enums.EnumArray(fasta.Role, usize)) ByRole {
         return .{ .target = values.get(.target), .contaminant = values.get(.contaminant), .entrapment = values.get(.entrapment), .decoy = values.get(.decoy) };
     }
 };
 
-pub const DuplicateCounts = struct { identifiers: usize = 0, sequences: usize = 0 };
+pub const DuplicateCounts = struct { identifiers: u64 = 0, sequences: u64 = 0 };
 
 fn ratio(numerator: usize, denominator: usize) f64 {
     if (denominator == 0) return 0;

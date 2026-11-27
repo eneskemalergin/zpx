@@ -6,7 +6,9 @@
 //! Records whose hashes repeat are candidates only: a second read compares their bytes, so a
 //! duplicate is always an exact one, and an input whose bytes differ between the two reads fails
 //! as `InputChangedDuringCheck`. Standard input is copied to scratch first, and both reads take
-//! the copy. Given a set definition, the peptides of each role are counted too (`overlap`).
+//! the copy. Given a set definition, the peptides of each role are counted too (`overlap`), the
+//! records starting with the declared decoy tag on the decoy side. `run` writes the report and
+//! returns its counts as a `Summary`, whose `valid` says whether no record is malformed.
 
 const std = @import("std");
 
@@ -17,9 +19,9 @@ const spill = @import("spill.zig");
 
 const Definition = @import("definition.zig").Definition;
 
-pub const Tag = decoy.Tag;
+const Tag = decoy.Tag;
 
-pub const MAX_TAGS = COMMON_TAGS.len + 16;
+const MAX_TAGS = COMMON_TAGS.len + 16;
 
 comptime {
     std.debug.assert(MAX_TAGS <= 64);
@@ -27,35 +29,55 @@ comptime {
 
 pub const RARE_LETTERS = "BJOUXZ";
 
-pub const InputCounts = struct {
+pub const Request = struct {
+    inputs: *const fasta.Inputs,
+    extra_tags: []const []const u8 = &.{},
+    decoy_tag: ?[]const u8 = null,
+    definition: ?*const Definition = null,
+    scratch: *spill.Scratch,
+};
+
+pub const RoleCounts = struct { records: u64 = 0, residues: u64 = 0 };
+
+pub const Summary = struct {
+    roles: std.enums.EnumArray(fasta.Role, RoleCounts) = .initFill(.{}),
+    residues: [26]u64 = @splat(0),
+    records_with: [RARE_LETTERS.len]u64 = @splat(0),
+    malformed: u64 = 0,
+    duplicates: overlap.DuplicateCounts = .{},
+    peptides: ?overlap.Peptides = null,
+
+    pub fn valid(self: *const Summary) bool {
+        return self.malformed == 0;
+    }
+};
+
+const InputCounts = struct {
     path: []const u8,
     role: fasta.Role,
-    records: usize = 0,
-    residues: usize = 0,
-    empty_records: usize = 0,
+    records: u64 = 0,
+    residues: u64 = 0,
+    empty_records: u64 = 0,
     shortest: ?usize = null,
     longest: usize = 0,
     byte_order_mark: bool = false,
 };
 
-pub const Checker = struct {
+const Checker = struct {
     allocator: std.mem.Allocator,
     issues: fasta.IssueLog = .{},
     tags: [MAX_TAGS]Tag = undefined,
     tag_count: usize = 0,
-    tag_records: [MAX_TAGS]usize = @splat(0),
+    tag_records: [MAX_TAGS]u64 = @splat(0),
     starting: [256]u64 = @splat(0),
     ending: [256]u64 = @splat(0),
-    residues: [26]u64 = @splat(0),
-    records_with: [RARE_LETTERS.len]u64 = @splat(0),
-    role_records: std.enums.EnumArray(fasta.Role, usize) = .initFill(0),
-    role_residues: std.enums.EnumArray(fasta.Role, usize) = .initFill(0),
+    summary: Summary = .{},
     duplicates: overlap.Duplicates,
     hashed: ?Hashed = null,
     analysis: ?*overlap.Analysis,
     decoy_tag: ?[]const u8,
 
-    pub fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag }!Checker {
+    fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag }!Checker {
         if (decoy_tag) |tag| try decoy.checkTag(tag);
         var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis, .decoy_tag = decoy_tag };
         for (COMMON_TAGS) |tag| checker.addTag(tag);
@@ -85,12 +107,12 @@ pub const Checker = struct {
         self.tag_count += 1;
     }
 
-    pub fn deinit(self: *Checker) void {
+    fn deinit(self: *Checker) void {
         self.duplicates.deinit();
         if (self.hashed) |*hashed| hashed.deinit();
     }
 
-    pub fn readInput(self: *Checker, reader: *fasta.Reader, counts: *InputCounts) !void {
+    fn readInput(self: *Checker, reader: *fasta.Reader, counts: *InputCounts) !void {
         const counted = counts.role;
         while (try reader.next()) |record| {
             const sequence = record.sequence;
@@ -99,12 +121,13 @@ pub const Checker = struct {
             counts.empty_records += @intFromBool(sequence.len == 0);
             counts.shortest = @min(counts.shortest orelse sequence.len, sequence.len);
             counts.longest = @max(counts.longest, sequence.len);
-            self.role_records.getPtr(counted).* += 1;
-            self.role_residues.getPtr(counted).* += sequence.len;
+            const role_counts = self.summary.roles.getPtr(counted);
+            role_counts.records += 1;
+            role_counts.residues += sequence.len;
 
             const letters = census(sequence);
-            for (&self.residues, letters) |*total, count| total.* += count;
-            for (RARE_LETTERS, &self.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
+            for (&self.summary.residues, letters) |*total, count| total.* += count;
+            for (RARE_LETTERS, &self.summary.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
 
             const identifier = record.identifier;
             if (identifier.len > 0) {
@@ -124,10 +147,12 @@ pub const Checker = struct {
         counts.byte_order_mark = reader.byteOrderMark();
     }
 
-    pub fn finish(self: *Checker, input_counts: []const InputCounts) !Report {
+    fn finish(self: *Checker, input_counts: []const InputCounts) !Report {
         var report = Report{ .checker = self, .inputs = input_counts, .duplicates = try self.duplicates.finish(MAX_EXAMPLES) };
         errdefer report.deinit(self.allocator);
-        if (self.analysis) |analysis| report.peptides = try analysis.finish();
+        self.summary.malformed = self.issues.total();
+        self.summary.duplicates = .{ .identifiers = report.duplicates.identifiers, .sequences = report.duplicates.sequences };
+        if (self.analysis) |analysis| self.summary.peptides = try analysis.finish();
         return report;
     }
 };
@@ -147,40 +172,40 @@ fn census(sequence: []const u8) [26]u32 {
     return letters;
 }
 
-pub const Hashed = struct {
+const Hashed = struct {
     pairs: spill.PairSorter,
 
-    pub const EXACT_BUFFER_BYTES = 2 << 20;
+    const EXACT_BUFFER_BYTES = 2 << 20;
 
-    pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Hashed {
+    fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Hashed {
         return .{ .pairs = .init(allocator, scratch) };
     }
 
-    pub fn deinit(self: *Hashed) void {
+    fn deinit(self: *Hashed) void {
         self.pairs.deinit();
     }
 
-    pub fn add(self: *Hashed, record: fasta.Record, sequence: []const u8) (spill.Error || error{InputTooLarge})!void {
+    fn add(self: *Hashed, record: fasta.Record, sequence: []const u8) (spill.Error || error{InputTooLarge})!void {
         const at = try place(record.input, record.offset);
         try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_IDENTIFIER, record.identifier), .value = at });
         try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_SEQUENCE, sequence), .value = at });
     }
 
-    pub fn place(input: u16, offset: u64) error{InputTooLarge}!u64 {
+    fn place(input: u16, offset: u64) error{InputTooLarge}!u64 {
         if (offset >> 48 != 0) return error.InputTooLarge;
         return @as(u64, input) << 48 | offset;
     }
 
-    pub fn key(kind: u8, bytes: []const u8) u64 {
+    fn key(kind: u8, bytes: []const u8) u64 {
         const top: u64 = @intFromBool(kind == overlap.Duplicates.KIND_SEQUENCE);
         return top << 63 | std.hash.Wyhash.hash(0, bytes) >> 1;
     }
 
-    pub fn kindOf(of: u64) u8 {
+    fn kindOf(of: u64) u8 {
         return if (of >> 63 == 1) overlap.Duplicates.KIND_SEQUENCE else overlap.Duplicates.KIND_IDENTIFIER;
     }
 
-    pub fn collect(self: *Hashed, candidates: *spill.PairSorter) spill.Error!void {
+    fn collect(self: *Hashed, candidates: *spill.PairSorter) spill.Error!void {
         var reader = try self.pairs.finish();
         defer reader.deinit();
         var previous = (try reader.next()) orelse return;
@@ -239,29 +264,7 @@ const Source = struct {
     }
 };
 
-fn copyStandardInput(allocator: std.mem.Allocator, io: std.Io, index: u16, copy: *spill.Log, failure: *fasta.Failure) !void {
-    const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
-    defer allocator.free(buffer);
-    var stdin = std.Io.File.stdin().readerStreaming(io, buffer);
-    copyInput(&stdin.interface, copy) catch |err| {
-        if (err == error.ReadFailed) failure.* = .{ .input = index, .cause = stdin.err };
-        return err;
-    };
-}
-
-pub fn copyInput(source: *std.Io.Reader, copy: *spill.Log) (spill.Error || error{ReadFailed})!void {
-    while (true) {
-        const bytes = source.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.ReadFailed => return error.ReadFailed,
-        };
-        try copy.append(bytes);
-        source.toss(bytes.len);
-    }
-    try copy.finish();
-}
-
-pub fn confirmCandidates(
+fn confirmCandidates(
     allocator: std.mem.Allocator,
     io: std.Io,
     job_inputs: *const fasta.Inputs,
@@ -325,30 +328,19 @@ pub fn confirmCandidates(
 
 const SECOND_READ_BYTES = 64 << 10;
 
-pub fn run(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    job_inputs: *const fasta.Inputs,
-    extra_tags: []const []const u8,
-    decoy_tag: ?[]const u8,
-    analysis: ?*overlap.Analysis,
-    scratch: *spill.Scratch,
-    writer: *std.Io.Writer,
-    failure: *fasta.Failure,
-) !bool {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *fasta.Failure) !Summary {
+    const job_inputs = request.inputs;
+    const scratch = request.scratch;
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
-    var checker = try Checker.init(allocator, extra_tags, decoy_tag, analysis, scratch);
+    var analysis: ?overlap.Analysis = if (request.definition) |set| overlap.Analysis.init(allocator, set, scratch, .{}) else null;
+    defer if (analysis) |*found| found.deinit();
+    var checker = try Checker.init(allocator, request.extra_tags, request.decoy_tag, if (analysis) |*found| found else null, scratch);
     defer checker.deinit();
     checker.hashed = Hashed.init(allocator, scratch);
     checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;
     checker.duplicates.sequences.capacity = Hashed.EXACT_BUFFER_BYTES;
-    var copy: ?spill.Log = null;
+    var copy = try fasta.spoolStandardInput(allocator, io, job_inputs, scratch, failure);
     defer if (copy) |*log| log.deinit();
-    for (job_inputs.items(), 0..) |input, index| {
-        if (!std.mem.eql(u8, input.path, "-")) continue;
-        copy = try spill.Log.init(allocator, scratch, SECOND_READ_BYTES);
-        try copyStandardInput(allocator, io, @intCast(index), &copy.?, failure);
-    }
     const copied: ?*const spill.Log = if (copy) |*log| log else null;
     const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
     defer allocator.free(buffer);
@@ -374,27 +366,23 @@ pub fn run(
     var report = try checker.finish(counts[0..job_inputs.len]);
     defer report.deinit(allocator);
     try writeReport(writer, &report);
-    return report.valid();
+    return checker.summary;
 }
 
-pub const Report = struct {
+const Report = struct {
     checker: *const Checker,
     inputs: []const InputCounts,
     duplicates: overlap.Duplicates.Result,
-    peptides: ?overlap.Peptides = null,
 
-    pub fn deinit(self: *Report, allocator: std.mem.Allocator) void {
+    fn deinit(self: *Report, allocator: std.mem.Allocator) void {
         self.duplicates.deinit(allocator);
-    }
-
-    pub fn valid(self: *const Report) bool {
-        return self.checker.issues.total() == 0;
     }
 };
 
-pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
+fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     const checker = report.checker;
-    const ReportInput = struct { path: []const u8, role: []const u8, byte_order_mark: bool, records: usize, residues: usize, empty_records: usize, shortest: ?usize, longest: usize };
+    const summary = &checker.summary;
+    const ReportInput = struct { path: []const u8, role: []const u8, byte_order_mark: bool, records: u64, residues: u64, empty_records: u64, shortest: ?usize, longest: usize };
     var listed: [fasta.MAX_INPUTS]ReportInput = undefined;
     for (report.inputs, 0..) |input, index| listed[index] = .{
         .path = input.path,
@@ -406,7 +394,6 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
         .shortest = input.shortest,
         .longest = input.longest,
     };
-    const RoleCounts = struct { records: usize, residues: usize };
     const MalformedIssue = struct { input: []const u8, line: usize, column: usize, kind: []const u8, byte: ?u8 };
     var first: [fasta.IssueLog.capacity]MalformedIssue = undefined;
     for (checker.issues.first[0..checker.issues.len], 0..) |issue, index| first[index] = .{
@@ -417,7 +404,7 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
         .byte = issue.byte,
     };
     const counts = checker.issues.counts;
-    const TagCount = struct { tag: []const u8, position: []const u8, records: usize };
+    const TagCount = struct { tag: []const u8, position: []const u8, records: u64 };
     var tags: [MAX_TAGS]TagCount = undefined;
     var tag_len: usize = 0;
     for (checker.tags[0..checker.tag_count], checker.tag_records[0..checker.tag_count]) |tag, records| {
@@ -432,13 +419,13 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
         .settings = .{ .decoy_tag = checker.decoy_tag },
         .inputs = listed[0..report.inputs.len],
         .roles = .{
-            .target = RoleCounts{ .records = checker.role_records.get(.target), .residues = checker.role_residues.get(.target) },
-            .contaminant = RoleCounts{ .records = checker.role_records.get(.contaminant), .residues = checker.role_residues.get(.contaminant) },
-            .entrapment = RoleCounts{ .records = checker.role_records.get(.entrapment), .residues = checker.role_residues.get(.entrapment) },
-            .decoy = RoleCounts{ .records = checker.role_records.get(.decoy), .residues = checker.role_residues.get(.decoy) },
+            .target = summary.roles.get(.target),
+            .contaminant = summary.roles.get(.contaminant),
+            .entrapment = summary.roles.get(.entrapment),
+            .decoy = summary.roles.get(.decoy),
         },
-        .residues = LetterCounts("ABCDEFGHIJKLMNOPQRSTUVWXYZ"){ .counts = &checker.residues },
-        .records_with = LetterCounts(RARE_LETTERS){ .counts = &checker.records_with },
+        .residues = LetterCounts("ABCDEFGHIJKLMNOPQRSTUVWXYZ"){ .counts = &summary.residues },
+        .records_with = LetterCounts(RARE_LETTERS){ .counts = &summary.records_with },
         .malformed = .{
             .count = .{
                 .sequence_before_header = counts.get(.sequence_before_header),
@@ -455,8 +442,8 @@ pub fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.
             .examples = .{ .identifiers = report.duplicates.identifier_examples, .sequences = report.duplicates.sequence_examples },
         },
         .decoy_tags = tags[0..tag_len],
-        .peptides = report.peptides,
-        .valid = report.valid(),
+        .peptides = summary.peptides,
+        .valid = summary.valid(),
     }, .{ .whitespace = .indent_2 }, writer);
     try writer.writeByte('\n');
 }
@@ -478,4 +465,107 @@ fn LetterCounts(comptime letters: []const u8) type {
             try writer.endObject();
         }
     };
+}
+
+// --- Tests ---
+
+fn naiveDuplicates(items: []const []const u8) u64 {
+    var duplicates: u64 = 0;
+    for (items, 0..) |item, index| {
+        for (items[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier, item)) {
+                duplicates += 1;
+                break;
+            }
+        }
+    }
+    return duplicates;
+}
+
+test "[failure] - [check]: an input changed between the two reads fails the check" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "db.fa", .data = ">a\nMKRA\n>b\nMKRA\n>c\nGGGG\n" });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "db.fa", allocator);
+    defer allocator.free(path);
+    var job_inputs: fasta.Inputs = .{};
+    try job_inputs.add(.{ .path = path, .role = .target });
+
+    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer spill_area.deinit();
+    var checker = try Checker.init(allocator, &.{}, null, null, &spill_area);
+    defer checker.deinit();
+    checker.hashed = Hashed.init(allocator, &spill_area);
+    var failure: fasta.Failure = .{};
+    {
+        var opened = try fasta.open(allocator, std.testing.io, &job_inputs, 0, .{ .lenient = &checker.issues }, null, &failure);
+        defer opened.deinit();
+        var counts: InputCounts = .{ .path = path, .role = .target };
+        try checker.readInput(&opened.reader, &counts);
+    }
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "db.fa", .data = ">a\nMKRA\n>b\nMKRW\n>c\nGGGG\n" });
+    var candidates = spill.PairSorter.init(allocator, &spill_area);
+    defer candidates.deinit();
+    try checker.hashed.?.collect(&candidates);
+    try std.testing.expectError(error.InputChangedDuringCheck, confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, null, &failure));
+}
+
+test "[property] - [check]: standard input's copy reads twice like a path, counting the duplicates a naive recount finds" {
+    const allocator = std.testing.allocator;
+    var generator = decoy.Generator.init(23);
+    for (0..10) |_| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch_memory = arena.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        var sequences: std.ArrayList([]const u8) = .empty;
+        var text: std.ArrayList(u8) = .empty;
+        for (0..@as(usize, @intCast(1 + generator.below(60)))) |index| {
+            if (generator.below(8) == 0) {
+                const filler = try scratch_memory.alloc(u8, 70_000 + index);
+                @memset(filler, 'W');
+                const name = try std.fmt.allocPrint(scratch_memory, "pad{d}", .{index});
+                try text.print(scratch_memory, ">{s}\n{s}\n", .{ name, filler });
+                try names.append(scratch_memory, name);
+                try sequences.append(scratch_memory, filler);
+            }
+            const sequence = try scratch_memory.alloc(u8, @intCast(1 + generator.below(5)));
+            for (sequence) |*byte| byte.* = "AKR"[@intCast(generator.below(3))];
+            const name = try std.fmt.allocPrint(scratch_memory, "p{d}", .{generator.below(20)});
+            try text.print(scratch_memory, ">{s}\n{s}\n", .{ name, sequence });
+            try names.append(scratch_memory, name);
+            try sequences.append(scratch_memory, sequence);
+        }
+        var job_inputs: fasta.Inputs = .{};
+        try job_inputs.add(.{ .path = "-", .role = .target });
+        var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer spill_area.deinit();
+        var copy = try spill.Log.init(allocator, &spill_area, 4096);
+        defer copy.deinit();
+        try copy.append(text.items);
+        try copy.finish();
+
+        var checker = try Checker.init(allocator, &.{}, null, null, &spill_area);
+        defer checker.deinit();
+        checker.hashed = Hashed.init(allocator, &spill_area);
+        var buffer: [4096]u8 = undefined;
+        {
+            var log_reader = try copy.reader(&buffer);
+            defer log_reader.deinit();
+            var reader = fasta.Reader.init(allocator, log_reader.interface(), 0, .{ .lenient = &checker.issues });
+            defer reader.deinit();
+            var counts: InputCounts = .{ .path = "-", .role = .target };
+            try checker.readInput(&reader, &counts);
+        }
+        var candidates = spill.PairSorter.init(allocator, &spill_area);
+        defer candidates.deinit();
+        try checker.hashed.?.collect(&candidates);
+        var failure: fasta.Failure = .{};
+        try confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copy, &failure);
+        var report = try checker.finish(&.{.{ .path = "-", .role = .target }});
+        defer report.deinit(allocator);
+        try std.testing.expectEqual(naiveDuplicates(names.items), checker.summary.duplicates.identifiers);
+        try std.testing.expectEqual(naiveDuplicates(sequences.items), checker.summary.duplicates.sequences);
+    }
 }

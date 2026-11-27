@@ -267,7 +267,7 @@ test "[integration] - [digest]: emits ordered coordinates and borrowed peptides"
     var writer = std.Io.Writer.fixed(&output_buffer);
     const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .missed = 1, .length = .{ .min = 1, .max = 5 } }, null)), .tsv, &writer);
 
-    try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 5, .sites = 2, .occurrences = 5 }, stats);
+    try std.testing.expectEqual(digest.Summary{ .records = 1, .residues = 5, .sites = 2, .occurrences = 5 }, stats);
     try std.testing.expectEqualStrings(
         "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
             "0\tprotein\t0\t3\t0\tAAK\n" ++
@@ -320,7 +320,7 @@ test "[integration] - [digest]: count mode matches occurrence totals without row
     var writer = std.Io.Writer.fixed(&output_buffer);
     const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .missed = 1, .length = .{ .min = 2, .max = 4 } }, null)), .count, &writer);
 
-    try std.testing.expectEqual(digest.Counts{ .records = 2, .residues = 5, .sites = 2, .occurrences = 3 }, stats);
+    try std.testing.expectEqual(digest.Summary{ .records = 2, .residues = 5, .sites = 2, .occurrences = 3 }, stats);
     try std.testing.expectEqualStrings(
         "records=2\tresidues=5\tsites=2\toccurrences=3\n",
         writer.buffered(),
@@ -335,7 +335,7 @@ test "[integration] - [no-cleavage]: emits records without allocating site scrat
         var buffer: [1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         const counts = try digest.runReader(std.testing.failing_allocator, &reader, &(try definition.init(.{ .rule = try rules.resolve("no-cleavage") }, null)), format, &writer);
-        try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 4, .occurrences = 1 }, counts);
+        try std.testing.expectEqual(digest.Summary{ .records = 1, .residues = 4, .occurrences = 1 }, counts);
         const expected = switch (format) {
             .forms => unreachable,
             .count => "records=1\tresidues=4\tsites=0\toccurrences=1\n",
@@ -964,7 +964,7 @@ test "[integration] - [digest]: preserves duplicate records and normalizes seque
     var writer = std.Io.Writer.fixed(&output_buffer);
     const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("lys-c") }, null)), .tsv, &writer);
 
-    try std.testing.expectEqual(digest.Counts{ .records = 4, .residues = 19, .sites = 4, .occurrences = 7 }, stats);
+    try std.testing.expectEqual(digest.Summary{ .records = 4, .residues = 19, .sites = 4, .occurrences = 7 }, stats);
     try std.testing.expectEqualStrings(
         "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
             "0\talpha\t0\t2\t0\tMK\n" ++
@@ -987,7 +987,7 @@ test "[integration] - [digest]: emits one FASTA record per accepted occurrence" 
     var writer = std.Io.Writer.fixed(&output_buffer);
     const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .missed = 1, .length = .{ .min = 1, .max = 5 } }, null)), .fasta, &writer);
 
-    try std.testing.expectEqual(digest.Counts{ .records = 1, .residues = 5, .sites = 2, .occurrences = 5 }, stats);
+    try std.testing.expectEqual(digest.Summary{ .records = 1, .residues = 5, .sites = 2, .occurrences = 5 }, stats);
     try std.testing.expectEqualStrings(
         ">protein\nAAK\n" ++
             ">protein\nAAKR\n" ++
@@ -1085,6 +1085,39 @@ test "[failure] - [digest command]: a span past 65,534 residues with modificatio
     try std.testing.expectEqualStrings("records=2\tresidues=70002\tsites=0\toccurrences=2\n", writer.buffered());
 }
 
+test "[integration] - [digest job]: the call reads its input as the reader call does, refuses what the definition cannot write, and names where it stopped" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const trypsin = try rules.resolve("trypsin");
+    const plain = try definition.init(.{ .rule = trypsin, .missed = 1 }, null);
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var failure: fasta.Failure = .{};
+    const counts = try digest.run(allocator, io, .{ .input = "tests/data/digest.fa", .definition = &plain }, &writer, &failure);
+    var source = std.Io.Reader.fixed(VALID_FIXTURE);
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    var expected_buffer: [4096]u8 = undefined;
+    var expected = std.Io.Writer.fixed(&expected_buffer);
+    try std.testing.expectEqual(try digest.runReader(allocator, &reader, &plain, .tsv, &expected), counts);
+    try std.testing.expectEqualStrings(expected.buffered(), writer.buffered());
+
+    const variable = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
+    const forms_only = try definition.init(.{ .rule = trypsin, .modifications = &variable, .max_variable = 1 }, null);
+    try std.testing.expectError(error.ModificationsNeedForms, digest.run(allocator, io, .{ .input = "tests/data/digest.fa", .definition = &forms_only }, &writer, &failure));
+
+    failure = .{};
+    try std.testing.expectError(error.InputOpenFailed, digest.run(allocator, io, .{ .input = "tests/data/no-such-input.fa", .definition = &plain }, &writer, &failure));
+    try std.testing.expectEqual(@as(?usize, 0), failure.input);
+    try std.testing.expect(failure.cause != null);
+
+    failure = .{};
+    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+1000000000]@W" }};
+    const overflow = try definition.init(.{ .rule = trypsin, .modifications = &heavy, .mass = .{ .min = mass.PER_DALTON } }, null);
+    try std.testing.expectError(error.InputTooLarge, digest.run(allocator, io, .{ .input = "tests/data/mass-overflow.fa", .definition = &overflow }, &writer, &failure));
+    try std.testing.expectEqual(@as(?usize, 1), failure.record);
+}
+
 test "[failure] - [digest command]: a protein whose mass sum overflows names its record" {
     var args = cli.Args.init(&.{ "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+1000000000]@W", "--mass", "1:" });
     var buffer: [512]u8 = undefined;
@@ -1114,7 +1147,7 @@ fn runCustomFileWithAllocator(
         try rules_command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
     } else {
         const counts = try digest_command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
-        try std.testing.expectEqual(digest.Counts{
+        try std.testing.expectEqual(digest.Summary{
             .records = 3,
             .residues = 11,
             .sites = sites,
@@ -1231,7 +1264,7 @@ test "[integration] - [digest]: empty or filtered records emit no TSV header" {
             var output_buffer: [1024]u8 = undefined;
             var writer = std.Io.Writer.fixed(&output_buffer);
             const counts = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .length = .{ .min = 3 } }, null)), format, &writer);
-            try std.testing.expectEqual(digest.Counts{ .records = case.records, .residues = case.residues }, counts);
+            try std.testing.expectEqual(digest.Summary{ .records = case.records, .residues = case.residues }, counts);
             var expected_buffer: [128]u8 = undefined;
             const expected = switch (format) {
                 .forms => unreachable,
@@ -1339,7 +1372,7 @@ test "[integration] - [digest profiles]: preserves canonical profile differences
         const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve(case.name) }, null)), .count, &writer);
 
         try std.testing.expectEqual(
-            digest.Counts{ .records = 3, .residues = 23, .sites = case.sites, .occurrences = case.peptides },
+            digest.Summary{ .records = 3, .residues = 23, .sites = case.sites, .occurrences = case.peptides },
             stats,
         );
     }
@@ -1779,6 +1812,25 @@ test "[failure] - [custom rule file]: refuses a catalog profile's name, and a co
     try std.testing.expectError(error.SameRuleNames, rules.compareReader(std.testing.allocator, &reader, trypsin, trypsin, .tsv, &writer));
 }
 
+test "[integration] - [rule comparison]: the call reads its input as the reader call does, and refuses two rules with one name" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const trypsin = try rules.resolve("trypsin");
+    const lys_c = try rules.resolve("lys-c");
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var failure: fasta.Failure = .{};
+    const counts = try rules.compare(allocator, io, .{ .input = "tests/data/digest.fa", .first = trypsin, .second = lys_c }, &writer, &failure);
+    var source = std.Io.Reader.fixed(VALID_FIXTURE);
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    var expected_buffer: [4096]u8 = undefined;
+    var expected = std.Io.Writer.fixed(&expected_buffer);
+    try std.testing.expectEqual(try rules.compareReader(allocator, &reader, trypsin, lys_c, .tsv, &expected), counts);
+    try std.testing.expectEqualStrings(expected.buffered(), writer.buffered());
+    try std.testing.expectError(error.SameRuleNames, rules.compare(allocator, io, .{ .input = "tests/data/digest.fa", .first = trypsin, .second = trypsin }, &writer, &failure));
+}
+
 test "[failure] - [custom rule file]: rejects nested exclusion fields" {
     const prefix =
         \\{"schema":"zpx.rule.v1","name":"nested","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
@@ -2130,7 +2182,7 @@ test "[integration] - [unspecific-cleavage]: retains the command missed-cleavage
         var buffer: [128]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         const counts = try digest.runReader(std.testing.allocator, &reader, &(try definition.init(.{ .rule = try rules.resolve("unspecific-cleavage"), .missed = case.missed, .length = .{ .min = 2, .max = 3 } }, null)), .count, &writer);
-        try std.testing.expectEqual(digest.Counts{
+        try std.testing.expectEqual(digest.Summary{
             .records = 1,
             .residues = 4,
             .sites = 3,

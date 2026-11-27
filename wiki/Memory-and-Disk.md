@@ -59,6 +59,7 @@ A job uses scratch only when its data does not fit in its buffers. The table giv
 | `space`, proteins                     | 128 KiB, for all proteins                 | 131,068 residues in one protein                      |
 | `space`, identifiers                  | 128 KiB, for all identifiers              | 131,062 letters in one identifier                    |
 | `check`, standard input               | 64 KiB, a copy of the input               | 65,537 bytes                                         |
+| `decoy`, standard input read twice    | 64 KiB, a copy of the input               | 65,537 bytes                                         |
 | `check`, a file                       | 65,536 pairs of identifier and sequence   | 32,769 records with no repeats                       |
 | `check`, a repeated sequence          | the same pairs                            | 29,694 records sharing one sequence                  |
 | `check --definition`                  | a 16 MiB table of distinct peptides       | 727,345 bytes of a human FASTA prefix                |
