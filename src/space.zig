@@ -381,7 +381,7 @@ fn prefixOf(residues: []const u8) u32 {
 fn decoyPrefix(side: rules.Direction, residues: []const u8) u32 {
     var prefix: u32 = 0;
     for (0..4) |index| {
-        const letter: u32 = if (index < residues.len) fasta.foldLetter(residues[Space.decoyPosition(side, index, residues.len)]) else 0;
+        const letter: u32 = if (index < residues.len) fasta.foldLetter(residues[decoy.peptideReverse(side, index, residues.len)]) else 0;
         prefix = prefix << 8 | letter;
     }
     return prefix;
@@ -899,13 +899,6 @@ pub const Space = struct {
             .expander = expander,
         };
     }
-
-    fn decoyPosition(side: rules.Direction, index: usize, len: usize) usize {
-        return switch (side) {
-            .after => if (index + 1 == len) index else len - 2 - index,
-            .before => if (index == 0) 0 else len - index,
-        };
-    }
 };
 
 fn spanContext(spans: *const digest.Spans, span: anytype, protein_len: usize) mods.SpanContext {
@@ -1361,7 +1354,7 @@ pub const Iterator = struct {
             if (source.forms_len == 0) continue;
             const offset = self.scratch.items.len;
             const out = try self.scratch.addManyAsSlice(allocator, source.residues_len);
-            writeDecoy(space.side, self.scratch.items[source.offset..][0..source.residues_len], out);
+            decoy.peptideDecoy(out, self.scratch.items[source.offset..][0..source.residues_len], space.side);
             var generated = source;
             generated.role = .decoy;
             generated.offset = @intCast(offset);
@@ -1885,7 +1878,7 @@ pub const Iterator = struct {
             if (!with_decoy or info.forms == 0) continue;
             try decoy_key.resize(allocator, 2 * record.residues.len + 1);
             const raw = decoy_key.items[record.residues.len + 1 ..];
-            writeDecoy(space.side, record.residues, raw);
+            decoy.peptideDecoy(raw, record.residues, space.side);
             for (raw, decoy_key.items[0..record.residues.len]) |letter, *out| out.* = fasta.foldLetter(letter);
             decoy_key.items[record.residues.len] = 0;
             try decoys.add(&.{decoy_key.items}, &.{crowded.record.items});
@@ -1926,7 +1919,7 @@ pub const Iterator = struct {
             if (!generate and run.side == @intFromEnum(fasta.Side.target)) continue;
             const residues = if (generate) blk: {
                 try decoy_residues.resize(allocator, record.residues.len);
-                writeDecoy(space.side, record.residues, decoy_residues.items);
+                decoy.peptideDecoy(decoy_residues.items, record.residues, space.side);
                 break :blk decoy_residues.items;
             } else record.residues;
             const collision = run.forms > 0 and try window.collides(&targets, residues);
@@ -3222,7 +3215,7 @@ const FormOrder = struct {
 };
 
 fn mirroredSlot(side: rules.Direction, slot: u32, len: u32) u32 {
-    return @intCast(Space.decoyPosition(side, slot - 1, len) + 1);
+    return @intCast(decoy.peptideReverse(side, slot - 1, len) + 1);
 }
 
 fn mirror(source: mods.Placement, len: u32, side: rules.Direction) mods.Placement {
@@ -3271,29 +3264,6 @@ inline fn packMarks(slots: anytype, ids: anytype, len: usize) u64 {
 
 const WIDE_KEY = std.math.maxInt(u64);
 
-fn writeDecoy(side: rules.Direction, residues: []const u8, out: []u8) void {
-    const len = residues.len;
-    switch (side) {
-        .after => {
-            reverseInto(out[0 .. len - 1], residues[0 .. len - 1]);
-            out[len - 1] = residues[len - 1];
-        },
-        .before => {
-            out[0] = residues[0];
-            reverseInto(out[1..len], residues[1..]);
-        },
-    }
-}
-
-fn reverseInto(out: []u8, source: []const u8) void {
-    const n = source.len;
-    var at: usize = 0;
-    while (at + 8 <= n) : (at += 8) {
-        std.mem.writeInt(u64, out[at..][0..8], @byteSwap(std.mem.readInt(u64, source[n - at - 8 ..][0..8], .little)), .little);
-    }
-    while (at < n) : (at += 1) out[at] = source[n - 1 - at];
-}
-
 // --- Tests ---
 
 test "[unit] - [search space]: mass bins tile every peptide mass in order" {
@@ -3305,22 +3275,6 @@ test "[unit] - [search space]: mass bins tile every peptide mass in order" {
         try std.testing.expectEqual(bin, binOf(binLow(bin)));
         try std.testing.expectEqual(bin, binOf(binHigh(bin)));
         try std.testing.expectEqual(binHigh(bin) + 1, binLow(bin + 1));
-    }
-}
-
-test "[unit] - [search space]: decoy positions keep the cleavage-side residue and reverse the rest" {
-    const after = [_]usize{ 3, 2, 1, 0, 4 };
-    for (after, 0..) |want, index| try std.testing.expectEqual(want, Space.decoyPosition(.after, index, 5));
-    const before = [_]usize{ 0, 4, 3, 2, 1 };
-    for (before, 0..) |want, index| try std.testing.expectEqual(want, Space.decoyPosition(.before, index, 5));
-    try std.testing.expectEqual(@as(usize, 0), Space.decoyPosition(.after, 0, 1));
-    try std.testing.expectEqual(@as(usize, 0), Space.decoyPosition(.before, 0, 1));
-    var out: [5]u8 = undefined;
-    for ([_][]const u8{ "K", "AK", "PEPTK" }) |residues| {
-        for ([_]rules.Direction{ .after, .before }) |side| {
-            writeDecoy(side, residues, out[0..residues.len]);
-            for (residues, 0..) |letter, index| try std.testing.expectEqual(letter, out[Space.decoyPosition(side, index, residues.len)]);
-        }
     }
 }
 
@@ -3348,12 +3302,17 @@ test "[unit] - [search space]: occurrences of one key sort as by comparison" {
     }
 }
 
-test "[unit] - [search space]: a decoy's prefix is the prefix of its residues" {
-    var out: [9]u8 = undefined;
-    for ([_][]const u8{ "K", "AK", "PIK", "PEPTIDEK", "MILKR" }) |residues| {
+test "[property] - [search space]: a decoy's sort prefix is the prefix of its residues" {
+    var prng = std.Random.DefaultPrng.init(0x9f1e);
+    const random = prng.random();
+    var residues: [20]u8 = undefined;
+    var out: [20]u8 = undefined;
+    for (0..2000) |_| {
+        const len = 1 + random.uintLessThan(usize, residues.len);
+        for (residues[0..len]) |*residue| residue.* = 'A' + random.uintLessThan(u8, 26);
         for ([_]rules.Direction{ .after, .before }) |side| {
-            writeDecoy(side, residues, out[0..residues.len]);
-            try std.testing.expectEqual(prefixOf(out[0..residues.len]), decoyPrefix(side, residues));
+            decoy.peptideDecoy(out[0..len], residues[0..len], side);
+            try std.testing.expectEqual(prefixOf(out[0..len]), decoyPrefix(side, residues[0..len]));
         }
     }
 }
@@ -3383,7 +3342,7 @@ test "[unit] - [search space]: placement keys order as placements, and mirroring
                 var want_mirror: mods.Placement = .{};
                 var moved: [8]struct { u32, u8 } = undefined;
                 for (a.slots[0..a.len], a.ids[0..a.len], 0..) |slot, id, at| {
-                    const to: u32 = if (slot == 0 or slot == len + 1) slot else @intCast(Space.decoyPosition(side, slot - 1, len) + 1);
+                    const to: u32 = if (slot == 0 or slot == len + 1) slot else @intCast(decoy.peptideReverse(side, slot - 1, len) + 1);
                     moved[at] = .{ to, @intFromEnum(id) };
                 }
                 std.mem.sort(struct { u32, u8 }, moved[0..a.len], {}, struct {

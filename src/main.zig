@@ -900,8 +900,9 @@ pub const decoy_command = struct {
             analysis = overlap.Analysis.init(allocator, parsed, &scratch, .{ .duplicates = true });
         }
 
-        const tags = [_][]const u8{ request.options.tag, request.options.entrapment_tag };
-        for (tags[0..if (request.options.entrapment_copies > 0) 2 else 1]) |tag| {
+        const entrapment_tag = if (request.options.entrapment) |entrapment| entrapment.tag else null;
+        const tags = [_][]const u8{ request.options.tag, entrapment_tag orelse "" };
+        for (tags[0..if (entrapment_tag != null) 2 else 1]) |tag| {
             decoy.checkTag(tag) catch |err| {
                 if (diagnostic) |detail| detail.value = tag;
                 return err;
@@ -998,7 +999,7 @@ pub const decoy_command = struct {
         diagnostic: ?*command.Diagnostic,
     ) !Request {
         var targets: usize = 0;
-        var method: ?decoy.Method = null;
+        var method: ?std.meta.Tag(decoy.Method) = null;
         var order: ?decoy.Order = null;
         var tagged: ?decoy.Tagged = null;
         var tag: ?[]const u8 = null;
@@ -1046,7 +1047,7 @@ pub const decoy_command = struct {
             }
             if (std.mem.eql(u8, arg, "--method")) {
                 if (method != null) return error.RepeatedOption;
-                method = std.meta.stringToEnum(decoy.Method, try args.requireValue()) orelse return error.InvalidMethod;
+                method = std.meta.stringToEnum(std.meta.Tag(decoy.Method), try args.requireValue()) orelse return error.InvalidMethod;
             } else if (std.mem.eql(u8, arg, "--order")) {
                 if (order != null) return error.RepeatedOption;
                 order = std.meta.stringToEnum(decoy.Order, try args.requireValue()) orelse return error.InvalidOrder;
@@ -1073,14 +1074,15 @@ pub const decoy_command = struct {
             }
         }
 
-        const chosen = method orelse (decoy.Options{}).method;
+        const chosen = method orelse std.meta.activeTag((decoy.Options{}).method);
+        const uses_rule = chosen == .@"reverse-switch" or chosen == .@"pseudo-reverse";
         const has_rule = rule.given();
         const generates_entrapment = entrapment_copies != null;
         if (entrapment_tag != null and !generates_entrapment) return error.EntrapmentTagWithoutCopies;
-        if (has_rule and !chosen.usesRule() and !generates_entrapment) return error.UnexpectedDecoyRule;
-        if (!has_rule and (chosen.usesRule() or generates_entrapment)) return error.MissingDecoyRule;
-        if (seed != null and !chosen.usesSeed() and !generates_entrapment) return error.SeedWithoutShuffle;
-        if (keep_initiator and !chosen.usesInitiator()) return error.InitiatorNotKept;
+        if (has_rule and !uses_rule and !generates_entrapment) return error.UnexpectedDecoyRule;
+        if (!has_rule and (uses_rule or generates_entrapment)) return error.MissingDecoyRule;
+        if (seed != null and chosen != .shuffle and !generates_entrapment) return error.SeedWithoutShuffle;
+        if (keep_initiator and uses_rule) return error.InitiatorNotKept;
         if (targets == 0) return error.MissingInput;
         const chosen_order = order orelse .interleaved;
 
@@ -1093,13 +1095,19 @@ pub const decoy_command = struct {
 
         const profile = try rule.resolve(allocator, io, owned_rule, diagnostic);
 
-        var options: decoy.Options = .{ .method = chosen, .profile = profile, .keep_initiator = keep_initiator };
-        if (seed) |value| options.seed = value;
+        var options: decoy.Options = .{ .method = switch (chosen) {
+            .reverse => .{ .reverse = .{ .keep_initiator = keep_initiator } },
+            .shuffle => .{ .shuffle = .{ .seed = seed orelse 0, .keep_initiator = keep_initiator } },
+            .@"reverse-switch" => .{ .@"reverse-switch" = profile.? },
+            .@"pseudo-reverse" => .{ .@"pseudo-reverse" = profile.? },
+        } };
         if (tag) |value| options.tag = value;
         if (tagged) |value| options.tagged = value;
         if (contaminant_decoys) |value| options.contaminant_decoys = value;
-        if (entrapment_copies) |value| options.entrapment_copies = value;
-        if (entrapment_tag) |value| options.entrapment_tag = value;
+        if (entrapment_copies) |copies| {
+            options.entrapment = .{ .copies = copies, .rule = profile.?, .seed = seed orelse 0 };
+            if (entrapment_tag) |value| options.entrapment.?.tag = value;
+        }
         request.options = options;
         return request;
     }
@@ -1792,6 +1800,26 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
         try std.testing.expectEqualStrings("", result.stdout);
         try std.testing.expectEqualStrings(case.message, result.stderr);
     }
+}
+
+test "[cli] - [decoy]: the command's defaults are the library's" {
+    const zpx_decoy = zpx.decoy;
+    var owned: ?zpx.rules.OwnedRule = null;
+    var plain_args = cli.Args.init(&.{"tests/data/decoy.fa"});
+    const plain = (try decoy_command.parse(std.testing.allocator, std.testing.io, &plain_args, &owned, null)).options;
+    const defaults = zpx_decoy.Options{};
+    try std.testing.expectEqual(std.meta.activeTag(defaults.method), std.meta.activeTag(plain.method));
+    try std.testing.expectEqual(defaults.method.keepsInitiator(), plain.method.keepsInitiator());
+    try std.testing.expectEqualStrings(defaults.tag, plain.tag);
+    try std.testing.expectEqual(defaults.tagged, plain.tagged);
+    try std.testing.expectEqual(defaults.contaminant_decoys, plain.contaminant_decoys);
+    try std.testing.expectEqual(null, plain.entrapment);
+    var entrapment_args = cli.Args.init(&.{ "tests/data/decoy.fa", "--entrapment-copies", "1", "--digest", "trypsin" });
+    const entrapment = (try decoy_command.parse(std.testing.allocator, std.testing.io, &entrapment_args, &owned, null)).options.entrapment.?;
+    const library = zpx_decoy.Entrapment{ .copies = 1, .rule = entrapment.rule };
+    try std.testing.expectEqualStrings(library.tag, entrapment.tag);
+    try std.testing.expectEqual(library.seed, entrapment.seed);
+    try std.testing.expectEqualStrings("trypsin", entrapment.rule.canonical_id);
 }
 
 test "[cli] - [decoy]: reports usage errors and tagged input with its record" {

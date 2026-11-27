@@ -7,7 +7,8 @@
 //! - Transforms: pure functions from a target protein (with its cleavage sites, a cut table, or a
 //!   generator) to a decoy of the same length and composition. Each writes `out[0..sequence.len]`,
 //!   which must not overlap `sequence`; with `ROOM` bytes or more past that in `out`, some work 32
-//!   bytes at a time and leave those bytes unspecified.
+//!   bytes at a time and leave those bytes unspecified. The peptide-level decoy of the search space
+//!   is one permutation: the residues reversed, the cleavage-side residue kept in place.
 //! - The decoy job: writes target and decoy protein records, one protein at a time, by one named
 //!   method, with contaminant, entrapment, and decoy inputs, entrapment proteins made of shuffled
 //!   peptides, and the JSON report.
@@ -321,28 +322,69 @@ fn reverseInto(out: []u8, source: []const u8) void {
         const chunk: Chunk = source[n - i - 32 ..][0..32].*;
         out[i..][0..32].* = @shuffle(u8, chunk, undefined, REVERSED_LANES);
     }
+    while (i + 8 <= n) : (i += 8) {
+        std.mem.writeInt(u64, out[i..][0..8], @byteSwap(std.mem.readInt(u64, source[n - i - 8 ..][0..8], .little)), .little);
+    }
     while (i < n) : (i += 1) out[i] = source[n - 1 - i];
+}
+
+pub fn peptideReverse(side: rules.Direction, index: usize, len: usize) usize {
+    return switch (side) {
+        .after => if (index + 1 == len) index else len - 2 - index,
+        .before => if (index == 0) 0 else len - index,
+    };
+}
+
+pub fn peptideDecoy(out: []u8, peptide: []const u8, side: rules.Direction) void {
+    const len = peptide.len;
+    switch (side) {
+        .after => {
+            reverseInto(out[0 .. len - 1], peptide[0 .. len - 1]);
+            out[len - 1] = peptide[len - 1];
+        },
+        .before => {
+            out[0] = peptide[0];
+            reverseInto(out[1..len], peptide[1..]);
+        },
+    }
 }
 
 // --- The decoy job ---
 
-pub const Method = enum {
-    reverse,
-    @"reverse-switch",
-    @"pseudo-reverse",
-    shuffle,
+pub const Method = union(enum) {
+    reverse: struct { keep_initiator: bool = false },
+    @"reverse-switch": rules.Profile,
+    @"pseudo-reverse": rules.Profile,
+    shuffle: struct { seed: u64 = 0, keep_initiator: bool = false },
 
-    pub fn usesRule(self: Method) bool {
-        return self == .@"reverse-switch" or self == .@"pseudo-reverse";
+    pub fn rule(self: Method) ?rules.Profile {
+        return switch (self) {
+            .@"reverse-switch", .@"pseudo-reverse" => |profile| profile,
+            else => null,
+        };
     }
 
-    pub fn usesSeed(self: Method) bool {
-        return self == .shuffle;
+    pub fn seed(self: Method) ?u64 {
+        return switch (self) {
+            .shuffle => |settings| settings.seed,
+            else => null,
+        };
     }
 
-    pub fn usesInitiator(self: Method) bool {
-        return self == .reverse or self == .shuffle;
+    pub fn keepsInitiator(self: Method) bool {
+        return switch (self) {
+            .reverse => |settings| settings.keep_initiator,
+            .shuffle => |settings| settings.keep_initiator,
+            else => false,
+        };
     }
+};
+
+pub const Entrapment = struct {
+    copies: u8,
+    tag: []const u8 = "entrap_",
+    rule: rules.Profile,
+    seed: u64 = 0,
 };
 
 pub const Order = enum {
@@ -357,15 +399,19 @@ pub const Tagged = enum {
 };
 
 pub const Options = struct {
-    method: Method = .reverse,
-    profile: ?rules.Profile = null,
-    seed: u64 = 0,
-    keep_initiator: bool = false,
+    method: Method = .{ .reverse = .{} },
     tag: []const u8 = "rev_",
     tagged: Tagged = .fail,
     contaminant_decoys: bool = true,
-    entrapment_copies: u8 = 0,
-    entrapment_tag: []const u8 = "entrap_",
+    entrapment: ?Entrapment = null,
+
+    pub fn rule(self: Options) ?rules.Profile {
+        return self.method.rule() orelse if (self.entrapment) |entrapment| entrapment.rule else null;
+    }
+
+    pub fn seed(self: Options) ?u64 {
+        return self.method.seed() orelse if (self.entrapment) |entrapment| entrapment.seed else null;
+    }
 };
 
 pub const MAX_ENTRAPMENT_COPIES = 16;
@@ -420,11 +466,10 @@ pub const Decoyer = struct {
     out: std.ArrayList(u8) = .empty,
     boundaries: std.ArrayList(usize) = .empty,
 
-    pub fn init(allocator: std.mem.Allocator, options: Options) error{ MissingDecoyRule, RuleWithoutCleavageSide, InvalidTag }!Decoyer {
+    pub fn init(allocator: std.mem.Allocator, options: Options) error{ RuleWithoutCleavageSide, InvalidTag }!Decoyer {
         try checkTag(options.tag);
         var self = Decoyer{ .allocator = allocator, .options = options };
-        if (options.method.usesRule()) {
-            const profile = options.profile orelse return error.MissingDecoyRule;
+        if (options.method.rule()) |profile| {
             self.cleavage = cleavageOf(profile.rule) orelse return error.RuleWithoutCleavageSide;
             self.cut = .init(self.cleavage.residues);
             self.finder = .init(profile.rule);
@@ -442,10 +487,10 @@ pub const Decoyer = struct {
         try self.out.resize(self.allocator, std.math.add(usize, sequence.len, ROOM) catch return error.InputTooLarge);
         const out = self.out.items;
         switch (self.options.method) {
-            .reverse => reverse(out, sequence, self.options.keep_initiator),
+            .reverse => |settings| reverse(out, sequence, settings.keep_initiator),
             .@"reverse-switch" => reverseSwitch(out, sequence, &self.cut, self.cleavage.side),
             .@"pseudo-reverse" => pseudoReverse(out, sequence, try self.finder.boundaries(self.allocator, &self.boundaries, sequence), self.cleavage.side),
-            .shuffle => shuffle(out, sequence, self.options.keep_initiator, contentSeed(self.options.seed, &.{ record.identifier, sequence })),
+            .shuffle => |settings| shuffle(out, sequence, settings.keep_initiator, contentSeed(settings.seed, &.{ record.identifier, sequence })),
         }
         return out[0..sequence.len];
     }
@@ -992,10 +1037,15 @@ pub const Result = struct {
 };
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.Writer, failure: *fasta.Failure) !Result {
-    if (job.options.entrapment_copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
+    if (job.options.entrapment) |entrapment| {
+        if (entrapment.copies == 0 or entrapment.copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
+        const same_rule = if (job.options.method.rule()) |profile| sameProfile(profile, entrapment.rule) else true;
+        const same_seed = if (job.options.method.seed()) |method_seed| method_seed == entrapment.seed else true;
+        if (!same_rule or !same_seed) return error.ConflictingDecoySettings;
+    }
     const stdin_inputs = job.inputs.standardInputs();
     if (stdin_inputs > 0 and job.order == .@"targets-first") return error.TargetsFirstFromStdin;
-    if (stdin_inputs > 0 and job.options.entrapment_copies > 0) return error.EntrapmentFromStdin;
+    if (stdin_inputs > 0 and job.options.entrapment != null) return error.EntrapmentFromStdin;
     if (stdin_inputs > 1) return error.RepeatedStandardInput;
     if (job.analysis) |analysis| {
         if (analysis.duplicates == null) return error.AnalysisWithoutDuplicates;
@@ -1005,10 +1055,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
 
     var entrapper: ?Entrapper = null;
     defer if (entrapper) |*generator| generator.deinit();
-    if (job.options.entrapment_copies > 0) {
-        try checkTag(job.options.entrapment_tag);
-        const profile = job.options.profile orelse return error.MissingDecoyRule;
-        entrapper = try Entrapper.init(allocator, profile.rule, job.options.seed, job.options.entrapment_copies, job.scratch, Entrapper.bloomBits(targetSideBytes(io, job.inputs)));
+    if (job.options.entrapment) |entrapment| {
+        try checkTag(entrapment.tag);
+        entrapper = try Entrapper.init(allocator, entrapment.rule.rule, entrapment.seed, entrapment.copies, job.scratch, Entrapper.bloomBits(targetSideBytes(io, job.inputs)));
         const generator = &entrapper.?;
         for ([_]bool{ true, false }) |target_side| {
             for (job.inputs.items(), 0..) |input, index| {
@@ -1068,10 +1117,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, job: Job, writer: *std.Io.W
     return result;
 }
 
-pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, options: Options, order: Order, overlap_definition: ?[]const u8, set: ?*const Definition, result: Result) (std.Io.Writer.Error || error{MissingDecoyRule})!void {
+fn sameProfile(a: rules.Profile, b: rules.Profile) bool {
+    return std.mem.eql(u8, a.canonical_id, b.canonical_id) and std.meta.eql(a.rule, b.rule);
+}
+
+pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, options: Options, order: Order, overlap_definition: ?[]const u8, set: ?*const Definition, result: Result) std.Io.Writer.Error!void {
     const counts = result.counts;
-    const uses_rule = options.method.usesRule() or options.entrapment_copies > 0;
-    const rule = if (uses_rule) (options.profile orelse return error.MissingDecoyRule).canonical_id else null;
     const ReportInput = struct { path: []const u8, role: []const u8 };
     var listed: [fasta.MAX_INPUTS]ReportInput = undefined;
     for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
@@ -1081,15 +1132,15 @@ pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, opti
         .settings = .{
             .inputs = listed[0..job_inputs.len],
             .method = @tagName(options.method),
-            .rule = rule,
-            .seed = if (options.method.usesSeed() or options.entrapment_copies > 0) options.seed else null,
-            .keep_initiator = options.method.usesInitiator() and options.keep_initiator,
+            .rule = if (options.rule()) |profile| profile.canonical_id else null,
+            .seed = options.seed(),
+            .keep_initiator = options.method.keepsInitiator(),
             .tag = options.tag,
             .tagged = @tagName(options.tagged),
             .order = @tagName(order),
             .contaminant_decoys = options.contaminant_decoys,
-            .entrapment_copies = options.entrapment_copies,
-            .entrapment_tag = if (options.entrapment_copies > 0) options.entrapment_tag else null,
+            .entrapment_copies = if (options.entrapment) |entrapment| entrapment.copies else 0,
+            .entrapment_tag = if (options.entrapment) |entrapment| entrapment.tag else null,
             .overlap = overlap_definition,
         },
         .roles = .{
@@ -1100,7 +1151,7 @@ pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, opti
             .decoy = counts.read.get(.decoy),
         },
         .tagged_records = counts.tagged,
-        .entrapment = if (options.entrapment_copies > 0) counts.entrapment else null,
+        .entrapment = if (options.entrapment != null) counts.entrapment else null,
         .peptides = result.peptides,
         .duplicates = result.duplicates,
     }, .{ .whitespace = .indent_2 }, writer);
@@ -1109,11 +1160,12 @@ pub fn writeReport(writer: *std.Io.Writer, job_inputs: []const fasta.Input, opti
 
 fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Record, pass: Pass, output: Output) !void {
     const options = decoyer.options;
+    const settings = options.entrapment orelse return;
     const counts = output.counts;
     const counting = pass != .targets;
-    for (1..@as(usize, options.entrapment_copies) + 1) |copy| {
+    for (1..@as(usize, settings.copies) + 1) |copy| {
         var name_buffer: [3 * MAX_TAG_LEN + 8]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buffer, "{s}{d}_", .{ options.entrapment_tag, copy }) catch unreachable;
+        const name = std.fmt.bufPrint(&name_buffer, "{s}{d}_", .{ settings.tag, copy }) catch unreachable;
         const sequence = try entrapper.make(record, @intCast(copy));
         const entrapment = fasta.Record{
             .input = record.input,
@@ -1136,6 +1188,30 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Recor
 }
 
 // --- Tests ---
+
+test "[property] - [peptide decoys]: a decoy peptide's residues follow its position map at every length" {
+    const after = [_]usize{ 3, 2, 1, 0, 4 };
+    for (after, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.after, index, 5));
+    const before = [_]usize{ 0, 4, 3, 2, 1 };
+    for (before, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.before, index, 5));
+    var prng = std.Random.DefaultPrng.init(0x7e9e);
+    const random = prng.random();
+    var peptide: [80]u8 = undefined;
+    var out: [80]u8 = undefined;
+    for (1..peptide.len + 1) |len| {
+        for (peptide[0..len]) |*residue| residue.* = 'A' + random.uintLessThan(u8, 26);
+        for ([_]rules.Direction{ .after, .before }) |side| {
+            peptideDecoy(out[0..len], peptide[0..len], side);
+            var seen: [80]bool = @splat(false);
+            for (peptide[0..len], 0..) |residue, index| {
+                const to = peptideReverse(side, index, len);
+                try std.testing.expect(to < len and !seen[to]);
+                seen[to] = true;
+                try std.testing.expectEqual(residue, out[to]);
+            }
+        }
+    }
+}
 
 test "[unit] - [random]: SplitMix64 and xoshiro256** equal their reference outputs" {
     try std.testing.expectEqual(@as(u64, 0xe220a8397b1dcdaf), mix(0));

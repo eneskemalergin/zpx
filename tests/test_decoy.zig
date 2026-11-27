@@ -607,7 +607,7 @@ test "[property] - [entrapment]: every generated protein and count equals the se
         var failure: fasta.Failure = .{};
         var scratch = spill.Scratch.init(allocator, io, .{ .disk = parent });
         defer scratch.deinit();
-        const result = try decoy.run(allocator, io, .{ .options = .{ .profile = profile, .entrapment_copies = copies, .seed = seed }, .inputs = &job_inputs, .scratch = &scratch }, &output.writer, &failure);
+        const result = try decoy.run(allocator, io, .{ .options = .{ .entrapment = .{ .copies = copies, .rule = profile, .seed = seed } }, .inputs = &job_inputs, .scratch = &scratch }, &output.writer, &failure);
 
         var expected_counts: decoy.EntrapmentCounts = .{};
         var targets = std.Io.Reader.fixed(files[0].written());
@@ -874,7 +874,7 @@ test "[integration] - [decoy job]: writes each pass in record order with normali
     try std.testing.expectEqualStrings(">P1 first\nMKRAA\n>P2\n\n>P3 third  one\nDAK\n", targets.output);
     try std.testing.expectEqual(decoy.RoleCounts{}, targets.counts.read.get(.target));
 
-    const decoys = try runJob(input, .{ .tag = "DECOY_", .keep_initiator = true }, .decoys, &buffer);
+    const decoys = try runJob(input, .{ .tag = "DECOY_", .method = .{ .reverse = .{ .keep_initiator = true } } }, .decoys, &buffer);
     try std.testing.expectEqualStrings(">DECOY_P1 first\nMAARK\n>DECOY_P2\n\n>DECOY_P3 third  one\nKAD\n", decoys.output);
 }
 
@@ -928,7 +928,7 @@ test "[integration] - [decoy job]: shuffled decoys depend on each record's conte
     const backward = ">B\nPEPTIDEKAAAR\n>A\nMKWVTFISLLFLFSSAYS\n";
     var first_buffer: [256]u8 = undefined;
     var second_buffer: [256]u8 = undefined;
-    const options: decoy.Options = .{ .method = .shuffle, .seed = 11 };
+    const options: decoy.Options = .{ .method = .{ .shuffle = .{ .seed = 11 } } };
     const first = try runJob(forward, options, .decoys, &first_buffer);
     const second = try runJob(backward, options, .decoys, &second_buffer);
     const split = std.mem.indexOf(u8, first.output, ">rev_B").?;
@@ -936,7 +936,7 @@ test "[integration] - [decoy job]: shuffled decoys depend on each record's conte
     try std.testing.expectEqualStrings(first.output[split..], second.output[0 .. second.output.len - split]);
 
     var other_buffer: [256]u8 = undefined;
-    const other = try runJob(forward, .{ .method = .shuffle, .seed = 12 }, .decoys, &other_buffer);
+    const other = try runJob(forward, .{ .method = .{ .shuffle = .{ .seed = 12 } } }, .decoys, &other_buffer);
     try std.testing.expect(!std.mem.eql(u8, first.output, other.output));
 }
 
@@ -961,7 +961,7 @@ test "[integration] - [decoy job]: roles decide decoys and where records are cou
     try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 2 }, decoys.counts.read.get(.decoy));
 }
 
-test "[failure] - [decoy job]: refuses more inputs or copies than the report holds, and an analysis without duplicates" {
+test "[failure] - [decoy job]: refuses more inputs or copies than the report holds, a method and entrapment that disagree but not ones that agree, and an analysis without duplicates" {
     const allocator = std.testing.allocator;
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -971,8 +971,26 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
     try std.testing.expectError(error.TooManyInputs, fasta.Inputs.init(&many));
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    const copies: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = decoy.MAX_ENTRAPMENT_COPIES + 1 };
-    try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .options = copies, .inputs = &(try fasta.Inputs.init(&.{input})), .scratch = &spill_area }, &writer, &failure));
+    const trypsin = try rules.resolve("trypsin");
+    for ([_]u8{ 0, decoy.MAX_ENTRAPMENT_COPIES + 1 }) |copies| {
+        const options: decoy.Options = .{ .entrapment = .{ .copies = copies, .rule = trypsin } };
+        try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .options = options, .inputs = &(try fasta.Inputs.init(&.{input})), .scratch = &spill_area }, &writer, &failure));
+    }
+    const conflicting = [_]decoy.Options{
+        .{ .method = .{ .shuffle = .{ .seed = 1 } }, .entrapment = .{ .copies = 1, .rule = trypsin, .seed = 2 } },
+        .{ .method = .{ .@"pseudo-reverse" = try rules.resolve("lys-c") }, .entrapment = .{ .copies = 1, .rule = trypsin } },
+    };
+    for (conflicting) |options| {
+        try std.testing.expectError(error.ConflictingDecoySettings, decoy.run(allocator, std.testing.io, .{ .options = options, .inputs = &(try fasta.Inputs.init(&.{input})), .scratch = &spill_area }, &writer, &failure));
+    }
+    const agreeing = [_]decoy.Options{
+        .{ .method = .{ .shuffle = .{ .seed = 2 } }, .entrapment = .{ .copies = 1, .rule = trypsin, .seed = 2 } },
+        .{ .method = .{ .@"pseudo-reverse" = trypsin }, .entrapment = .{ .copies = 1, .rule = trypsin } },
+    };
+    for (agreeing) |options| {
+        var discard: std.Io.Writer.Discarding = .init(&.{});
+        _ = try decoy.run(allocator, std.testing.io, .{ .options = options, .inputs = &(try fasta.Inputs.init(&.{input})), .scratch = &spill_area }, &discard.writer, &failure);
+    }
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
     var analysis = overlap.Analysis.init(allocator, &set, &spill_area, .{});
     defer analysis.deinit();
@@ -985,10 +1003,8 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
 test "[edge] - [decoy job]: entrapment names keep their copy numbers with the longest tags" {
     const allocator = std.testing.allocator;
     const options: decoy.Options = .{
-        .profile = try rules.resolve("trypsin"),
         .tag = "t" ** decoy.MAX_TAG_LEN,
-        .entrapment_tag = "e" ** decoy.MAX_TAG_LEN,
-        .entrapment_copies = decoy.MAX_ENTRAPMENT_COPIES,
+        .entrapment = .{ .copies = decoy.MAX_ENTRAPMENT_COPIES, .tag = "e" ** decoy.MAX_TAG_LEN, .rule = try rules.resolve("trypsin") },
     };
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
@@ -1014,35 +1030,45 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
     try std.testing.expect(found);
 }
 
-test "[unit] - [decoy job]: rejects unusable tags and rule-dependent methods without a rule" {
+test "[edge] - [decoy job]: an entrapment generator under settings without entrapment writes no copies" {
+    const allocator = std.testing.allocator;
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var entrapper = try decoy.Entrapper.init(allocator, (try rules.resolve("trypsin")).rule, 1, 1, &scratch, decoy.Entrapper.BLOOM_MAX_BITS);
+    defer entrapper.deinit();
+    var decoyer = try decoy.Decoyer.init(allocator, .{});
+    defer decoyer.deinit();
+    var source = std.Io.Reader.fixed(">P1\nMAARKAAGGLLIIKR\n");
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var counts: decoy.Counts = .{};
+    try decoy.writeReader(&decoyer, &entrapper, &reader, .target, .interleaved, .{ .writer = &writer, .counts = &counts }, null);
+    try std.testing.expectEqualStrings(">P1\nMAARKAAGGLLIIKR\n>rev_P1\nRKIILLGGAAKRAAM\n", writer.buffered());
+}
+
+test "[unit] - [decoy job]: rejects unusable tags and rules without one cleavage side" {
     for ([_][]const u8{ "", "rev ", "a\tb", "x\x01" }) |tag| {
         try std.testing.expectError(error.InvalidTag, decoy.Decoyer.init(std.testing.allocator, .{ .tag = tag }));
     }
-    try std.testing.expectError(error.MissingDecoyRule, decoy.Decoyer.init(std.testing.allocator, .{ .method = .@"pseudo-reverse" }));
-    var buffer: [64]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    var failure: fasta.Failure = .{};
-    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
-    defer scratch.deinit();
-    const job = decoy.Job{ .options = .{ .entrapment_copies = 1 }, .inputs = &(try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }})), .scratch = &scratch };
-    try std.testing.expectError(error.MissingDecoyRule, decoy.run(std.testing.allocator, std.testing.io, job, &writer, &failure));
+    try std.testing.expectError(error.RuleWithoutCleavageSide, decoy.Decoyer.init(std.testing.allocator, .{ .method = .{ .@"pseudo-reverse" = try rules.resolve("formic-acid") } }));
 }
 
 test "[unit] - [decoy job]: the report names the rule entrapment generation uses" {
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const listed = [_]fasta.Input{.{ .path = "in.fa", .role = .target }};
-    const options: decoy.Options = .{ .profile = try rules.resolve("trypsin"), .entrapment_copies = 1 };
+    const options: decoy.Options = .{ .entrapment = .{ .copies = 1, .rule = try rules.resolve("trypsin"), .seed = 9 } };
     try decoy.writeReport(&writer, &listed, options, .interleaved, null, null, .{});
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"rule\": \"trypsin\"") != null);
-    const without: decoy.Options = .{ .entrapment_copies = 1 };
-    try std.testing.expectError(error.MissingDecoyRule, decoy.writeReport(&writer, &listed, without, .interleaved, null, null, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"seed\": 9") != null);
 }
 
 test "[unit] - [decoy job]: the report names every setting and count" {
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    const options: decoy.Options = .{ .method = .@"reverse-switch", .profile = try rules.resolve("trypsin"), .seed = 3, .keep_initiator = true, .contaminant_decoys = false };
+    const options: decoy.Options = .{ .method = .{ .@"reverse-switch" = try rules.resolve("trypsin") }, .contaminant_decoys = false };
     var counts: decoy.Counts = .{ .tagged = 1 };
     counts.read.set(.target, .{ .records = 4, .residues = 9, .decoys = 3 });
     counts.read.set(.contaminant, .{ .records = 1, .residues = 2 });
