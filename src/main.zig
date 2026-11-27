@@ -1290,6 +1290,7 @@ pub const space_command = struct {
     const overlap = zpx.overlap;
     const fasta = zpx.fasta;
     const mass = zpx.mass;
+    const mods = zpx.mods;
     const digest = zpx.digest;
     const rules = zpx.rules;
     const space = zpx.space;
@@ -1462,7 +1463,7 @@ pub const space_command = struct {
                 spread = occurrences.spread();
                 last = occurrences;
             }
-            const bound = ROW_FIELDS_BYTES + built.peptidoformBound(entry) + spread.holder.identifier.len;
+            const bound = ROW_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + spread.holder.identifier.len;
             if (bound <= writer.buffer.len) {
                 writer.advance(renderRow(built, entry, spread, try writer.writableSliceGreedy(bound)));
             } else {
@@ -1482,7 +1483,7 @@ pub const space_command = struct {
     fn renderRow(built: *const space.Space, entry: space.Entry, spread: space.Spread, out: []u8) usize {
         var at = putDecimal(out, 0, entry.id);
         at = put(out, at, if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
-        at += built.renderPeptidoform(entry, out[at..]);
+        at += mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, out[at..]);
         out[at] = '\t';
         at += 1;
         at += mass.renderDaltons(entry.mass, out[at..]);
@@ -1542,7 +1543,7 @@ pub const space_command = struct {
     fn writeRow(built: *const space.Space, entry: space.Entry, spread: space.Spread, writer: *std.Io.Writer) !void {
         try writeDecimal(writer, entry.id);
         try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
-        try built.writePeptidoform(entry, writer);
+        try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, writer);
         try writer.writeByte('\t');
         try mass.formatDaltons(entry.mass, writer);
         try writer.writeByte('\t');
@@ -1598,7 +1599,7 @@ pub const space_command = struct {
         var rows: usize = 0;
         while (try entries.next()) |entry| {
             const spread = entry.occurrences.spread();
-            try rendered.resize(allocator, ROW_FIELDS_BYTES + built.peptidoformBound(entry) + spread.holder.identifier.len);
+            try rendered.resize(allocator, ROW_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + spread.holder.identifier.len);
             const len = renderRow(&built, entry, spread, rendered.items);
             var fields: std.Io.Writer.Allocating = .init(allocator);
             defer fields.deinit();
@@ -1776,6 +1777,10 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
                 "trypsin",
             },
             .message = "error: unexpected argument: \"tests/data/digest.fa\"\n",
+        },
+        .{
+            .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M^1", "--variable", "[Oxidation]@W^1", "--max-variable", "2", "--format", "count" },
+            .message = "error: invalid modification: \"[Oxidation]@W^1\"\n  detail: declared twice\n",
         },
     };
 

@@ -1141,7 +1141,9 @@ fn runForms(
     writer: *std.Io.Writer,
 ) !Counts {
     const plan = &set.modifications;
-    if (format == .count and set.mass == null and !plan.capped and try plan.formsHaveMass(set.length.min)) return countForms(allocator, reader, set, writer);
+    if (format == .count and set.mass == null) {
+        if (mods.Counter.init(allocator, plan, set.length.min)) |counter| return countForms(allocator, reader, set, counter, writer);
+    }
     const window = set.mass orelse mass.Window{};
     const max = window.max orelse std.math.maxInt(mass.Mass);
     const bounds = plan.deltaBounds();
@@ -1177,7 +1179,7 @@ fn runForms(
             if (found == 0) continue;
             try addCounter(&counts.occurrences, 1);
             try addCounter(&counts.peptidoforms, found);
-            if (placer.candidates.items.len > 0) try addCounter(&counts.modifiable, 1);
+            if (placer.modifiable()) try addCounter(&counts.modifiable, 1);
             counts.most_forms = @max(counts.most_forms, found);
         }
     }
@@ -1189,11 +1191,12 @@ fn countForms(
     allocator: std.mem.Allocator,
     reader: *fasta.Reader,
     set: *const Definition,
+    prefix_sums: mods.Counter,
     writer: *std.Io.Writer,
 ) !Counts {
     var spans = Spans.init(allocator, set, .all);
     defer spans.deinit();
-    var counter = mods.Counter.init(allocator, &set.modifications);
+    var counter = prefix_sums;
     defer counter.deinit();
     var counts: Counts = .{};
     while (try reader.next()) |record| {
@@ -1305,7 +1308,7 @@ const FormWriter = struct {
         try self.writer.writeAll(self.head_buffer[0..self.head_len]);
     }
 
-    pub inline fn form(self: *FormWriter, placer: *mods.Placer, depth: usize, delta: mass.Delta) !void {
+    pub inline fn form(self: *FormWriter, placer: *mods.Placer, delta: mass.Delta) !void {
         const total = @as(i128, self.base) + delta;
         if (total <= 0 or total < self.min or total > self.max) return;
         self.rows += 1;
@@ -1316,7 +1319,7 @@ const FormWriter = struct {
             self.wrote_header = true;
         }
         try self.writeHead();
-        try placer.writeForm(depth, self.writer);
+        try placer.writeForm(self.writer);
         try self.writer.writeByte('\t');
         try mass.formatDaltons(@intCast(total), self.writer);
         try self.writer.writeByte('\n');

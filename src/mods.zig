@@ -10,7 +10,7 @@
 //! - Modifications: Unimod terms, formulas, and mass deltas declared in ProForma 2.1's
 //!   global-modification form (`[TERM]@POSITIONS`, optionally `^N`), compiled into the placement
 //!   rules of one set definition, and the peptidoforms of each span, counted exactly or enumerated
-//!   in canonical order. A span has `len + 2` slots: 0 is its N-terminal group, `i + 1` its residue
+//!   with their placements and ProForma text. A span has `len + 2` slots: 0 is its N-terminal group, `i + 1` its residue
 //!   `i`, and `len + 1` its C-terminal group. Each slot carries at most one modification. Fixed
 //!   modifications take every slot they match; a variable one may take any slot it matches,
 //!   replacing a fixed one there, at most `max_variable` per peptidoform and at most its cap of
@@ -28,7 +28,11 @@ pub const MAX_VARIABLE_LIMIT = 5;
 
 const Delta = mass.Delta;
 
-const MAX_TARGETS = 32;
+pub const MAX_SITES = blk: {
+    var residues = 0;
+    for ('A'..'Z' + 1) |letter| residues += @intFromBool(mass.Residues.standard().of(letter) != 0);
+    break :blk residues * 5 + 4;
+};
 
 // --- The Unimod catalog ---
 
@@ -314,25 +318,19 @@ fn sameEnd(position: Position) [2]Position {
 pub const DeclarationError = TermError;
 
 pub const Declaration = struct {
-    term: []const u8,
-    delta: Delta,
-    record: ?Record = null,
-    positions: []const u8 = "",
-    targets: [MAX_TARGETS]Site = undefined,
-    target_count: usize = 0,
-    cap: u8 = 0,
+    term: Term,
+    positions: []const u8,
+    site_buffer: [MAX_SITES]Site = undefined,
+    site_count: u8 = 0,
+    cap: ?u8 = null,
 
-    pub fn targetSlice(self: *const Declaration) []const Site {
-        return self.targets[0..self.target_count];
-    }
-
-    pub fn accession(self: *const Declaration) ?u16 {
-        return if (self.record) |record| record.accession() else null;
+    pub fn sites(self: *const Declaration) []const Site {
+        return self.site_buffer[0..self.site_count];
     }
 
     pub fn withinUnimodSites(self: *const Declaration) ?bool {
-        const record = self.record orelse return null;
-        for (self.targetSlice()) |target| {
+        const record = self.term.record orelse return null;
+        for (self.sites()) |target| {
             if (!siteCovers(record, target)) return false;
         }
         return true;
@@ -350,9 +348,7 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
         }
     } else return error.InvalidModification;
     if (close + 1 >= text.len or text[close + 1] != '@') return error.InvalidModification;
-    const term = try resolve(text[1..close]);
-    var declaration = Declaration{ .term = term.text, .delta = term.delta, .record = term.record };
-
+    var declaration = Declaration{ .term = try resolve(text[1..close]), .positions = undefined };
     var rest = text[close + 2 ..];
     if (std.mem.lastIndexOfScalar(u8, rest, '^')) |caret| {
         const cap = decimal(u8, rest[caret + 1 ..]) orelse return error.InvalidModification;
@@ -364,19 +360,13 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     var positions = std.mem.splitScalar(u8, rest, ',');
     while (positions.next()) |position| {
         const target = try parsePosition(position);
-        for (declaration.targetSlice()) |seen| {
+        for (declaration.sites()) |seen| {
             if (seen.position == target.position and seen.residue == target.residue) return error.InvalidModification;
         }
-        if (declaration.target_count == MAX_TARGETS) return error.InvalidModification;
-        declaration.targets[declaration.target_count] = target;
-        declaration.target_count += 1;
+        declaration.site_buffer[declaration.site_count] = target;
+        declaration.site_count += 1;
     }
     return declaration;
-}
-
-pub fn parseTerm(text: []const u8) DeclarationError!Declaration {
-    const term = try resolve(text);
-    return .{ .term = term.text, .delta = term.delta, .record = term.record };
 }
 
 fn decimal(comptime T: type, text: []const u8) ?T {
@@ -419,20 +409,46 @@ fn siteCovers(record: Record, target: Site) bool {
 
 pub const Kind = enum { fixed, variable };
 
-pub const PlanError = DeclarationError || error{
-    ConflictingFixedModifications,
-    RepeatedModification,
-    TooManyModifications,
-    InvalidVariableLimit,
-    CappedFixedModification,
+pub const Id = enum(u8) {
+    _,
+
+    pub fn variable(index: usize) Id {
+        return @enumFromInt(index);
+    }
+
+    pub fn fixed(index: usize) Id {
+        return @enumFromInt(MAX_DECLARATIONS + index);
+    }
+};
+
+pub const Placement = struct {
+    slots: [CAPACITY]u16 = @splat(0),
+    ids: [CAPACITY]Id = @splat(.variable(0)),
+    len: u8 = 0,
+
+    pub const CAPACITY = MAX_VARIABLE_LIMIT + 4;
+
+    pub fn push(self: *Placement, slot: u32, id: Id) void {
+        self.slots[self.len] = @intCast(slot);
+        self.ids[self.len] = id;
+        self.len += 1;
+    }
+
+    pub fn order(a: *const Placement, b: *const Placement) std.math.Order {
+        const len = @min(a.len, b.len);
+        for (a.slots[0..len], b.slots[0..len], a.ids[0..len], b.ids[0..len]) |sa, sb, ia, ib| {
+            if (sa != sb) return std.math.order(sa, sb);
+            if (ia != ib) return std.math.order(@intFromEnum(ia), @intFromEnum(ib));
+        }
+        return std.math.order(a.len, b.len);
+    }
 };
 
 pub const Plan = struct {
     max_variable: u8 = 0,
     strict_sites: bool = false,
-    fixed: [MAX_DECLARATIONS]Entry = undefined,
     fixed_count: u8 = 0,
-    variable: [MAX_DECLARATIONS]Entry = undefined,
+    entries: [2 * MAX_DECLARATIONS]Entry = undefined,
     variable_count: u8 = 0,
     capped: bool = false,
     text: [4096]u8 = undefined,
@@ -443,15 +459,26 @@ pub const Plan = struct {
     variable_residue: [5][26]u32 = @splat(@splat(0)),
     fixed_group: [4]u8 = @splat(0),
     variable_group: [4]u32 = @splat(0),
+    fixed_letters: [26]u8 = undefined,
+    fixed_letter_count: u8 = 0,
+    longest_term: u16 = 0,
 
-    pub fn add(self: *Plan, kind: Kind, text: []const u8) PlanError!void {
+    pub const AddError = DeclarationError || error{
+        ConflictingFixedModifications,
+        RepeatedModification,
+        TooManyModifications,
+        CappedFixedModification,
+    };
+
+    pub fn add(self: *Plan, kind: Kind, text: []const u8) AddError!void {
         const declaration = try parseDeclaration(text);
-        if (kind == .fixed and declaration.cap != 0) return error.CappedFixedModification;
-        for (self.declarations[0..self.declaration_count]) |seen| {
-            if (std.mem.eql(u8, self.text[seen.start..][0..seen.len], text)) return error.RepeatedModification;
+        if (kind == .fixed and declaration.cap != null) return error.CappedFixedModification;
+        const declared = if (kind == .fixed) self.entries[MAX_DECLARATIONS..][0..self.fixed_count] else self.entries[0..self.variable_count];
+        for (declared) |entry| {
+            if (self.sameModification(entry, declaration.term)) return error.RepeatedModification;
         }
-        for (declaration.targetSlice()) |target| {
-            if (self.alreadyOn(declaration.record, declaration.term, target)) return error.RepeatedModification;
+        for (declaration.sites()) |target| {
+            if (self.alreadyOn(declaration.term, target)) return error.RepeatedModification;
         }
         if (self.declaration_count == self.declarations.len) return error.TooManyModifications;
         if (self.text.len - self.text_len < text.len) return error.TooManyModifications;
@@ -466,14 +493,15 @@ pub const Plan = struct {
         };
         next.declaration_count += 1;
         next.text_len += @intCast(text.len);
-        const entry = Entry{ .delta = declaration.delta, .term_start = term_start, .term_len = @intCast(declaration.term.len), .record = declaration.record, .cap = declaration.cap };
+        next.longest_term = @max(next.longest_term, @as(u16, @intCast(declaration.term.text.len)));
+        const entry = Entry{ .delta = declaration.term.delta, .term_start = term_start, .term_len = @intCast(declaration.term.text.len), .record = declaration.term.record, .cap = declaration.cap };
         switch (kind) {
             .fixed => {
                 if (next.fixed_count == MAX_DECLARATIONS) return error.TooManyModifications;
                 const id = next.fixed_count;
-                next.fixed[id] = entry;
+                next.entries[MAX_DECLARATIONS + id] = entry;
                 next.fixed_count += 1;
-                for (declaration.targetSlice()) |target| {
+                for (declaration.sites()) |target| {
                     if (target.residue == null) {
                         for (sameEnd(target.position)) |end| {
                             if (next.fixed_group[@intFromEnum(end) - 1] != 0) return error.ConflictingFixedModifications;
@@ -484,15 +512,18 @@ pub const Plan = struct {
                             if (row[target.residue.? - 'A'] != 0) return error.ConflictingFixedModifications;
                         }
                         next.fixed_residue[@intFromEnum(target.position)][target.residue.? - 'A'] = id + 1;
+                        if (target.position != .anywhere) continue;
+                        next.fixed_letters[next.fixed_letter_count] = target.residue.?;
+                        next.fixed_letter_count += 1;
                     }
                 }
             },
             .variable => {
                 if (next.variable_count == MAX_DECLARATIONS) return error.TooManyModifications;
                 const bit = @as(u32, 1) << @intCast(next.variable_count);
-                next.variable[next.variable_count] = entry;
+                next.entries[next.variable_count] = entry;
                 next.variable_count += 1;
-                for (declaration.targetSlice()) |target| {
+                for (declaration.sites()) |target| {
                     if (target.residue == null) {
                         next.variable_group[@intFromEnum(target.position) - 1] |= bit;
                     } else {
@@ -505,9 +536,9 @@ pub const Plan = struct {
         self.* = next;
     }
 
-    fn alreadyOn(self: *const Plan, record: ?Record, term: []const u8, target: Site) bool {
-        for (self.fixed[0..self.fixed_count], 1..) |entry, mark| {
-            if (!self.sameModification(entry, record, term)) continue;
+    fn alreadyOn(self: *const Plan, wanted: Term, target: Site) bool {
+        for (self.entries[MAX_DECLARATIONS..][0..self.fixed_count], 1..) |entry, mark| {
+            if (!self.sameModification(entry, wanted)) continue;
             if (target.residue == null) {
                 for (sameEnd(target.position)) |end| {
                     if (self.fixed_group[@intFromEnum(end) - 1] == mark) return true;
@@ -516,8 +547,8 @@ pub const Plan = struct {
                 if (row[target.residue.? - 'A'] == mark) return true;
             }
         }
-        for (self.variable[0..self.variable_count], 0..) |entry, id| {
-            if (!self.sameModification(entry, record, term)) continue;
+        for (self.entries[0..self.variable_count], 0..) |entry, id| {
+            if (!self.sameModification(entry, wanted)) continue;
             const bit = @as(u32, 1) << @intCast(id);
             if (target.residue == null) {
                 for (sameEnd(target.position)) |end| {
@@ -530,15 +561,15 @@ pub const Plan = struct {
         return false;
     }
 
-    fn sameModification(self: *const Plan, entry: Entry, record: ?Record, term: []const u8) bool {
-        if (entry.record) |known| return record == known;
-        return record == null and std.mem.eql(u8, self.text[entry.term_start..][0..entry.term_len], term);
+    fn sameModification(self: *const Plan, entry: Entry, wanted: Term) bool {
+        if (entry.record) |known| return wanted.record == known;
+        return wanted.record == null and std.mem.eql(u8, self.text[entry.term_start..][0..entry.term_len], wanted.text);
     }
 
     fn updateCapped(self: *Plan) void {
         self.capped = false;
-        for (self.variable[0..self.variable_count]) |entry| {
-            if (entry.cap != 0 and entry.cap < self.max_variable) self.capped = true;
+        for (self.entries[0..self.variable_count]) |entry| {
+            if (entry.cap) |cap| self.capped = self.capped or cap < self.max_variable;
         }
     }
 
@@ -571,14 +602,14 @@ pub const Plan = struct {
         return mask;
     }
 
-    pub inline fn anywhereCandidate(self: *const Plan, index: usize, slot: u32) Candidate {
+    inline fn anywhereCandidate(self: *const Plan, index: usize, slot: u32) Candidate {
         const mask = self.variable_residue[0][index];
         if (mask == 0) return .{ .slot = slot, .mask = 0 };
         const fixed = self.fixed_residue[0][index];
-        return .{ .slot = slot, .mask = mask, .displaced = if (fixed != 0) self.fixed[fixed - 1].delta else 0 };
+        return .{ .slot = slot, .mask = mask, .displaced = if (fixed != 0) self.fixedEntry(fixed).delta else 0 };
     }
 
-    pub fn setMaxVariable(self: *Plan, limit: usize) PlanError!void {
+    fn setMaxVariable(self: *Plan, limit: usize) error{InvalidVariableLimit}!void {
         if (limit > MAX_VARIABLE_LIMIT) return error.InvalidVariableLimit;
         self.max_variable = @intCast(limit);
         self.updateCapped();
@@ -620,7 +651,7 @@ pub const Plan = struct {
     pub fn residues(self: *const Plan) error{ResidueWithoutMass}!mass.Residues {
         var table = mass.Residues.standard();
         for (self.fixed_residue[0], 'A'..) |id, letter| {
-            if (id != 0) try table.shift(@intCast(letter), self.fixed[id - 1].delta);
+            if (id != 0) try table.shift(@intCast(letter), self.fixedEntry(id).delta);
         }
         return table;
     }
@@ -634,7 +665,7 @@ pub const Plan = struct {
             for (row, 'A'..) |id, letter| {
                 if (id == 0) continue;
                 var table = mass.Residues.standard();
-                table.shift(@intCast(letter), self.fixed[id - 1].delta) catch return self.fixedDeclaration(id - 1);
+                table.shift(@intCast(letter), self.fixedEntry(id).delta) catch return self.fixedDeclaration(id - 1);
             }
         }
         return null;
@@ -650,14 +681,46 @@ pub const Plan = struct {
         unreachable;
     }
 
-    pub fn fixedTerm(self: *const Plan, id: usize) []const u8 {
-        const entry = self.fixed[id];
+    fn fixedEntry(self: *const Plan, mark: u8) Entry {
+        return self.entries[MAX_DECLARATIONS + mark - 1];
+    }
+
+    pub fn term(self: *const Plan, id: Id) []const u8 {
+        const entry = self.entries[@intFromEnum(id)];
         return self.text[entry.term_start..][0..entry.term_len];
     }
 
-    pub fn variableTerm(self: *const Plan, id: usize) []const u8 {
-        const entry = self.variable[id];
-        return self.text[entry.term_start..][0..entry.term_len];
+    pub const Modification = struct { term: []const u8, delta: Delta, cap: ?u8, record: ?Record };
+
+    pub fn modification(self: *const Plan, id: Id) Modification {
+        const entry = self.entries[@intFromEnum(id)];
+        return .{ .term = self.term(id), .delta = entry.delta, .cap = entry.cap, .record = entry.record };
+    }
+
+    pub fn count(self: *const Plan, kind: Kind) usize {
+        return if (kind == .fixed) self.fixed_count else self.variable_count;
+    }
+
+    pub fn variableAt(self: *const Plan, site: Site) u32 {
+        const position = @intFromEnum(site.position);
+        if (site.residue) |letter| return self.variable_residue[position][letter - 'A'];
+        return if (position == 0) 0 else self.variable_group[position - 1];
+    }
+
+    pub fn fixedAt(self: *const Plan, site: Site) ?Id {
+        const position = @intFromEnum(site.position);
+        const mark = if (site.residue) |letter| self.fixed_residue[position][letter - 'A'] else if (position == 0) 0 else self.fixed_group[position - 1];
+        return if (mark == 0) null else .fixed(mark - 1);
+    }
+
+    pub fn usesProteinEnds(self: *const Plan) struct { n: bool, c: bool } {
+        const n = @intFromEnum(Position.protein_n_term);
+        const c = @intFromEnum(Position.protein_c_term);
+        var uses: [2]bool = .{ self.fixed_group[n - 1] != 0 or self.variable_group[n - 1] != 0, self.fixed_group[c - 1] != 0 or self.variable_group[c - 1] != 0 };
+        for ([_]u8{ n, c }, &uses) |position, *used| {
+            for (self.fixed_residue[position], self.variable_residue[position]) |fixed, variable| used.* = used.* or fixed != 0 or variable != 0;
+        }
+        return .{ .n = uses[0], .c = uses[1] };
     }
 
     pub fn declarationTexts(self: *const Plan, kind: Kind, out: [][]const u8) [][]const u8 {
@@ -675,7 +738,7 @@ pub const Plan = struct {
         var down: u64 = 0;
         var largest_fixed: u64 = 0;
         var smallest_fixed: u64 = 0;
-        for (self.fixed[0..self.fixed_count]) |entry| {
+        for (self.entries[MAX_DECLARATIONS..][0..self.fixed_count]) |entry| {
             if (entry.delta > 0) largest_fixed = @max(largest_fixed, @as(u64, @intCast(entry.delta))) else smallest_fixed = @max(smallest_fixed, @abs(entry.delta));
         }
         const ends = self.endBounds();
@@ -687,7 +750,7 @@ pub const Plan = struct {
         return .{ .up = up, .down = down };
     }
 
-    pub fn formsHaveMass(self: *const Plan, min_len: usize) error{ResidueWithoutMass}!bool {
+    fn formsHaveMass(self: *const Plan, min_len: usize) error{ResidueWithoutMass}!bool {
         const standard = mass.Residues.standard();
         const modified = try self.residues();
         var lightest: u64 = std.math.maxInt(u64);
@@ -713,7 +776,7 @@ pub const Plan = struct {
             var most_down: u64 = 0;
             for (ids) |id| {
                 if (id == 0) continue;
-                const delta = self.fixed[id - 1].delta;
+                const delta = self.fixedEntry(id).delta;
                 if (delta > 0) most_up = @max(most_up, @as(u64, @intCast(delta))) else most_down = @max(most_down, @abs(delta));
             }
             up +|= most_up;
@@ -725,7 +788,7 @@ pub const Plan = struct {
     fn variableBounds(self: *const Plan) struct { up: u64, down: u64 } {
         var up: u64 = 0;
         var down: u64 = 0;
-        for (self.variable[0..self.variable_count]) |entry| {
+        for (self.entries[0..self.variable_count]) |entry| {
             if (entry.delta > 0) up = @max(up, @as(u64, @intCast(entry.delta))) else down = @max(down, @abs(entry.delta));
         }
         return .{ .up = up, .down = down };
@@ -737,10 +800,10 @@ const Entry = struct {
     term_start: u16,
     term_len: u16,
     record: ?Record,
-    cap: u8 = 0,
+    cap: ?u8,
 };
 
-pub const Candidate = struct {
+const Candidate = struct {
     slot: u32,
     mask: u32,
     displaced: Delta = 0,
@@ -764,7 +827,8 @@ pub const Counter = struct {
     single_choice: bool,
     classes: [256]u8,
 
-    pub fn init(allocator: std.mem.Allocator, plan: *const Plan) Counter {
+    pub fn init(allocator: std.mem.Allocator, plan: *const Plan, min_len: usize) ?Counter {
+        if (plan.capped or !(plan.formsHaveMass(min_len) catch false)) return null;
         var single = true;
         for (plan.variable_residue[0]) |mask| {
             if (@popCount(mask) > 1) single = false;
@@ -935,88 +999,107 @@ pub const Placer = struct {
     sequence: []const u8 = &.{},
     prefix: std.ArrayList(u32) = .empty,
     positions: std.ArrayList(u32) = .empty,
-    candidates: std.ArrayList(Candidate) = .empty,
-    fixed_positions: std.ArrayList(u32) = .empty,
+    fixed_marks: std.ArrayList(FixedMark) = .empty,
     fixed_prefix: std.ArrayList(u32) = .empty,
-    marks: std.ArrayList(Mark) = .empty,
+    candidates: std.ArrayList(Candidate) = .empty,
     conditional_delta: Delta = 0,
     conditional: [4]Conditional = undefined,
     conditional_count: u8 = 0,
     span: SpanContext = undefined,
+    alone: bool = false,
+    anywhere_only: bool,
+    current: Placement = .{},
     chosen: [MAX_VARIABLE_LIMIT]Choice = undefined,
     used: [MAX_DECLARATIONS]u8 = @splat(0),
 
-    pub const Choice = struct { candidate: u32, id: u8 };
-    pub const Conditional = struct { slot: u32, id: u8 };
-    const Mark = struct { slot: u32, term: []const u8 };
+    const Choice = struct { candidate: u32, id: u8 };
+    const Conditional = struct { slot: u32, id: u8 };
 
     pub fn init(allocator: std.mem.Allocator, plan: *const Plan) Placer {
-        return .{ .allocator = allocator, .plan = plan };
+        return .{ .allocator = allocator, .plan = plan, .anywhere_only = plan.anywhereOnly() };
     }
 
     pub fn deinit(self: *Placer) void {
         self.prefix.deinit(self.allocator);
         self.positions.deinit(self.allocator);
-        self.candidates.deinit(self.allocator);
-        self.fixed_positions.deinit(self.allocator);
+        self.fixed_marks.deinit(self.allocator);
         self.fixed_prefix.deinit(self.allocator);
-        self.marks.deinit(self.allocator);
+        self.candidates.deinit(self.allocator);
     }
 
     pub fn prepare(self: *Placer, sequence: []const u8) !void {
         self.sequence = sequence;
+        self.alone = false;
         try self.prefix.resize(self.allocator, sequence.len + 1);
-        try self.fixed_prefix.resize(self.allocator, sequence.len + 1);
         self.positions.clearRetainingCapacity();
-        self.fixed_positions.clearRetainingCapacity();
         const anywhere = &self.plan.variable_residue[0];
-        const fixed = &self.plan.fixed_residue[0];
         var found: u32 = 0;
-        var fixed_found: u32 = 0;
         for (sequence, 0..) |letter, position| {
             self.prefix.items[position] = found;
-            self.fixed_prefix.items[position] = fixed_found;
             const index = letter -% 'A';
             if (index >= 26) continue;
-            if (fixed[index] != 0) {
-                try self.fixed_positions.append(self.allocator, @intCast(position));
-                fixed_found += 1;
-            }
             if (anywhere[index] != 0) {
                 try self.positions.append(self.allocator, @intCast(position));
                 found += 1;
             }
         }
         self.prefix.items[sequence.len] = found;
-        self.fixed_prefix.items[sequence.len] = fixed_found;
+        self.fixed_marks.clearRetainingCapacity();
+        if (self.plan.fixed_letter_count == 0) return;
+        try self.fixed_prefix.resize(self.allocator, sequence.len + 1);
+        const fixed = &self.plan.fixed_residue[0];
+        for (sequence, self.fixed_prefix.items[0..sequence.len], 0..) |letter, *slot, position| {
+            slot.* = @intCast(self.fixed_marks.items.len);
+            const index = letter -% 'A';
+            if (index < 26 and fixed[index] != 0) try self.fixed_marks.append(self.allocator, .{ .slot = position, .term = self.plan.term(.fixed(fixed[index] - 1)) });
+        }
+        self.fixed_prefix.items[sequence.len] = @intCast(self.fixed_marks.items.len);
     }
 
     pub fn select(self: *Placer, span: SpanContext) !void {
+        return self.selectSpan(span, false);
+    }
+
+    pub inline fn selectPeptide(self: *Placer, peptide: []const u8, protein_n: bool, protein_c: bool) !void {
+        self.sequence = peptide;
+        self.alone = true;
+        return self.selectSpan(.{ .start = 0, .end = peptide.len, .protein_n = protein_n, .protein_c = protein_c }, true);
+    }
+
+    inline fn selectSpan(self: *Placer, span: SpanContext, comptime alone: bool) !void {
         self.span = span;
         const plan = self.plan;
         self.candidates.clearRetainingCapacity();
-        self.marks.clearRetainingCapacity();
+        const len = span.end - span.start;
+        if (alone and self.anywhere_only) {
+            if (self.candidates.capacity < len) try self.candidates.ensureTotalCapacity(self.allocator, len);
+            for (self.sequence, 1..) |letter, slot| {
+                const candidate = plan.anywhereCandidate(letter - 'A', @intCast(slot));
+                if (candidate.mask != 0) self.candidates.appendAssumeCapacity(candidate);
+            }
+            return;
+        }
         self.conditional_delta = 0;
         self.conditional_count = 0;
-        const len = span.end - span.start;
 
         const n_fixed = if (plan.fixed_group[0] != 0) plan.fixed_group[0] else if (span.protein_n) plan.fixed_group[2] else 0;
         var displaced: Delta = 0;
         if (n_fixed != 0) {
-            displaced = plan.fixed[n_fixed - 1].delta;
+            displaced = plan.fixedEntry(n_fixed).delta;
             self.conditional_delta += displaced;
             self.addConditional(0, n_fixed - 1);
-            try self.marks.append(self.allocator, .{ .slot = 0, .term = plan.fixedTerm(n_fixed - 1) });
         }
         const n_mask = plan.variableAtN(span.protein_n);
         if (n_mask != 0) try self.candidates.append(self.allocator, .{ .slot = 0, .mask = n_mask, .displaced = displaced });
 
         try self.selectResidue(0, len);
-        for (self.fixed_positions.items[self.fixed_prefix.items[span.start]..self.fixed_prefix.items[span.end]]) |position| {
-            const index = self.sequence[position] - 'A';
-            try self.marks.append(self.allocator, .{ .slot = @intCast(position - span.start + 1), .term = plan.fixedTerm(plan.fixed_residue[0][index] - 1) });
-        }
-        if (len > 2) {
+        if (len > 2 and alone) {
+            if (self.candidates.capacity < len) try self.candidates.ensureTotalCapacity(self.allocator, len);
+            for (self.sequence[1 .. len - 1], 2..) |letter, slot| {
+                const candidate = plan.anywhereCandidate(letter - 'A', @intCast(slot));
+                if (candidate.mask != 0) self.candidates.appendAssumeCapacity(candidate);
+            }
+        } else if (len > 2) {
             for (self.positions.items[self.prefix.items[span.start + 1]..self.prefix.items[span.end - 1]]) |position| {
                 try self.candidates.append(self.allocator, plan.anywhereCandidate(self.sequence[position] - 'A', @intCast(position - span.start + 1)));
             }
@@ -1026,10 +1109,9 @@ pub const Placer = struct {
         const c_fixed = if (plan.fixed_group[1] != 0) plan.fixed_group[1] else if (span.protein_c) plan.fixed_group[3] else 0;
         displaced = 0;
         if (c_fixed != 0) {
-            displaced = plan.fixed[c_fixed - 1].delta;
+            displaced = plan.fixedEntry(c_fixed).delta;
             self.conditional_delta += displaced;
             self.addConditional(@intCast(len + 1), c_fixed - 1);
-            try self.marks.append(self.allocator, .{ .slot = @intCast(len + 1), .term = plan.fixedTerm(c_fixed - 1) });
         }
         const c_mask = plan.variableAtC(span.protein_c);
         if (c_mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(len + 1), .mask = c_mask, .displaced = displaced });
@@ -1041,11 +1123,10 @@ pub const Placer = struct {
         const at_n = offset == 0;
         const at_c = offset == len - 1;
         const fixed_id = self.residueFixed(index, at_n, at_c);
-        const displaced: Delta = if (fixed_id != 0) plan.fixed[fixed_id - 1].delta else 0;
+        const displaced: Delta = if (fixed_id != 0) plan.fixedEntry(fixed_id).delta else 0;
         if (fixed_id != 0 and plan.fixed_residue[0][index] == 0) {
             self.conditional_delta += displaced;
             self.addConditional(@intCast(offset + 1), fixed_id - 1);
-            try self.marks.append(self.allocator, .{ .slot = @intCast(offset + 1), .term = plan.fixedTerm(fixed_id - 1) });
         }
         const mask = plan.variableOn(index, at_n, at_c, self.span.protein_n, self.span.protein_c);
         if (mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(offset + 1), .mask = mask, .displaced = displaced });
@@ -1068,88 +1149,80 @@ pub const Placer = struct {
     }
 
     pub fn countWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
-        var groups: [2 * MAX_DECLARATIONS]Group = undefined;
+        var batches: [MAX_BATCHES]Batch = undefined;
         var len: usize = 0;
+        var single = true;
         for (self.candidates.items) |candidate| {
-            if (@popCount(candidate.mask) != 1) return self.countWithinByForms(base, min, max);
-            const id: u8 = @ctz(candidate.mask);
-            const delta = self.plan.variable[id].delta - candidate.displaced;
-            for (groups[0..len]) |*group| {
-                if (group.id == id and group.delta == delta) {
-                    group.n += 1;
+            single = single and @popCount(candidate.mask) == 1;
+            for (batches[0..len]) |*batch| {
+                if (batch.mask == candidate.mask and batch.displaced == candidate.displaced) {
+                    batch.slots += 1;
                     break;
                 }
             } else {
-                if (len == groups.len) return self.countWithinByForms(base, min, max);
-                groups[len] = .{ .id = id, .delta = delta, .n = 1 };
+                batches[len] = .{ .mask = candidate.mask, .displaced = candidate.displaced, .slots = 1 };
                 len += 1;
             }
         }
         const start = @as(i128, base) + self.conditional_delta;
-        if (!self.plan.capped) {
-            var lowest: i128 = 0;
-            var highest: i128 = 0;
-            for (groups[0..len]) |group| {
-                lowest = @min(lowest, group.delta);
-                highest = @max(highest, group.delta);
+        var lowest: i128 = 0;
+        var highest: i128 = 0;
+        for (batches[0..len]) |batch| {
+            var ids = batch.mask;
+            while (ids != 0) : (ids &= ids - 1) {
+                const delta = self.plan.entries[@ctz(ids)].delta - batch.displaced;
+                lowest = @min(lowest, delta);
+                highest = @max(highest, delta);
             }
-            const limit: i128 = self.plan.max_variable;
-            const low = start + lowest * limit;
-            const high = start + highest * limit;
-            if (low > 0 and low >= min and high <= max and self.candidates.items.len <= SHORT_SPAN) {
-                return binomialSum(u64, self.candidates.items.len, self.plan.max_variable);
-            }
-            if (high < min or low > max) return 0;
         }
-        return self.walk(groups[0..len], self.plan.max_variable, start, min, max);
+        const limit: i128 = self.plan.max_variable;
+        const low = start + lowest * limit;
+        const high = start + highest * limit;
+        if (high < min or low > max) return 0;
+        if (single and !self.plan.capped and low > 0 and low >= min and high <= max and self.candidates.items.len <= SHORT_SPAN) {
+            return binomialSum(u64, self.candidates.items.len, self.plan.max_variable);
+        }
+        if (len == 0) return @intFromBool(start > 0 and start >= min and start <= max);
+        return self.walk(batches[0..len], batches[0].mask, batches[0].slots, self.plan.max_variable, start, min, max);
     }
 
-    const Group = struct { id: u8, delta: Delta, n: u64 };
+    const MAX_BATCHES = 26 + 4;
 
-    fn walk(self: *Placer, groups: []const Group, remaining: usize, total: i128, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
-        if (groups.len == 0) return @intFromBool(total > 0 and total >= min and total <= max);
-        const group = groups[0];
-        const cap = self.plan.variable[group.id].cap;
-        var limit: u64 = @min(remaining, group.n);
-        if (cap != 0) limit = @min(limit, cap - self.used[group.id]);
+    const Batch = struct { mask: u32, displaced: Delta, slots: u64 };
+
+    fn walk(self: *Placer, batches: []const Batch, ids: u32, free: u64, remaining: usize, total: i128, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
+        const id: u8 = @ctz(ids);
+        const delta = self.plan.entries[id].delta - batches[0].displaced;
+        const rest_ids = ids & (ids - 1);
+        var limit: u64 = @min(remaining, free);
+        if (self.plan.entries[id].cap) |cap| limit = @min(limit, cap - self.used[id]);
         var sum: u64 = 0;
         var ways: ?u64 = 1;
         var c: u64 = 0;
         while (true) {
-            self.used[group.id] += @intCast(c);
-            const rest = try self.walk(groups[1..], remaining - c, total + @as(i128, group.delta) * c, min, max);
-            self.used[group.id] -= @intCast(c);
+            const reached = total + @as(i128, delta) * c;
+            self.used[id] += @intCast(c);
+            const rest = if (rest_ids != 0)
+                try self.walk(batches, rest_ids, free - c, remaining - c, reached, min, max)
+            else if (batches.len > 1)
+                try self.walk(batches[1..], batches[1].mask, batches[1].slots, remaining - c, reached, min, max)
+            else
+                @intFromBool(reached > 0 and reached >= min and reached <= max);
+            self.used[id] -= @intCast(c);
             if (rest != 0) {
                 const counted = std.math.mul(u64, ways orelse return error.CounterOverflow, rest) catch return error.CounterOverflow;
                 sum = std.math.add(u64, sum, counted) catch return error.CounterOverflow;
             }
             if (c == limit) break;
             c += 1;
-            if (ways) |value| ways = std.math.cast(u64, @as(u128, value) * (group.n - c + 1) / c);
+            if (ways) |value| ways = std.math.cast(u64, @as(u128, value) * (free - c + 1) / c);
         }
         return sum;
     }
 
-    fn countWithinByForms(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) u64 {
-        var counter = WindowCounter{ .base = base, .min = min, .max = max };
-        self.forEach(&counter) catch unreachable;
-        return counter.forms;
-    }
-
-    const WindowCounter = struct {
-        base: mass.Mass,
-        min: mass.Mass,
-        max: mass.Mass,
-        forms: u64 = 0,
-
-        pub fn form(self: *WindowCounter, _: *Placer, _: usize, delta: Delta) error{}!void {
-            const total = @as(i128, self.base) + delta;
-            self.forms += @intFromBool(total > 0 and total >= self.min and total <= self.max);
-        }
-    };
-
     pub fn forEach(self: *Placer, visitor: anytype) !void {
         if (self.plan.capped) {
+            self.used = @splat(0);
             try self.visit(true, visitor, 0, 0, self.conditional_delta);
         } else {
             try self.visit(false, visitor, 0, 0, self.conditional_delta);
@@ -1157,75 +1230,180 @@ pub const Placer = struct {
     }
 
     fn visit(self: *Placer, comptime capped: bool, visitor: anytype, depth: usize, from: usize, delta: Delta) !void {
-        try visitor.form(self, depth, delta);
+        if (self.conditional_count == 0) self.current.len = @intCast(depth) else self.place(depth, &self.current);
+        try visitor.form(self, delta);
         if (depth == self.plan.max_variable) return;
         for (self.candidates.items[from..], from..) |candidate, index| {
             var mask = candidate.mask;
             while (mask != 0) : (mask &= mask - 1) {
                 const id: u8 = @ctz(mask);
                 if (capped) {
-                    const cap = self.plan.variable[id].cap;
-                    if (cap != 0 and self.used[id] == cap) continue;
+                    if (self.plan.entries[id].cap) |cap| if (self.used[id] == cap) continue;
                     self.used[id] += 1;
                 }
                 self.chosen[depth] = .{ .candidate = @intCast(index), .id = id };
-                try self.visit(capped, visitor, depth + 1, index + 1, delta + self.plan.variable[id].delta - candidate.displaced);
+                self.current.slots[depth] = @intCast(candidate.slot);
+                self.current.ids[depth] = .variable(id);
+                try self.visit(capped, visitor, depth + 1, index + 1, delta + self.plan.entries[id].delta - candidate.displaced);
                 if (capped) self.used[id] -= 1;
             }
         }
     }
 
-    pub fn choices(self: *const Placer, depth: usize) []const Choice {
-        return self.chosen[0..depth];
+    pub fn modifiable(self: *const Placer) bool {
+        return self.candidates.items.len > 0;
     }
 
-    pub fn choiceSlot(self: *const Placer, choice: Choice) u32 {
-        return self.candidates.items[choice.candidate].slot;
+    pub fn inCanonicalOrder(self: *const Placer) bool {
+        return self.conditional_count == 0;
     }
 
-    pub inline fn writeForm(self: *const Placer, depth: usize, writer: *std.Io.Writer) !void {
+    pub fn placement(self: *const Placer) *const Placement {
+        return &self.current;
+    }
+
+    fn place(self: *const Placer, depth: usize, result: *Placement) void {
+        result.len = 0;
+        const chosen = self.chosen[0..depth];
+        const fixed = self.conditional[0..self.conditional_count];
+        var c: usize = 0;
+        var f: usize = 0;
+        while (c < chosen.len or f < fixed.len) {
+            const chosen_slot = if (c < chosen.len) self.candidates.items[chosen[c].candidate].slot else std.math.maxInt(u32);
+            const fixed_slot = if (f < fixed.len) fixed[f].slot else std.math.maxInt(u32);
+            if (fixed_slot < chosen_slot) {
+                result.push(fixed_slot, .fixed(fixed[f].id));
+                f += 1;
+            } else {
+                if (fixed_slot == chosen_slot) f += 1;
+                result.push(chosen_slot, .variable(chosen[c].id));
+                c += 1;
+            }
+        }
+    }
+
+    pub inline fn writeForm(self: *const Placer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const marks = &self.current;
         const span = self.span;
         const peptide = self.sequence[span.start..span.end];
-        const marks = self.marks.items;
-        const chosen = self.chosen[0..depth];
-        var chosen_slots: [MAX_VARIABLE_LIMIT + 1]u32 = undefined;
-        for (chosen, chosen_slots[0..depth]) |choice, *slot| slot.* = self.candidates.items[choice.candidate].slot;
-        chosen_slots[depth] = std.math.maxInt(u32);
-        var mark_at: usize = 0;
-        var chosen_at: usize = 0;
-        var written: usize = 0;
-        while (true) {
-            const next_chosen = chosen_slots[chosen_at];
-            var slot: usize = undefined;
-            var term: []const u8 = undefined;
-            if (mark_at < marks.len and marks[mark_at].slot < next_chosen) {
-                slot = marks[mark_at].slot;
-                term = marks[mark_at].term;
-                mark_at += 1;
-            } else if (chosen_at < depth) {
-                if (mark_at < marks.len and marks[mark_at].slot == next_chosen) mark_at += 1;
-                slot = next_chosen;
-                term = self.plan.variableTerm(chosen[chosen_at].id);
-                chosen_at += 1;
-            } else break;
-            try writeMark(writer, peptide, &written, slot, term);
-        }
-        try writer.writeAll(peptide[written..]);
+        if (self.alone) return render(writer, self.plan, peptide, marks, FixedScan{ .plan = self.plan, .residues = peptide });
+        const fixed = if (self.plan.fixed_letter_count == 0) &.{} else self.fixed_marks.items[self.fixed_prefix.items[span.start]..self.fixed_prefix.items[span.end]];
+        return render(writer, self.plan, peptide, marks, FixedList{ .marks = fixed, .start = span.start });
     }
 };
 
-pub inline fn writeMark(writer: *std.Io.Writer, peptide: []const u8, written: *usize, slot: usize, term: []const u8) std.Io.Writer.Error!void {
+pub fn peptidoformBound(plan: *const Plan, residues_len: usize) usize {
+    return residues_len + (residues_len + 2) * (@as(usize, plan.longest_term) + 3);
+}
+
+pub fn writePeptidoform(plan: *const Plan, residues: []const u8, placement: *const Placement, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    const bound = peptidoformBound(plan, residues.len);
+    if (bound > writer.buffer.len) return render(writer, plan, residues, placement, FixedScan{ .plan = plan, .residues = residues });
+    writer.advance(renderPeptidoform(plan, residues, placement, try writer.writableSliceGreedy(bound)));
+}
+
+pub fn renderPeptidoform(plan: *const Plan, residues: []const u8, placement: *const Placement, out: []u8) usize {
+    var sink = SliceSink{ .out = out };
+    render(&sink, plan, residues, placement, FixedScan{ .plan = plan, .residues = residues }) catch unreachable;
+    return sink.at;
+}
+
+const SliceSink = struct {
+    out: []u8,
+    at: usize = 0,
+
+    inline fn writeAll(self: *SliceSink, bytes: []const u8) error{}!void {
+        @memcpy(self.out[self.at..][0..bytes.len], bytes);
+        self.at += bytes.len;
+    }
+
+    inline fn writeByte(self: *SliceSink, byte: u8) error{}!void {
+        self.out[self.at] = byte;
+        self.at += 1;
+    }
+};
+
+inline fn render(sink: anytype, plan: *const Plan, residues: []const u8, placement: *const Placement, fixed_source: anytype) !void {
+    const slots = placement.slots[0..placement.len];
+    var fixed = fixed_source;
+    var next_fixed = fixed.next();
+    var mark: usize = 0;
+    var written: usize = 0;
+    while (true) {
+        const mark_slot: usize = if (mark < slots.len) slots[mark] else std.math.maxInt(usize);
+        if (mark_slot <= next_fixed.slot) {
+            if (mark == slots.len) break;
+            try renderMark(sink, residues, &written, mark_slot, plan.term(placement.ids[mark]));
+            mark += 1;
+            if (mark_slot == next_fixed.slot) next_fixed = fixed.next();
+        } else {
+            try renderMark(sink, residues, &written, next_fixed.slot, next_fixed.term);
+            next_fixed = fixed.next();
+        }
+    }
+    try sink.writeAll(residues[written..]);
+}
+
+const FixedMark = struct { slot: usize, term: []const u8 };
+
+const NO_FIXED = FixedMark{ .slot = std.math.maxInt(usize), .term = "" };
+
+const FixedList = struct {
+    marks: []const FixedMark,
+    start: usize,
+    at: usize = 0,
+
+    inline fn next(self: *FixedList) FixedMark {
+        if (self.at == self.marks.len) return NO_FIXED;
+        self.at += 1;
+        const found = self.marks[self.at - 1];
+        return .{ .slot = found.slot - self.start + 1, .term = found.term };
+    }
+};
+
+const FixedScan = struct {
+    plan: *const Plan,
+    residues: []const u8,
+    chunk: usize = 0,
+    hits: u16 = 0,
+
+    inline fn next(self: *FixedScan) FixedMark {
+        while (self.hits == 0) {
+            if (self.chunk >= self.residues.len) return NO_FIXED;
+            self.hits = fixedHits(self.plan, self.residues, self.chunk);
+            self.chunk += 16;
+        }
+        const slot = self.chunk - 16 + @ctz(self.hits) + 1;
+        self.hits &= self.hits - 1;
+        return .{ .slot = slot, .term = self.plan.term(.fixed(self.plan.fixed_residue[0][self.residues[slot - 1] - 'A'] - 1)) };
+    }
+};
+
+inline fn fixedHits(plan: *const Plan, residues: []const u8, start: usize) u16 {
+    if (plan.fixed_letter_count == 0) return 0;
+    var padded: [16]u8 = @splat(0);
+    const count = @min(16, residues.len - start);
+    @memcpy(padded[0..count], residues[start..][0..count]);
+    const block: @Vector(16, u8) = padded;
+    var hits: u16 = 0;
+    for (plan.fixed_letters[0..plan.fixed_letter_count]) |letter| {
+        hits |= @bitCast(block == @as(@Vector(16, u8), @splat(letter)));
+    }
+    return hits;
+}
+
+inline fn renderMark(sink: anytype, peptide: []const u8, written: *usize, slot: usize, term: []const u8) !void {
     if (slot == 0) {
-        try writer.writeByte('[');
-        try writer.writeAll(term);
-        return writer.writeAll("]-");
+        try sink.writeByte('[');
+        try sink.writeAll(term);
+        return sink.writeAll("]-");
     }
     const end = @min(slot, peptide.len);
-    try writer.writeAll(peptide[written.*..end]);
+    try sink.writeAll(peptide[written.*..end]);
     written.* = end;
-    try writer.writeAll(if (slot == peptide.len + 1) "-[" else "[");
-    try writer.writeAll(term);
-    try writer.writeByte(']');
+    if (slot == peptide.len + 1) try sink.writeAll("-[") else try sink.writeByte('[');
+    try sink.writeAll(term);
+    try sink.writeByte(']');
 }
 
 inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
@@ -1282,27 +1460,28 @@ pub fn writeTable(writer: *std.Io.Writer) std.Io.Writer.Error!void {
 
 pub fn writeExplanation(writer: *std.Io.Writer, text: []const u8) (DeclarationError || std.Io.Writer.Error)!void {
     const is_declaration = text.len > 0 and text[0] == '[';
-    const declaration = try if (is_declaration) parseDeclaration(text) else parseTerm(text);
-    try writer.print("term: {s}\n", .{declaration.term});
-    if (declaration.record) |record| {
+    const declaration = if (is_declaration) try parseDeclaration(text) else null;
+    const term = if (declaration) |parsed| parsed.term else try resolve(text);
+    try writer.print("term: {s}\n", .{term.text});
+    if (term.record) |record| {
         try writer.print("accession: {d}\nname: {s}\n", .{ record.accession(), record.name() });
     }
     try writer.writeAll("delta: ");
-    try mass.formatDelta(declaration.delta, writer);
+    try mass.formatDelta(term.delta, writer);
     try writer.writeByte('\n');
-    if (declaration.record) |record| {
+    if (term.record) |record| {
         try writer.print("unimod_delta: {s}\nformula: ", .{record.tabulated()});
         try record.writeFormula(writer);
         try writer.writeAll("\nunimod_sites: ");
         try writeSites(record, writer);
         try writer.writeByte('\n');
-    } else if (std.mem.startsWith(u8, declaration.term, "Formula:")) {
-        try writer.print("formula: {s}\n", .{declaration.term["Formula:".len..]});
+    } else if (std.mem.startsWith(u8, term.text, "Formula:")) {
+        try writer.print("formula: {s}\n", .{term.text["Formula:".len..]});
     }
-    if (!is_declaration) return;
-    try writer.print("positions: {s}\n", .{declaration.positions});
-    if (declaration.cap != 0) try writer.print("cap: {d}\n", .{declaration.cap});
-    if (declaration.withinUnimodSites()) |within| try writer.print("within_unimod_sites: {}\n", .{within});
+    const parsed = declaration orelse return;
+    try writer.print("positions: {s}\n", .{parsed.positions});
+    if (parsed.cap) |cap| try writer.print("cap: {d}\n", .{cap});
+    if (parsed.withinUnimodSites()) |within| try writer.print("within_unimod_sites: {}\n", .{within});
 }
 
 pub fn writeMatches(allocator: std.mem.Allocator, writer: *std.Io.Writer, target: mass.Delta, tolerance: mass.Mass, pairs: bool) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
@@ -1439,32 +1618,29 @@ test "[property] - [unimod]: mass matches equal a scan of every record and every
 
 test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failures" {
     const oxidation = try parseDeclaration("[Oxidation]@M");
-    try std.testing.expectEqualStrings("Oxidation", oxidation.term);
-    try std.testing.expectEqual(@as(?u16, 35), oxidation.accession());
-    try std.testing.expectEqual(@as(u8, 0), oxidation.cap);
+    try std.testing.expectEqualStrings("Oxidation", oxidation.term.text);
+    try std.testing.expectEqual(@as(u16, 35), oxidation.term.record.?.accession());
+    try std.testing.expectEqual(null, oxidation.cap);
     const capped = try parseDeclaration("[Phospho]@S,T,Y^2");
-    try std.testing.expectEqual(@as(u8, 2), capped.cap);
-    try std.testing.expectEqual(@as(usize, 3), capped.target_count);
-    try std.testing.expectEqual(@as(u8, 5), (try parseDeclaration("[Oxidation]@M^5")).cap);
-    try std.testing.expectEqual(@as(?u16, null), (try parseTerm("+1")).accession());
-    try std.testing.expectEqual(@as(?u16, 21), (try parseTerm("Phospho")).accession());
-    try std.testing.expectEqual(@as(usize, 1), oxidation.target_count);
-    try std.testing.expectEqual(Site{ .position = .anywhere, .residue = 'M' }, oxidation.targets[0]);
+    try std.testing.expectEqual(@as(?u8, 2), capped.cap);
+    try std.testing.expectEqual(@as(usize, 3), capped.sites().len);
+    try std.testing.expectEqual(@as(?u8, 5), (try parseDeclaration("[Oxidation]@M^5")).cap);
+    try std.testing.expectEqualSlices(Site, &.{.{ .position = .anywhere, .residue = 'M' }}, oxidation.sites());
 
     const tmt = try parseDeclaration("[UNIMOD:2016]@K,N-term");
-    try std.testing.expectEqual(@as(Delta, 304_207_145_303), tmt.delta);
-    try std.testing.expectEqual(Site{ .position = .n_term }, tmt.targets[1]);
+    try std.testing.expectEqual(@as(Delta, 304_207_145_303), tmt.term.delta);
+    try std.testing.expectEqual(Site{ .position = .n_term }, tmt.sites()[1]);
 
     const pyro = try parseDeclaration("[U:Gln->pyro-Glu]@N-term:Q");
-    try std.testing.expectEqual(Site{ .position = .n_term, .residue = 'Q' }, pyro.targets[0]);
+    try std.testing.expectEqual(Site{ .position = .n_term, .residue = 'Q' }, pyro.sites()[0]);
     const acetyl = try parseDeclaration("[Acetyl]@Protein-N-term,Protein-C-term:K");
-    try std.testing.expectEqual(Site{ .position = .protein_n_term }, acetyl.targets[0]);
-    try std.testing.expectEqual(Site{ .position = .protein_c_term, .residue = 'K' }, acetyl.targets[1]);
+    try std.testing.expectEqual(Site{ .position = .protein_n_term }, acetyl.sites()[0]);
+    try std.testing.expectEqual(Site{ .position = .protein_c_term, .residue = 'K' }, acetyl.sites()[1]);
 
-    try std.testing.expectEqual(@as(Delta, 57_021_463_719), (try parseDeclaration("[Formula:C2H3NO]@C")).delta);
-    try std.testing.expectEqual(@as(Delta, 18_025_433_739), (try parseDeclaration("[Formula:[13C2][12C-2]H2N]@K")).delta);
-    try std.testing.expectEqual(@as(Delta, -18_010_565_000), (try parseDeclaration("[-18.010565]@C-term")).delta);
-    try std.testing.expectEqualStrings("Xlink:DTSSP[88]", (try parseDeclaration("[Xlink:DTSSP[88]]@K")).term);
+    try std.testing.expectEqual(@as(Delta, 57_021_463_719), (try parseDeclaration("[Formula:C2H3NO]@C")).term.delta);
+    try std.testing.expectEqual(@as(Delta, 18_025_433_739), (try parseDeclaration("[Formula:[13C2][12C-2]H2N]@K")).term.delta);
+    try std.testing.expectEqual(@as(Delta, -18_010_565_000), (try parseDeclaration("[-18.010565]@C-term")).term.delta);
+    try std.testing.expectEqualStrings("Xlink:DTSSP[88]", (try parseDeclaration("[Xlink:DTSSP[88]]@K")).term.text);
 
     const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:x]@M", "[UNIMOD:99999]@M", "[UNIMOD:3_5]@M", "[UNIMOD:+35]@M", "[UNIMOD:]@M" };
     for (unknown) |text| try std.testing.expectError(error.UnknownModification, parseDeclaration(text));
@@ -1479,18 +1655,117 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     for (invalid) |text| try std.testing.expectError(error.InvalidModification, parseDeclaration(text));
 }
 
-test "[failure] - [plans]: one modification is refused on slots it already takes, under any name" {
+test "[edge] - [declarations]: one declaration lists every position the grammar allows, each once" {
+    var buffer: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writer.writeAll("[Oxidation]@");
+    const ends = [_][]const u8{ "N-term", "C-term", "Protein-N-term", "Protein-C-term" };
+    for (ends) |end| try writer.print("{s},", .{end});
+    for ('A'..'Z' + 1) |letter| {
+        if (!hasMass(@intCast(letter))) continue;
+        try writer.print("{c},", .{@as(u8, @intCast(letter))});
+        for (ends) |end| try writer.print("{s}:{c},", .{ end, @as(u8, @intCast(letter)) });
+    }
+    const every = writer.buffered()[0 .. writer.buffered().len - 1];
+    try std.testing.expectEqual(114, MAX_SITES);
+    try std.testing.expectEqual(MAX_SITES, (try parseDeclaration(every)).sites().len);
     var plan = Plan{};
-    try plan.add(.variable, "[Oxidation]@M");
-    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[UNIMOD:35]@M"));
-    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Oxidation]@N-term:M^1"));
+    try plan.add(.variable, every);
+    var repeated: [2048]u8 = undefined;
+    try std.testing.expectError(error.InvalidModification, parseDeclaration(try std.fmt.bufPrint(&repeated, "{s},Protein-C-term:Y", .{every})));
+}
+
+test "[failure] - [counting]: the prefix-sum counter is made only for plans it counts exactly" {
+    var plain = Plan{};
+    try plain.add(.variable, "[Oxidation]@M^2");
+    try plain.finish(2, false);
+    try std.testing.expect(Counter.init(std.testing.allocator, &plain, 1) != null);
+    var capped = Plan{};
+    try capped.add(.variable, "[Oxidation]@M^1");
+    try capped.finish(2, false);
+    try std.testing.expect(Counter.init(std.testing.allocator, &capped, 1) == null);
+    var light = Plan{};
+    try light.add(.variable, "[-500]@N-term");
+    try light.finish(1, false);
+    try std.testing.expect(Counter.init(std.testing.allocator, &light, 1) == null);
+    try std.testing.expect(Counter.init(std.testing.allocator, &light, 10) != null);
+}
+
+test "[unit] - [plans]: queries give each site's modifications and each id's term, delta, cap, and record" {
+    var plan = Plan{};
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.add(.fixed, "[TMT6plex]@N-term");
+    try plan.add(.variable, "[Oxidation]@M^1");
+    try plan.add(.variable, "[Acetyl]@Protein-N-term,K");
+    try plan.finish(2, false);
+    try std.testing.expectEqual(2, plan.count(.fixed));
+    try std.testing.expectEqual(2, plan.count(.variable));
+    try std.testing.expectEqual(0b01, plan.variableAt(.{ .position = .anywhere, .residue = 'M' }));
+    try std.testing.expectEqual(0b10, plan.variableAt(.{ .position = .anywhere, .residue = 'K' }));
+    try std.testing.expectEqual(0b10, plan.variableAt(.{ .position = .protein_n_term }));
+    try std.testing.expectEqual(0, plan.variableAt(.{ .position = .n_term }));
+    try std.testing.expectEqual(Id.fixed(0), plan.fixedAt(.{ .position = .anywhere, .residue = 'C' }).?);
+    try std.testing.expectEqual(Id.fixed(1), plan.fixedAt(.{ .position = .n_term }).?);
+    try std.testing.expectEqual(null, plan.fixedAt(.{ .position = .anywhere, .residue = 'M' }));
+    const oxidation = plan.modification(.variable(0));
+    try std.testing.expectEqualStrings("Oxidation", oxidation.term);
+    try std.testing.expectEqual(byName("Oxidation").?.delta(), oxidation.delta);
+    try std.testing.expectEqual(@as(?u8, 1), oxidation.cap);
+    try std.testing.expectEqual(byName("Oxidation").?, oxidation.record.?);
+    try std.testing.expectEqualStrings("TMT6plex", plan.modification(.fixed(1)).term);
+    try std.testing.expectEqual(null, plan.modification(.fixed(0)).cap);
+    const ends = plan.usesProteinEnds();
+    try std.testing.expect(ends.n and !ends.c);
+    var amidated = Plan{};
+    try amidated.add(.variable, "[Amidated]@Protein-C-term:K");
+    try amidated.finish(1, false);
+    try std.testing.expect(!amidated.usesProteinEnds().n and amidated.usesProteinEnds().c);
+}
+
+test "[failure] - [placements]: a visitor's error leaves the next walk's caps intact" {
+    var plan = Plan{};
+    try plan.add(.variable, "[Oxidation]@M^1");
+    try plan.add(.variable, "[Phospho]@S");
+    try plan.finish(2, false);
+    var placer = Placer.init(std.testing.allocator, &plan);
+    defer placer.deinit();
+    try placer.prepare("MMSS");
+    try placer.select(.{ .start = 0, .end = 4, .protein_n = true, .protein_c = true });
+    const Stop = struct {
+        left: usize,
+        pub fn form(self: *@This(), _: *Placer, _: Delta) error{Stop}!void {
+            if (self.left == 0) return error.Stop;
+            self.left -= 1;
+        }
+    };
+    var stop = Stop{ .left = 2 };
+    try std.testing.expectError(error.Stop, placer.forEach(&stop));
+    const Count = struct {
+        forms: usize = 0,
+        pub fn form(self: *@This(), _: *Placer, _: Delta) error{}!void {
+            self.forms += 1;
+        }
+    };
+    var counted = Count{};
+    try placer.forEach(&counted);
+    try std.testing.expectEqual(10, counted.forms);
+}
+
+test "[failure] - [plans]: one modification is declared once per kind, under any name and on any positions" {
+    var plan = Plan{};
+    try plan.add(.variable, "[Oxidation]@M^1");
+    for ([_][]const u8{ "[UNIMOD:35]@M", "[Oxidation]@N-term:M^1", "[Oxidation]@W^1", "[U:oxidation]@W" }) |text| {
+        try std.testing.expectError(error.RepeatedModification, plan.add(.variable, text));
+    }
     try plan.add(.variable, "[Acetyl]@N-term");
     try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Acetyl]@Protein-N-term"));
-    try plan.add(.variable, "[Oxidation]@W");
-    try plan.add(.variable, "[Acetyl]@C-term");
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Acetyl]@C-term"));
     try plan.add(.variable, "[+15.994915]@M");
     try plan.add(.variable, "[Formula:O]@M");
-    try std.testing.expectEqual(@as(u8, 6), plan.variable_count);
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.add(.variable, "[Carbamidomethyl]@N-term");
+    try std.testing.expectError(error.RepeatedModification, plan.add(.fixed, "[UNIMOD:4]@K"));
+    try std.testing.expectEqual(@as(u8, 5), plan.variable_count);
 }
 
 test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications are refused" {
@@ -1576,8 +1851,8 @@ test "[unit] - [unimod]: sites cover the positions Unimod lists, and the narrowe
     try plan.add(.variable, "[Formula:O]@P");
     try plan.add(.variable, "[Phospho]@S,T,Y");
     try std.testing.expectEqual(@as(?[]const u8, null), plan.outsideUnimodSites());
-    try plan.add(.variable, "[Phospho]@G");
-    try std.testing.expectEqualStrings("[Phospho]@G", plan.outsideUnimodSites().?);
+    try plan.add(.variable, "[Oxidation]@G");
+    try std.testing.expectEqualStrings("[Oxidation]@G", plan.outsideUnimodSites().?);
 }
 
 test "[unit] - [unimod]: formulas and sites are written so they parse back" {
@@ -1668,7 +1943,7 @@ test "[property] - [placements]: spans longer than the u64 path count the same i
             var placer = Placer.init(allocator, &plan);
             defer placer.deinit();
             try placer.prepare(&protein);
-            var counter = Counter.init(allocator, &plan);
+            var counter = Counter.init(allocator, &plan, 1).?;
             defer counter.deinit();
             try counter.prepare(&protein);
             for ([_][2]usize{ .{ 0, 6000 }, .{ 17, 5000 }, .{ 900, 5000 } }) |bounds| {

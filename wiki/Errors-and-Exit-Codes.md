@@ -458,7 +458,7 @@ Status 2. A mass given to `mods --mass` or `--tolerance` is not a decimal number
 
 ### `invalid modification`
 
-Status 2. The detail line says what is wrong with the declaration: it is not in the form `[TERM]@POSITIONS`, two fixed modifications sit on one position, or the same declaration was given twice. A `--variable` set holds at most 32 declarations: the 33rd gives the detail `too many modifications`. Fixed declarations cannot reach that limit, because two fixed declarations on one residue conflict. The command line holds at most 65 declarations of both kinds, and the 66th gives the same detail. A cap written on a fixed declaration, as in `[Oxidation]@M^1`, gives the detail `a fixed modification takes no cap`.
+Status 2. The detail line says what is wrong with the declaration: it is not in the form `[TERM]@POSITIONS`, two fixed modifications sit on one position, or one modification was declared twice in one kind. A `--variable` set holds at most 32 declarations: the 33rd gives the detail `too many modifications`. Fixed declarations cannot reach that limit, because two fixed declarations on one residue conflict. The command line holds at most 65 declarations of both kinds, and the 66th gives the same detail. A cap written on a fixed declaration, as in `[Oxidation]@M^1`, gives the detail `a fixed modification takes no cap`.
 
 ### `fixed modification leaves a residue weighing zero or less`
 

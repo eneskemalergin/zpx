@@ -58,29 +58,6 @@ pub const Built = struct {
     scratch_bytes: u64 = 0,
 };
 
-pub const Placement = struct {
-    slots: [capacity]u16 = @splat(0),
-    ids: [capacity]u8 = @splat(0),
-    len: u8 = 0,
-
-    pub const capacity = mods.MAX_VARIABLE_LIMIT + 4;
-    pub const fixed_base: u8 = mods.MAX_DECLARATIONS;
-
-    fn push(self: *Placement, slot: u32, id: u8) void {
-        self.slots[self.len] = @intCast(slot);
-        self.ids[self.len] = id;
-        self.len += 1;
-    }
-
-    fn order(a: *const Placement, b: *const Placement) std.math.Order {
-        for (a.slots[0..@min(a.len, b.len)], b.slots[0..@min(a.len, b.len)], a.ids[0..@min(a.len, b.len)], b.ids[0..@min(a.len, b.len)]) |sa, sb, ia, ib| {
-            if (sa != sb) return std.math.order(sa, sb);
-            if (ia != ib) return std.math.order(ia, ib);
-        }
-        return std.math.order(a.len, b.len);
-    }
-};
-
 pub const RecordView = struct {
     input: u16,
     ordinal: usize,
@@ -215,7 +192,7 @@ pub const Entry = struct {
     id: u64,
     role: fasta.Side,
     residues: []const u8,
-    placement: Placement,
+    placement: mods.Placement,
     mass: u64,
     pair: ?u64,
     collision: bool,
@@ -437,11 +414,7 @@ pub const Space = struct {
     entry_max: u64,
     ends_used: u8,
     single_form: bool,
-    every_form: bool,
     anywhere_only: bool,
-    longest_term: usize,
-    fixed_letters: [26]u8 = undefined,
-    fixed_letter_count: usize = 0,
     layout: Layout,
     scratch: *spill.Scratch,
     proteins: ?spill.Spool = null,
@@ -478,6 +451,7 @@ pub const Space = struct {
         const side: rules.Direction = if (decoys.method == .none) .after else decoy.cleavageOf(set.rule.rule).?.side;
         const window = set.mass orelse mass.Window{};
         const bounds = modifications.deltaBounds();
+        const protein_ends = modifications.usesProteinEnds();
         const unbounded = std.math.maxInt(mass.Mass);
         const max = window.max orelse unbounded;
         var result: Space = .{
@@ -491,20 +465,13 @@ pub const Space = struct {
             .span_max = if (window.max) |limit| limit +| bounds.down else unbounded,
             .entry_min = window.min,
             .entry_max = max,
-            .ends_used = endsUsed(modifications),
+            .ends_used = @as(u8, @intFromBool(protein_ends.n)) | @as(u8, @intFromBool(protein_ends.c)) << 1,
             .single_form = modifications.onlyResidueFixed(),
-            .every_form = set.mass == null and !modifications.capped and try modifications.formsHaveMass(set.length.min),
             .anywhere_only = modifications.anywhereOnly(),
-            .longest_term = longestTerm(modifications),
             .layout = tuning.layout orelse if (scratch.place == .memory) .store else .arena,
             .tuning = tuning,
             .scratch = scratch,
         };
-        for (modifications.fixed_residue[0], 0..) |fixed, index| {
-            if (fixed == 0) continue;
-            result.fixed_letters[result.fixed_letter_count] = @intCast('A' + index);
-            result.fixed_letter_count += 1;
-        }
         if (result.layout == .arena) {
             result.proteins = try spill.Spool.init(allocator, scratch, SPOOL_BUFFER);
             errdefer result.proteins.?.deinit();
@@ -731,8 +698,8 @@ pub const Space = struct {
         defer spans.deinit();
         var placer = mods.Placer.init(allocator, self.modifications);
         defer placer.deinit();
-        var form_counter = mods.Counter.init(allocator, self.modifications);
-        defer form_counter.deinit();
+        var form_counter = if (self.definition.mass == null) mods.Counter.init(allocator, self.modifications, self.definition.length.min) else null;
+        defer if (form_counter) |*prefix_sums| prefix_sums.deinit();
         const with_placer = count_forms and !self.single_form;
         var proteins = try ProteinReader.init(self);
         defer proteins.deinit();
@@ -745,13 +712,13 @@ pub const Space = struct {
             try spans.prepare(protein);
             if (binned) self.plan_counts.skipped += spans.skipped();
             if (with_placer) {
-                if (self.every_form) try form_counter.prepare(protein) else try placer.prepare(protein);
+                if (form_counter) |*prefix_sums| try prefix_sums.prepare(protein) else try placer.prepare(protein);
             }
             var counter = PlanCounter{
                 .space = self,
                 .spans = &spans,
                 .placer = &placer,
-                .form_counter = &form_counter,
+                .form_counter = if (form_counter) |*prefix_sums| prefix_sums else null,
                 .protein_len = protein.len,
                 .histogram = if (binned) self.bins else null,
                 .residue_histogram = if (binned and self.layout == .arena) self.bin_residues else null,
@@ -933,98 +900,6 @@ pub const Space = struct {
         };
     }
 
-    pub fn writePeptidoform(self: *const Space, entry: Entry, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const bound = self.peptidoformBound(entry);
-        if (bound <= writer.buffer.len) {
-            writer.advance(self.renderPeptidoform(entry, try writer.writableSliceGreedy(bound)));
-            return;
-        }
-        return self.writePeptidoformByMarks(entry, writer);
-    }
-
-    pub fn peptidoformBound(self: *const Space, entry: Entry) usize {
-        return entry.residues.len + (entry.residues.len + 2) * (self.longest_term + 3);
-    }
-
-    pub fn renderPeptidoform(self: *const Space, entry: Entry, out: []u8) usize {
-        const plan_value = self.modifications;
-        const marks = &entry.placement;
-        const residues = entry.residues;
-        var at: usize = 0;
-        var written: usize = 0;
-        var mark: usize = 0;
-        if (mark < marks.len and marks.slots[mark] == 0) {
-            at = renderMark(out, at, residues, &written, 0, self.term(marks.ids[mark]));
-            mark += 1;
-        }
-        const fixed_residue = &plan_value.fixed_residue[0];
-        const none = std.math.maxInt(usize);
-        var chunk: usize = 0;
-        while (chunk < residues.len) : (chunk += 16) {
-            var hits = self.fixedHits(residues, chunk);
-            const chunk_last = @min(chunk + 16, residues.len);
-            while (true) {
-                const fixed_slot = if (hits != 0) chunk + @ctz(hits) + 1 else none;
-                const mark_slot: usize = if (mark < marks.len and marks.slots[mark] <= chunk_last) marks.slots[mark] else none;
-                if (fixed_slot == none and mark_slot == none) break;
-                if (mark_slot <= fixed_slot) {
-                    at = renderMark(out, at, residues, &written, mark_slot, self.term(marks.ids[mark]));
-                    mark += 1;
-                    if (mark_slot == fixed_slot) hits &= hits - 1;
-                } else {
-                    const letter = residues[fixed_slot - 1];
-                    at = renderMark(out, at, residues, &written, fixed_slot, plan_value.fixedTerm(fixed_residue[letter - 'A'] - 1));
-                    hits &= hits - 1;
-                }
-            }
-        }
-        if (mark < marks.len) at = renderMark(out, at, residues, &written, residues.len + 1, self.term(marks.ids[mark]));
-        const rest = residues[written..];
-        @memcpy(out[at..][0..rest.len], rest);
-        return at + rest.len;
-    }
-
-    inline fn fixedHits(self: *const Space, residues: []const u8, start: usize) u16 {
-        if (self.fixed_letter_count == 0) return 0;
-        var padded: [16]u8 = @splat(0);
-        const count = @min(16, residues.len - start);
-        @memcpy(padded[0..count], residues[start..][0..count]);
-        const block: @Vector(16, u8) = padded;
-        var hits: u16 = 0;
-        for (self.fixed_letters[0..self.fixed_letter_count]) |letter| {
-            hits |= @bitCast(block == @as(@Vector(16, u8), @splat(letter)));
-        }
-        return hits;
-    }
-
-    fn writePeptidoformByMarks(self: *const Space, entry: Entry, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const plan_value = self.modifications;
-        const marks = &entry.placement;
-        const residues = entry.residues;
-        var mark: usize = 0;
-        var written: usize = 0;
-        if (mark < marks.len and marks.slots[mark] == 0) {
-            try mods.writeMark(writer, residues, &written, 0, self.term(marks.ids[mark]));
-            mark += 1;
-        }
-        const fixed_residue = &plan_value.fixed_residue[0];
-        for (residues, 1..) |letter, slot| {
-            if (mark < marks.len and marks.slots[mark] == slot) {
-                try mods.writeMark(writer, residues, &written, slot, self.term(marks.ids[mark]));
-                mark += 1;
-            } else if (fixed_residue[letter - 'A'] != 0) {
-                try mods.writeMark(writer, residues, &written, slot, plan_value.fixedTerm(fixed_residue[letter - 'A'] - 1));
-            }
-        }
-        if (mark < marks.len) try mods.writeMark(writer, residues, &written, residues.len + 1, self.term(marks.ids[mark]));
-        try writer.writeAll(residues[written..]);
-    }
-
-    fn term(self: *const Space, id: u8) []const u8 {
-        if (id >= Placement.fixed_base) return self.modifications.fixedTerm(id - Placement.fixed_base);
-        return self.modifications.variableTerm(id);
-    }
-
     fn decoyPosition(side: rules.Direction, index: usize, len: usize) usize {
         return switch (side) {
             .after => if (index + 1 == len) index else len - 2 - index,
@@ -1032,55 +907,6 @@ pub const Space = struct {
         };
     }
 };
-
-inline fn renderMark(out: []u8, at: usize, peptide: []const u8, written: *usize, slot: usize, term: []const u8) usize {
-    var end = at;
-    if (slot == 0) {
-        out[end] = '[';
-        @memcpy(out[end + 1 ..][0..term.len], term);
-        end += 1 + term.len;
-        out[end..][0..2].* = "]-".*;
-        return end + 2;
-    }
-    const last = @min(slot, peptide.len);
-    const run = peptide[written.*..last];
-    @memcpy(out[end..][0..run.len], run);
-    end += run.len;
-    written.* = last;
-    if (slot == peptide.len + 1) {
-        out[end..][0..2].* = "-[".*;
-        end += 2;
-    } else {
-        out[end] = '[';
-        end += 1;
-    }
-    @memcpy(out[end..][0..term.len], term);
-    end += term.len;
-    out[end] = ']';
-    return end + 1;
-}
-
-fn longestTerm(plan: *const mods.Plan) usize {
-    var longest: usize = 0;
-    for (0..plan.fixed_count) |id| longest = @max(longest, plan.fixedTerm(id).len);
-    for (0..plan.variable_count) |id| longest = @max(longest, plan.variableTerm(id).len);
-    return longest;
-}
-
-fn endsUsed(plan: *const mods.Plan) u8 {
-    var used: u8 = 0;
-    const protein_n = @intFromEnum(mods.Position.protein_n_term);
-    const protein_c = @intFromEnum(mods.Position.protein_c_term);
-    if (plan.fixed_group[protein_n - 1] != 0 or plan.variable_group[protein_n - 1] != 0) used |= 1;
-    if (plan.fixed_group[protein_c - 1] != 0 or plan.variable_group[protein_c - 1] != 0) used |= 2;
-    for (plan.fixed_residue[protein_n], plan.variable_residue[protein_n]) |fixed, variable| {
-        if (fixed != 0 or variable != 0) used |= 1;
-    }
-    for (plan.fixed_residue[protein_c], plan.variable_residue[protein_c]) |fixed, variable| {
-        if (fixed != 0 or variable != 0) used |= 2;
-    }
-    return used;
-}
 
 fn spanContext(spans: *const digest.Spans, span: anytype, protein_len: usize) mods.SpanContext {
     return .{
@@ -1107,8 +933,6 @@ pub const Iterator = struct {
     identifiers: std.ArrayList(u8) = .empty,
     named: bool = true,
     expander: mods.Placer,
-    candidates: std.ArrayList(mods.Candidate) = .empty,
-    used: [mods.MAX_DECLARATIONS]u8 = @splat(0),
     spans: ?digest.Spans = null,
     runs: std.ArrayList(Run) = .empty,
     forms: std.ArrayList(Form) = .empty,
@@ -1147,7 +971,6 @@ pub const Iterator = struct {
         self.holders.deinit(allocator);
         self.identifiers.deinit(allocator);
         self.expander.deinit();
-        self.candidates.deinit(allocator);
         if (self.spans) |*spans| spans.deinit();
         self.runs.deinit(allocator);
         self.forms.deinit(allocator);
@@ -1635,29 +1458,19 @@ pub const Iterator = struct {
         self.emission.appendAssumeCapacity(run_index);
     }
 
-    fn anywhereCandidates(self: *Iterator, residues: []const u8) !void {
-        const plan = self.space.modifications;
-        self.candidates.clearRetainingCapacity();
-        if (self.candidates.capacity < residues.len) try self.candidates.ensureTotalCapacity(self.space.allocator, residues.len);
-        for (residues, 1..) |letter, slot| {
-            const candidate = plan.anywhereCandidate(letter - 'A', @intCast(slot));
-            if (candidate.mask != 0) self.candidates.appendAssumeCapacity(candidate);
-        }
-    }
-
     fn expand(self: *Iterator, run_index: u32, base: u64) !void {
         const space = self.space;
         const run = &self.runs.items[run_index];
         const residues = self.scratch.items[run.offset..][0..run.residues_len];
         if (!space.single_form and space.anywhere_only) {
-            try self.anywhereCandidates(residues);
-            if (self.candidates.items.len > 0) {
+            try self.expander.selectPeptide(residues, false, false);
+            if (self.expander.modifiable()) {
                 const first = self.forms.items.len;
                 run.forms_start = @intCast(first);
-                var walk = AnywhereWalk{ .iterator = self, .base = base, .mask = run.ends_present };
-                try walk.visit(0, 0, 0, .{}, 0);
+                var expansion = Expansion{ .iterator = self, .base = base, .min = space.entry_min, .max = space.entry_max, .mask = run.ends_present };
+                try self.expander.forEach(&expansion);
                 run.forms_len = @intCast(self.forms.items.len - first);
-                run.wide = walk.wide;
+                run.wide = expansion.wide;
                 return;
             }
         }
@@ -1669,23 +1482,22 @@ pub const Iterator = struct {
         }
         const first = self.forms.items.len;
         run.forms_start = @intCast(first);
-        try self.expander.prepare(residues);
         var expansion = Expansion{ .iterator = self, .base = base, .min = space.entry_min, .max = space.entry_max };
         for (0..4) |ends| {
             if ((run.ends_present >> @intCast(ends)) & 1 == 0) continue;
-            try self.expander.select(.{ .start = 0, .end = residues.len, .protein_n = ends & 1 != 0, .protein_c = ends & 2 != 0 });
+            try self.expander.selectPeptide(residues, ends & 1 != 0, ends & 2 != 0);
             expansion.mask = @as(u8, 1) << @intCast(ends);
             try self.expander.forEach(&expansion);
         }
         const forms = self.forms.items[first..];
-        if (@popCount(run.ends_present) == 1 and self.expander.conditional_count == 0) {
+        if (@popCount(run.ends_present) == 1 and self.expander.inCanonicalOrder()) {
             run.forms_len = @intCast(forms.len);
             return;
         }
         spill.introsort(Form, forms, FormOrder{});
         var kept: usize = 0;
         for (forms) |form| {
-            if (kept > 0 and forms[kept - 1].key == form.key and Placement.order(&forms[kept - 1].placement, &form.placement) == .eq) {
+            if (kept > 0 and forms[kept - 1].key == form.key and mods.Placement.order(&forms[kept - 1].placement, &form.placement) == .eq) {
                 forms[kept - 1].mask |= form.mask;
                 continue;
             }
@@ -1706,7 +1518,7 @@ pub const Iterator = struct {
         if (!large.spilled) {
             large.spilled = true;
             const run = self.runs.items[large.run];
-            large.ordered = self.space.anywhere_only or (@popCount(run.ends_present) == 1 and self.expander.conditional_count == 0);
+            large.ordered = self.space.anywhere_only or (@popCount(run.ends_present) == 1 and self.expander.inCanonicalOrder());
         }
         try large.moveOut(self, self.forms.items[large.run_start..]);
         self.forms.items.len = large.run_start;
@@ -1715,8 +1527,6 @@ pub const Iterator = struct {
     noinline fn buildLarge(self: *Iterator, base: u64, target_runs: usize) !void {
         const space = self.space;
         const allocator = space.allocator;
-        self.used = @splat(0);
-        self.expander.used = @splat(0);
         self.forms.clearRetainingCapacity();
         self.large = try LargeGroup.init(allocator, space.scratch, space.tuning, self.named);
         const item_runs = self.runs.items.len;
@@ -2366,7 +2176,7 @@ const PlanCounter = struct {
     space: *Space,
     spans: *const digest.Spans,
     placer: *mods.Placer,
-    form_counter: *mods.Counter,
+    form_counter: ?*mods.Counter,
     protein_len: usize,
     histogram: ?[]u64,
     residue_histogram: ?[]u64,
@@ -2379,7 +2189,7 @@ const PlanCounter = struct {
         if (self.residue_histogram) |residues| residues[binOf(base)] += end - start;
         if (!self.count_forms) return;
         const window = digest.Span{ .start = start, .end = end, .missed = 0 };
-        const forms: u64 = if (space.single_form) 1 else if (space.every_form) (try self.form_counter.countSpan(spanContext(self.spans, window, self.protein_len))).forms else blk: {
+        const forms: u64 = if (space.single_form) 1 else if (self.form_counter) |prefix_sums| (try prefix_sums.countSpan(spanContext(self.spans, window, self.protein_len))).forms else blk: {
             try self.placer.select(spanContext(self.spans, window, self.protein_len));
             break :blk try self.placer.countWithin(base, space.entry_min, space.entry_max);
         };
@@ -2570,7 +2380,7 @@ const Run = struct {
 };
 
 const Form = struct {
-    placement: Placement,
+    placement: mods.Placement,
     key: u64,
     mass: u64,
     mask: u8,
@@ -2697,7 +2507,7 @@ const LargeGroup = struct {
             while (try reader.next()) |record| {
                 const form = Form{ .placement = placementFrom(record.key), .key = 0, .mass = std.mem.readInt(u64, record.value[0..8], .little), .mask = record.value[8] };
                 if (pending) |*kept| {
-                    if (Placement.order(&kept.placement, &form.placement) == .eq) {
+                    if (mods.Placement.order(&kept.placement, &form.placement) == .eq) {
                         kept.mask |= form.mask;
                         continue;
                     }
@@ -2783,25 +2593,25 @@ const LargeGroup = struct {
     }
 };
 
-const PLACEMENT_BYTES = 3 * Placement.capacity;
+const PLACEMENT_BYTES = 3 * mods.Placement.CAPACITY;
 const FORM_BYTES = 9 + PLACEMENT_BYTES;
 
-fn placementBytes(out: *[PLACEMENT_BYTES]u8, placement_value: *const Placement) []const u8 {
+fn placementBytes(out: *[PLACEMENT_BYTES]u8, placement_value: *const mods.Placement) []const u8 {
     for (placement_value.slots[0..placement_value.len], placement_value.ids[0..placement_value.len], 0..) |slot, id, at| {
         std.mem.writeInt(u16, out[3 * at ..][0..2], slot, .big);
-        out[3 * at + 2] = id;
+        out[3 * at + 2] = @intFromEnum(id);
     }
     return out[0 .. 3 * placement_value.len];
 }
 
-fn placementFrom(bytes: []const u8) Placement {
-    var result: Placement = .{};
+fn placementFrom(bytes: []const u8) mods.Placement {
+    var result: mods.Placement = .{};
     var at: usize = 0;
-    while (at < bytes.len) : (at += 3) result.push(std.mem.readInt(u16, bytes[at..][0..2], .big), bytes[at + 2]);
+    while (at < bytes.len) : (at += 3) result.push(std.mem.readInt(u16, bytes[at..][0..2], .big), @enumFromInt(bytes[at + 2]));
     return result;
 }
 
-fn formBytes(out: []u8, placement_value: *const Placement, form_mass: u64, mask: u8) []const u8 {
+fn formBytes(out: []u8, placement_value: *const mods.Placement, form_mass: u64, mask: u8) []const u8 {
     std.mem.writeInt(u64, out[0..8], form_mass, .little);
     out[8] = mask;
     const marks = placementBytes(out[9..][0..PLACEMENT_BYTES], placement_value);
@@ -3180,39 +2990,6 @@ const CrowdedMass = struct {
 
 const PREFETCH_DISTANCE = 16;
 
-const AnywhereWalk = struct {
-    iterator: *Iterator,
-    base: u64,
-    mask: u8,
-    wide: bool = false,
-
-    fn visit(self: *AnywhereWalk, depth: usize, from: usize, delta: mass.Delta, marks: Placement, key: u64) !void {
-        const iterator = self.iterator;
-        const space = iterator.space;
-        const plan = space.modifications;
-        const total = @as(i128, self.base) + delta;
-        if (total > 0 and total >= space.entry_min and total <= space.entry_max) {
-            self.wide = self.wide or key == WIDE_KEY;
-            try iterator.pushForm(.{ .placement = marks, .key = key, .mass = @intCast(total), .mask = self.mask });
-        }
-        if (depth == plan.max_variable) return;
-        for (iterator.candidates.items[from..], from..) |candidate, index| {
-            var ids = candidate.mask;
-            while (ids != 0) : (ids &= ids - 1) {
-                const id: u8 = @ctz(ids);
-                const cap = plan.variable[id].cap;
-                if (cap != 0 and iterator.used[id] == cap) continue;
-                iterator.used[id] += 1;
-                var next = marks;
-                next.push(candidate.slot, id);
-                const next_key = if (key == WIDE_KEY or depth >= 4 or candidate.slot >= 511) WIDE_KEY else key | ((@as(u64, candidate.slot) + 1) << 6 | id) << @intCast(15 * (3 - depth));
-                try self.visit(depth + 1, index + 1, delta + plan.variable[id].delta - candidate.displaced, next, next_key);
-                iterator.used[id] -= 1;
-            }
-        }
-    }
-};
-
 const KeyPair = struct { key: u64, target: u32 };
 
 const KeyPairOrder = struct {
@@ -3221,20 +2998,20 @@ const KeyPairOrder = struct {
     }
 };
 
-fn decodeKey(key: u64) Placement {
-    var result: Placement = .{};
+fn decodeKey(key: u64) mods.Placement {
+    var result: mods.Placement = .{};
     for (0..4) |at| {
         const field: u32 = @intCast((key >> @intCast(15 * (3 - at))) & 0x7fff);
         if (field == 0) break;
-        result.push((field >> 6) - 1, @intCast(field & 0x3f));
+        result.push((field >> 6) - 1, @enumFromInt(field & 0x3f));
     }
     return result;
 }
 
-fn mirroredKey(marks: *const Placement, len: u32, side: rules.Direction) u64 {
+fn mirroredKey(marks: *const mods.Placement, len: u32, side: rules.Direction) u64 {
     if (marks.len > 4) return WIDE_KEY;
     var slots: [4]u32 = undefined;
-    var ids: [4]u8 = undefined;
+    var ids: [4]mods.Id = undefined;
     var count: usize = 0;
     const kept_first = side == .before and marks.len > 0 and marks.slots[0] == 1;
     const kept_last = side == .after and marks.len > 0 and marks.slots[marks.len - 1] == len;
@@ -3265,12 +3042,15 @@ const Expansion = struct {
     min: u64,
     max: u64,
     mask: u8 = 0,
+    wide: bool = false,
 
-    pub fn form(self: *Expansion, placer: *mods.Placer, depth: usize, delta: mass.Delta) !void {
+    pub inline fn form(self: *Expansion, placer: *mods.Placer, delta: mass.Delta) !void {
         const total = @as(i128, self.base) + delta;
         if (total <= 0 or total < self.min or total > self.max) return;
-        const marks = placement(placer, depth);
-        try self.iterator.pushForm(.{ .placement = marks, .key = placementKey(&marks), .mass = @intCast(total), .mask = self.mask });
+        const marks = placer.placement();
+        const key = placementKey(marks);
+        self.wide = self.wide or key == WIDE_KEY;
+        try self.iterator.pushForm(.{ .placement = marks.*, .key = key, .mass = @intCast(total), .mask = self.mask });
     }
 };
 
@@ -3437,37 +3217,16 @@ const DecoyRunOrder = struct {
 const FormOrder = struct {
     pub fn lessThan(_: FormOrder, a: *const Form, b: *const Form) bool {
         if (a.key != WIDE_KEY and b.key != WIDE_KEY) return a.key < b.key;
-        return Placement.order(&a.placement, &b.placement) == .lt;
+        return mods.Placement.order(&a.placement, &b.placement) == .lt;
     }
 };
-
-fn placement(placer: *const mods.Placer, depth: usize) Placement {
-    var result: Placement = .{};
-    const chosen = placer.choices(depth);
-    const fixed = placer.conditional[0..placer.conditional_count];
-    var c: usize = 0;
-    var f: usize = 0;
-    while (c < chosen.len or f < fixed.len) {
-        const chosen_slot = if (c < chosen.len) placer.choiceSlot(chosen[c]) else std.math.maxInt(u32);
-        const fixed_slot = if (f < fixed.len) fixed[f].slot else std.math.maxInt(u32);
-        if (fixed_slot < chosen_slot) {
-            result.push(fixed_slot, Placement.fixed_base + fixed[f].id);
-            f += 1;
-        } else {
-            if (fixed_slot == chosen_slot) f += 1;
-            result.push(chosen_slot, chosen[c].id);
-            c += 1;
-        }
-    }
-    return result;
-}
 
 fn mirroredSlot(side: rules.Direction, slot: u32, len: u32) u32 {
     return @intCast(Space.decoyPosition(side, slot - 1, len) + 1);
 }
 
-fn mirror(source: Placement, len: u32, side: rules.Direction) Placement {
-    var result: Placement = .{};
+fn mirror(source: mods.Placement, len: u32, side: rules.Direction) mods.Placement {
+    var result: mods.Placement = .{};
     const slots = source.slots[0..source.len];
     var low: usize = 0;
     while (low < slots.len and slots[low] == 0) : (low += 1) result.push(0, source.ids[low]);
@@ -3494,7 +3253,7 @@ fn mirror(source: Placement, len: u32, side: rules.Direction) Placement {
     return result;
 }
 
-fn placementKey(placement_value: *const Placement) u64 {
+fn placementKey(placement_value: *const mods.Placement) u64 {
     return packMarks(&placement_value.slots, &placement_value.ids, placement_value.len);
 }
 
@@ -3505,7 +3264,7 @@ inline fn packMarks(slots: anytype, ids: anytype, len: usize) u64 {
         key <<= 15;
         if (index >= len) continue;
         if (slots[index] >= 511) return WIDE_KEY;
-        key |= (@as(u64, slots[index]) + 1) << 6 | ids[index];
+        key |= (@as(u64, slots[index]) + 1) << 6 | @intFromEnum(ids[index]);
     }
     return key;
 }
@@ -3602,7 +3361,7 @@ test "[unit] - [search space]: a decoy's prefix is the prefix of its residues" {
 test "[unit] - [search space]: placement keys order as placements, and mirroring reverses the kept residues' marks" {
     var prng = std.Random.DefaultPrng.init(0x9ace);
     const random = prng.random();
-    var placements: [64]Placement = undefined;
+    var placements: [64]mods.Placement = undefined;
     for (0..2000) |_| {
         const len: u32 = 1 + random.uintLessThan(u32, 12);
         for (&placements) |*one| {
@@ -3611,30 +3370,30 @@ test "[unit] - [search space]: placement keys order as placements, and mirroring
             while (one.len < 6) {
                 slot += random.uintLessThan(u32, 5);
                 if (slot > len + 1) break;
-                one.push(slot, random.uintLessThan(u8, 40));
+                one.push(slot, @enumFromInt(random.uintLessThan(u8, 40)));
                 slot += 1;
             }
         }
         for (placements[0..63], placements[1..]) |*a, *b| {
-            const want = Placement.order(a, b);
+            const want = mods.Placement.order(a, b);
             const ka = placementKey(a);
             const kb = placementKey(b);
             if (ka != WIDE_KEY and kb != WIDE_KEY) try std.testing.expectEqual(want, std.math.order(ka, kb));
             for ([_]rules.Direction{ .after, .before }) |side| {
-                var want_mirror: Placement = .{};
+                var want_mirror: mods.Placement = .{};
                 var moved: [8]struct { u32, u8 } = undefined;
                 for (a.slots[0..a.len], a.ids[0..a.len], 0..) |slot, id, at| {
                     const to: u32 = if (slot == 0 or slot == len + 1) slot else @intCast(Space.decoyPosition(side, slot - 1, len) + 1);
-                    moved[at] = .{ to, id };
+                    moved[at] = .{ to, @intFromEnum(id) };
                 }
                 std.mem.sort(struct { u32, u8 }, moved[0..a.len], {}, struct {
                     pub fn lessThan(_: void, x: struct { u32, u8 }, y: struct { u32, u8 }) bool {
                         return x[0] < y[0];
                     }
                 }.lessThan);
-                for (moved[0..a.len]) |mark| want_mirror.push(mark[0], mark[1]);
+                for (moved[0..a.len]) |mark| want_mirror.push(mark[0], @enumFromInt(mark[1]));
                 const got = mirror(a.*, len, side);
-                try std.testing.expectEqual(Placement.order(&want_mirror, &got), .eq);
+                try std.testing.expectEqual(mods.Placement.order(&want_mirror, &got), .eq);
             }
         }
     }
@@ -3645,14 +3404,14 @@ test "[unit] - [search space]: packed keys decode to their placements and mirror
     const random = prng.random();
     for (0..20000) |_| {
         const len: u32 = 1 + random.uintLessThan(u32, 40);
-        var marks: Placement = .{};
+        var marks: mods.Placement = .{};
         var slot: u32 = 1;
         while (marks.len < 4 and slot <= len) {
-            if (random.boolean()) marks.push(slot, random.uintLessThan(u8, 32));
+            if (random.boolean()) marks.push(slot, @enumFromInt(random.uintLessThan(u8, 32)));
             slot += 1 + random.uintLessThan(u32, 4);
         }
         const key = placementKey(&marks);
-        try std.testing.expectEqual(.eq, Placement.order(&marks, &decodeKey(key)));
+        try std.testing.expectEqual(.eq, mods.Placement.order(&marks, &decodeKey(key)));
         for ([_]rules.Direction{ .after, .before }) |side| {
             const mirrored = mirror(marks, len, side);
             try std.testing.expectEqual(placementKey(&mirrored), mirroredKey(&marks, len, side));
@@ -3680,7 +3439,7 @@ fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inp
     defer entries.deinit();
     while (try entries.next()) |entry| {
         try writer.print("{d} {s} ", .{ entry.id, @tagName(entry.role) });
-        try built.writePeptidoform(entry, writer);
+        try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, writer);
         try writer.print(" {d} {?d} {d}", .{ entry.mass, entry.pair, @intFromBool(entry.collision) });
         var each = entry.occurrences.iterator();
         while (try each.next()) |occurrence| try writer.print(" {d}:{d}-{d}", .{ occurrence.record, occurrence.start, occurrence.end });
@@ -4080,11 +3839,11 @@ test "[property] - [search space]: a peptidoform renders the same into a slice a
         var rendered: std.ArrayList(u8) = .empty;
         defer rendered.deinit(allocator);
         while (try entries.next()) |entry| {
-            try rendered.resize(allocator, built.peptidoformBound(entry));
-            const len = built.renderPeptidoform(entry, rendered.items);
+            try rendered.resize(allocator, mods.peptidoformBound(built.modifications, entry.residues.len));
+            const len = mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, rendered.items);
             var marked: std.Io.Writer.Allocating = .init(allocator);
             defer marked.deinit();
-            try built.writePeptidoformByMarks(entry, &marked.writer);
+            try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, &marked.writer);
             try std.testing.expectEqualStrings(marked.written(), rendered.items[0..len]);
         }
     }

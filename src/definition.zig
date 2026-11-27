@@ -376,7 +376,7 @@ pub fn parse(
     return result;
 }
 
-pub fn modificationMessage(err: mods.PlanError) []const u8 {
+pub fn modificationMessage(err: mods.Plan.AddError) []const u8 {
     return switch (err) {
         error.InvalidModification => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
         error.UnknownModification => "names no Unimod record",
@@ -384,7 +384,6 @@ pub fn modificationMessage(err: mods.PlanError) []const u8 {
         error.CappedFixedModification => "a fixed modification takes no cap",
         error.RepeatedModification => "declared twice",
         error.TooManyModifications => "too many modifications",
-        error.InvalidVariableLimit => "expected 0 to 5",
     };
 }
 

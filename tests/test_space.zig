@@ -27,7 +27,7 @@ const Row = struct {
     mass: u64,
     pair: ?u64,
     collision: bool,
-    placement: space.Placement,
+    placement: mods.Placement,
     occurrences: []const [3]usize,
 };
 
@@ -89,7 +89,7 @@ fn buildIn(allocator: std.mem.Allocator, settings: *const Definition, inputs: []
     var rows: std.ArrayList(Row) = .empty;
     while (try entries.next()) |entry| {
         var text: std.Io.Writer.Allocating = .init(allocator);
-        try built.writePeptidoform(entry, &text.writer);
+        try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, &text.writer);
         const occurrences = try allocator.alloc([3]usize, entry.occurrences.len());
         var each = entry.occurrences.iterator();
         for (occurrences) |*slot| {
@@ -218,11 +218,11 @@ const Visitor = struct {
     max: u64,
     forms: std.ArrayList(struct { text: []const u8, mass: u64 }),
 
-    pub fn form(self: *Visitor, placer: *mods.Placer, depth: usize, delta: mass.Delta) !void {
+    pub fn form(self: *Visitor, placer: *mods.Placer, delta: mass.Delta) !void {
         const total = self.base + delta;
         if (total <= 0 or total < self.min or total > self.max) return;
         var text: std.Io.Writer.Allocating = .init(self.allocator);
-        try placer.writeForm(depth, &text.writer);
+        try placer.writeForm(&text.writer);
         try self.forms.append(self.allocator, .{ .text = text.written(), .mass = @intCast(total) });
     }
 };
@@ -311,7 +311,7 @@ fn expectMatchesOracle(allocator: std.mem.Allocator, settings: *const Definition
     try std.testing.expectEqual(expected.forms, built.counts.peptidoforms);
     try std.testing.expectEqual(expected.collisions, built.counts.collisions);
     const table = try settings.modifications.residues();
-    var previous: ?struct { base: u64, role: Side, residues: []const u8, placement: space.Placement } = null;
+    var previous: ?struct { base: u64, role: Side, residues: []const u8, placement: mods.Placement } = null;
     for (rows, 0..) |row, index| {
         try std.testing.expectEqual(@as(u64, index), row.id);
         const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(row.role), row.text });
@@ -357,10 +357,10 @@ fn orderPeptides(a: []const u8, b: []const u8) std.math.Order {
     return std.mem.order(u8, a, b);
 }
 
-fn placementLess(a: space.Placement, b: space.Placement) bool {
+fn placementLess(a: mods.Placement, b: mods.Placement) bool {
     for (0..@min(a.len, b.len)) |index| {
         if (a.slots[index] != b.slots[index]) return a.slots[index] < b.slots[index];
-        if (a.ids[index] != b.ids[index]) return a.ids[index] < b.ids[index];
+        if (a.ids[index] != b.ids[index]) return @intFromEnum(a.ids[index]) < @intFromEnum(b.ids[index]);
     }
     return a.len < b.len;
 }

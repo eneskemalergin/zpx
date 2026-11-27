@@ -37,7 +37,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | a variable modification's cap, `^N`   | 1 to 5                         |
 | variable modifications declared       | 32                             |
 | fixed modifications                   | one per residue or terminus    |
-| positions in one declaration          | 32                             |
+| positions in one declaration          | 114, each once                 |
 | a mass in daltons                     | up to 9,223,372,036.854775807  |
 | `--entrapment-copies`                 | 1 to 16                        |
 | `--tag` in `check`, extra prefixes    | up to 16                       |

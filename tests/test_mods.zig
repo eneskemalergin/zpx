@@ -54,12 +54,12 @@ const Reference = struct {
             fixed_at[slot] = null;
             options[slot] = .empty;
             for (fixed, 0..) |declaration, id| {
-                for (declaration.targetSlice()) |target| {
+                for (declaration.sites()) |target| {
                     if (matches(target, slot, peptide, protein_n, protein_c)) fixed_at[slot] = id;
                 }
             }
             for (variable, 0..) |declaration, id| {
-                for (declaration.targetSlice()) |target| {
+                for (declaration.sites()) |target| {
                     if (matches(target, slot, peptide, protein_n, protein_c)) {
                         try options[slot].append(allocator, id);
                         break;
@@ -76,7 +76,7 @@ const Reference = struct {
             var counts: [mods.MAX_DECLARATIONS]usize = @splat(0);
             for (form.key) |key| counts[key % 64] += 1;
             const within = for (variable, 0..) |declaration, id| {
-                if (declaration.cap != 0 and counts[id] > declaration.cap) break false;
+                if (declaration.cap) |cap| if (counts[id] > cap) break false;
             } else true;
             if (within) {
                 result.items[kept] = form;
@@ -112,12 +112,12 @@ const Reference = struct {
             for (peptide) |letter| total += mass.Residues.standard().of(letter);
             for (0..choice.len) |at| {
                 const term: ?[]const u8 = if (choice[at]) |id| blk: {
-                    total += variable[id].delta;
+                    total += variable[id].term.delta;
                     try key.append(allocator, @intCast(at * 64 + id));
-                    break :blk variable[id].term;
+                    break :blk variable[id].term.text;
                 } else if (fixed_at[at]) |id| blk: {
-                    total += fixed[id].delta;
-                    break :blk fixed[id].term;
+                    total += fixed[id].term.delta;
+                    break :blk fixed[id].term.text;
                 } else null;
                 if (at == 0) {
                     if (term) |t| try text.print(allocator, "[{s}]-", .{t});
@@ -153,17 +153,19 @@ const Recorder = struct {
     allocator: std.mem.Allocator,
     base: mass.Mass,
     forms: std.ArrayList(Reference.Form) = .empty,
+    placements: std.ArrayList(mods.Placement) = .empty,
 
-    pub fn form(self: *Recorder, placer: *mods.Placer, depth: usize, delta: mass.Delta) !void {
+    pub fn form(self: *Recorder, placer: *mods.Placer, delta: mass.Delta) !void {
         var text: std.Io.Writer.Allocating = .init(self.allocator);
-        try placer.writeForm(depth, &text.writer);
+        try placer.writeForm(&text.writer);
         try self.forms.append(self.allocator, .{ .text = text.written(), .mass = @as(i128, self.base) + delta, .key = &.{} });
+        try self.placements.append(self.allocator, placer.placement().*);
     }
 };
 
 // --- Tests ---
 
-test "[property] - [placements]: forms, their order, masses, and counts equal a per-slot enumeration" {
+test "[property] - [placements]: forms, placements, their order, masses, and counts equal a per-slot enumeration" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -200,7 +202,11 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 .variable => try variable.append(allocator, declaration),
             }
         }
-        try plan.setMaxVariable(@intCast((seed >> 40) % 6));
+        try plan.finish(if (plan.hasVariable()) (seed >> 40) % 6 else null, false);
+        var ends_fixed = false;
+        for (fixed.items) |declaration| {
+            for (declaration.sites()) |site| ends_fixed = ends_fixed or site.position != .anywhere;
+        }
         const alphabet = "MSTYKQNCEPRGA";
         var protein: [12]u8 = undefined;
         const protein_len = 1 + (seed >> 20) % protein.len;
@@ -211,6 +217,7 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
         }
         var placer = mods.Placer.init(allocator, &plan);
         try placer.prepare(protein[0..protein_len]);
+        var alone = mods.Placer.init(allocator, &plan);
         for (0..protein_len) |start| {
             for (start + 1..protein_len + 1) |end| {
                 const span = mods.SpanContext{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein_len };
@@ -220,17 +227,34 @@ test "[property] - [placements]: forms, their order, masses, and counts equal a 
                 for (peptide) |letter| base += (try plan.residues()).of(letter);
                 var recorder = Recorder{ .allocator = allocator, .base = base };
                 try placer.forEach(&recorder);
+                try alone.selectPeptide(peptide, span.protein_n, span.protein_c);
+                var alone_recorder = Recorder{ .allocator = allocator, .base = base };
+                try alone.forEach(&alone_recorder);
+                try std.testing.expectEqual(recorder.forms.items.len, alone_recorder.forms.items.len);
+                for (recorder.forms.items, alone_recorder.forms.items, recorder.placements.items, alone_recorder.placements.items) |a, b, pa, pb| {
+                    try std.testing.expectEqualStrings(a.text, b.text);
+                    try std.testing.expectEqual(a.mass, b.mass);
+                    try std.testing.expectEqual(.eq, mods.Placement.order(&pa, &pb));
+                }
                 const expected = try Reference.forms(allocator, fixed.items, variable.items, plan.max_variable, peptide, span.protein_n, span.protein_c);
                 try std.testing.expectEqual(expected.len, recorder.forms.items.len);
-                if (!plan.capped) {
-                    var counter = mods.Counter.init(allocator, &plan);
+                if (mods.Counter.init(allocator, &plan, 1)) |prefix_sums| {
+                    var counter = prefix_sums;
                     try counter.prepare(protein[0..protein_len]);
                     try std.testing.expectEqual(@as(u64, expected.len), (try counter.countSpan(span)).forms);
-                    try std.testing.expectEqual(placer.candidates.items.len > 0, (try counter.countSpan(span)).modifiable);
+                    try std.testing.expectEqual(placer.modifiable(), (try counter.countSpan(span)).modifiable);
                 }
-                for (expected, recorder.forms.items) |want, got| {
+                for (expected, recorder.forms.items, recorder.placements.items, 0..) |want, got, placement, index| {
                     try std.testing.expectEqualStrings(want.text, got.text);
                     try std.testing.expectEqual(want.mass, got.mass);
+                    var marks: usize = 0;
+                    for (placement.slots[0..placement.len], placement.ids[0..placement.len]) |slot, id| {
+                        if (@intFromEnum(id) >= mods.MAX_DECLARATIONS) continue;
+                        try std.testing.expectEqual(want.key[marks], slot * 64 + @intFromEnum(id));
+                        marks += 1;
+                    }
+                    try std.testing.expectEqual(want.key.len, marks);
+                    if ((!ends_fixed or placer.inCanonicalOrder()) and index > 0) try std.testing.expectEqual(.lt, mods.Placement.order(&recorder.placements.items[index - 1], &placement));
                 }
                 const low: mass.Mass = (state >> 7) % 2_000 * mass.PER_DALTON;
                 const high = low + (state >> 19) % 1_500 * mass.PER_DALTON;
@@ -257,7 +281,7 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and 
         var plan = mods.Plan{};
         for (choices[0..per_residue]) |text| try plan.add(.variable, text);
         if (terminal) try plan.add(.variable, "[+7]@N-term");
-        try plan.setMaxVariable(5);
+        try plan.finish(5, false);
         var ways = [_]u128{ 1, 0, 0, 0, 0, 0 };
         for (0..len + @intFromBool(terminal)) |index| {
             const options: u128 = if (index < len) per_residue else 1;
@@ -268,7 +292,7 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and 
         for (ways) |value| expected += value;
         const span = mods.SpanContext{ .start = 0, .end = len, .protein_n = true, .protein_c = true };
 
-        var counter = mods.Counter.init(allocator, &plan);
+        var counter = mods.Counter.init(allocator, &plan, 1).?;
         defer counter.deinit();
         try counter.prepare(protein[0..len]);
         if (std.math.cast(u64, expected)) |forms| {
@@ -465,6 +489,7 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
         .{ .document = prefix ++ "\"variable\":[\"[Phospho]@G\"],\"max_variable\":1,\"strict_sites\":true}", .field = "strict_sites", .message = "a modification is declared outside its Unimod sites" },
         .{ .document = prefix ++ "\"strict_sites\":1}", .field = "strict_sites", .message = "expected true or false" },
         .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\",\"[Oxidation]@M\"],\"max_variable\":1}", .field = "variable", .message = "declared twice" },
+        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M^1\",\"[Oxidation]@W^1\"],\"max_variable\":2}", .field = "variable", .message = "declared twice" },
         .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "unknown field" },
         .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed\":[]}", .field = "schema", .message = "zpx.definition.v1 is no longer read; write zpx.definition.v3" },
     };
@@ -588,8 +613,7 @@ fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
         };
         try (if (kind == .fixed) &fixed else &variable).append(allocator, declaration);
     }
-    try plan.setMaxVariable(2);
-    plan.checkResidues() catch return;
+    plan.finish(if (plan.hasVariable()) 2 else null, false) catch return;
 
     var letters: [MAX_FUZZ_PROTEIN]u8 = undefined;
     const protein = letters[0..smith.slice(&letters)];
