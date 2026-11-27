@@ -16,7 +16,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Mass of one protein, with water        | 2^64 - 1 nanodaltons        |
 | Counts in a count line                 | 2^64 - 1                    |
 | Sequence alphabet                      | letters A to Z, either case |
-| Peptide length in `space`              | 65,534 residues             |
+| Peptide length in `space`, or modified | 65,534 residues             |
 | Rule file, definition file             | 1 MiB                       |
 
 - A record past the 2^32 - 1 of one input stops the job with `an input holds more than 2^32 - 1 records`.

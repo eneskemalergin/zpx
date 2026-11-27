@@ -154,7 +154,7 @@ The table lists the 86 messages of the error table in `src/main.zig`, with the s
 | `input too large` | 1 | limits |
 | `an input holds more than 2^32 - 1 records` | 1 | limits |
 | `a count passed 2^64 - 1` | 1 | limits |
-| `a peptide of the space is longer than 65,534 residues` | 1 | limits |
+| `a peptide is longer than 65,534 residues` | 1 | limits |
 | `cannot open rule file` | 1 | rule and definition files |
 | `rule file read failed` | 1 | rule and definition files |
 | `invalid rule file` | 2 | rule and definition files |
@@ -558,7 +558,7 @@ error: definition file is too large
   source: "big-rule.json"
 $ { echo '>big protein'; head -c 70000 /dev/zero | tr '\0' A; echo; } > big.fasta
 $ zpx space big.fasta --cut-after K --format count
-error: a peptide of the space is longer than 65,534 residues
+error: a peptide is longer than 65,534 residues
   source: "big.fasta"
   record: 0
 $ zpx space big.fasta --cut-after K --length 1:1000 --format count
@@ -627,9 +627,9 @@ Status 1. Record numbers start at 0, so the record numbered 2^32 - 1, the 4,294,
 
 Status 1. A line counter of one input passed 2^64 - 1 (`src/fasta.zig`). No input reaches it, since the record limit above comes first.
 
-### `a peptide of the space is longer than 65,534 residues`
+### `a peptide is longer than 65,534 residues`
 
-Status 1. The space stores each peptide's length in 16 bits (`src/space.zig`), and its limit, `MAX_PEPTIDE_LEN`, is one less than the largest 16-bit value, so 65,534 residues is the longest peptide it holds. Bound the length with `--length MIN:MAX`, as the second `space` run above does. `digest` writes the same peptide, 70,000 residues long, without a length limit, as the last run above shows: its peptide column is 70,001 bytes with the newline.
+Status 1. The space stores each peptide's length in 16 bits (`src/space.zig`), and its limit, `MAX_PEPTIDE_LEN`, is one less than the largest 16-bit value, so 65,534 residues is the longest peptide it holds. Bound the length with `--length MIN:MAX`, as the second `space` run above does. `digest` writes the same peptide, 70,000 residues long, without a length limit, as the last run above shows: its peptide column is 70,001 bytes with the newline. With a variable modification it stops at the same limit, since a modification's position is held in 16 bits too (`src/mods.zig`).
 
 ## Rule and definition files
 

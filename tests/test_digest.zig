@@ -1054,6 +1054,37 @@ test "[integration] - [digest]: releases reader and growing scratch on allocatio
     }
 }
 
+test "[failure] - [digest command]: a span past 65,534 residues with modifications names its record, and one without them is written" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const protein = try allocator.alloc(u8, 70_000);
+    defer allocator.free(protein);
+    @memset(protein, 'A');
+    protein[66_000] = 'M';
+    const text = try std.mem.concat(allocator, u8, &.{ ">short\nMK\n>long\n", protein, "\n" });
+    defer allocator.free(text);
+    try directory.dir.writeFile(io, .{ .sub_path = "long.fa", .data = text });
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    const path = try std.fs.path.join(allocator, &.{ parent, "long.fa" });
+    defer allocator.free(path);
+    for ([_][]const u8{ "forms", "count" }) |format| {
+        var args = cli.Args.init(&.{ path, "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "1", "--format", format });
+        var discard: std.Io.Writer.Discarding = .init(&.{});
+        var diagnostic: command.Diagnostic = .{};
+        try std.testing.expectError(error.PeptideTooLong, digest_command.run(allocator, io, &args, &discard.writer, &diagnostic));
+        try std.testing.expectEqualStrings(path, diagnostic.source.?);
+        try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
+    }
+    var plain_args = cli.Args.init(&.{ path, "--digest", "trypsin", "--format", "count" });
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    _ = try digest_command.run(allocator, io, &plain_args, &writer, null);
+    try std.testing.expectEqualStrings("records=2\tresidues=70002\tsites=0\toccurrences=2\n", writer.buffered());
+}
+
 test "[failure] - [digest command]: a protein whose mass sum overflows names its record" {
     var args = cli.Args.init(&.{ "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+1000000000]@W", "--mass", "1:" });
     var buffer: [512]u8 = undefined;

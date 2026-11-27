@@ -266,15 +266,15 @@ test "[property] - [placements]: forms, placements, their order, masses, and cou
     }
 }
 
-test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and one below it is exact" {
+test "[edge] - [placements]: a count past 2^64 fails with counter overflow, one below it is exact, and a longer span is refused" {
     const allocator = std.testing.allocator;
     const choices = [_][]const u8{ "[+1]@A", "[+2]@A", "[+3]@A", "[+4]@A", "[+5]@A" };
     const protein = try allocator.alloc(u8, 100_000);
     defer allocator.free(protein);
     @memset(protein, 'A');
     const cases = [_]struct { usize, usize, bool }{
-        .{ 4, 4096, false }, .{ 5, 4096, false }, .{ 4, 4096, true },     .{ 5, 4096, true },
-        .{ 1, 5000, false }, .{ 3, 5000, true },  .{ 1, 100_000, false }, .{ 2, 100_000, true },
+        .{ 4, 4096, false }, .{ 5, 4096, false }, .{ 4, 4096, true },                  .{ 5, 4096, true },
+        .{ 1, 5000, false }, .{ 3, 5000, true },  .{ 1, mods.MAX_PEPTIDE_LEN, false }, .{ 2, mods.MAX_PEPTIDE_LEN, true },
     };
     for (cases) |case| {
         const per_residue, const len, const terminal = case;
@@ -308,6 +308,19 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, and 
             try std.testing.expectEqual(forms, try placer.countWithin(mass.WATER, 1, std.math.maxInt(mass.Mass)));
         } else try std.testing.expectError(error.CounterOverflow, placer.countWithin(mass.WATER, 1, std.math.maxInt(mass.Mass)));
     }
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[+1]@A");
+    try plan.finish(1, false);
+    const span = mods.SpanContext{ .start = 0, .end = mods.MAX_PEPTIDE_LEN + 1, .protein_n = true, .protein_c = true };
+    var counter = mods.Counter.init(allocator, &plan, 1).?;
+    defer counter.deinit();
+    try counter.prepare(protein[0..span.end]);
+    try std.testing.expectError(error.PeptideTooLong, counter.countSpan(span));
+    var placer = mods.Placer.init(allocator, &plan);
+    defer placer.deinit();
+    try placer.prepare(protein[0..span.end]);
+    try std.testing.expectError(error.PeptideTooLong, placer.select(span));
+    try std.testing.expectError(error.PeptideTooLong, placer.selectPeptide(protein[0..span.end], true, true));
 }
 
 test "[property] - [forms]: rows and counts equal the spans' reference peptidoforms within the window" {

@@ -203,7 +203,7 @@ const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
     .{ error.InvalidIdentity, .usage, "invalid identity policy" },
     .{ error.DecoyInputWithDecoys, .usage, "--decoy-input needs --decoys none" },
     .{ error.IlMassMismatch, .usage, "identity il needs I and L to weigh the same after fixed modifications" },
-    .{ error.PeptideTooLong, .failure, "a peptide of the space is longer than 65,534 residues" },
+    .{ error.PeptideTooLong, .failure, "a peptide is longer than 65,534 residues" },
     .{ error.PlanMismatch, .failure, "internal error: the build differs from its plan" },
     .{ error.TaggedInput, .failure, "input record already carries a decoy tag" },
     .{ error.ReportWriteFailed, .failure, "cannot write report" },
@@ -359,7 +359,7 @@ pub const command = struct {
 
     pub fn recordInputFailure(opened: *const fasta.Opened, path: []const u8, err: anyerror, diagnostic: ?*Diagnostic) void {
         var failure: fasta.Failure = opened.failure(0) orelse .{};
-        if (failure.input == null and err == error.InputTooLarge and opened.reader.count() > 0) {
+        if (failure.input == null and (err == error.InputTooLarge or err == error.PeptideTooLong) and opened.reader.count() > 0) {
             failure = .{ .input = 0, .record = opened.reader.count() - 1 };
         }
         describeInput(failure, path, diagnostic);

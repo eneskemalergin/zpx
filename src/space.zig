@@ -291,7 +291,7 @@ fn arenaBytes(spans: u64, residues: u64) u64 {
     return spans * HEADER_BYTES + residues;
 }
 
-const MAX_PEPTIDE_LEN = std.math.maxInt(u16) - 1;
+const MAX_PEPTIDE_LEN = mods.MAX_PEPTIDE_LEN;
 
 const Item = struct {
     key: u64,

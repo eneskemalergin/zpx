@@ -28,6 +28,8 @@ pub const MAX_VARIABLE_LIMIT = 5;
 
 const Delta = mass.Delta;
 
+pub const MAX_PEPTIDE_LEN = std.math.maxInt(u16) - 1;
+
 pub const MAX_SITES = blk: {
     var residues = 0;
     for ('A'..'Z' + 1) |letter| residues += @intFromBool(mass.Residues.standard().of(letter) != 0);
@@ -473,8 +475,8 @@ pub const Plan = struct {
     pub fn add(self: *Plan, kind: Kind, text: []const u8) AddError!void {
         const declaration = try parseDeclaration(text);
         if (kind == .fixed and declaration.cap != null) return error.CappedFixedModification;
-        const declared = if (kind == .fixed) self.entries[MAX_DECLARATIONS..][0..self.fixed_count] else self.entries[0..self.variable_count];
-        for (declared) |entry| {
+        const same_kind = if (kind == .fixed) self.entries[MAX_DECLARATIONS..][0..self.fixed_count] else self.entries[0..self.variable_count];
+        for (same_kind) |entry| {
             if (self.sameModification(entry, declaration.term)) return error.RepeatedModification;
         }
         for (declaration.sites()) |target| {
@@ -697,19 +699,19 @@ pub const Plan = struct {
         return .{ .term = self.term(id), .delta = entry.delta, .cap = entry.cap, .record = entry.record };
     }
 
-    pub fn count(self: *const Plan, kind: Kind) usize {
+    pub fn declared(self: *const Plan, kind: Kind) usize {
         return if (kind == .fixed) self.fixed_count else self.variable_count;
     }
 
     pub fn variableAt(self: *const Plan, site: Site) u32 {
         const position = @intFromEnum(site.position);
-        if (site.residue) |letter| return self.variable_residue[position][letter - 'A'];
+        if (site.residue) |letter| return if (letter < 'A' or letter > 'Z') 0 else self.variable_residue[position][letter - 'A'];
         return if (position == 0) 0 else self.variable_group[position - 1];
     }
 
     pub fn fixedAt(self: *const Plan, site: Site) ?Id {
         const position = @intFromEnum(site.position);
-        const mark = if (site.residue) |letter| self.fixed_residue[position][letter - 'A'] else if (position == 0) 0 else self.fixed_group[position - 1];
+        const mark = if (site.residue) |letter| (if (letter < 'A' or letter > 'Z') 0 else self.fixed_residue[position][letter - 'A']) else if (position == 0) 0 else self.fixed_group[position - 1];
         return if (mark == 0) null else .fixed(mark - 1);
     }
 
@@ -847,7 +849,7 @@ pub const Counter = struct {
         self.unknown.deinit(self.allocator);
     }
 
-    pub fn prepare(self: *Counter, sequence: []const u8) !void {
+    pub fn prepare(self: *Counter, sequence: []const u8) error{OutOfMemory}!void {
         if (self.single_choice) return self.prepareSingle(sequence);
         self.sequence = sequence;
         try self.sums.resize(self.allocator, sequence.len + 1);
@@ -875,7 +877,7 @@ pub const Counter = struct {
         self.unknown.items[sequence.len] = unknown;
     }
 
-    fn prepareSingle(self: *Counter, sequence: []const u8) !void {
+    fn prepareSingle(self: *Counter, sequence: []const u8) error{OutOfMemory}!void {
         self.sequence = sequence;
         try self.prefix.resize(self.allocator, sequence.len + 1);
         try self.unknown.resize(self.allocator, sequence.len + 1);
@@ -897,7 +899,7 @@ pub const Counter = struct {
         return self.unknown.items[end] != self.unknown.items[start];
     }
 
-    pub inline fn countSpan(self: *Counter, span: SpanContext) error{CounterOverflow}!SpanCount {
+    pub inline fn countSpan(self: *Counter, span: SpanContext) error{ CounterOverflow, PeptideTooLong }!SpanCount {
         std.debug.assert(!self.plan.capped);
         const len = span.end - span.start;
         if (self.anywhere_only and self.single_choice and len <= SHORT_SPAN) {
@@ -909,7 +911,7 @@ pub const Counter = struct {
 
     pub const SpanCount = struct { forms: u64, modifiable: bool };
 
-    inline fn countSpanGeneral(self: *Counter, span: SpanContext) error{CounterOverflow}!SpanCount {
+    inline fn countSpanGeneral(self: *Counter, span: SpanContext) error{ CounterOverflow, PeptideTooLong }!SpanCount {
         const len = span.end - span.start;
         if (len > SHORT_SPAN) {
             @branchHint(.unlikely);
@@ -918,7 +920,8 @@ pub const Counter = struct {
         return self.countSpanIn(u64, span);
     }
 
-    noinline fn countLongSpan(self: *Counter, span: SpanContext) error{CounterOverflow}!SpanCount {
+    noinline fn countLongSpan(self: *Counter, span: SpanContext) error{ CounterOverflow, PeptideTooLong }!SpanCount {
+        if (span.end - span.start > MAX_PEPTIDE_LEN) return error.PeptideTooLong;
         return self.countSpanIn(u128, span);
     }
 
@@ -1027,7 +1030,7 @@ pub const Placer = struct {
         self.candidates.deinit(self.allocator);
     }
 
-    pub fn prepare(self: *Placer, sequence: []const u8) !void {
+    pub fn prepare(self: *Placer, sequence: []const u8) error{OutOfMemory}!void {
         self.sequence = sequence;
         self.alone = false;
         try self.prefix.resize(self.allocator, sequence.len + 1);
@@ -1056,21 +1059,22 @@ pub const Placer = struct {
         self.fixed_prefix.items[sequence.len] = @intCast(self.fixed_marks.items.len);
     }
 
-    pub fn select(self: *Placer, span: SpanContext) !void {
+    pub fn select(self: *Placer, span: SpanContext) error{ OutOfMemory, PeptideTooLong }!void {
         return self.selectSpan(span, false);
     }
 
-    pub inline fn selectPeptide(self: *Placer, peptide: []const u8, protein_n: bool, protein_c: bool) !void {
+    pub inline fn selectPeptide(self: *Placer, peptide: []const u8, protein_n: bool, protein_c: bool) error{ OutOfMemory, PeptideTooLong }!void {
         self.sequence = peptide;
         self.alone = true;
         return self.selectSpan(.{ .start = 0, .end = peptide.len, .protein_n = protein_n, .protein_c = protein_c }, true);
     }
 
-    inline fn selectSpan(self: *Placer, span: SpanContext, comptime alone: bool) !void {
+    inline fn selectSpan(self: *Placer, span: SpanContext, comptime alone: bool) error{ OutOfMemory, PeptideTooLong }!void {
+        const len = span.end - span.start;
+        if (len > MAX_PEPTIDE_LEN) return error.PeptideTooLong;
         self.span = span;
         const plan = self.plan;
         self.candidates.clearRetainingCapacity();
-        const len = span.end - span.start;
         if (alone and self.anywhere_only) {
             if (self.candidates.capacity < len) try self.candidates.ensureTotalCapacity(self.allocator, len);
             for (self.sequence, 1..) |letter, slot| {
@@ -1117,7 +1121,7 @@ pub const Placer = struct {
         if (c_mask != 0) try self.candidates.append(self.allocator, .{ .slot = @intCast(len + 1), .mask = c_mask, .displaced = displaced });
     }
 
-    inline fn selectResidue(self: *Placer, offset: usize, len: usize) !void {
+    inline fn selectResidue(self: *Placer, offset: usize, len: usize) error{OutOfMemory}!void {
         const plan = self.plan;
         const index = self.sequence[self.span.start + offset] - 'A';
         const at_n = offset == 0;
@@ -1303,6 +1307,7 @@ pub fn writePeptidoform(plan: *const Plan, residues: []const u8, placement: *con
 }
 
 pub fn renderPeptidoform(plan: *const Plan, residues: []const u8, placement: *const Placement, out: []u8) usize {
+    std.debug.assert(out.len >= peptidoformBound(plan, residues.len));
     var sink = SliceSink{ .out = out };
     render(&sink, plan, residues, placement, FixedScan{ .plan = plan, .residues = residues }) catch unreachable;
     return sink.at;
@@ -1698,8 +1703,8 @@ test "[unit] - [plans]: queries give each site's modifications and each id's ter
     try plan.add(.variable, "[Oxidation]@M^1");
     try plan.add(.variable, "[Acetyl]@Protein-N-term,K");
     try plan.finish(2, false);
-    try std.testing.expectEqual(2, plan.count(.fixed));
-    try std.testing.expectEqual(2, plan.count(.variable));
+    try std.testing.expectEqual(2, plan.declared(.fixed));
+    try std.testing.expectEqual(2, plan.declared(.variable));
     try std.testing.expectEqual(0b01, plan.variableAt(.{ .position = .anywhere, .residue = 'M' }));
     try std.testing.expectEqual(0b10, plan.variableAt(.{ .position = .anywhere, .residue = 'K' }));
     try std.testing.expectEqual(0b10, plan.variableAt(.{ .position = .protein_n_term }));
@@ -1707,6 +1712,8 @@ test "[unit] - [plans]: queries give each site's modifications and each id's ter
     try std.testing.expectEqual(Id.fixed(0), plan.fixedAt(.{ .position = .anywhere, .residue = 'C' }).?);
     try std.testing.expectEqual(Id.fixed(1), plan.fixedAt(.{ .position = .n_term }).?);
     try std.testing.expectEqual(null, plan.fixedAt(.{ .position = .anywhere, .residue = 'M' }));
+    try std.testing.expectEqual(0, plan.variableAt(.{ .position = .anywhere, .residue = 'm' }));
+    try std.testing.expectEqual(null, plan.fixedAt(.{ .position = .anywhere, .residue = 'c' }));
     const oxidation = plan.modification(.variable(0));
     try std.testing.expectEqualStrings("Oxidation", oxidation.term);
     try std.testing.expectEqual(byName("Oxidation").?.delta(), oxidation.delta);

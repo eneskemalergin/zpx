@@ -928,7 +928,7 @@ pub const Spans = struct {
         self.unknown_buffer.deinit(self.allocator);
     }
 
-    pub fn prepare(self: *Spans, sequence: []const u8) !void {
+    pub fn prepare(self: *Spans, sequence: []const u8) error{ OutOfMemory, InputTooLarge }!void {
         if (sequence.len > MAX_RESIDUES) return error.InputTooLarge;
         const set = self.definition;
         const without_sites = set.rule.rule == .no_cleavage or (set.specificity == .none and self.sites_found == .bounding);
@@ -948,7 +948,7 @@ pub const Spans = struct {
         if (self.window != null) try self.prepareMasses(sequence);
     }
 
-    fn prepareMasses(self: *Spans, sequence: []const u8) !void {
+    fn prepareMasses(self: *Spans, sequence: []const u8) error{ OutOfMemory, InputTooLarge }!void {
         try self.running_buffer.resize(self.allocator, sequence.len + 1);
         self.unknown_buffer.clearRetainingCapacity();
         const running = self.running_buffer.items;
@@ -1225,7 +1225,7 @@ fn prepareRecord(counts: *Counts, spans: *Spans, record: fasta.Record) !bool {
     return true;
 }
 
-noinline fn countRecordForms(counter: *mods.Counter, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) error{CounterOverflow}!u64 {
+noinline fn countRecordForms(counter: *mods.Counter, cursor: anytype, after_initiator: bool, len: usize, counts: *Counts) error{ CounterOverflow, PeptideTooLong }!u64 {
     var forms: u64 = 0;
     const Step = @TypeOf(cursor.*);
     while (@call(.always_inline, Step.next, .{cursor})) |span| {
