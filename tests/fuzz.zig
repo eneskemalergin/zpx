@@ -1,5 +1,5 @@
-//! Drives the fuzz targets of the parsers of outside bytes. Each target runs on its corpus under
-//! `std.testing.fuzz`, then on a fixed number of seeded mutations of that corpus, so every
+//! Drives the fuzz targets of the code that reads outside bytes. Each target runs on its corpus
+//! under `std.testing.fuzz`, then on a fixed number of seeded mutations of that corpus, so every
 //! `zig build test` searches past the corpus. `zig build test -Dfuzz-rounds=N` sets the number.
 
 const std = @import("std");

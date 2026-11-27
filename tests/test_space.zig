@@ -1,5 +1,10 @@
 //! Tests the search space against a plain construction from the definitions, spooled proteins
 //! against proteins in memory, and `zpx space` end to end. `space.zig` tests the slicing.
+//!
+//! The plain construction reads only the definition's values: its sites and peptidoforms come
+//! from the shared oracles (`oracle.zig`), its decoys from reversing each form's text. A fuzz
+//! target builds small databases and declarations against it. The goldens under
+//! `tests/golden/space/` pin the command's text for spaces the plain construction also checks.
 
 const std = @import("std");
 
@@ -13,6 +18,8 @@ const InputRole = @import("zpx").fasta.Role;
 const Side = @import("zpx").fasta.Side;
 const mass = @import("zpx").mass;
 const mods = @import("zpx").mods;
+const fuzz = @import("fuzz");
+const oracle = @import("oracle");
 const rules = @import("zpx").rules;
 const space = @import("zpx").space;
 const space_command = @import("main").space_command;
@@ -130,21 +137,22 @@ const Expected = struct {
     target: ?[]const u8 = null,
 };
 
-fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: []const Protein) !struct { entries: std.StringArrayHashMapUnmanaged(Expected), forms: u64, collisions: u64 } {
-    const plan = &settings.modifications;
-    const table = try plan.residues();
+fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declarations: []const definition.Declaration, proteins: []const Protein) !struct { entries: std.StringArrayHashMapUnmanaged(Expected), forms: u64, collisions: u64 } {
+    var fixed: std.ArrayList(mods.Declaration) = .empty;
+    var variable: std.ArrayList(mods.Declaration) = .empty;
+    for (declarations) |declared| try (if (declared.kind == .fixed) &fixed else &variable).append(allocator, try mods.parseDeclaration(declared.text));
+    const limit = settings.modifications.max_variable;
+    const standard = mass.Residues.standard();
+    const residues = &standard;
     var entries: std.StringArrayHashMapUnmanaged(Expected) = .empty;
     var forms: u64 = 0;
-    var placer = mods.Placer.init(allocator, plan);
     const window = settings.mass orelse mass.Window{};
     for (proteins, 0..) |protein, record| {
         const sequence = protein.sequence;
         if (sequence.len == 0) continue;
-        var site_buffer: std.ArrayList(usize) = .empty;
-        const bounds = try rules.SiteFinder.init(settings.rule.rule).boundaries(allocator, &site_buffer, sequence);
-        const sites = bounds[1 .. bounds.len - 1];
+        const site_buffer = try allocator.alloc(usize, sequence.len);
+        const sites = site_buffer[0..oracle.sites(settings.rule.rule, sequence, site_buffer)];
         const initiator = settings.initiator_met and sequence.len >= 2 and sequence[0] == 'M';
-        try placer.prepare(sequence);
         for (0..sequence.len) |start| {
             for (start + 1..sequence.len + 1) |end| {
                 const len = end - start;
@@ -163,27 +171,19 @@ fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: [
                     .none => true,
                 };
                 if (!admitted) continue;
-                var base: i128 = mass.WATER;
-                var known = true;
-                for (sequence[start..end]) |letter| {
-                    if (table.of(letter) == 0) known = false;
-                    base += table.of(letter);
-                }
+                const known = for (sequence[start..end]) |letter| {
+                    if (residues.of(letter) == 0) break false;
+                } else true;
                 if (!known) continue;
-                try placer.select(.{
-                    .start = start,
-                    .end = end,
-                    .protein_n = start == 0 or (initiator and start == 1),
-                    .protein_c = end == sequence.len,
-                });
-                var visitor = Visitor{ .allocator = allocator, .base = base, .min = window.min, .max = window.max orelse std.math.maxInt(mass.Mass), .forms = .empty };
-                try placer.forEach(&visitor);
-                for (visitor.forms.items) |found| {
+                const max = window.max orelse std.math.maxInt(mass.Mass);
+                const protein_n = start == 0 or (initiator and start == 1);
+                for (try oracle.forms(allocator, residues, fixed.items, variable.items, limit, sequence[start..end], protein_n, end == sequence.len)) |found| {
+                    if (found.mass <= 0 or found.mass < window.min or found.mass > max) continue;
                     forms += 1;
                     const role: Side = if (protein.role == .decoy) .decoy else .target;
                     const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(role), found.text });
                     const slot = try entries.getOrPut(allocator, key);
-                    if (!slot.found_existing) slot.value_ptr.* = .{ .role = role, .text = found.text, .residues = sequence[start..end], .mass = found.mass };
+                    if (!slot.found_existing) slot.value_ptr.* = .{ .role = role, .text = found.text, .residues = sequence[start..end], .mass = @intCast(found.mass) };
                     try slot.value_ptr.occurrences.append(allocator, .{ record, start, end });
                 }
             }
@@ -210,22 +210,6 @@ fn oracle(allocator: std.mem.Allocator, settings: *const Definition, proteins: [
     }
     return .{ .entries = entries, .forms = forms, .collisions = collisions };
 }
-
-const Visitor = struct {
-    allocator: std.mem.Allocator,
-    base: i128,
-    min: u64,
-    max: u64,
-    forms: std.ArrayList(struct { text: []const u8, mass: u64 }),
-
-    pub fn form(self: *Visitor, placer: *mods.Placer, delta: mass.Delta) !void {
-        const total = self.base + delta;
-        if (total <= 0 or total < self.min or total > self.max) return;
-        var text: std.Io.Writer.Allocating = .init(self.allocator);
-        try placer.writeForm(&text.writer);
-        try self.forms.append(self.allocator, .{ .text = text.written(), .mass = @intCast(total) });
-    }
-};
 
 fn fold(allocator: std.mem.Allocator, residues: []const u8, policy: overlap.Policy) ![]const u8 {
     const copy = try allocator.dupe(u8, residues);
@@ -303,9 +287,9 @@ fn proteinsOf(allocator: std.mem.Allocator, inputs: []const Input) ![]Protein {
     return proteins.items;
 }
 
-fn expectMatchesOracle(allocator: std.mem.Allocator, settings: *const Definition, inputs: []const Input, built: Built) !void {
+fn expectMatchesOracle(allocator: std.mem.Allocator, settings: *const Definition, declarations: []const definition.Declaration, inputs: []const Input, built: Built) !void {
     const proteins = try proteinsOf(allocator, inputs);
-    const expected = try oracle(allocator, settings, proteins);
+    const expected = try plainSpace(allocator, settings, declarations, proteins);
     const rows = built.rows;
     try std.testing.expectEqual(expected.entries.count(), rows.len);
     try std.testing.expectEqual(expected.forms, built.counts.peptidoforms);
@@ -442,9 +426,88 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
             fields.mass = .{ .min = low, .max = low + random.uintLessThan(u64, 1500) * mass.PER_DALTON };
         }
         const settings = try definition.init(fields, null);
-        try expectMatchesOracle(allocator, &settings, inputs.items, try build(allocator, &settings, inputs.items));
+        try expectMatchesOracle(allocator, &settings, declarations.items, inputs.items, try build(allocator, &settings, inputs.items));
     }
 }
+
+test "[fuzz] - [search space]: any small database and declarations build the space the plain construction gives" {
+    try fuzz.run(fuzzSpace, &.{
+        &.{ "MKWVTFISLLFLFSSAYSR>AAKPEPTIDEKR", "\x81\x00", "[Formyl]@K,S", "\x00\x00\x01\x00" },
+        &.{ "MCKMCRSTYKSPR", "\x86\x01", "[Propionyl]@N-term", "\x01\x01\x00\x01" },
+        &.{ "QNKQAQNGGKR>MR>", "\x48\x02", "[-150]@C-term", "\x03\x02\x02\x00" },
+    });
+}
+
+fn fuzzSpace(_: void, smith: *std.testing.Smith) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var parts: [4][fuzz.MAX_PART]u8 = undefined;
+    const proteins = parts[0][0..smith.slice(&parts[0])];
+    const picks = parts[1][0..smith.slice(&parts[1])];
+    const extra = parts[2][0..smith.slice(&parts[2])];
+    const choices = parts[3][0..smith.slice(&parts[3])];
+    const choice = struct {
+        fn at(bytes: []const u8, index: usize, count: usize) usize {
+            return if (index < bytes.len) bytes[index] % count else 0;
+        }
+    }.at;
+
+    var database: std.ArrayList(u8) = .empty;
+    var residues: usize = 0;
+    var records = std.mem.splitScalar(u8, proteins, '>');
+    var number: usize = 0;
+    while (records.next()) |record| : (number += 1) {
+        try database.print(allocator, ">p{d}\n", .{number});
+        for (record[0..@min(record.len, MAX_FUZZ_PROTEIN, MAX_FUZZ_RESIDUES - residues)]) |byte| try database.append(allocator, FUZZ_LETTERS[byte % FUZZ_LETTERS.len]);
+        residues += @min(record.len, MAX_FUZZ_PROTEIN, MAX_FUZZ_RESIDUES - residues);
+        try database.append(allocator, '\n');
+    }
+
+    var plan = mods.Plan{};
+    var declarations: std.ArrayList(definition.Declaration) = .empty;
+    for (POOL, 0..) |entry, index| {
+        if (index / 8 >= picks.len or (picks[index / 8] >> @intCast(index % 8)) & 1 == 0) continue;
+        plan.add(entry[0], entry[1]) catch continue;
+        try declarations.append(allocator, .{ .kind = entry[0], .text = entry[1] });
+    }
+    const extra_kind: mods.Kind = if (choice(choices, 3, 2) == 0) .variable else .fixed;
+    if (extra.len > 0) {
+        if (plan.add(extra_kind, extra)) {
+            try declarations.append(allocator, .{ .kind = extra_kind, .text = extra });
+        } else |_| {}
+    }
+    const profile = try rules.resolve(PROFILES[choice(choices, 0, PROFILES.len)]);
+    const specificity: digest.Specificity = switch (choice(choices, 1, 3)) {
+        0 => .full,
+        1 => .semi,
+        else => .none,
+    };
+    var fields = definition.Fields{
+        .rule = profile,
+        .specificity = specificity,
+        .missed = if (specificity == .none) null else choice(choices, 2, 3),
+        .modifications = declarations.items,
+        .max_variable = if (plan.hasVariable()) 1 + choice(choices, 2, 2) else null,
+        .decoys = .{ .method = if (decoy.cleavageOf(profile.rule) == null) .none else .@"enzyme-reverse" },
+        .identity = if (choice(choices, 1, 2) == 0) .il else .exact,
+    };
+    const settings = definition.init(fields, null) catch blk: {
+        if (declarations.items.len == 0 or declarations.items[declarations.items.len - 1].text.ptr != extra.ptr) return error.TestUnexpectedResult;
+        declarations.items.len -= 1;
+        fields.modifications = declarations.items;
+        var without: usize = 0;
+        for (declarations.items) |declared| without += @intFromBool(declared.kind == .variable);
+        if (without == 0) fields.max_variable = null;
+        break :blk try definition.init(fields, null);
+    };
+    const inputs = [_]Input{.{ .role = .target, .text = database.items }};
+    try expectMatchesOracle(allocator, &settings, declarations.items, &inputs, try buildIn(allocator, &settings, &inputs, .memory));
+}
+
+const FUZZ_LETTERS = "MSTYKRPQNCEDGAILWHFVX";
+const MAX_FUZZ_PROTEIN = 24;
+const MAX_FUZZ_RESIDUES = 64;
 
 test "[property] - [search space]: the golden fixture, alone and with every input role, equals a plain construction" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -452,7 +515,7 @@ test "[property] - [search space]: the golden fixture, alone and with every inpu
     const allocator = arena.allocator();
     const targets = [_]Input{.{ .role = .target, .text = @embedFile("data/space.fa") }};
     const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &OXIDATION_AND_CARBAMIDOMETHYL, .max_variable = 2 }, null);
-    try expectMatchesOracle(allocator, &settings, &targets, try build(allocator, &settings, &targets));
+    try expectMatchesOracle(allocator, &settings, &OXIDATION_AND_CARBAMIDOMETHYL, &targets, try build(allocator, &settings, &targets));
 
     const roles = [_]Input{
         .{ .role = .target, .text = @embedFile("data/space.fa") },
@@ -460,7 +523,7 @@ test "[property] - [search space]: the golden fixture, alone and with every inpu
         .{ .role = .decoy, .text = @embedFile("data/decoy-decoys.fa") },
     };
     const exact = try definition.init(.{ .rule = try rules.resolve("trypsin"), .decoys = .{ .method = .none }, .identity = .exact }, null);
-    try expectMatchesOracle(allocator, &exact, &roles, try build(allocator, &exact, &roles));
+    try expectMatchesOracle(allocator, &exact, &.{}, &roles, try build(allocator, &exact, &roles));
 }
 
 test "[property] - [search space]: peptides past 70 kDa, in wide mass bins, equal a plain construction" {
@@ -480,7 +543,7 @@ test "[property] - [search space]: peptides past 70 kDa, in wide mass bins, equa
     }
     const inputs = [_]Input{.{ .role = .target, .text = text.items }};
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .semi, .modifications = &OXIDATION, .max_variable = 1 }, null);
-    try expectMatchesOracle(allocator, &settings, &inputs, try build(allocator, &settings, &inputs));
+    try expectMatchesOracle(allocator, &settings, &OXIDATION, &inputs, try build(allocator, &settings, &inputs));
 }
 
 test "[property] - [search space]: record order and input splits leave the entries unchanged" {
@@ -748,6 +811,65 @@ test "[failure] - [space command]: rejects requests that do not fit the job" {
         .{ .args = &.{ "--digest", "trypsin" }, .err = error.MissingInput },
     };
     for (cases) |case| try std.testing.expectError(case.err, runCommand(allocator, case.args));
+}
+
+fn runJob(allocator: std.mem.Allocator, request: space.Request, failure: *fasta.Failure) !struct { output: []u8, summary: space.Summary } {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    const summary = try space.run(allocator, std.testing.io, request, &output.writer, failure);
+    return .{ .output = try output.toOwnedSlice(), .summary = summary };
+}
+
+test "[integration] - [search space job]: each format through the call writes the command's output and returns its counts" {
+    const allocator = std.testing.allocator;
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    const job_inputs = try fasta.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
+    for ([_]space.Format{ .tsv, .count, .plan }) |format| {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var failure: fasta.Failure = .{};
+        const job = try runJob(allocator, .{ .inputs = &job_inputs, .definition = &set, .format = format, .scratch = &scratch }, &failure);
+        defer allocator.free(job.output);
+        const command_output = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", @tagName(format) });
+        defer allocator.free(command_output);
+        try std.testing.expectEqualStrings(command_output, job.output);
+        switch (job.summary) {
+            .plan => |planned| {
+                try std.testing.expectEqual(space.Format.plan, format);
+                try std.testing.expectEqual([2]u64{ 4, 7 }, .{ planned.records, planned.peptidoforms });
+            },
+            .built => |totals| {
+                try std.testing.expect(format != .plan);
+                try std.testing.expectEqual([4]u64{ 4, 5, 5, 4 }, .{ totals.records, totals.targets, totals.decoys, totals.collisions });
+            },
+        }
+    }
+}
+
+test "[failure] - [search space job]: refuses stated settings, standard input twice, and a decoy input with decoys before reading, and names the record a mass overflow stops at" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = spill.Scratch.init(allocator, io, .memory);
+    defer scratch.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var failure: fasta.Failure = .{};
+    const plain = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    const stated = try definition.init(.{ .rule = try rules.resolve("trypsin"), .decoys = .{ .method = .none }, .identity = .exact }, null);
+    const one = try fasta.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
+    try std.testing.expectError(error.StatedInDefinition, space.run(allocator, io, .{ .inputs = &one, .definition = &stated, .decoys = .none, .scratch = &scratch }, &discard.writer, &failure));
+    try std.testing.expectError(error.StatedInDefinition, space.run(allocator, io, .{ .inputs = &one, .definition = &stated, .identity = .il, .scratch = &scratch }, &discard.writer, &failure));
+    const stdin = fasta.Input{ .path = "-", .role = .target };
+    const twice = try fasta.Inputs.init(&.{ stdin, stdin });
+    try std.testing.expectError(error.RepeatedStandardInput, space.run(allocator, io, .{ .inputs = &twice, .definition = &plain, .scratch = &scratch }, &discard.writer, &failure));
+    const unread = try fasta.Inputs.init(&.{ .{ .path = "tests/data/no-such-input.fa", .role = .target }, .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy } });
+    try std.testing.expectError(error.DecoyInputWithDecoys, space.run(allocator, io, .{ .inputs = &unread, .definition = &plain, .scratch = &scratch }, &discard.writer, &failure));
+
+    const heavy = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &.{.{ .kind = .fixed, .text = "[+1000000000]@W" }} }, null);
+    const overflow = try fasta.Inputs.init(&.{.{ .path = "tests/data/mass-overflow.fa", .role = .target }});
+    failure = .{};
+    try std.testing.expectError(error.InputTooLarge, space.run(allocator, io, .{ .inputs = &overflow, .definition = &heavy, .scratch = &scratch }, &discard.writer, &failure));
+    try std.testing.expectEqual(@as(?usize, 0), failure.input);
+    try std.testing.expectEqual(@as(?usize, 1), failure.record);
 }
 
 test "[failure] - [space command]: a protein whose mass sum overflows names its record" {

@@ -1,6 +1,6 @@
 //! Tests modified digestion end to end: `zpx digest --format forms` and `count` against an
-//! enumeration written from the declarations alone, the definition file's modification fields,
-//! and the command's reviewed goldens.
+//! enumeration written from the declarations alone (`oracle.zig`), the definition file's
+//! modification fields, and the command's reviewed goldens.
 
 const std = @import("std");
 
@@ -14,132 +14,13 @@ const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
 const mass = @import("zpx").mass;
 const mods_command = @import("main").mods_command;
+const oracle = @import("oracle");
 const rules = @import("zpx").rules;
 
 fn rowsOf(output: []const u8) []const u8 {
     if (output.len == 0 or output[0] != '#') return output;
     return output[std.mem.indexOfScalar(u8, output, '\n').? + 1 ..];
 }
-
-const Reference = struct {
-    const Form = struct { text: []const u8, mass: i128, key: []const u32 };
-
-    fn matches(target: mods.Site, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
-        const len = peptide.len;
-        if (slot == 0) return target.residue == null and (target.position == .n_term or (target.position == .protein_n_term and protein_n));
-        if (slot == len + 1) return target.residue == null and (target.position == .c_term or (target.position == .protein_c_term and protein_c));
-        if (target.residue != peptide[slot - 1]) return false;
-        return switch (target.position) {
-            .anywhere => true,
-            .n_term => slot == 1,
-            .protein_n_term => slot == 1 and protein_n,
-            .c_term => slot == len,
-            .protein_c_term => slot == len and protein_c,
-        };
-    }
-
-    fn forms(
-        allocator: std.mem.Allocator,
-        fixed: []const mods.Declaration,
-        variable: []const mods.Declaration,
-        limit: usize,
-        peptide: []const u8,
-        protein_n: bool,
-        protein_c: bool,
-    ) ![]Form {
-        const slots = peptide.len + 2;
-        const fixed_at = try allocator.alloc(?usize, slots);
-        const options = try allocator.alloc(std.ArrayList(usize), slots);
-        for (0..slots) |slot| {
-            fixed_at[slot] = null;
-            options[slot] = .empty;
-            for (fixed, 0..) |declaration, id| {
-                for (declaration.sites()) |target| {
-                    if (matches(target, slot, peptide, protein_n, protein_c)) fixed_at[slot] = id;
-                }
-            }
-            for (variable, 0..) |declaration, id| {
-                for (declaration.sites()) |target| {
-                    if (matches(target, slot, peptide, protein_n, protein_c)) {
-                        try options[slot].append(allocator, id);
-                        break;
-                    }
-                }
-            }
-        }
-        var result: std.ArrayList(Form) = .empty;
-        const choice = try allocator.alloc(?usize, slots);
-        @memset(choice, null);
-        try enumerate(allocator, &result, fixed, variable, limit, peptide, fixed_at, options, choice, 0, 0);
-        var kept: usize = 0;
-        for (result.items) |form| {
-            var counts: [mods.MAX_DECLARATIONS]usize = @splat(0);
-            for (form.key) |key| counts[key % 64] += 1;
-            const within = for (variable, 0..) |declaration, id| {
-                if (declaration.cap) |cap| if (counts[id] > cap) break false;
-            } else true;
-            if (within) {
-                result.items[kept] = form;
-                kept += 1;
-            }
-        }
-        result.items.len = kept;
-        std.mem.sort(Form, result.items, {}, struct {
-            fn less(_: void, a: Form, b: Form) bool {
-                return std.mem.order(u32, a.key, b.key) == .lt;
-            }
-        }.less);
-        return result.items;
-    }
-
-    fn enumerate(
-        allocator: std.mem.Allocator,
-        result: *std.ArrayList(Form),
-        fixed: []const mods.Declaration,
-        variable: []const mods.Declaration,
-        limit: usize,
-        peptide: []const u8,
-        fixed_at: []const ?usize,
-        options: []const std.ArrayList(usize),
-        choice: []?usize,
-        slot: usize,
-        used: usize,
-    ) !void {
-        if (slot == choice.len) {
-            var text: std.ArrayList(u8) = .empty;
-            var key: std.ArrayList(u32) = .empty;
-            var total: i128 = mass.WATER;
-            for (peptide) |letter| total += mass.Residues.standard().of(letter);
-            for (0..choice.len) |at| {
-                const term: ?[]const u8 = if (choice[at]) |id| blk: {
-                    total += variable[id].term.delta;
-                    try key.append(allocator, @intCast(at * 64 + id));
-                    break :blk variable[id].term.text;
-                } else if (fixed_at[at]) |id| blk: {
-                    total += fixed[id].term.delta;
-                    break :blk fixed[id].term.text;
-                } else null;
-                if (at == 0) {
-                    if (term) |t| try text.print(allocator, "[{s}]-", .{t});
-                } else if (at == choice.len - 1) {
-                    if (term) |t| try text.print(allocator, "-[{s}]", .{t});
-                } else {
-                    try text.append(allocator, peptide[at - 1]);
-                    if (term) |t| try text.print(allocator, "[{s}]", .{t});
-                }
-            }
-            try result.append(allocator, .{ .text = text.items, .mass = total, .key = key.items });
-            return;
-        }
-        try enumerate(allocator, result, fixed, variable, limit, peptide, fixed_at, options, choice, slot + 1, used);
-        if (used == limit) return;
-        for (options[slot].items) |id| {
-            choice[slot] = id;
-            try enumerate(allocator, result, fixed, variable, limit, peptide, fixed_at, options, choice, slot + 1, used + 1);
-            choice[slot] = null;
-        }
-    }
-};
 
 fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
     var output: std.Io.Writer.Allocating = .init(allocator);
@@ -152,7 +33,7 @@ fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u
 const Recorder = struct {
     allocator: std.mem.Allocator,
     base: mass.Mass,
-    forms: std.ArrayList(Reference.Form) = .empty,
+    forms: std.ArrayList(oracle.Form) = .empty,
     placements: std.ArrayList(mods.Placement) = .empty,
 
     pub fn form(self: *Recorder, placer: *mods.Placer, delta: mass.Delta) !void {
@@ -236,7 +117,7 @@ test "[property] - [placements]: forms, placements, their order, masses, and cou
                     try std.testing.expectEqual(a.mass, b.mass);
                     try std.testing.expectEqual(.eq, mods.Placement.order(&pa, &pb));
                 }
-                const expected = try Reference.forms(allocator, fixed.items, variable.items, plan.max_variable, peptide, span.protein_n, span.protein_c);
+                const expected = try oracle.forms(allocator, &mass.Residues.standard(), fixed.items, variable.items, plan.max_variable, peptide, span.protein_n, span.protein_c);
                 try std.testing.expectEqual(expected.len, recorder.forms.items.len);
                 if (mods.Counter.init(allocator, &plan, 1)) |prefix_sums| {
                     var counter = prefix_sums;
@@ -414,7 +295,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             const peptide = sequence[start..end];
             if (std.mem.indexOfScalar(u8, peptide, 'X') != null) continue;
             const protein_n = start == 0 or (initiator and start == 1 and sequence[0] == 'M');
-            const forms = try Reference.forms(allocator, fixed.items, variable.items, effective_limit, peptide, protein_n, end == sequence.len);
+            const forms = try oracle.forms(allocator, &mass.Residues.standard(), fixed.items, variable.items, effective_limit, peptide, protein_n, end == sequence.len);
             var kept: usize = 0;
             for (forms) |form| {
                 if (form.mass <= 0 or form.mass < window.min or (window.max != null and form.mass > window.max.?)) continue;
@@ -641,7 +522,7 @@ fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
             for (protein[start..end]) |letter| base += (try plan.residues()).of(letter);
             var recorder = Recorder{ .allocator = allocator, .base = base };
             try placer.forEach(&recorder);
-            const expected = try Reference.forms(allocator, fixed.items, variable.items, plan.max_variable, protein[start..end], span.protein_n, span.protein_c);
+            const expected = try oracle.forms(allocator, &mass.Residues.standard(), fixed.items, variable.items, plan.max_variable, protein[start..end], span.protein_n, span.protein_c);
             try std.testing.expectEqual(expected.len, recorder.forms.items.len);
             for (expected, recorder.forms.items) |want, got| {
                 try std.testing.expectEqualStrings(want.text, got.text);

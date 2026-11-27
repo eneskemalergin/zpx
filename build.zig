@@ -1,7 +1,8 @@
 //! Builds `zpx`: one package module, `zpx`, rooted at `src/root.zig`; the executable, `src/main.zig`
-//! on that module; the tests of both and of every suite under `tests/`; the examples, run on a
-//! fixture and checked by their output; and `zig build unimod`, which regenerates
-//! `src/unimod.zig` with `tools/unimod.zig`. ReleaseSmall is refused.
+//! on that module; the tests of both and of every suite under `tests/`, with the fuzz driver and
+//! the plain oracles the suites share; the examples, run on a fixture and checked by their
+//! output; and `zig build unimod`, which regenerates `src/unimod.zig` with `tools/unimod.zig`.
+//! ReleaseSmall is refused.
 
 const std = @import("std");
 
@@ -37,11 +38,15 @@ pub fn build(b: *std.Build) void {
     const fuzz_module = b.createModule(.{ .root_source_file = b.path("tests/fuzz.zig"), .target = target, .optimize = optimize });
     fuzz_module.addOptions("fuzz_options", fuzz_options);
 
+    const oracle_module = b.createModule(.{ .root_source_file = b.path("tests/oracle.zig"), .target = target, .optimize = optimize });
+    oracle_module.addImport("zpx", package_module);
+
     for (SUITES) |suite| {
         const module = b.createModule(.{ .root_source_file = b.path(b.fmt("tests/{s}.zig", .{suite})), .target = target, .optimize = optimize });
         module.addImport("zpx", package_module);
         module.addImport("main", commandLine(b, package_module, target, optimize));
         module.addImport("fuzz", fuzz_module);
+        module.addImport("oracle", oracle_module);
         addTests(b, test_step, module);
     }
 

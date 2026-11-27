@@ -4,6 +4,11 @@
 //! Built in peptide-mass slices of fixed size, so memory does not grow with the space; what a
 //! slice cannot hold goes to scratch. Entries come ordered by peptide mass (residues, fixed
 //! modifications on residues anywhere, and water), then role, residues, and placement.
+//!
+//! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
+//! and identity the definition leaves unstated, and writes the table, the count line, or the plan
+//! line; it returns the plan's or the build's counts, and when it stops at a record names it in
+//! its `fasta.Failure`.
 
 const std = @import("std");
 
@@ -19,9 +24,9 @@ const decoy = @import("decoy.zig");
 
 const Definition = definition.Definition;
 
-pub const SLICE_CAPACITY: usize = 3 << 19;
+const SLICE_CAPACITY: usize = 3 << 19;
 
-pub const SLICE_BYTES: u64 = 16 << 20;
+const SLICE_BYTES: u64 = 16 << 20;
 
 const PASS_SLICES = 128;
 const SLICE_SPOOL_BUFFER = 64 << 10;
@@ -979,14 +984,14 @@ pub const Iterator = struct {
 
     pub fn next(self: *Iterator) !?Entry {
         if (self.emit_at == self.emission.items.len and !try self.refill()) return null;
-        const run = &self.runs.items[self.emission.items[self.emit_at]];
+        const peptide_run = &self.runs.items[self.emission.items[self.emit_at]];
         const form = self.emit_form;
         self.emit_form += 1;
-        if (self.emit_form == run.forms_len) {
+        if (self.emit_form == peptide_run.forms_len) {
             self.emit_at += 1;
             self.emit_form = 0;
         }
-        return self.entry(run, form);
+        return self.entry(peptide_run, form);
     }
 
     pub fn finish(self: *Iterator) !Built {
@@ -1015,41 +1020,41 @@ pub const Iterator = struct {
         return true;
     }
 
-    fn residuesOf(self: *const Iterator, run: *const Run) []const u8 {
-        return self.scratch.items[run.offset..][0..run.residues_len];
+    fn residuesOf(self: *const Iterator, peptide_run: *const Run) []const u8 {
+        return self.scratch.items[peptide_run.offset..][0..peptide_run.residues_len];
     }
 
-    fn entry(self: *const Iterator, run: *const Run, index: u32) Entry {
-        if (self.crowded != null) return self.diskEntry(run, index);
-        const items = self.items.items[run.start..][0..run.len];
-        const occurrences: Occurrences = .{ .items = items, .mask = run.ends_present, .count = items.len, .slice = self, .generation = self.generation };
-        if (run.single) {
+    fn entry(self: *const Iterator, peptide_run: *const Run, index: u32) Entry {
+        if (self.crowded != null) return self.diskEntry(peptide_run, index);
+        const items = self.items.items[peptide_run.start..][0..peptide_run.len];
+        const occurrences: Occurrences = .{ .items = items, .mask = peptide_run.ends_present, .count = items.len, .slice = self, .generation = self.generation };
+        if (peptide_run.single) {
             return .{
-                .id = self.group_id + run.first,
-                .role = run.role,
-                .residues = self.residuesOf(run),
+                .id = self.group_id + peptide_run.first,
+                .role = peptide_run.role,
+                .residues = self.residuesOf(peptide_run),
                 .placement = .{},
                 .mass = self.group_base,
-                .pair = if (run.partner == NO_PARTNER) null else self.group_id + self.runs.items[run.partner].first,
-                .collision = run.collision,
+                .pair = if (peptide_run.partner == NO_PARTNER) null else self.group_id + self.runs.items[peptide_run.partner].first,
+                .collision = peptide_run.collision,
                 .occurrences = occurrences,
             };
         }
-        const form = &self.forms.items[run.forms_start + index];
+        const form = &self.forms.items[peptide_run.forms_start + index];
         var held = occurrences;
-        if (form.mask & run.ends_present != run.ends_present) {
+        if (form.mask & peptide_run.ends_present != peptide_run.ends_present) {
             held.mask = form.mask;
             held.count = 0;
             for (items) |item| held.count += @intFromBool((form.mask >> @intCast(item.ends)) & 1 != 0);
         }
         return .{
-            .id = self.group_id + run.first + index,
-            .role = run.role,
-            .residues = self.residuesOf(run),
+            .id = self.group_id + peptide_run.first + index,
+            .role = peptide_run.role,
+            .residues = self.residuesOf(peptide_run),
             .placement = form.placement,
             .mass = form.mass,
             .pair = if (form.pair == NO_PAIR) null else self.pair_base + form.pair,
-            .collision = run.collision,
+            .collision = peptide_run.collision,
             .occurrences = held,
         };
     }
@@ -1309,7 +1314,7 @@ pub const Iterator = struct {
             target_runs += @intFromBool(item.role() == .target);
             index = run_end;
         }
-        for (0..self.runs.items.len) |run| self.expand(@intCast(run), base) catch |err| switch (err) {
+        for (0..self.runs.items.len) |peptide_run| self.expand(@intCast(peptide_run), base) catch |err| switch (err) {
             error.GroupPastMemory => return self.buildLarge(base, target_runs),
             else => |other| return other,
         };
@@ -1319,16 +1324,16 @@ pub const Iterator = struct {
         var position: u32 = 0;
         const item_runs = self.runs.items.len - self.order.items.len;
         if (self.emission.capacity < self.runs.items.len) try self.emission.ensureTotalCapacity(allocator, self.runs.items.len);
-        for (0..item_runs) |run| self.place(@intCast(run), &position);
+        for (0..item_runs) |peptide_run| self.place(@intCast(peptide_run), &position);
         const target_forms = if (target_runs == 0) 0 else blk: {
             var forms: u64 = 0;
-            for (self.runs.items[0..target_runs]) |run| forms += run.forms_len;
+            for (self.runs.items[0..target_runs]) |peptide_run| forms += peptide_run.forms_len;
             break :blk forms;
         };
         if (space.decoys == .@"enzyme-reverse") {
-            for (self.order.items) |run| self.place(run, &position);
-            for (self.order.items) |run| {
-                const decoy_run = &self.runs.items[run];
+            for (self.order.items) |peptide_run| self.place(peptide_run, &position);
+            for (self.order.items) |peptide_run| {
+                const decoy_run = &self.runs.items[peptide_run];
                 if (decoy_run.single) continue;
                 const source = self.runs.items[decoy_run.partner];
                 decoy_run.forms_start = @intCast(self.forms.items.len);
@@ -1414,26 +1419,26 @@ pub const Iterator = struct {
 
     fn countOccurrences(self: *Iterator) error{CounterOverflow}!void {
         const counts = &self.built;
-        for (self.runs.items) |*run| {
-            if (run.forms_len == 0) continue;
-            if (run.single) {
-                counts.occurrences += run.len;
-                counts.peptidoforms += run.len;
+        for (self.runs.items) |*peptide_run| {
+            if (peptide_run.forms_len == 0) continue;
+            if (peptide_run.single) {
+                counts.occurrences += peptide_run.len;
+                counts.peptidoforms += peptide_run.len;
                 continue;
             }
-            const forms = self.forms.items[run.forms_start..][0..run.forms_len];
+            const forms = self.forms.items[peptide_run.forms_start..][0..peptide_run.forms_len];
             var everywhere = self.space.ends_used == 0;
             if (!everywhere) {
                 everywhere = true;
-                for (forms) |form| everywhere = everywhere and form.mask == run.ends_present;
+                for (forms) |form| everywhere = everywhere and form.mask == peptide_run.ends_present;
             }
             if (everywhere) {
-                counts.occurrences += run.len;
-                const held = std.math.mul(u64, run.len, run.forms_len) catch return error.CounterOverflow;
+                counts.occurrences += peptide_run.len;
+                const held = std.math.mul(u64, peptide_run.len, peptide_run.forms_len) catch return error.CounterOverflow;
                 counts.peptidoforms = std.math.add(u64, counts.peptidoforms, held) catch return error.CounterOverflow;
                 continue;
             }
-            for (self.items.items[run.start..][0..run.len]) |item| {
+            for (self.items.items[peptide_run.start..][0..peptide_run.len]) |item| {
                 var held: u64 = 0;
                 for (forms) |form| held += (form.mask >> @intCast(item.ends)) & 1;
                 if (held == 0) continue;
@@ -1444,47 +1449,47 @@ pub const Iterator = struct {
     }
 
     fn place(self: *Iterator, run_index: u32, position: *u32) void {
-        const run = &self.runs.items[run_index];
-        if (run.forms_len == 0) return;
-        run.first = position.*;
-        position.* += run.forms_len;
+        const peptide_run = &self.runs.items[run_index];
+        if (peptide_run.forms_len == 0) return;
+        peptide_run.first = position.*;
+        position.* += peptide_run.forms_len;
         self.emission.appendAssumeCapacity(run_index);
     }
 
     fn expand(self: *Iterator, run_index: u32, base: u64) !void {
         const space = self.space;
-        const run = &self.runs.items[run_index];
-        const residues = self.scratch.items[run.offset..][0..run.residues_len];
+        const peptide_run = &self.runs.items[run_index];
+        const residues = self.scratch.items[peptide_run.offset..][0..peptide_run.residues_len];
         if (!space.single_form and space.anywhere_only) {
             try self.expander.selectPeptide(residues, false, false);
             if (self.expander.modifiable()) {
                 const first = self.forms.items.len;
-                run.forms_start = @intCast(first);
-                var expansion = Expansion{ .iterator = self, .base = base, .min = space.entry_min, .max = space.entry_max, .mask = run.ends_present };
+                peptide_run.forms_start = @intCast(first);
+                var expansion = Expansion{ .iterator = self, .base = base, .min = space.entry_min, .max = space.entry_max, .mask = peptide_run.ends_present };
                 try self.expander.forEach(&expansion);
-                run.forms_len = @intCast(self.forms.items.len - first);
-                run.wide = expansion.wide;
+                peptide_run.forms_len = @intCast(self.forms.items.len - first);
+                peptide_run.wide = expansion.wide;
                 return;
             }
         }
         if (space.single_form or space.anywhere_only) {
             if (base < space.entry_min or base > space.entry_max) return;
-            run.single = true;
-            run.forms_len = 1;
+            peptide_run.single = true;
+            peptide_run.forms_len = 1;
             return;
         }
         const first = self.forms.items.len;
-        run.forms_start = @intCast(first);
+        peptide_run.forms_start = @intCast(first);
         var expansion = Expansion{ .iterator = self, .base = base, .min = space.entry_min, .max = space.entry_max };
         for (0..4) |ends| {
-            if ((run.ends_present >> @intCast(ends)) & 1 == 0) continue;
+            if ((peptide_run.ends_present >> @intCast(ends)) & 1 == 0) continue;
             try self.expander.selectPeptide(residues, ends & 1 != 0, ends & 2 != 0);
             expansion.mask = @as(u8, 1) << @intCast(ends);
             try self.expander.forEach(&expansion);
         }
         const forms = self.forms.items[first..];
-        if (@popCount(run.ends_present) == 1 and self.expander.inCanonicalOrder()) {
-            run.forms_len = @intCast(forms.len);
+        if (@popCount(peptide_run.ends_present) == 1 and self.expander.inCanonicalOrder()) {
+            peptide_run.forms_len = @intCast(forms.len);
             return;
         }
         spill.introsort(Form, forms, FormOrder{});
@@ -1498,7 +1503,7 @@ pub const Iterator = struct {
             kept += 1;
         }
         self.forms.items.len = first + kept;
-        run.forms_len = @intCast(kept);
+        peptide_run.forms_len = @intCast(kept);
     }
 
     fn pushForm(self: *Iterator, form: Form) !void {
@@ -1510,8 +1515,8 @@ pub const Iterator = struct {
         const large = if (self.large) |*large| large else return error.GroupPastMemory;
         if (!large.spilled) {
             large.spilled = true;
-            const run = self.runs.items[large.run];
-            large.ordered = self.space.anywhere_only or (@popCount(run.ends_present) == 1 and self.expander.inCanonicalOrder());
+            const peptide_run = self.runs.items[large.run];
+            large.ordered = self.space.anywhere_only or (@popCount(peptide_run.ends_present) == 1 and self.expander.inCanonicalOrder());
         }
         try large.moveOut(self, self.forms.items[large.run_start..]);
         self.forms.items.len = large.run_start;
@@ -1527,14 +1532,14 @@ pub const Iterator = struct {
         @memset(self.large_runs.items, .{});
         const generate = space.decoys == .@"enzyme-reverse";
         for (0..item_runs) |index| {
-            const run = self.runs.items[index];
+            const peptide_run = self.runs.items[index];
             var by_ends: [4]u64 = @splat(0);
-            for (self.items.items[run.start..][0..run.len]) |item| by_ends[item.ends] += 1;
+            for (self.items.items[peptide_run.start..][0..peptide_run.len]) |item| by_ends[item.ends] += 1;
             try self.expandLarge(@intCast(index), base, generate and index < target_runs, by_ends);
         }
         if (generate) try self.generateDecoyRuns(target_runs);
-        for (self.runs.items[item_runs..]) |run| {
-            const source = self.large_runs.items[run.partner];
+        for (self.runs.items[item_runs..]) |peptide_run| {
+            const source = self.large_runs.items[peptide_run.partner];
             try self.large_runs.append(allocator, .{ .forms = source.forms, .decoy_offset = source.decoy_offset });
         }
 
@@ -1545,9 +1550,9 @@ pub const Iterator = struct {
         }
         var target_forms: u64 = 0;
         for (self.large_runs.items[0..target_runs]) |info| target_forms += info.forms;
-        for (self.order.items) |run| {
-            self.large_runs.items[run].first = position;
-            position += self.large_runs.items[run].forms;
+        for (self.order.items) |peptide_run| {
+            self.large_runs.items[peptide_run].first = position;
+            position += self.large_runs.items[peptide_run].forms;
         }
         self.next_id += position;
         self.built.targets += target_forms;
@@ -1575,10 +1580,10 @@ pub const Iterator = struct {
         large.with_decoy = with_decoy and large.emit;
         self.form_limit = large.run_start + self.space.tuning.group_forms;
         try self.expand(index, base);
-        const run = &self.runs.items[index];
-        if (run.single) {
-            run.single = false;
-            try self.forms.append(allocator, .{ .placement = .{}, .key = 0, .mass = base, .mask = run.ends_present });
+        const peptide_run = &self.runs.items[index];
+        if (peptide_run.single) {
+            peptide_run.single = false;
+            try self.forms.append(allocator, .{ .placement = .{}, .key = 0, .mass = base, .mask = peptide_run.ends_present });
         }
         const buffered = self.forms.items[large.run_start..];
         if (large.spilled) {
@@ -1588,7 +1593,7 @@ pub const Iterator = struct {
         } else {
             for (buffered) |form| try large.keep(self, form);
             if (large.with_decoy and buffered.len > 0) {
-                var source = run.*;
+                var source = peptide_run.*;
                 source.forms_start = @intCast(large.run_start);
                 source.forms_len = @intCast(buffered.len);
                 try self.mirrorForms(source, 0, 0);
@@ -1606,7 +1611,7 @@ pub const Iterator = struct {
             }
             self.forms.items.len = large.run_start;
         }
-        run.forms_len = @intFromBool(info.forms > 0);
+        peptide_run.forms_len = @intFromBool(info.forms > 0);
         try self.countLarge(info.*, by_ends);
     }
 
@@ -1769,7 +1774,7 @@ pub const Iterator = struct {
                 try names.add(&.{&key}, &.{});
             }
         }
-        const run = CrowdRun{
+        const peptide_run = CrowdRun{
             .occurrence_offset = scan.offset,
             .occurrences = scan.count,
             .by_ends = scan.by_ends,
@@ -1778,7 +1783,7 @@ pub const Iterator = struct {
             .ends_present = scan.ends_present,
             .spreads = spreads,
         };
-        try CrowdRecord.write(&crowded.record, allocator, run, scan.residues(), crowded.spreads.items);
+        try CrowdRecord.write(&crowded.record, allocator, peptide_run, scan.residues(), crowded.spreads.items);
         _ = try crowded.scanned.add(&.{}, &.{crowded.record.items});
     }
 
@@ -1833,32 +1838,32 @@ pub const Iterator = struct {
         var run_index: u64 = 0;
         while (try scanned.next()) |stored| : (run_index += 1) {
             const record = CrowdRecord.parse(stored.value);
-            var run = record.run;
+            var peptide_run = record.run;
             self.runs.clearRetainingCapacity();
             self.scratch.clearRetainingCapacity();
             self.forms.clearRetainingCapacity();
             try self.scratch.appendSlice(allocator, record.residues);
             try self.runs.append(allocator, .{
-                .role = @enumFromInt(run.side),
+                .role = @enumFromInt(peptide_run.side),
                 .start = 0,
                 .len = 0,
                 .offset = 0,
-                .residues_len = run.residues_len,
+                .residues_len = peptide_run.residues_len,
                 .prefix = prefixOf(record.residues),
-                .ends_present = run.ends_present,
+                .ends_present = peptide_run.ends_present,
             });
             try self.large_runs.resize(allocator, 1);
             self.large_runs.items[0] = .{};
-            const with_decoy = generate and run.side == @intFromEnum(fasta.Side.target);
-            try self.expandLarge(0, base, with_decoy, run.by_ends);
+            const with_decoy = generate and peptide_run.side == @intFromEnum(fasta.Side.target);
+            try self.expandLarge(0, base, with_decoy, peptide_run.by_ends);
             const info = self.large_runs.items[0];
-            run.forms = info.forms;
-            run.first = position;
-            run.form_offset = info.form_offset;
-            run.decoy_offset = info.decoy_offset;
-            run.held = info.held;
+            peptide_run.forms = info.forms;
+            peptide_run.first = position;
+            peptide_run.form_offset = info.form_offset;
+            peptide_run.decoy_offset = info.decoy_offset;
+            peptide_run.held = info.held;
             position += info.forms;
-            if (run.side == @intFromEnum(fasta.Side.target)) self.built.targets += info.forms else self.built.decoys += info.forms;
+            if (peptide_run.side == @intFromEnum(fasta.Side.target)) self.built.targets += info.forms else self.built.decoys += info.forms;
             crowded.spreads.clearRetainingCapacity();
             var walk = SpreadWalk{ .bytes = record.spreads };
             while (walk.next()) |found| {
@@ -1873,7 +1878,7 @@ pub const Iterator = struct {
                 try crowded.spreads.appendSlice(allocator, std.mem.asBytes(&spread));
                 try crowded.spreads.appendSlice(allocator, view.identifier);
             }
-            try CrowdRecord.write(&crowded.record, allocator, run, record.residues, crowded.spreads.items);
+            try CrowdRecord.write(&crowded.record, allocator, peptide_run, record.residues, crowded.spreads.items);
             _ = try crowded.runs.add(&.{}, &.{crowded.record.items});
             if (!with_decoy or info.forms == 0) continue;
             try decoy_key.resize(allocator, 2 * record.residues.len + 1);
@@ -1915,34 +1920,34 @@ pub const Iterator = struct {
                 break :blk stored.value;
             };
             const record = CrowdRecord.parse(bytes);
-            var run = record.run;
-            if (!generate and run.side == @intFromEnum(fasta.Side.target)) continue;
+            var peptide_run = record.run;
+            if (!generate and peptide_run.side == @intFromEnum(fasta.Side.target)) continue;
             const residues = if (generate) blk: {
                 try decoy_residues.resize(allocator, record.residues.len);
                 decoy.peptideDecoy(decoy_residues.items, record.residues, space.side);
                 break :blk decoy_residues.items;
             } else record.residues;
-            const collision = run.forms > 0 and try window.collides(&targets, residues);
-            if (collision) self.built.collisions += run.forms;
+            const collision = peptide_run.forms > 0 and try window.collides(&targets, residues);
+            if (collision) self.built.collisions += peptide_run.forms;
             if (!generate) {
                 if (crowded.emit) _ = try crowded.flags.add(&.{}, &.{&.{@intFromBool(collision)}});
                 continue;
             }
-            self.built.decoys += run.forms;
+            self.built.decoys += peptide_run.forms;
             if (crowded.emit) {
-                run.target_first = run.first;
-                run.first = position;
-                run.side = @intFromEnum(fasta.Side.decoy);
-                run.collision = @intFromBool(collision);
-                try CrowdRecord.write(&crowded.record, allocator, run, residues, record.spreads);
+                peptide_run.target_first = peptide_run.first;
+                peptide_run.first = position;
+                peptide_run.side = @intFromEnum(fasta.Side.decoy);
+                peptide_run.collision = @intFromBool(collision);
+                try CrowdRecord.write(&crowded.record, allocator, peptide_run, residues, record.spreads);
                 _ = try crowded.decoy_runs.add(&.{}, &.{crowded.record.items});
                 var key: [8]u8 = undefined;
-                std.mem.writeInt(u64, &key, run.target_first, .big);
+                std.mem.writeInt(u64, &key, peptide_run.target_first, .big);
                 var value: [8]u8 = undefined;
                 std.mem.writeInt(u64, &value, position, .little);
                 try firsts.add(&.{&key}, &.{&value});
             }
-            position += run.forms;
+            position += peptide_run.forms;
         }
         self.next_id += position;
         if (generate and crowded.emit) crowded.decoy_firsts = try firsts.finish();
@@ -1965,10 +1970,10 @@ pub const Iterator = struct {
         while (self.forms.items.len < limit and self.runs.items.len < BATCH_RUNS) {
             if (crowded.left == 0 and !try self.nextCrowdedRun()) break;
             const record = CrowdRecord.parse(crowded.current.items);
-            const run = record.run;
+            const peptide_run = record.run;
             const take: u32 = @intCast(@min(crowded.left, limit - self.forms.items.len));
             const disk_index: u32 = @intCast(self.disk_runs.items.len);
-            var disk = DiskRun{ .offset = run.occurrence_offset, .count = run.occurrences, .by_ends = run.by_ends, .spreads = undefined, .reader = &crowded.disk };
+            var disk = DiskRun{ .offset = peptide_run.occurrence_offset, .count = peptide_run.occurrences, .by_ends = peptide_run.by_ends, .spreads = undefined, .reader = &crowded.disk };
             var walk = SpreadWalk{ .bytes = record.spreads };
             while (walk.next()) |found| {
                 const spread = found.spread;
@@ -1986,17 +1991,17 @@ pub const Iterator = struct {
             try self.scratch.appendSlice(allocator, record.residues);
             try self.forms.ensureUnusedCapacity(allocator, take);
             const forms_start = self.forms.items.len;
-            for (0..take) |_| self.forms.appendAssumeCapacity(try self.readCrowdedForm(run));
+            for (0..take) |_| self.forms.appendAssumeCapacity(try self.readCrowdedForm(peptide_run));
             try self.emission.append(allocator, @intCast(self.runs.items.len));
             try self.runs.append(allocator, .{
-                .role = @enumFromInt(run.side),
+                .role = @enumFromInt(peptide_run.side),
                 .start = disk_index,
                 .len = 0,
                 .offset = @intCast(offset),
-                .residues_len = run.residues_len,
+                .residues_len = peptide_run.residues_len,
                 .prefix = prefixOf(record.residues),
-                .ends_present = run.ends_present,
-                .collision = run.collision != 0,
+                .ends_present = peptide_run.ends_present,
+                .collision = peptide_run.collision != 0,
                 .forms_start = @intCast(forms_start),
                 .forms_len = take,
                 .first = @intCast(forms_start),
@@ -2045,13 +2050,13 @@ pub const Iterator = struct {
         }
     }
 
-    fn readCrowdedForm(self: *Iterator, run: CrowdRun) !Form {
+    fn readCrowdedForm(self: *Iterator, peptide_run: CrowdRun) !Form {
         const crowded = &self.crowded.?;
         const large = &self.large.?;
         if (crowded.decoy_stage) {
             const record = (try large.decoy_reader.?.next()) orelse return error.PlanMismatch;
             var form = formFrom(record.value[8..]);
-            form.pair = run.target_first + std.mem.readInt(u64, record.value[0..8], .little);
+            form.pair = peptide_run.target_first + std.mem.readInt(u64, record.value[0..8], .little);
             return form;
         }
         var form = formFrom(((try large.form_reader.?.next()) orelse return error.PlanMismatch).value);
@@ -2075,28 +2080,28 @@ pub const Iterator = struct {
         self.disk_runs.clearRetainingCapacity();
     }
 
-    fn diskEntry(self: *const Iterator, run: *const Run, index: u32) Entry {
-        const form = &self.forms.items[run.forms_start + index];
-        const disk = &self.disk_runs.items[run.start];
+    fn diskEntry(self: *const Iterator, peptide_run: *const Run, index: u32) Entry {
+        const form = &self.forms.items[peptide_run.forms_start + index];
+        const disk = &self.disk_runs.items[peptide_run.start];
         var count: u64 = 0;
         for (disk.by_ends, 0..) |held, ends| count += if ((form.mask >> @intCast(ends)) & 1 != 0) held else 0;
         return .{
-            .id = self.group_id + run.first + index,
-            .role = run.role,
-            .residues = self.residuesOf(run),
+            .id = self.group_id + peptide_run.first + index,
+            .role = peptide_run.role,
+            .residues = self.residuesOf(peptide_run),
             .placement = form.placement,
             .mass = form.mass,
             .pair = if (form.pair == NO_PAIR) null else self.pair_base + form.pair,
-            .collision = run.collision,
+            .collision = peptide_run.collision,
             .occurrences = .{ .items = &.{}, .mask = form.mask, .count = @intCast(count), .slice = self, .generation = self.generation, .disk = disk },
         };
     }
 
     fn flagCollisions(self: *Iterator, target_runs: usize) void {
         if (self.order.items.len > 0) {
-            for (self.order.items) |run| self.flagCollision(run, target_runs);
+            for (self.order.items) |peptide_run| self.flagCollision(peptide_run, target_runs);
         } else {
-            for (target_runs..self.runs.items.len) |run| self.flagCollision(@intCast(run), target_runs);
+            for (target_runs..self.runs.items.len) |peptide_run| self.flagCollision(@intCast(peptide_run), target_runs);
         }
     }
 
@@ -2105,8 +2110,8 @@ pub const Iterator = struct {
         return overlap.orderFolded(self.residuesOf(a), self.residuesOf(b));
     }
 
-    fn flagCollision(self: *Iterator, run: u32, target_runs: usize) void {
-        const candidate = &self.runs.items[run];
+    fn flagCollision(self: *Iterator, peptide_run: u32, target_runs: usize) void {
+        const candidate = &self.runs.items[peptide_run];
         if (candidate.forms_len == 0) return;
         const residues = self.residuesOf(candidate);
         const exact = self.space.policy == .exact;
@@ -2120,7 +2125,7 @@ pub const Iterator = struct {
             if (target_run.forms_len == 0) continue;
             if (exact and !std.mem.eql(u8, target_residues, residues)) continue;
             candidate.collision = true;
-            self.built.collisions += if (self.large != null) self.large_runs.items[run].forms else candidate.forms_len;
+            self.built.collisions += if (self.large != null) self.large_runs.items[peptide_run].forms else candidate.forms_len;
             return;
         }
     }
@@ -2478,8 +2483,8 @@ const LargeGroup = struct {
         var bytes: [FORM_BYTES]u8 = undefined;
         _ = try self.forms.add(&.{}, &.{formBytes(&bytes, &form.placement, form.mass, form.mask)});
         if (!(self.spilled and self.with_decoy)) return;
-        const run = iterator.runs.items[self.run];
-        const decoy_placement = mirror(form.placement, run.residues_len, iterator.space.side);
+        const peptide_run = iterator.runs.items[self.run];
+        const decoy_placement = mirror(form.placement, peptide_run.residues_len, iterator.space.side);
         var key: [PLACEMENT_BYTES]u8 = undefined;
         var value: [17]u8 = undefined;
         std.mem.writeInt(u64, value[0..8], index, .little);
@@ -2570,17 +2575,17 @@ const LargeGroup = struct {
         }
     }
 
-    fn readForm(self: *LargeGroup, iterator: *const Iterator, run: Run) !Form {
+    fn readForm(self: *LargeGroup, iterator: *const Iterator, peptide_run: Run) !Form {
         if (self.decoy_stage) {
             const record = (try self.decoy_reader.?.next()).?;
             var form = formFrom(record.value[8..]);
-            form.pair = iterator.large_runs.items[run.partner].first + std.mem.readInt(u64, record.value[0..8], .little);
+            form.pair = iterator.large_runs.items[peptide_run.partner].first + std.mem.readInt(u64, record.value[0..8], .little);
             return form;
         }
         var form = formFrom((try self.form_reader.?.next()).?.value);
-        if (run.partner != NO_PARTNER) {
+        if (peptide_run.partner != NO_PARTNER) {
             const rank = (try self.rank_reader.?.next()).?;
-            form.pair = iterator.large_runs.items[run.partner].first + std.mem.readInt(u64, rank.value[0..8], .little);
+            form.pair = iterator.large_runs.items[peptide_run.partner].first + std.mem.readInt(u64, rank.value[0..8], .little);
         }
         return form;
     }
@@ -2713,13 +2718,13 @@ const CrowdRecord = struct {
     spreads: []const u8,
 
     fn parse(bytes: []const u8) CrowdRecord {
-        const run = std.mem.bytesToValue(CrowdRun, bytes[0..@sizeOf(CrowdRun)]);
-        return .{ .run = run, .residues = bytes[@sizeOf(CrowdRun)..][0..run.residues_len], .spreads = bytes[@sizeOf(CrowdRun) + run.residues_len ..] };
+        const peptide_run = std.mem.bytesToValue(CrowdRun, bytes[0..@sizeOf(CrowdRun)]);
+        return .{ .run = peptide_run, .residues = bytes[@sizeOf(CrowdRun)..][0..peptide_run.residues_len], .spreads = bytes[@sizeOf(CrowdRun) + peptide_run.residues_len ..] };
     }
 
-    fn write(out: *std.ArrayList(u8), allocator: std.mem.Allocator, run: CrowdRun, residues: []const u8, spreads: []const u8) !void {
+    fn write(out: *std.ArrayList(u8), allocator: std.mem.Allocator, peptide_run: CrowdRun, residues: []const u8, spreads: []const u8) !void {
         out.clearRetainingCapacity();
-        try out.appendSlice(allocator, std.mem.asBytes(&run));
+        try out.appendSlice(allocator, std.mem.asBytes(&peptide_run));
         try out.appendSlice(allocator, residues);
         try out.appendSlice(allocator, spreads);
     }
@@ -3136,8 +3141,8 @@ fn sortDecoyRuns(runs: []u32, order: DecoyRunOrder, depth: usize) void {
     spill.distribute(u32, runs, &tails, struct {
         order: DecoyRunOrder,
         depth: usize,
-        pub fn of(self: @This(), run: u32) usize {
-            return self.order.digit(run, self.depth);
+        pub fn of(self: @This(), peptide_run: u32) usize {
+            return self.order.digit(peptide_run, self.depth);
         }
     }{ .order = order, .depth = depth });
     var start: u32 = 0;
@@ -3189,14 +3194,14 @@ const DecoyRunOrder = struct {
     scratch: []const u8,
 
     fn residues(self: DecoyRunOrder, index: u32) []const u8 {
-        const run = self.runs[index];
-        return self.scratch[run.offset..][0..run.residues_len];
+        const peptide_run = self.runs[index];
+        return self.scratch[peptide_run.offset..][0..peptide_run.residues_len];
     }
 
     fn digit(self: DecoyRunOrder, index: u32, depth: usize) usize {
-        const run = self.runs[index];
-        if (depth >= run.residues_len) return 0;
-        return fasta.foldLetter(self.scratch[run.offset + depth]) - 'A' + 1;
+        const peptide_run = self.runs[index];
+        if (depth >= peptide_run.residues_len) return 0;
+        return fasta.foldLetter(self.scratch[peptide_run.offset + depth]) - 'A' + 1;
     }
 
     pub fn lessThan(self: DecoyRunOrder, a: *const u32, b: *const u32) bool {
@@ -3263,6 +3268,203 @@ inline fn packMarks(slots: anytype, ids: anytype, len: usize) u64 {
 }
 
 const WIDE_KEY = std.math.maxInt(u64);
+
+// --- The space job ---
+
+pub const Format = enum { tsv, count, plan };
+
+pub const Request = struct {
+    inputs: *const fasta.Inputs,
+    definition: *const Definition,
+    decoys: ?definition.Decoys.Method = null,
+    identity: ?overlap.Policy = null,
+    format: Format = .tsv,
+    scratch: *spill.Scratch,
+};
+
+pub const Summary = union(enum) { plan: Plan, built: Built };
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *fasta.Failure) !Summary {
+    const job_inputs = request.inputs;
+    if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
+    const given = request.definition;
+    if ((request.decoys != null and given.decoys != null) or (request.identity != null and given.identity != null)) return error.StatedInDefinition;
+    var set = given.*;
+    try set.fill(if (request.decoys) |method| .{ .method = method } else DEFAULT_DECOYS, request.identity orelse DEFAULT_IDENTITY);
+    if (set.decoys.?.method != .none) {
+        for (job_inputs.items()) |input| {
+            if (input.role == .decoy) return error.DecoyInputWithDecoys;
+        }
+    }
+    var built = try Space.init(allocator, &set, request.scratch);
+    defer built.deinit();
+    for (job_inputs.items(), 0..) |input, index| {
+        var opened = try fasta.open(allocator, io, job_inputs, index, .strict, null, failure);
+        defer opened.deinit();
+        built.add(&opened.reader, input.role) catch |err| {
+            failure.* = opened.stopped(index, err == error.InputTooLarge or err == error.PeptideTooLong);
+            return err;
+        };
+    }
+    return writeOutput(&built, request.format, writer) catch |err| {
+        if (built.stopped) |index| {
+            const stored = built.record(index) catch return err;
+            failure.* = .{ .input = stored.input, .record = stored.ordinal };
+        }
+        return err;
+    };
+}
+
+fn writeOutput(built: *Space, format: Format, writer: *std.Io.Writer) !Summary {
+    if (format == .plan) {
+        const planned = try built.plan();
+        try writeCounts(writer, planned, built.definition);
+        return .{ .plan = planned };
+    }
+    var entries = try built.iterator();
+    defer entries.deinit();
+    if (format == .tsv) try writeTable(&entries, writer);
+    const totals = try entries.finish();
+    if (format == .count) try writeCounts(writer, totals, built.definition);
+    return .{ .built = totals };
+}
+
+fn writeCounts(writer: *std.Io.Writer, counts: anytype, set: *const Definition) !void {
+    try writer.print("records={d}\tresidues={d}\toccurrences={d}\tskipped={d}\tpeptidoforms={d}", .{
+        counts.records, counts.residues, counts.occurrences, counts.skipped, counts.peptidoforms,
+    });
+    if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
+    if (@TypeOf(counts) == Built) try writer.print("\ttargets={d}\tdecoys={d}\tcollisions={d}", .{ counts.targets, counts.decoys, counts.collisions });
+    try writer.writeByte('\n');
+}
+
+const TABLE_HEADER = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
+
+fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
+    const digits = digest.decimalLength(value);
+    digest.writeDecimal(try writer.writableSlice(digits), value);
+}
+
+fn writeTable(entries: *Iterator, writer: *std.Io.Writer) !void {
+    const built = entries.space;
+    var wrote_header = false;
+    var spread: Spread = undefined;
+    var last: ?Occurrences = null;
+    while (try entries.next()) |entry| {
+        if (!wrote_header) {
+            try writeTableHead(built, writer);
+            wrote_header = true;
+        }
+        const occurrences = entry.occurrences;
+        if (last == null or !last.?.same(occurrences)) {
+            spread = occurrences.spread();
+            last = occurrences;
+        }
+        const bound = ROW_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + spread.holder.identifier.len;
+        if (bound <= writer.buffer.len) {
+            writer.advance(renderRow(built, entry, spread, try writer.writableSliceGreedy(bound)));
+        } else {
+            try writeRow(built, entry, spread, writer);
+        }
+    }
+    if (!wrote_header) try writeTableHead(built, writer);
+}
+
+fn writeTableHead(built: *const Space, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try definition.writeLine(built.definition, writer);
+    try writer.writeAll(TABLE_HEADER);
+}
+
+const ROW_FIELDS_BYTES = 9 * digest.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t1".len + "target,contaminant,entrapment,decoy".len + 16;
+
+fn renderRow(built: *const Space, entry: Entry, spread: Spread, out: []u8) usize {
+    var at = putDecimal(out, 0, entry.id);
+    at = put(out, at, if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
+    at += mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, out[at..]);
+    out[at] = '\t';
+    at += 1;
+    at += mass.renderDaltons(entry.mass, out[at..]);
+    out[at] = '\t';
+    at += 1;
+    if (entry.pair) |pair| at = putDecimal(out, at, pair);
+    at = put(out, at, if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, spread.records);
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, entry.occurrences.len());
+    out[at] = '\t';
+    at += 1;
+    at = put(out, at, SOURCE_TEXT[spread.sources.bits.mask]);
+    const holder = spread.holder;
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, holder.input);
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, holder.ordinal);
+    out[at] = '\t';
+    at = put(out, at + 1, holder.identifier);
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, spread.first.start);
+    out[at] = '\t';
+    at = putDecimal(out, at + 1, spread.first.end);
+    out[at] = '\n';
+    return at + 1;
+}
+
+const SOURCE_TEXT = blk: {
+    const roles = std.enums.values(fasta.Role);
+    var texts: [1 << roles.len][]const u8 = undefined;
+    for (&texts, 0..) |*text, mask| {
+        var joined: []const u8 = "";
+        for (roles) |role| {
+            var set: std.EnumSet(fasta.Role) = .{};
+            set.bits.mask = mask;
+            if (!set.contains(role)) continue;
+            joined = if (joined.len == 0) @tagName(role) else joined ++ "," ++ @tagName(role);
+        }
+        text.* = joined;
+    }
+    break :blk texts;
+};
+
+inline fn put(out: []u8, at: usize, bytes: []const u8) usize {
+    digest.copyShort(out[at..][0..bytes.len], bytes);
+    return at + bytes.len;
+}
+
+inline fn putDecimal(out: []u8, at: usize, value: usize) usize {
+    const len = digest.decimalLength(value);
+    digest.writeDecimal(out[at..][0..len], value);
+    return at + len;
+}
+
+fn writeRow(built: *const Space, entry: Entry, spread: Spread, writer: *std.Io.Writer) !void {
+    try writeDecimal(writer, entry.id);
+    try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
+    try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, writer);
+    try writer.writeByte('\t');
+    try mass.formatDaltons(entry.mass, writer);
+    try writer.writeByte('\t');
+    if (entry.pair) |pair| try writeDecimal(writer, pair);
+    try writer.writeAll(if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
+    try writer.writeByte('\t');
+    try writeDecimal(writer, spread.records);
+    try writer.writeByte('\t');
+    try writeDecimal(writer, entry.occurrences.len());
+    try writer.writeByte('\t');
+    try writer.writeAll(SOURCE_TEXT[spread.sources.bits.mask]);
+    const holder = spread.holder;
+    try writer.writeByte('\t');
+    try writeDecimal(writer, holder.input);
+    try writer.writeByte('\t');
+    try writeDecimal(writer, holder.ordinal);
+    try writer.writeByte('\t');
+    try writer.writeAll(holder.identifier);
+    try writer.writeByte('\t');
+    try writeDecimal(writer, spread.first.start);
+    try writer.writeByte('\t');
+    try writeDecimal(writer, spread.first.end);
+    try writer.writeByte('\n');
+}
 
 // --- Tests ---
 
@@ -3806,4 +4008,45 @@ test "[property] - [search space]: a peptidoform renders the same into a slice a
             try std.testing.expectEqualStrings(marked.written(), rendered.items[0..len]);
         }
     }
+}
+
+test "[property] - [search space job]: a row renders the same into one slice as a field at a time" {
+    const allocator = std.testing.allocator;
+    const set = try definition.init(.{
+        .rule = try rules.resolve("trypsin"),
+        .missed = 2,
+        .modifications = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" } },
+        .max_variable = 2,
+    }, null);
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var built = try Space.init(allocator, &set, &scratch);
+    defer built.deinit();
+    const roles = [_]struct { fasta.Role, []const u8 }{
+        .{ .target, ">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>beta\nAAMKLLCGRPEPTIDEK\n" },
+        .{ .contaminant, ">contaminant_with_a_long_identifier_that_runs_on_and_on_and_on\nMKCLLAGEPK\n" },
+        .{ .entrapment, ">trap\nPEPTIDEKMCMR\n" },
+    };
+    for (roles) |input| {
+        var source = std.Io.Reader.fixed(input[1]);
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, input[0]);
+    }
+    var entries = try built.iterator();
+    defer entries.deinit();
+    var rendered: std.ArrayList(u8) = .empty;
+    defer rendered.deinit(allocator);
+    var rows: usize = 0;
+    while (try entries.next()) |entry| {
+        const spread = entry.occurrences.spread();
+        try rendered.resize(allocator, ROW_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + spread.holder.identifier.len);
+        const len = renderRow(&built, entry, spread, rendered.items);
+        var fields: std.Io.Writer.Allocating = .init(allocator);
+        defer fields.deinit();
+        try writeRow(&built, entry, spread, &fields.writer);
+        try std.testing.expectEqualStrings(fields.written(), rendered.items[0..len]);
+        rows += 1;
+    }
+    try std.testing.expect(rows > 20);
 }

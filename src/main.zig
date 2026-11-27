@@ -330,14 +330,6 @@ pub const command = struct {
         scratch_path: [std.fs.max_path_bytes]u8 = undefined,
     };
 
-    pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, input: u16, diagnostic: ?*Diagnostic) !fasta.Opened {
-        return fasta.openPath(allocator, io, path, input, .strict) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            describeInput(.{ .input = 0, .cause = err }, path, diagnostic);
-            return error.InputOpenFailed;
-        };
-    }
-
     pub fn scratchPlace(parent: []const u8, in_memory: bool) spill.Place {
         return if (in_memory) .memory else .{ .disk = parent };
     }
@@ -1267,10 +1259,6 @@ pub const space_command = struct {
     const definition = zpx.definition;
     const overlap = zpx.overlap;
     const fasta = zpx.fasta;
-    const mass = zpx.mass;
-    const mods = zpx.mods;
-    const digest = zpx.digest;
-    const rules = zpx.rules;
     const space = zpx.space;
     const spill = zpx.spill;
 
@@ -1292,49 +1280,29 @@ pub const space_command = struct {
         while (args.next()) |arg| {
             if (!try request.take(arg, args)) try set.take(arg, args, diagnostic);
         }
-        const parsed_request = try set.finish(allocator, io, &owned_definition, .set, diagnostic);
+        _ = try set.finish(allocator, io, &owned_definition, .set, diagnostic);
 
         if (request.targets == 0) return error.MissingInput;
         if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
-        const parsed = &owned_definition.?;
-        if (parsed_request.from_file) {
-            const stated = [_]struct { bool, []const u8 }{
-                .{ request.decoys != null and parsed.decoys != null, "--decoys" },
-                .{ request.identity != null and parsed.identity != null, "--identity" },
-            };
-            for (stated) |option| if (option[0]) {
-                if (diagnostic) |detail| detail.value = option[1];
-                return error.StatedInDefinition;
-            };
-        }
-        try parsed.fill(if (request.decoys) |method| .{ .method = method } else space.DEFAULT_DECOYS, request.identity orelse space.DEFAULT_IDENTITY);
-
         var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, request.in_memory));
         defer scratch.deinit();
-        var built = try space.Space.init(allocator, parsed, &scratch);
-        defer built.deinit();
-        for (request.inputs.items(), 0..) |input, index| {
-            var opened = try command.openInput(allocator, io, input.path, @intCast(index), diagnostic);
-            defer opened.deinit();
-            built.add(&opened.reader, input.role) catch |err| {
-                if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(opened.stopped(index, err == error.InputTooLarge or err == error.PeptideTooLong), request.inputs.items(), diagnostic);
-                return err;
+        var failure: fasta.Failure = .{};
+        const job = space.Request{
+            .inputs = &request.inputs,
+            .definition = &owned_definition.?,
+            .decoys = request.decoys,
+            .identity = request.identity,
+            .format = request.format orelse .tsv,
+            .scratch = &scratch,
+        };
+        _ = space.run(allocator, io, job, writer, &failure) catch |err| {
+            if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, request.inputs.items(), diagnostic);
+            if (err == error.StatedInDefinition) if (diagnostic) |detail| {
+                detail.value = if (request.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
             };
-        }
-
-        const format = request.format orelse .tsv;
-        if (format == .plan) {
-            const planned = built.plan() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
-            return writeCounts(writer, planned, parsed);
-        }
-        var entries = built.iterator() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
-        defer entries.deinit();
-        if (format == .count) {
-            const totals = entries.finish() catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
-            return writeCounts(writer, totals, parsed);
-        }
-        writeTable(&entries, writer) catch |err| return describe(&built, &scratch, &request.inputs, err, diagnostic);
+            return err;
+        };
     }
 
     const HELP_TEXT =
@@ -1365,26 +1333,11 @@ pub const space_command = struct {
         "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
         "Output from a failed command may be partial and must be discarded.\n";
 
-    const Format = enum { tsv, count, plan };
-
-    fn describe(built: *space.Space, scratch: *const spill.Scratch, job_inputs: *const fasta.Inputs, err: anyerror, diagnostic: ?*command.Diagnostic) anyerror {
-        if (err == error.ScratchFailed) {
-            command.describeScratch(scratch, diagnostic);
-            return err;
-        }
-        if (built.stopped) |index| if (diagnostic) |detail| {
-            const stored = built.record(index) catch return err;
-            detail.source = job_inputs.items()[stored.input].path;
-            detail.record = stored.ordinal;
-        };
-        return err;
-    }
-
     const Request = struct {
         inputs: fasta.Inputs = .{},
         decoys: ?definition.Decoys.Method = null,
         identity: ?overlap.Policy = null,
-        format: ?Format = null,
+        format: ?space.Format = null,
         targets: usize = 0,
         in_memory: bool = false,
 
@@ -1398,7 +1351,7 @@ pub const space_command = struct {
                 self.identity = std.meta.stringToEnum(overlap.Policy, try args.requireValue()) orelse return error.InvalidIdentity;
             } else if (std.mem.eql(u8, arg, "--format")) {
                 if (self.format != null) return error.RepeatedOption;
-                self.format = std.meta.stringToEnum(Format, try args.requireValue()) orelse return error.InvalidFormat;
+                self.format = std.meta.stringToEnum(space.Format, try args.requireValue()) orelse return error.InvalidFormat;
             } else if (std.mem.eql(u8, arg, "--in-memory")) {
                 if (self.in_memory) return error.RepeatedOption;
                 self.in_memory = true;
@@ -1409,184 +1362,6 @@ pub const space_command = struct {
             return true;
         }
     };
-
-    fn writeCounts(writer: *std.Io.Writer, counts: anytype, set: *const definition.Definition) !void {
-        try writer.print("records={d}\tresidues={d}\toccurrences={d}\tskipped={d}\tpeptidoforms={d}", .{
-            counts.records, counts.residues, counts.occurrences, counts.skipped, counts.peptidoforms,
-        });
-        if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
-        if (@TypeOf(counts) == space.Built) try writer.print("\ttargets={d}\tdecoys={d}\tcollisions={d}", .{ counts.targets, counts.decoys, counts.collisions });
-        try writer.writeByte('\n');
-    }
-
-    const TABLE_HEADER = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
-
-    fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
-        const digits = digest.decimalLength(value);
-        digest.writeDecimal(try writer.writableSlice(digits), value);
-    }
-
-    fn writeTable(entries: *space.Iterator, writer: *std.Io.Writer) !void {
-        const built = entries.space;
-        var wrote_header = false;
-        var spread: space.Spread = undefined;
-        var last: ?space.Occurrences = null;
-        while (try entries.next()) |entry| {
-            if (!wrote_header) {
-                try writeTableHead(built, writer);
-                wrote_header = true;
-            }
-            const occurrences = entry.occurrences;
-            if (last == null or !last.?.same(occurrences)) {
-                spread = occurrences.spread();
-                last = occurrences;
-            }
-            const bound = ROW_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + spread.holder.identifier.len;
-            if (bound <= writer.buffer.len) {
-                writer.advance(renderRow(built, entry, spread, try writer.writableSliceGreedy(bound)));
-            } else {
-                try writeRow(built, entry, spread, writer);
-            }
-        }
-        if (!wrote_header) try writeTableHead(built, writer);
-    }
-
-    fn writeTableHead(built: *const space.Space, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try definition.writeLine(built.definition, writer);
-        try writer.writeAll(TABLE_HEADER);
-    }
-
-    const ROW_FIELDS_BYTES = 9 * digest.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t1".len + "target,contaminant,entrapment,decoy".len + 16;
-
-    fn renderRow(built: *const space.Space, entry: space.Entry, spread: space.Spread, out: []u8) usize {
-        var at = putDecimal(out, 0, entry.id);
-        at = put(out, at, if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
-        at += mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, out[at..]);
-        out[at] = '\t';
-        at += 1;
-        at += mass.renderDaltons(entry.mass, out[at..]);
-        out[at] = '\t';
-        at += 1;
-        if (entry.pair) |pair| at = putDecimal(out, at, pair);
-        at = put(out, at, if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
-        out[at] = '\t';
-        at = putDecimal(out, at + 1, spread.records);
-        out[at] = '\t';
-        at = putDecimal(out, at + 1, entry.occurrences.len());
-        out[at] = '\t';
-        at += 1;
-        at = put(out, at, SOURCE_TEXT[spread.sources.bits.mask]);
-        const holder = spread.holder;
-        out[at] = '\t';
-        at = putDecimal(out, at + 1, holder.input);
-        out[at] = '\t';
-        at = putDecimal(out, at + 1, holder.ordinal);
-        out[at] = '\t';
-        at = put(out, at + 1, holder.identifier);
-        out[at] = '\t';
-        at = putDecimal(out, at + 1, spread.first.start);
-        out[at] = '\t';
-        at = putDecimal(out, at + 1, spread.first.end);
-        out[at] = '\n';
-        return at + 1;
-    }
-
-    const SOURCE_TEXT = blk: {
-        const roles = std.enums.values(fasta.Role);
-        var texts: [1 << roles.len][]const u8 = undefined;
-        for (&texts, 0..) |*text, mask| {
-            var joined: []const u8 = "";
-            for (roles) |role| {
-                var set: std.EnumSet(fasta.Role) = .{};
-                set.bits.mask = mask;
-                if (!set.contains(role)) continue;
-                joined = if (joined.len == 0) @tagName(role) else joined ++ "," ++ @tagName(role);
-            }
-            text.* = joined;
-        }
-        break :blk texts;
-    };
-
-    inline fn put(out: []u8, at: usize, bytes: []const u8) usize {
-        digest.copyShort(out[at..][0..bytes.len], bytes);
-        return at + bytes.len;
-    }
-
-    inline fn putDecimal(out: []u8, at: usize, value: usize) usize {
-        const len = digest.decimalLength(value);
-        digest.writeDecimal(out[at..][0..len], value);
-        return at + len;
-    }
-
-    fn writeRow(built: *const space.Space, entry: space.Entry, spread: space.Spread, writer: *std.Io.Writer) !void {
-        try writeDecimal(writer, entry.id);
-        try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
-        try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, writer);
-        try writer.writeByte('\t');
-        try mass.formatDaltons(entry.mass, writer);
-        try writer.writeByte('\t');
-        if (entry.pair) |pair| try writeDecimal(writer, pair);
-        try writer.writeAll(if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
-        try writer.writeByte('\t');
-        try writeDecimal(writer, spread.records);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, entry.occurrences.len());
-        try writer.writeByte('\t');
-        try writer.writeAll(SOURCE_TEXT[spread.sources.bits.mask]);
-        const holder = spread.holder;
-        try writer.writeByte('\t');
-        try writeDecimal(writer, holder.input);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, holder.ordinal);
-        try writer.writeByte('\t');
-        try writer.writeAll(holder.identifier);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, spread.first.start);
-        try writer.writeByte('\t');
-        try writeDecimal(writer, spread.first.end);
-        try writer.writeByte('\n');
-    }
-
-    test "[property] - [space command]: a row renders the same into one slice as a field at a time" {
-        const allocator = std.testing.allocator;
-        const set = try definition.init(.{
-            .rule = try rules.resolve("trypsin"),
-            .missed = 2,
-            .modifications = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" } },
-            .max_variable = 2,
-        }, null);
-        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
-        defer scratch.deinit();
-        var built = try space.Space.init(allocator, &set, &scratch);
-        defer built.deinit();
-        const roles = [_]struct { fasta.Role, []const u8 }{
-            .{ .target, ">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>beta\nAAMKLLCGRPEPTIDEK\n" },
-            .{ .contaminant, ">contaminant_with_a_long_identifier_that_runs_on_and_on_and_on\nMKCLLAGEPK\n" },
-            .{ .entrapment, ">trap\nPEPTIDEKMCMR\n" },
-        };
-        for (roles) |input| {
-            var source = std.Io.Reader.fixed(input[1]);
-            var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-            defer reader.deinit();
-            try built.add(&reader, input[0]);
-        }
-        var entries = try built.iterator();
-        defer entries.deinit();
-        var rendered: std.ArrayList(u8) = .empty;
-        defer rendered.deinit(allocator);
-        var rows: usize = 0;
-        while (try entries.next()) |entry| {
-            const spread = entry.occurrences.spread();
-            try rendered.resize(allocator, ROW_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + spread.holder.identifier.len);
-            const len = renderRow(&built, entry, spread, rendered.items);
-            var fields: std.Io.Writer.Allocating = .init(allocator);
-            defer fields.deinit();
-            try writeRow(&built, entry, spread, &fields.writer);
-            try std.testing.expectEqualStrings(fields.written(), rendered.items[0..len]);
-            rows += 1;
-        }
-        try std.testing.expect(rows > 20);
-    }
 };
 
 // --- Tests ---

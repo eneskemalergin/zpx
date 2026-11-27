@@ -1,6 +1,6 @@
 # Zig library
 
-The `zpx` executable is one client of the `zpx` Zig package. Its command modules parse arguments, open the files a command names, and write its output; `main.zig` prints the diagnostics and sets the exit status. The jobs they run (for example digest, rules, decoy, check, and space) are package modules, so a program can call them directly, and `space` hands each entry back as a value instead of a table row.
+The `zpx` executable is one client of the `zpx` Zig package. Its command modules parse arguments and read the rule and definition files a command names; `main.zig` prints the diagnostics and sets the exit status. The jobs they run (for example digest, rules, decoy, check, and space) are package modules that open their inputs and write their output, so a program can call them directly, and `space` hands each entry back as a value instead of a table row.
 
 ```mermaid
 flowchart TB

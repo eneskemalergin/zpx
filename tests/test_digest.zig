@@ -15,6 +15,7 @@ const rules = @import("zpx").rules;
 const definition = @import("zpx").definition;
 const mods = @import("zpx").mods;
 const ResidueSet = @import("zpx").fasta.Set;
+const oracle = @import("oracle");
 const rules_command = @import("main").rules_command;
 const mass = @import("zpx").mass;
 
@@ -2233,57 +2234,6 @@ test "[integration] - [custom rule]: compiles after and before residue programs"
     try std.testing.expectEqualStrings("custom", before.canonical_id);
 }
 
-fn oracleSites(rule: rules.Rule, sequence: []const u8, out: []usize) usize {
-    var count: usize = 0;
-    var bond: usize = 1;
-    while (bond < sequence.len) : (bond += 1) {
-        const site = switch (rule) {
-            .no_cleavage => false,
-            .pockets => |pockets| switch (pockets.direction) {
-                .after => setHas(pockets.cut, sequence[bond - 1]) and !setHas(pockets.restrict, sequence[bond]),
-                .before => setHas(pockets.cut, sequence[bond]) and !setHas(pockets.restrict, sequence[bond]),
-            },
-            .context => |context| oracleContext(context, sequence, bond),
-        };
-        if (site) {
-            out[count] = bond;
-            count += 1;
-        }
-    }
-    return count;
-}
-
-fn oracleContext(rule: rules.ContextRule, sequence: []const u8, bond: usize) bool {
-    for (rule.reject) |pattern| {
-        if (oraclePattern(pattern, sequence, bond)) return false;
-    }
-    alternatives: for (rule.alternatives) |alternative| {
-        if (!oraclePattern(alternative.match, sequence, bond)) continue;
-        for (alternative.reject) |pattern| {
-            if (oraclePattern(pattern, sequence, bond)) continue :alternatives;
-        }
-        return true;
-    }
-    return false;
-}
-
-fn oraclePattern(pattern: rules.Pattern, sequence: []const u8, bond: usize) bool {
-    if (pattern.before.len > bond or pattern.after.len > sequence.len - bond) return false;
-    if (pattern.anchor == .start and pattern.before.len != bond) return false;
-    for (pattern.before, 0..) |set, distance| {
-        if (!setHas(set, sequence[bond - 1 - distance])) return false;
-    }
-    for (pattern.after, 0..) |set, distance| {
-        if (!setHas(set, sequence[bond + distance])) return false;
-    }
-    return true;
-}
-
-fn setHas(set: ResidueSet, byte: u8) bool {
-    if (byte < 'A' or byte > 'Z') return false;
-    return (set.bits >> @intCast(byte - 64)) & 1 == 1;
-}
-
 fn ruleLetters(rule: rules.Rule, letters: *[26]u8) []const u8 {
     var seen = ResidueSet{};
     rule.forEachSet(&seen, struct {
@@ -2293,7 +2243,7 @@ fn ruleLetters(rule: rules.Rule, letters: *[26]u8) []const u8 {
     }.add);
     var len: usize = 0;
     for ('A'..'Z' + 1) |letter| {
-        if (setHas(seen, @intCast(letter))) {
+        if (oracle.setHas(seen, @intCast(letter))) {
             letters[len] = @intCast(letter);
             len += 1;
         }
@@ -2320,7 +2270,7 @@ test "[property] - [every profile]: sites match the definition on random sequenc
                 else
                     'A' + random.uintLessThan(u8, 26);
             }
-            const want = oracleSites(profile.rule, sequence[0..len], &expected);
+            const want = oracle.sites(profile.rule, sequence[0..len], &expected);
             const got = findSites(profile.rule, sequence[0..len], &actual);
             std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]) catch |err| {
                 std.debug.print("profile {s}, sequence {s}\n", .{ name, sequence[0..len] });
@@ -2841,8 +2791,8 @@ test "[property] - [rule comparison]: rows are the bonds where exactly one rule'
         var first_only: usize = 0;
         var second_only: usize = 0;
         for (sequences, lengths, 0..) |sequence, length, record| {
-            const a = oracleSites(first.rule, sequence[0..length], &first_sites);
-            const b = oracleSites(second.rule, sequence[0..length], &second_sites);
+            const a = oracle.sites(first.rule, sequence[0..length], &first_sites);
+            const b = oracle.sites(second.rule, sequence[0..length], &second_sites);
             for (1..@max(length, 1)) |bond| {
                 const in_first = std.mem.indexOfScalar(usize, first_sites[0..a], bond) != null;
                 const in_second = std.mem.indexOfScalar(usize, second_sites[0..b], bond) != null;
@@ -2913,7 +2863,7 @@ fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
     var expected: [MAX_FUZZ_SEQUENCE]usize = undefined;
     var actual: [MAX_FUZZ_SEQUENCE]usize = undefined;
     const rule = owned.profile().rule;
-    const want = oracleSites(rule, sequence, &expected);
+    const want = oracle.sites(rule, sequence, &expected);
     try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..findSites(rule, sequence, &actual)]);
 }
 
