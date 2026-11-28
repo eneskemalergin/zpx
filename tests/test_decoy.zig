@@ -699,10 +699,16 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
     try std.testing.expect(found);
 }
 
-test "[unit] - [decoy job]: rejects unusable tags and rules without one cleavage side" {
+test "[unit] - [decoy job]: rejects unusable tags, naming each, and rules without one cleavage side" {
     var buffer: [64]u8 = undefined;
+    const trypsin = try rules.resolve("trypsin");
     for ([_][]const u8{ "", "rev ", "a\tb", "x\x01" }) |tag| {
-        try std.testing.expectError(error.InvalidTag, runJob(">P1\nAK\n", .{ .tag = tag }, .interleaved, &buffer));
+        var failure: Failure = .{};
+        try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .tag = tag }, .interleaved, &buffer, &failure));
+        try std.testing.expectEqualStrings(tag, failure.value.?);
+        failure = .{};
+        try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .entrapment = .{ .copies = 1, .rule = trypsin, .tag = tag } }, .interleaved, &buffer, &failure));
+        try std.testing.expectEqualStrings(tag, failure.value.?);
     }
     try std.testing.expectError(error.RuleWithoutCleavageSide, runJob(">P1\nAK\n", .{ .method = .{ .@"pseudo-reverse" = try rules.resolve("formic-acid") } }, .interleaved, &buffer));
 }
@@ -741,9 +747,9 @@ test "[integration] - [decoy command]: every method and order matches its review
 test "[failure] - [decoy command]: rejects requests that do not fit the method" {
     const cases = [_]struct { args: []const []const u8, err: anyerror }{
         .{ .args = &.{}, .err = error.MissingInput },
-        .{ .args = &.{ FIXTURE_PATH, "--method", "decoy" }, .err = error.InvalidMethod },
-        .{ .args = &.{ FIXTURE_PATH, "--order", "random" }, .err = error.InvalidOrder },
-        .{ .args = &.{ FIXTURE_PATH, "--tagged", "skip" }, .err = error.InvalidTaggedPolicy },
+        .{ .args = &.{ FIXTURE_PATH, "--method", "decoy" }, .err = error.InvalidChoice },
+        .{ .args = &.{ FIXTURE_PATH, "--order", "random" }, .err = error.InvalidChoice },
+        .{ .args = &.{ FIXTURE_PATH, "--tagged", "skip" }, .err = error.InvalidChoice },
         .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin" }, .err = error.UnexpectedDecoyRule },
         .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse" }, .err = error.MissingDecoyRule },
         .{ .args = &.{ FIXTURE_PATH, "--seed", "1" }, .err = error.SeedWithoutShuffle },
@@ -756,12 +762,12 @@ test "[failure] - [decoy command]: rejects requests that do not fit the method" 
         .{ .args = &.{ FIXTURE_PATH, "--method", "reverse-switch", "--digest", "trypsin", "--cut-after", "K" }, .err = error.ConflictingProfileRule },
         .{ .args = &.{ FIXTURE_PATH, "--mass", "1:2" }, .err = error.UnknownOption },
         .{ .args = &.{ FIXTURE_PATH, "--contaminants", "-", "--decoy-input", "-" }, .err = error.RepeatedStandardInput },
-        .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "maybe" }, .err = error.InvalidValue },
+        .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "maybe" }, .err = error.InvalidChoice },
         .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "no", "--contaminant-decoys", "yes" }, .err = error.RepeatedOption },
         .{ .args = &.{ FIXTURE_PATH, "--contaminants" }, .err = error.MissingOptionValue },
         .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "0" }, .err = error.InvalidEntrapmentCopies },
         .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "17" }, .err = error.InvalidEntrapmentCopies },
-        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "0_2" }, .err = error.InvalidEntrapmentCopies },
+        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "0_2" }, .err = error.InvalidValue },
         .{ .args = &.{ FIXTURE_PATH, "--entrapment-copies", "1" }, .err = error.MissingDecoyRule },
         .{ .args = &.{ FIXTURE_PATH, "--entrapment-tag", "e_" }, .err = error.EntrapmentTagWithoutCopies },
         .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "1", "--entrapment-tag", "e e" }, .err = error.InvalidTag },

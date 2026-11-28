@@ -7,10 +7,13 @@
 //!   failure a job stopped on, and exits: 0 success, 1 failure, 2 usage error, 3 when `check`
 //!   logs a problem, 141 when the reader closes standard output early. The library's catalog
 //!   (`zpx.failure`) gives each error its text and its status.
-//! - Arguments: the argument cursor every command parses with, and the exit statuses.
+//! - Arguments: the argument cursor, the exit statuses, and one parser. A command states its
+//!   grammar as a table: each option's name, how its value parses (a flag, text, a number, one
+//!   of an enum's names, daltons, a range), and the field it fills, and its positional; `parse`
+//!   walks the arguments once against it and names the argument of any syntax error.
 //! - Shared options: what every command shares: the scratch place on disk or in memory, the
-//!   rule and set options, and reading rule and definition files, whose place and position a
-//!   failure names.
+//!   rule, role, and set option tables, and reading rule and definition files, whose place and
+//!   position a failure names.
 //! - One part per command, `zpx digest`, `rules`, `decoy`, `check`, `mods`, and `space`: each
 //!   parses its arguments into its job's library call and writes what the job returns. `check`
 //!   reads its inputs leniently; `space` writes the table, its counts, or its plan.
@@ -136,6 +139,11 @@ fn exitStatus(err: anyerror) cli.Status {
 // --- Arguments ---
 
 pub const cli = struct {
+    const definition = zpx.definition;
+    const fasta = zpx.fasta;
+    const mass = zpx.mass;
+    const mods = zpx.mods;
+
     pub const Status = enum(u8) {
         success = 0,
         failure = 1,
@@ -192,6 +200,160 @@ pub const cli = struct {
             if (self.next() != null) return error.UnexpectedArgument;
         }
     };
+
+    pub const Value = union(enum) {
+        flag,
+        text,
+        texts,
+        number,
+        choice: type,
+        daltons,
+        signed_daltons,
+        length,
+        mass,
+        declaration: mods.Kind,
+        input: fasta.Role,
+    };
+
+    pub const Option = struct { name: []const u8, value: Value, field: []const u8 };
+
+    pub const Grammar = struct { options: []const Option, positional: ?Option = null, required: bool = false };
+
+    pub fn within(comptime prefix: []const u8, comptime options: []const Option) [options.len]Option {
+        var result: [options.len]Option = undefined;
+        for (options, &result) |option, *out| {
+            out.* = option;
+            out.field = prefix ++ "." ++ option.field;
+        }
+        return result;
+    }
+
+    pub fn parse(comptime grammar: Grammar, allocator: std.mem.Allocator, args: *Args, request: anytype, failure: *Failure) !void {
+        var positionals: usize = 0;
+        while (args.next()) |arg| {
+            if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
+                if (!try takeOption(grammar.options, allocator, arg, args, request, failure)) {
+                    failure.value = arg;
+                    return error.UnknownOption;
+                }
+                continue;
+            }
+            const positional = grammar.positional orelse {
+                failure.value = arg;
+                return error.UnexpectedArgument;
+            };
+            const slot = fieldPtr(request, positional.field);
+            switch (positional.value) {
+                .text => {
+                    if (slot.* != null) {
+                        failure.value = arg;
+                        return error.UnexpectedArgument;
+                    }
+                    slot.* = arg;
+                },
+                .input => |role| try slot.add(.{ .path = arg, .role = role }),
+                else => comptime unreachable,
+            }
+            positionals += 1;
+        }
+        if (grammar.required and positionals == 0) return error.MissingInput;
+    }
+
+    fn takeOption(comptime options: []const Option, allocator: std.mem.Allocator, arg: []const u8, args: *Args, request: anytype, failure: *Failure) !bool {
+        inline for (options) |option| {
+            if (std.mem.eql(u8, arg, option.name)) {
+                try take(option, allocator, args, fieldPtr(request, option.field), failure);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn take(comptime option: Option, allocator: std.mem.Allocator, args: *Args, slot: anytype, failure: *Failure) !void {
+        switch (option.value) {
+            .flag => {
+                if (slot.*) return repeated(option, failure);
+                slot.* = true;
+                return;
+            },
+            .texts => return slot.append(allocator, try valueOf(option, args, failure)),
+            .declaration => |kind| return slot.append(allocator, .{ .kind = kind, .text = try valueOf(option, args, failure) }),
+            .input => |role| return slot.add(.{ .path = try valueOf(option, args, failure), .role = role }),
+            else => {},
+        }
+        if (slot.* != null) return repeated(option, failure);
+        const text = try valueOf(option, args, failure);
+        errdefer failure.* = .{ .option = option.name, .value = text, .message = comptime accepted(option.value) };
+        slot.* = switch (option.value) {
+            .text => text,
+            .number => saturate(@typeInfo(@TypeOf(slot.*)).optional.child, try parseDecimal(u64, text)),
+            .choice => |Choice| std.meta.stringToEnum(Choice, text) orelse return error.InvalidChoice,
+            .daltons => mass.parseDaltons(text) catch return error.InvalidDaltons,
+            .signed_daltons => mass.parseSignedDaltons(text) catch return error.InvalidDaltons,
+            .length => try parseLength(text),
+            .mass => try parseMass(text),
+            else => comptime unreachable,
+        };
+    }
+
+    fn valueOf(comptime option: Option, args: *Args, failure: *Failure) error{MissingOptionValue}![]const u8 {
+        return args.next() orelse {
+            failure.value = option.name;
+            return error.MissingOptionValue;
+        };
+    }
+
+    fn repeated(comptime option: Option, failure: *Failure) error{RepeatedOption} {
+        failure.value = option.name;
+        return error.RepeatedOption;
+    }
+
+    fn accepted(comptime value: Value) ?[]const u8 {
+        const Choice = switch (value) {
+            .choice => |Choice| Choice,
+            else => return null,
+        };
+        const names = std.meta.fieldNames(Choice);
+        var text: []const u8 = "expected " ++ names[0];
+        for (names[1..], 1..) |name, index| text = text ++ (if (names.len == 2) " or " else if (index + 1 == names.len) ", or " else ", ") ++ name;
+        return text;
+    }
+
+    fn saturate(comptime T: type, number: u64) T {
+        return std.math.cast(T, number) orelse std.math.maxInt(T);
+    }
+
+    fn FieldOf(comptime T: type, comptime path: []const u8) type {
+        const dot = std.mem.indexOfScalar(u8, path, '.') orelse return @FieldType(T, path);
+        return FieldOf(@FieldType(T, path[0..dot]), path[dot + 1 ..]);
+    }
+
+    fn fieldPtr(base: anytype, comptime path: []const u8) *FieldOf(@TypeOf(base.*), path) {
+        const dot = comptime std.mem.indexOfScalar(u8, path, '.');
+        if (dot) |at| return fieldPtr(&@field(base, path[0..at]), path[at + 1 ..]);
+        return &@field(base, path);
+    }
+
+    pub fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
+        if (text.len == 0) return error.InvalidValue;
+        for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidValue;
+        return std.fmt.parseUnsigned(T, text, 10) catch error.InvalidValue;
+    }
+
+    fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
+        const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidMass;
+        const min = try mass.parseDaltons(text[0..colon]);
+        const max: ?mass.Mass = if (colon + 1 == text.len) null else try mass.parseDaltons(text[colon + 1 ..]);
+        return .{ .min = min, .max = max };
+    }
+
+    fn parseLength(text: []const u8) error{InvalidLength}!definition.Length {
+        const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidLength;
+        if (colon == 0) return error.InvalidLength;
+        const min = parseDecimal(usize, text[0..colon]) catch return error.InvalidLength;
+        const max = if (colon + 1 == text.len) null else parseDecimal(usize, text[colon + 1 ..]) catch return error.InvalidLength;
+        return .{ .min = min, .max = max };
+    }
 };
 
 // --- Shared options ---
@@ -199,9 +361,7 @@ pub const cli = struct {
 pub const command = struct {
     const digest = zpx.digest;
     const definition = zpx.definition;
-    const fasta = zpx.fasta;
     const mass = zpx.mass;
-    const mods = zpx.mods;
     const rules = zpx.rules;
     const spill = zpx.spill;
 
@@ -209,17 +369,11 @@ pub const command = struct {
         return if (in_memory) .memory else .{ .disk = parent };
     }
 
-    pub fn parseInspection(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        args: *cli.Args,
-        owned: *?definition.Definition,
-        failure: *Failure,
-    ) !Request {
-        var options = SetOptions{};
-        while (args.next()) |arg| try options.take(arg, args, failure);
-        return options.finish(allocator, io, owned, .inspection, failure);
-    }
+    pub const ROLE_OPTIONS = [_]cli.Option{
+        .{ .name = "--contaminants", .value = .{ .input = .contaminant }, .field = "inputs" },
+        .{ .name = "--entrapment", .value = .{ .input = .entrapment }, .field = "inputs" },
+        .{ .name = "--decoy-input", .value = .{ .input = .decoy }, .field = "inputs" },
+    };
 
     pub const RuleOptions = struct {
         profile_name: ?[]const u8 = null,
@@ -228,22 +382,13 @@ pub const command = struct {
         cut_before: ?[]const u8 = null,
         restrict: ?[]const u8 = null,
 
-        pub fn take(self: *RuleOptions, arg: []const u8, args: *cli.Args) !bool {
-            const options = [_]struct { []const u8, *?[]const u8 }{
-                .{ "--digest", &self.profile_name },
-                .{ "--rule-file", &self.rule_file },
-                .{ "--cut-after", &self.cut_after },
-                .{ "--cut-before", &self.cut_before },
-                .{ "--restrict", &self.restrict },
-            };
-            for (options) |option| {
-                if (!std.mem.eql(u8, arg, option[0])) continue;
-                if (option[1].* != null) return error.RepeatedOption;
-                option[1].* = try args.requireValue();
-                return true;
-            }
-            return false;
-        }
+        pub const OPTIONS = [_]cli.Option{
+            .{ .name = "--digest", .value = .text, .field = "profile_name" },
+            .{ .name = "--rule-file", .value = .text, .field = "rule_file" },
+            .{ .name = "--cut-after", .value = .text, .field = "cut_after" },
+            .{ .name = "--cut-before", .value = .text, .field = "cut_before" },
+            .{ .name = "--restrict", .value = .text, .field = "restrict" },
+        };
 
         pub fn given(self: RuleOptions) bool {
             return self.profile_name != null or self.rule_file != null or self.custom();
@@ -268,26 +413,6 @@ pub const command = struct {
                 return err;
             };
         }
-    };
-
-    pub fn takeRoleInput(list: *fasta.Inputs, arg: []const u8, args: *cli.Args) !bool {
-        const role: fasta.Role = if (std.mem.eql(u8, arg, "--contaminants"))
-            .contaminant
-        else if (std.mem.eql(u8, arg, "--entrapment"))
-            .entrapment
-        else if (std.mem.eql(u8, arg, "--decoy-input"))
-            .decoy
-        else
-            return false;
-        try list.add(.{ .path = try args.requireValue(), .role = role });
-        return true;
-    }
-
-    pub const Request = struct {
-        input: []const u8,
-        definition: *const definition.Definition,
-        format: digest.Format,
-        from_file: bool,
     };
 
     pub fn loadRuleFile(
@@ -325,14 +450,10 @@ pub const command = struct {
         return &owned.*.?;
     }
 
-    pub const Mode = enum { digest, inspection, set };
-
     pub const SetOptions = struct {
-        input: ?[]const u8 = null,
         rule: RuleOptions = .{},
         missed: ?usize = null,
         length: ?definition.Length = null,
-        format: ?digest.Format = null,
         specificity: ?digest.Specificity = null,
         initiator_met: bool = false,
         definition_path: ?[]const u8 = null,
@@ -340,61 +461,31 @@ pub const command = struct {
         max_variable: ?usize = null,
         strict_sites: bool = false,
         ambiguity: ?definition.Ambiguity = null,
-        declarations: [2 * mods.MAX_DECLARATIONS + 1]definition.Declaration = undefined,
-        declaration_count: usize = 0,
+        declarations: std.ArrayList(definition.Declaration) = .empty,
 
-        pub fn take(self: *SetOptions, arg: []const u8, args: *cli.Args, failure: *Failure) !void {
-            if (try self.rule.take(arg, args)) return;
-            if (std.mem.eql(u8, arg, "--missed")) {
-                if (self.missed != null) return error.RepeatedOption;
-                self.missed = try parseDecimal(usize, try args.requireValue());
-            } else if (std.mem.eql(u8, arg, "--length")) {
-                if (self.length != null) return error.RepeatedOption;
-                self.length = try parseLength(try args.requireValue());
-            } else if (std.mem.eql(u8, arg, "--mass")) {
-                if (self.mass_window != null) return error.RepeatedOption;
-                self.mass_window = try parseMass(try args.requireValue());
-            } else if (std.mem.eql(u8, arg, "--fixed") or std.mem.eql(u8, arg, "--variable")) {
-                const value = try args.requireValue();
-                if (self.declaration_count == self.declarations.len) {
-                    failure.value = value;
-                    failure.message = definition.modificationMessage(error.TooManyModifications);
-                    return error.TooManyModifications;
-                }
-                self.declarations[self.declaration_count] = .{ .kind = if (arg[2] == 'f') .fixed else .variable, .text = value };
-                self.declaration_count += 1;
-            } else if (std.mem.eql(u8, arg, "--strict-sites")) {
-                if (self.strict_sites) return error.RepeatedOption;
-                self.strict_sites = true;
-            } else if (std.mem.eql(u8, arg, "--max-variable")) {
-                if (self.max_variable != null) return error.RepeatedOption;
-                self.max_variable = try parseDecimal(usize, try args.requireValue());
-            } else if (std.mem.eql(u8, arg, "--format")) {
-                if (self.format != null) return error.RepeatedOption;
-                self.format = std.meta.stringToEnum(digest.Format, try args.requireValue()) orelse return error.InvalidFormat;
-            } else if (std.mem.eql(u8, arg, "--specificity")) {
-                if (self.specificity != null) return error.RepeatedOption;
-                self.specificity = std.meta.stringToEnum(digest.Specificity, try args.requireValue()) orelse return error.InvalidSpecificity;
-            } else if (std.mem.eql(u8, arg, "--definition")) {
-                if (self.definition_path != null) return error.RepeatedOption;
-                self.definition_path = try args.requireValue();
-            } else if (std.mem.eql(u8, arg, "--initiator-met")) {
-                if (self.initiator_met) return error.RepeatedOption;
-                self.initiator_met = true;
-            } else if (std.mem.eql(u8, arg, "--ambiguity")) {
-                if (self.ambiguity != null) return error.RepeatedOption;
-                self.ambiguity = std.meta.stringToEnum(definition.Ambiguity, try args.requireValue()) orelse return error.InvalidAmbiguity;
-            } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
-                return error.UnknownOption;
-            } else {
-                if (self.input != null) return error.UnexpectedArgument;
-                self.input = arg;
-            }
+        pub const OPTIONS = cli.within("rule", &RuleOptions.OPTIONS) ++ [_]cli.Option{
+            .{ .name = "--missed", .value = .number, .field = "missed" },
+            .{ .name = "--length", .value = .length, .field = "length" },
+            .{ .name = "--mass", .value = .mass, .field = "mass_window" },
+            .{ .name = "--fixed", .value = .{ .declaration = .fixed }, .field = "declarations" },
+            .{ .name = "--variable", .value = .{ .declaration = .variable }, .field = "declarations" },
+            .{ .name = "--strict-sites", .value = .flag, .field = "strict_sites" },
+            .{ .name = "--max-variable", .value = .number, .field = "max_variable" },
+            .{ .name = "--specificity", .value = .{ .choice = digest.Specificity }, .field = "specificity" },
+            .{ .name = "--definition", .value = .text, .field = "definition_path" },
+            .{ .name = "--initiator-met", .value = .flag, .field = "initiator_met" },
+            .{ .name = "--ambiguity", .value = .{ .choice = definition.Ambiguity }, .field = "ambiguity" },
+        };
+
+        pub const Made = struct { definition: *const definition.Definition, from_file: bool };
+
+        pub fn deinit(self: *SetOptions, allocator: std.mem.Allocator) void {
+            self.declarations.deinit(allocator);
         }
 
-        fn settingsGiven(self: *const SetOptions) bool {
+        pub fn settingsGiven(self: *const SetOptions) bool {
             return self.missed != null or self.length != null or self.specificity != null or self.initiator_met or self.ambiguity != null or
-                self.mass_window != null or self.declaration_count > 0 or self.max_variable != null or self.strict_sites;
+                self.mass_window != null or self.declarations.items.len > 0 or self.max_variable != null or self.strict_sites;
         }
 
         pub fn finish(
@@ -402,17 +493,11 @@ pub const command = struct {
             allocator: std.mem.Allocator,
             io: std.Io,
             owned: *?definition.Definition,
-            mode: Mode,
             failure: *Failure,
-        ) !Request {
-            if (mode == .inspection and (self.input != null or self.format != null or self.settingsGiven())) return error.SettingsWithExplain;
-            const input_value = if (mode == .digest) self.input orelse return error.MissingInput else "";
-            const format = self.format orelse .tsv;
+        ) !Made {
             if (self.definition_path) |path| {
                 if (self.rule.given() or self.settingsGiven()) return error.ConflictingDefinition;
-                const parsed = try loadDefinition(allocator, io, path, owned, failure);
-                if (mode == .digest) try digest.checkFormat(parsed, format);
-                return .{ .input = input_value, .definition = parsed, .format = format, .from_file = true };
+                return .{ .definition = try loadDefinition(allocator, io, path, owned, failure), .from_file = true };
             }
             var owned_rule: ?rules.OwnedRule = null;
             errdefer if (owned_rule) |*rule| rule.deinit();
@@ -427,7 +512,7 @@ pub const command = struct {
                 .initiator_met = self.initiator_met,
                 .ambiguity = self.ambiguity orelse .skip,
                 .mass = self.mass_window,
-                .modifications = self.declarations[0..self.declaration_count],
+                .modifications = self.declarations.items,
                 .max_variable = self.max_variable,
                 .strict_sites = self.strict_sites,
             }, &fault) catch |err| {
@@ -439,17 +524,9 @@ pub const command = struct {
                 return err;
             };
             owned_rule = null;
-            const made = &owned.*.?;
-            if (mode == .digest) try digest.checkFormat(made, format);
-            return .{ .input = input_value, .definition = made, .format = format, .from_file = false };
+            return .{ .definition = &owned.*.?, .from_file = false };
         }
     };
-
-    pub fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
-        if (text.len == 0) return error.InvalidValue;
-        for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidValue;
-        return std.fmt.parseUnsigned(T, text, 10) catch error.InvalidValue;
-    }
 
     const Document = enum { rule_file, definition };
 
@@ -499,21 +576,6 @@ pub const command = struct {
         failure.field = document.field;
         failure.message = document.message;
     }
-
-    fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
-        const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidMass;
-        const min = try mass.parseDaltons(text[0..colon]);
-        const max: ?mass.Mass = if (colon + 1 == text.len) null else try mass.parseDaltons(text[colon + 1 ..]);
-        return .{ .min = min, .max = max };
-    }
-
-    fn parseLength(text: []const u8) error{InvalidLength}!definition.Length {
-        const colon = std.mem.indexOfScalar(u8, text, ':') orelse return error.InvalidLength;
-        if (colon == 0) return error.InvalidLength;
-        const min = parseDecimal(usize, text[0..colon]) catch return error.InvalidLength;
-        const max = if (colon + 1 == text.len) null else parseDecimal(usize, text[colon + 1 ..]) catch return error.InvalidLength;
-        return .{ .min = min, .max = max };
-    }
 };
 
 // --- zpx digest ---
@@ -538,11 +600,24 @@ pub const digest_command = struct {
 
         if (try args.help(writer, HELP_TEXT)) return .{};
 
-        var set = command.SetOptions{};
-        while (args.next()) |arg| try set.take(arg, args, failure);
-        const request = try set.finish(allocator, io, &owned_definition, .digest, failure);
-        return digest.run(allocator, io, .{ .input = request.input, .definition = request.definition, .format = request.format }, writer, failure);
+        var arguments: Arguments = .{};
+        defer arguments.set.deinit(allocator);
+        try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
+        const made = try arguments.set.finish(allocator, io, &owned_definition, failure);
+        return digest.run(allocator, io, .{ .input = arguments.input.?, .definition = made.definition, .format = arguments.format orelse .tsv }, writer, failure);
     }
+
+    const Arguments = struct {
+        input: ?[]const u8 = null,
+        set: command.SetOptions = .{},
+        format: ?digest.Format = null,
+    };
+
+    const GRAMMAR = cli.Grammar{
+        .options = &(cli.within("set", &command.SetOptions.OPTIONS) ++ [_]cli.Option{.{ .name = "--format", .value = .{ .choice = digest.Format }, .field = "format" }}),
+        .positional = .{ .name = "INPUT", .value = .text, .field = "input" },
+        .required = true,
+    };
 
     const HELP_TEXT =
         "Usage: zpx digest INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
@@ -642,8 +717,12 @@ pub const rules_command = struct {
 
         const next = args.peek() orelse return error.MissingOptionValue;
         if (std.mem.startsWith(u8, next, "--")) {
-            const request = try command.parseInspection(allocator, io, args, &owned_definition, failure);
-            return rules.writeExplanation(writer, request.definition.rule, if (request.from_file) request.definition else null);
+            var set: command.SetOptions = .{};
+            defer set.deinit(allocator);
+            try cli.parse(.{ .options = &command.SetOptions.OPTIONS }, allocator, args, &set, failure);
+            if (set.settingsGiven()) return error.SettingsWithExplain;
+            const made = try set.finish(allocator, io, &owned_definition, failure);
+            return rules.writeExplanation(writer, made.definition.rule, if (made.from_file) made.definition else null);
         }
         const name = try args.requireValue();
         try args.requireEnd();
@@ -664,22 +743,18 @@ pub const rules_command = struct {
                 try resolve(text, failure);
         }
 
-        var input: ?[]const u8 = null;
-        var format: ?rules.Format = null;
-        while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--format")) {
-                if (format != null) return error.RepeatedOption;
-                format = std.meta.stringToEnum(rules.Format, try args.requireValue()) orelse return error.InvalidFormat;
-            } else if (arg.len > 1 and arg[0] == '-') {
-                return error.UnknownOption;
-            } else {
-                if (input != null) return error.UnexpectedArgument;
-                input = arg;
-            }
-        }
-        const path = input orelse return error.MissingInput;
-        _ = try rules.compare(allocator, io, .{ .input = path, .first = profiles[0], .second = profiles[1], .format = format orelse .tsv }, writer, failure);
+        var compared: Compared = .{};
+        try cli.parse(COMPARE_GRAMMAR, allocator, args, &compared, failure);
+        _ = try rules.compare(allocator, io, .{ .input = compared.input.?, .first = profiles[0], .second = profiles[1], .format = compared.format orelse .tsv }, writer, failure);
     }
+
+    const Compared = struct { input: ?[]const u8 = null, format: ?rules.Format = null };
+
+    const COMPARE_GRAMMAR = cli.Grammar{
+        .options = &.{.{ .name = "--format", .value = .{ .choice = rules.Format }, .field = "format" }},
+        .positional = .{ .name = "INPUT", .value = .text, .field = "input" },
+        .required = true,
+    };
 
     fn resolve(name: []const u8, failure: *Failure) !rules.Profile {
         return rules.resolve(name) catch |err| {
@@ -720,15 +795,6 @@ pub const decoy_command = struct {
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
         const set = if (request.overlap) |path| try command.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
-
-        const entrapment_tag = if (request.options.entrapment) |entrapment| entrapment.tag else null;
-        const tags = [_][]const u8{ request.options.tag, entrapment_tag orelse "" };
-        for (tags[0..if (entrapment_tag != null) 2 else 1]) |tag| {
-            decoy.checkTag(tag) catch |err| {
-                failure.value = tag;
-                return err;
-            };
-        }
 
         var report: std.Io.Writer.Allocating = .init(allocator);
         defer report.deinit();
@@ -794,6 +860,44 @@ pub const decoy_command = struct {
         };
     }
 
+    const Answer = enum { yes, no };
+
+    const Arguments = struct {
+        inputs: fasta.Inputs = .{},
+        rule: command.RuleOptions = .{},
+        method: ?std.meta.Tag(decoy.Method) = null,
+        order: ?decoy.Order = null,
+        tagged: ?decoy.Tagged = null,
+        tag: ?[]const u8 = null,
+        seed: ?u64 = null,
+        keep_initiator: bool = false,
+        report: ?[]const u8 = null,
+        contaminant_decoys: ?Answer = null,
+        entrapment_copies: ?u8 = null,
+        entrapment_tag: ?[]const u8 = null,
+        overlap: ?[]const u8 = null,
+        in_memory: bool = false,
+    };
+
+    const GRAMMAR = cli.Grammar{
+        .options = &(cli.within("rule", &command.RuleOptions.OPTIONS) ++ command.ROLE_OPTIONS ++ [_]cli.Option{
+            .{ .name = "--method", .value = .{ .choice = std.meta.Tag(decoy.Method) }, .field = "method" },
+            .{ .name = "--order", .value = .{ .choice = decoy.Order }, .field = "order" },
+            .{ .name = "--tagged", .value = .{ .choice = decoy.Tagged }, .field = "tagged" },
+            .{ .name = "--tag", .value = .text, .field = "tag" },
+            .{ .name = "--seed", .value = .number, .field = "seed" },
+            .{ .name = "--keep-initiator", .value = .flag, .field = "keep_initiator" },
+            .{ .name = "--report", .value = .text, .field = "report" },
+            .{ .name = "--contaminant-decoys", .value = .{ .choice = Answer }, .field = "contaminant_decoys" },
+            .{ .name = "--entrapment-copies", .value = .number, .field = "entrapment_copies" },
+            .{ .name = "--entrapment-tag", .value = .text, .field = "entrapment_tag" },
+            .{ .name = "--overlap", .value = .text, .field = "overlap" },
+            .{ .name = "--in-memory", .value = .flag, .field = "in_memory" },
+        }),
+        .positional = .{ .name = "INPUT", .value = .{ .input = .target }, .field = "inputs" },
+        .required = true,
+    };
+
     fn parse(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -801,115 +905,44 @@ pub const decoy_command = struct {
         owned_rule: *?rules.OwnedRule,
         failure: *Failure,
     ) !Request {
-        var targets: usize = 0;
-        var method: ?std.meta.Tag(decoy.Method) = null;
-        var order: ?decoy.Order = null;
-        var tagged: ?decoy.Tagged = null;
-        var tag: ?[]const u8 = null;
-        var seed: ?u64 = null;
-        var keep_initiator = false;
-        var report: ?[]const u8 = null;
-        var rule: command.RuleOptions = .{};
-        var contaminant_decoys: ?bool = null;
-        var entrapment_copies: ?u8 = null;
-        var entrapment_tag: ?[]const u8 = null;
-        var overlap_path: ?[]const u8 = null;
-        var job_inputs: fasta.Inputs = .{};
-        var in_memory = false;
+        var arguments: Arguments = .{};
+        try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
 
-        while (args.next()) |arg| {
-            if (try rule.take(arg, args)) continue;
-            if (try command.takeRoleInput(&job_inputs, arg, args)) continue;
-            if (std.mem.eql(u8, arg, "--entrapment-copies")) {
-                if (entrapment_copies != null) return error.RepeatedOption;
-                const copies = command.parseDecimal(u8, try args.requireValue()) catch return error.InvalidEntrapmentCopies;
-                if (copies == 0 or copies > decoy.MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
-                entrapment_copies = copies;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--in-memory")) {
-                if (in_memory) return error.RepeatedOption;
-                in_memory = true;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--overlap")) {
-                if (overlap_path != null) return error.RepeatedOption;
-                overlap_path = try args.requireValue();
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--entrapment-tag")) {
-                if (entrapment_tag != null) return error.RepeatedOption;
-                entrapment_tag = try args.requireValue();
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--contaminant-decoys")) {
-                if (contaminant_decoys != null) return error.RepeatedOption;
-                const value = try args.requireValue();
-                contaminant_decoys = if (std.mem.eql(u8, value, "yes")) true else if (std.mem.eql(u8, value, "no")) false else return error.InvalidValue;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--method")) {
-                if (method != null) return error.RepeatedOption;
-                method = std.meta.stringToEnum(std.meta.Tag(decoy.Method), try args.requireValue()) orelse return error.InvalidMethod;
-            } else if (std.mem.eql(u8, arg, "--order")) {
-                if (order != null) return error.RepeatedOption;
-                order = std.meta.stringToEnum(decoy.Order, try args.requireValue()) orelse return error.InvalidOrder;
-            } else if (std.mem.eql(u8, arg, "--tagged")) {
-                if (tagged != null) return error.RepeatedOption;
-                tagged = std.meta.stringToEnum(decoy.Tagged, try args.requireValue()) orelse return error.InvalidTaggedPolicy;
-            } else if (std.mem.eql(u8, arg, "--tag")) {
-                if (tag != null) return error.RepeatedOption;
-                tag = try args.requireValue();
-            } else if (std.mem.eql(u8, arg, "--seed")) {
-                if (seed != null) return error.RepeatedOption;
-                seed = try command.parseDecimal(u64, try args.requireValue());
-            } else if (std.mem.eql(u8, arg, "--keep-initiator")) {
-                if (keep_initiator) return error.RepeatedOption;
-                keep_initiator = true;
-            } else if (std.mem.eql(u8, arg, "--report")) {
-                if (report != null) return error.RepeatedOption;
-                report = try args.requireValue();
-            } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
-                return error.UnknownOption;
-            } else {
-                try job_inputs.add(.{ .path = arg, .role = .target });
-                targets += 1;
-            }
-        }
-
-        const chosen = method orelse std.meta.activeTag((decoy.Options{}).method);
+        const chosen = arguments.method orelse std.meta.activeTag((decoy.Options{}).method);
         const uses_rule = chosen == .@"reverse-switch" or chosen == .@"pseudo-reverse";
-        const has_rule = rule.given();
-        const generates_entrapment = entrapment_copies != null;
-        if (entrapment_tag != null and !generates_entrapment) return error.EntrapmentTagWithoutCopies;
+        const has_rule = arguments.rule.given();
+        const generates_entrapment = arguments.entrapment_copies != null;
+        if (arguments.entrapment_tag != null and !generates_entrapment) return error.EntrapmentTagWithoutCopies;
         if (has_rule and !uses_rule and !generates_entrapment) return error.UnexpectedDecoyRule;
         if (!has_rule and (uses_rule or generates_entrapment)) return error.MissingDecoyRule;
-        if (seed != null and chosen != .shuffle and !generates_entrapment) return error.SeedWithoutShuffle;
-        if (keep_initiator and uses_rule) return error.InitiatorNotKept;
-        if (targets == 0) return error.MissingInput;
-        const chosen_order = order orelse .interleaved;
+        if (arguments.seed != null and chosen != .shuffle and !generates_entrapment) return error.SeedWithoutShuffle;
+        if (arguments.keep_initiator and uses_rule) return error.InitiatorNotKept;
+        if (arguments.overlap != null and arguments.report == null) return error.OverlapWithoutReport;
 
-        if (overlap_path != null and report == null) return error.OverlapWithoutReport;
-        var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = job_inputs, .in_memory = in_memory };
-        if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
-
-        const profile = try rule.resolve(allocator, io, owned_rule, failure);
-
+        const profile = try arguments.rule.resolve(allocator, io, owned_rule, failure);
+        const seed = arguments.seed orelse 0;
+        const keep_initiator = arguments.keep_initiator;
         var options: decoy.Options = .{ .method = switch (chosen) {
             .reverse => .{ .reverse = .{ .keep_initiator = keep_initiator } },
-            .shuffle => .{ .shuffle = .{ .seed = seed orelse 0, .keep_initiator = keep_initiator } },
+            .shuffle => .{ .shuffle = .{ .seed = seed, .keep_initiator = keep_initiator } },
             .@"reverse-switch" => .{ .@"reverse-switch" = profile.? },
             .@"pseudo-reverse" => .{ .@"pseudo-reverse" = profile.? },
         } };
-        if (tag) |value| options.tag = value;
-        if (tagged) |value| options.tagged = value;
-        if (contaminant_decoys) |value| options.contaminant_decoys = value;
-        if (entrapment_copies) |copies| {
-            options.entrapment = .{ .copies = copies, .rule = profile.?, .seed = seed orelse 0 };
-            if (entrapment_tag) |value| options.entrapment.?.tag = value;
+        if (arguments.tag) |value| options.tag = value;
+        if (arguments.tagged) |value| options.tagged = value;
+        if (arguments.contaminant_decoys) |value| options.contaminant_decoys = value == .yes;
+        if (arguments.entrapment_copies) |copies| {
+            options.entrapment = .{ .copies = copies, .rule = profile.?, .seed = seed };
+            if (arguments.entrapment_tag) |value| options.entrapment.?.tag = value;
         }
-        request.options = options;
-        return request;
+        return .{
+            .inputs = arguments.inputs,
+            .options = options,
+            .order = arguments.order orelse .interleaved,
+            .report = arguments.report,
+            .overlap = arguments.overlap,
+            .in_memory = arguments.in_memory,
+        };
     }
 };
 
@@ -917,7 +950,6 @@ pub const decoy_command = struct {
 
 pub const check_command = struct {
     const check = zpx.check;
-    const decoy = zpx.decoy;
     const definition = zpx.definition;
     const fasta = zpx.fasta;
     const spill = zpx.spill;
@@ -935,57 +967,40 @@ pub const check_command = struct {
         failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return true;
 
-        var job_inputs: fasta.Inputs = .{};
-        var tags: std.ArrayList([]const u8) = .empty;
-        defer tags.deinit(allocator);
-        var definition_path: ?[]const u8 = null;
-        var decoy_tag: ?[]const u8 = null;
-        var targets: usize = 0;
-        var in_memory = false;
-        while (args.next()) |arg| {
-            if (try command.takeRoleInput(&job_inputs, arg, args)) continue;
-            if (std.mem.eql(u8, arg, "--tag")) {
-                const tag = try args.requireValue();
-                decoy.checkTag(tag) catch |err| {
-                    failure.value = tag;
-                    return err;
-                };
-                try tags.append(allocator, tag);
-            } else if (std.mem.eql(u8, arg, "--decoy-tag")) {
-                if (decoy_tag != null) return error.RepeatedOption;
-                const tag = try args.requireValue();
-                decoy.checkTag(tag) catch |err| {
-                    failure.value = tag;
-                    return err;
-                };
-                decoy_tag = tag;
-            } else if (std.mem.eql(u8, arg, "--in-memory")) {
-                if (in_memory) return error.RepeatedOption;
-                in_memory = true;
-            } else if (std.mem.eql(u8, arg, "--definition")) {
-                if (definition_path != null) return error.RepeatedOption;
-                definition_path = try args.requireValue();
-            } else if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
-                return error.UnknownOption;
-            } else {
-                try job_inputs.add(.{ .path = arg, .role = .target });
-                targets += 1;
-            }
-        }
-        if (targets == 0) return error.MissingInput;
-        if (decoy_tag != null and definition_path == null) return error.DecoyTagWithoutDefinition;
-        if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
+        var arguments: Arguments = .{};
+        defer arguments.tags.deinit(allocator);
+        try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
+        if (arguments.decoy_tag != null and arguments.definition_path == null) return error.DecoyTagWithoutDefinition;
 
-        var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, in_memory));
+        var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
-        const set = if (definition_path) |path| try command.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
+        const set = if (arguments.definition_path) |path| try command.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
-        const request = check.Request{ .inputs = &job_inputs, .extra_tags = tags.items, .decoy_tag = decoy_tag, .definition = set, .scratch = &scratch };
+        const request = check.Request{ .inputs = &arguments.inputs, .extra_tags = arguments.tags.items, .decoy_tag = arguments.decoy_tag, .definition = set, .scratch = &scratch };
         const summary = try check.run(allocator, io, request, writer, failure);
         return summary.valid();
     }
+
+    const Arguments = struct {
+        inputs: fasta.Inputs = .{},
+        tags: std.ArrayList([]const u8) = .empty,
+        decoy_tag: ?[]const u8 = null,
+        definition_path: ?[]const u8 = null,
+        in_memory: bool = false,
+    };
+
+    const GRAMMAR = cli.Grammar{
+        .options = &(command.ROLE_OPTIONS ++ [_]cli.Option{
+            .{ .name = "--tag", .value = .texts, .field = "tags" },
+            .{ .name = "--decoy-tag", .value = .text, .field = "decoy_tag" },
+            .{ .name = "--in-memory", .value = .flag, .field = "in_memory" },
+            .{ .name = "--definition", .value = .text, .field = "definition_path" },
+        }),
+        .positional = .{ .name = "INPUT", .value = .{ .input = .target }, .field = "inputs" },
+        .required = true,
+    };
 
     const HELP_TEXT =
         "Usage: zpx check INPUT... [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]... [--tag TEXT]... [--definition PATH [--decoy-tag TEXT]] [--in-memory]\n" ++
@@ -1017,60 +1032,42 @@ pub const mods_command = struct {
         var unused: Failure = .{};
         const failure = given orelse &unused;
         failure.* = .{};
-        const Mode = enum { list, explain, mass };
-        var mode: ?Mode = null;
-        var explained: []const u8 = "";
-        var target: mass.Delta = 0;
-        var tolerance: ?mass.Mass = null;
-        var combinations: ?usize = null;
         if (try args.help(writer, HELP_TEXT)) return;
-        while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--list")) {
-                if (mode != null) return error.ConflictingModes;
-                mode = .list;
-            } else if (std.mem.eql(u8, arg, "--explain")) {
-                if (mode != null) return error.ConflictingModes;
-                mode = .explain;
-                explained = try args.requireValue();
-            } else if (std.mem.eql(u8, arg, "--mass")) {
-                if (mode != null) return error.ConflictingModes;
-                mode = .mass;
-                const value = try args.requireValue();
-                target = mass.parseSignedDaltons(value) catch {
-                    failure.value = value;
-                    return error.InvalidDaltons;
-                };
-            } else if (std.mem.eql(u8, arg, "--tolerance")) {
-                if (tolerance != null) return error.RepeatedOption;
-                const value = try args.requireValue();
-                tolerance = mass.parseDaltons(value) catch {
-                    failure.value = value;
-                    return error.InvalidDaltons;
-                };
-            } else if (std.mem.eql(u8, arg, "--combinations")) {
-                if (combinations != null) return error.RepeatedOption;
-                const value = try args.requireValue();
-                combinations = if (std.mem.eql(u8, value, "1")) 1 else if (std.mem.eql(u8, value, "2")) 2 else {
-                    failure.value = value;
-                    return error.InvalidCombinations;
-                };
-            } else if (arg.len > 0 and arg[0] == '-') {
-                return error.UnknownOption;
-            } else {
-                return error.UnexpectedArgument;
-            }
-        }
-        const chosen = mode orelse return error.MissingMode;
-        if (chosen != .mass and (tolerance != null or combinations != null)) return error.MassOptionsWithoutMass;
+        var arguments: Arguments = .{};
+        try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
+        const modes = @as(u8, @intFromBool(arguments.list)) + @intFromBool(arguments.explain != null) + @intFromBool(arguments.mass != null);
+        if (modes == 0) return error.MissingMode;
+        if (modes > 1) return error.ConflictingModes;
+        if (arguments.mass == null and (arguments.tolerance != null or arguments.combinations != null)) return error.MassOptionsWithoutMass;
+        const chosen: Mode = if (arguments.list) .list else if (arguments.explain != null) .explain else .mass;
+        const explained = arguments.explain orelse "";
         switch (chosen) {
             .list => try mods.writeTable(writer),
             .explain => mods.writeExplanation(writer, explained) catch |err| {
                 if (err != error.WriteFailed) failure.value = explained;
                 return err;
             },
-            .mass => try mods.writeMatches(allocator, writer, target, tolerance orelse mods.DEFAULT_TOLERANCE, (combinations orelse 1) == 2),
+            .mass => try mods.writeMatches(allocator, writer, arguments.mass.?, arguments.tolerance orelse mods.DEFAULT_TOLERANCE, arguments.combinations == .@"2"),
         }
     }
+
+    const Mode = enum { list, explain, mass };
+
+    const Arguments = struct {
+        list: bool = false,
+        explain: ?[]const u8 = null,
+        mass: ?mass.Delta = null,
+        tolerance: ?mass.Mass = null,
+        combinations: ?enum { @"1", @"2" } = null,
+    };
+
+    const GRAMMAR = cli.Grammar{ .options = &.{
+        .{ .name = "--list", .value = .flag, .field = "list" },
+        .{ .name = "--explain", .value = .text, .field = "explain" },
+        .{ .name = "--mass", .value = .signed_daltons, .field = "mass" },
+        .{ .name = "--tolerance", .value = .daltons, .field = "tolerance" },
+        .{ .name = "--combinations", .value = .{ .choice = @typeInfo(@FieldType(Arguments, "combinations")).optional.child }, .field = "combinations" },
+    } };
 
     const HELP_TEXT =
         "Usage: zpx mods --list\n" ++
@@ -1109,31 +1106,46 @@ pub const space_command = struct {
 
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
-        var request: Request = .{};
-        var set = command.SetOptions{};
-        while (args.next()) |arg| {
-            if (!try request.take(arg, args)) try set.take(arg, args, failure);
-        }
-        _ = try set.finish(allocator, io, &owned_definition, .set, failure);
+        var arguments: Arguments = .{};
+        defer arguments.set.deinit(allocator);
+        try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
+        const made = try arguments.set.finish(allocator, io, &owned_definition, failure);
 
-        if (request.targets == 0) return error.MissingInput;
-        if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;
-
-        var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, request.in_memory));
+        var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
         const job = space.Request{
-            .inputs = &request.inputs,
-            .definition = &owned_definition.?,
-            .decoys = request.decoys,
-            .identity = request.identity,
-            .format = request.format orelse .tsv,
+            .inputs = &arguments.inputs,
+            .definition = made.definition,
+            .decoys = arguments.decoys,
+            .identity = arguments.identity,
+            .format = arguments.format orelse .tsv,
             .scratch = &scratch,
         };
         _ = space.run(allocator, io, job, writer, failure) catch |err| {
-            if (err == error.StatedInDefinition) failure.value = if (request.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
+            if (err == error.StatedInDefinition) failure.value = if (arguments.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
             return err;
         };
     }
+
+    const Arguments = struct {
+        inputs: fasta.Inputs = .{},
+        set: command.SetOptions = .{},
+        decoys: ?definition.Decoys.Method = null,
+        identity: ?overlap.Policy = null,
+        format: ?space.Format = null,
+        in_memory: bool = false,
+    };
+
+    const GRAMMAR = cli.Grammar{
+        .options = &(cli.within("set", &command.SetOptions.OPTIONS) ++ command.ROLE_OPTIONS ++ [_]cli.Option{
+            .{ .name = "--decoys", .value = .{ .choice = definition.Decoys.Method }, .field = "decoys" },
+            .{ .name = "--identity", .value = .{ .choice = overlap.Policy }, .field = "identity" },
+            .{ .name = "--format", .value = .{ .choice = space.Format }, .field = "format" },
+            .{ .name = "--in-memory", .value = .flag, .field = "in_memory" },
+        }),
+        .positional = .{ .name = "INPUT", .value = .{ .input = .target }, .field = "inputs" },
+        .required = true,
+    };
 
     const HELP_TEXT =
         "Usage: zpx space INPUT... RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
@@ -1162,36 +1174,6 @@ pub const space_command = struct {
         "--format plan writes the counts known before the build, from one counting pass that builds nothing: records, residues, occurrences, skipped, peptidoforms, and rejected under --ambiguity reject.\n" ++
         "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
         "Output from a failed command may be partial and must be discarded.\n";
-
-    const Request = struct {
-        inputs: fasta.Inputs = .{},
-        decoys: ?definition.Decoys.Method = null,
-        identity: ?overlap.Policy = null,
-        format: ?space.Format = null,
-        targets: usize = 0,
-        in_memory: bool = false,
-
-        fn take(self: *Request, arg: []const u8, args: *cli.Args) !bool {
-            if (try command.takeRoleInput(&self.inputs, arg, args)) return true;
-            if (std.mem.eql(u8, arg, "--decoys")) {
-                if (self.decoys != null) return error.RepeatedOption;
-                self.decoys = std.meta.stringToEnum(definition.Decoys.Method, try args.requireValue()) orelse return error.InvalidMethod;
-            } else if (std.mem.eql(u8, arg, "--identity")) {
-                if (self.identity != null) return error.RepeatedOption;
-                self.identity = std.meta.stringToEnum(overlap.Policy, try args.requireValue()) orelse return error.InvalidIdentity;
-            } else if (std.mem.eql(u8, arg, "--format")) {
-                if (self.format != null) return error.RepeatedOption;
-                self.format = std.meta.stringToEnum(space.Format, try args.requireValue()) orelse return error.InvalidFormat;
-            } else if (std.mem.eql(u8, arg, "--in-memory")) {
-                if (self.in_memory) return error.RepeatedOption;
-                self.in_memory = true;
-            } else if (arg.len == 0 or arg[0] != '-' or std.mem.eql(u8, arg, "-")) {
-                try self.inputs.add(.{ .path = arg, .role = .target });
-                self.targets += 1;
-            } else return false;
-            return true;
-        }
-    };
 };
 
 // --- Tests ---
@@ -1238,6 +1220,49 @@ fn runForTest(args: []const []const u8, stdout_buffer: []u8, stderr_buffer: []u8
         .stdout = stdout.buffered(),
         .stderr = stderr.buffered(),
     };
+}
+
+test "[cli] - [syntax]: each syntax error exits 2 with its own text" {
+    const fa = "tests/data/digest.fa";
+    const cases = [_]struct { args: []const []const u8, stderr: []const u8 }{
+        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--bogus" }, .stderr = "error: unknown option: \"--bogus\"\n" },
+        .{ .args = &.{ "digest", fa, "--digest" }, .stderr = "error: missing option value: \"--digest\"\n" },
+        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--digest", "lys-c" }, .stderr = "error: repeated option: \"--digest\"\n" },
+        .{ .args = &.{ "space", fa, "--digest", "trypsin", "--in-memory", "--in-memory" }, .stderr = "error: repeated option: \"--in-memory\"\n" },
+        .{ .args = &.{ "digest", fa, "extra.fa", "--digest", "trypsin" }, .stderr = "error: unexpected argument: \"extra.fa\"\n" },
+        .{ .args = &.{ "mods", "--list", "extra" }, .stderr = "error: unexpected argument: \"extra\"\n" },
+        .{ .args = &.{"check"}, .stderr = "error: missing FASTA input\n" },
+        .{ .args = &.{ "decoy", fa, "--order", "sideways" }, .stderr = "error: invalid value: \"sideways\"\n  option: --order\n  detail: expected interleaved, targets-first, or decoys-only\n" },
+        .{ .args = &.{ "decoy", fa, "--method", "shuffle", "--seed", "1x" }, .stderr = "error: invalid numeric value: \"1x\"\n  option: --seed\n" },
+        .{ .args = &.{ "mods", "--mass", "1", "--tolerance", "x" }, .stderr = "error: invalid mass: expected daltons, at most nine decimals: \"x\"\n  option: --tolerance\n" },
+        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--length", "1:2:3" }, .stderr = "error: invalid length range: \"1:2:3\"\n  option: --length\n" },
+        .{ .args = &.{ "space", fa, "--digest", "trypsin", "--mass", "1:x" }, .stderr = "error: invalid mass range: \"1:x\"\n  option: --mass\n" },
+        .{ .args = &.{"mods"}, .stderr = "error: missing --list, --explain, or --mass\n" },
+        .{ .args = &.{ "mods", "--list", "--mass", "1" }, .stderr = "error: choose one of --list, --explain, and --mass\n" },
+        .{ .args = &.{ "mods", "--list", "--tolerance", "1" }, .stderr = "error: --tolerance and --combinations need --mass\n" },
+        .{ .args = &.{"rules"}, .stderr = "error: missing --list, --explain, or --compare\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin" }, .stderr = "error: --compare takes two rules, then INPUT\n" },
+        .{ .args = &.{ "rules", "--explain", "--digest", "trypsin", "--missed", "1" }, .stderr = "error: --explain takes a rule alone, or a definition file\n" },
+        .{ .args = &.{ "digest", fa }, .stderr = "error: missing rule: --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES\n" },
+        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--cut-after", "K" }, .stderr = "error: profile and custom rule are both specified\n" },
+        .{ .args = &.{ "digest", fa, "--definition", "tests/data/digest-definition.json", "--missed", "1" }, .stderr = "error: definition file and digestion options are both specified\n" },
+        .{ .args = &.{ "decoy", fa, "--digest", "trypsin" }, .stderr = "error: decoy method takes no rule\n" },
+        .{ .args = &.{ "decoy", fa, "--method", "reverse-switch" }, .stderr = "error: decoy method needs a rule\n" },
+        .{ .args = &.{ "decoy", fa, "--seed", "1" }, .stderr = "error: --seed applies only to shuffle and entrapment generation\n" },
+        .{ .args = &.{ "decoy", fa, "--method", "pseudo-reverse", "--digest", "trypsin", "--keep-initiator" }, .stderr = "error: --keep-initiator applies only to reverse and shuffle\n" },
+        .{ .args = &.{ "decoy", fa, "--entrapment-tag", "e_" }, .stderr = "error: --entrapment-tag needs --entrapment-copies\n" },
+        .{ .args = &.{ "decoy", fa, "--overlap", "tests/data/decoy-overlap.json" }, .stderr = "error: --overlap needs --report\n" },
+        .{ .args = &.{ "check", fa, "--decoy-tag", "rev_" }, .stderr = "error: --decoy-tag needs --definition\n" },
+    };
+    for (cases) |case| {
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [512]u8 = undefined;
+        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
+        errdefer std.debug.print("args: {f}\n", .{std.json.fmt(case.args, .{})});
+        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expectEqualStrings(case.stderr, result.stderr);
+    }
 }
 
 test "[unit] - [zpx]: the scratch parent is TMPDIR when set and nonempty, else /var/tmp" {
@@ -1360,7 +1385,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "partial" },
-            .message = "error: invalid specificity\n",
+            .message = "error: invalid value: \"partial\"\n  option: --specificity\n  detail: expected full, semi, or none\n",
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "none", "--missed", "1" },
@@ -1511,7 +1536,7 @@ test "[cli] - [mods]: explains a modification, and reports usage errors with sta
     try std.testing.expectEqualStrings("", explained.stderr);
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
         .{ .args = &.{"mods"}, .message = "error: missing --list, --explain, or --mass\n" },
-        .{ .args = &.{ "mods", "--mass", "1", "--combinations", "3" }, .message = "error: --combinations must be 1 or 2: \"3\"\n" },
+        .{ .args = &.{ "mods", "--mass", "1", "--combinations", "3" }, .message = "error: invalid value: \"3\"\n  option: --combinations\n  detail: expected 1 or 2\n" },
         .{ .args = &.{ "mods", "--explain", "Oxidised" }, .message = "error: unknown modification: \"Oxidised\"\n" },
     };
     for (cases) |case| {
@@ -1531,7 +1556,7 @@ test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
     try std.testing.expectEqualStrings("", counts.stderr);
 
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--identity", "loose" }, .message = "error: invalid identity policy\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--identity", "loose" }, .message = "error: invalid value: \"loose\"\n  option: --identity\n  detail: expected exact or il\n" },
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy-decoys.fa" }, .message = "error: --decoy-input needs --decoys none\n" },
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--fixed", "[+1]@L" }, .message = "error: identity il needs I and L to weigh the same after fixed modifications\n" },
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "formic-acid" }, .message = "error: rule has no single cleavage side\n" },
@@ -1804,11 +1829,17 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
         "profile: custom\nrule:\n" ++
             "  kind: pockets\n  direction: after\n  cut: [KR]\n  restrict: [P]\n",
     ));
+    for ([_][2][]const u8{
+        .{ "input.fa", "error: unexpected argument: \"input.fa\"\n" },
+        .{ "--format", "error: unknown option: \"--format\"\n" },
+    }) |case| {
+        const refused = try runForTest(&.{ "rules", "--explain", "--cut-before", "D", case[0] }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, refused.exit_code);
+        try std.testing.expectEqualStrings(case[1], refused.stderr);
+    }
     for ([_][]const []const u8{
-        &.{ "rules", "--explain", "--cut-before", "D", "input.fa" },
         &.{ "rules", "--explain", "--cut-before", "D", "--missed", "1" },
         &.{ "rules", "--explain", "--cut-before", "D", "--length", "1:10" },
-        &.{ "rules", "--explain", "--cut-before", "D", "--format", "count" },
         &.{ "rules", "--explain", "--cut-before", "D", "--specificity", "semi" },
         &.{ "rules", "--explain", "--cut-before", "D", "--initiator-met" },
     }) |args| {
@@ -1929,7 +1960,7 @@ test "[cli] - [rule comparison]: rejects incomplete and unknown requests with us
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low" }, .message = "error: missing FASTA input\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "Trypsin", "tests/data/digest.fa" }, .message = "error: unknown digest profile: \"Trypsin\"\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "tests/data/digest.fa" }, .message = "error: unknown digest profile: \"tests/data/digest.fa\"\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "fasta" }, .message = "error: invalid output format\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "fasta" }, .message = "error: invalid value: \"fasta\"\n  option: --format\n  detail: expected tsv or count\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "tsv", "--format", "count" }, .message = "error: repeated option: \"--format\"\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "tests/data/digest.fa" }, .message = "error: unexpected argument: \"tests/data/digest.fa\"\n" },
         .{ .args = &.{ "digest", "--list-profiles" }, .message = "error: unknown option: \"--list-profiles\"\n" },

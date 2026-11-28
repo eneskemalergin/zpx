@@ -1064,13 +1064,19 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
     const job_inputs = request.inputs;
     if (settings.entrapment) |entrapment| {
         if (entrapment.copies == 0 or entrapment.copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
-        try checkTag(entrapment.tag);
+        checkTag(entrapment.tag) catch |err| {
+            failure.value = entrapment.tag;
+            return err;
+        };
         const same_rule = if (settings.method.rule()) |profile| sameProfile(profile, entrapment.rule) else true;
         const same_seed = if (settings.method.seed()) |method_seed| method_seed == entrapment.seed else true;
         if (!same_rule or !same_seed) return error.ConflictingDecoySettings;
     }
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
-    var decoyer = try Decoyer.init(allocator, settings);
+    var decoyer = Decoyer.init(allocator, settings) catch |err| {
+        if (err == error.InvalidTag) failure.value = settings.tag;
+        return err;
+    };
     defer decoyer.deinit();
     var analysis: ?overlap.Analysis = if (request.overlap) |set| overlap.Analysis.init(allocator, set, request.scratch, .{ .duplicates = true }) else null;
     defer if (analysis) |*found| found.deinit();

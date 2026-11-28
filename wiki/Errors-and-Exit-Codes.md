@@ -55,6 +55,7 @@ Both Python runs close the read end of a pipe before zpx writes to it, so zpx's 
 
 The first line is the message. The headings below are that text. A quoted value after it is what zpx was given: an option's name, a profile, a modification, a tag. Indented lines say where, when zpx knows:
 
+- `option`: the option whose value was refused.
 - `source`: the file. `:LINE:COLUMN` follows it for FASTA errors, for a JSON syntax or duplicate-key error in a rule or definition file, and for a wrong field, at its key. A missing field has no position.
 - `byte`: the byte at that position, in hex.
 - `record`: the record number in the input, counted from zero.
@@ -84,7 +85,7 @@ error: invalid definition file
 
 ## Every message
 
-The table lists the 87 messages of the failure catalog in `src/failure.zig`, with the status each one exits with, and `unknown command`, which the program prints itself. Three messages come from the program's argument check rather than from a command: `unknown command`, `unknown option` when no command name comes first, and `unexpected argument` after `--help` or `--version`. `output write failed` is printed when a write to standard output fails, during the run or at its final flush. Unimod, named in some messages, is the modification database that the names and accessions come from ([Modifications and masses](Modifications-and-Masses#look-modifications-up)).
+The table lists the 80 messages of the failure catalog in `src/failure.zig`, with the status each one exits with, and `unknown command`, which the program prints itself. Three messages come from the program's argument check rather than from a command: `unknown command`, `unknown option` when no command name comes first, and `unexpected argument` after `--help` or `--version`. `output write failed` is printed when a write to standard output fails, during the run or at its final flush. Unimod, named in some messages, is the modification database that the names and accessions come from ([Modifications and masses](Modifications-and-Masses#look-modifications-up)).
 
 | Message | Status | Group |
 | ------- | ------ | ----- |
@@ -115,9 +116,7 @@ The table lists the 87 messages of the failure catalog in `src/failure.zig`, wit
 | `empty custom rule` | 2 | settings |
 | `custom rule has conflicting directions` | 2 | settings |
 | `custom rule has invalid residue set` | 2 | settings |
-| `invalid output format` | 2 | settings |
-| `invalid specificity` | 2 | settings |
-| `invalid ambiguity policy` | 2 | settings |
+| `invalid value` | 2 | settings |
 | `missed cleavages do not apply to non-specific digestion` | 2 | settings |
 | `invalid length range` | 2 | settings |
 | `invalid mass range` | 2 | settings |
@@ -131,14 +130,10 @@ The table lists the 87 messages of the failure catalog in `src/failure.zig`, wit
 | `--max-variable needs variable modifications` | 2 | settings |
 | `modification declared outside its Unimod sites` | 2 | settings |
 | `invalid numeric value` | 2 | settings |
-| `invalid decoy method` | 2 | settings |
 | `decoy method needs a rule` | 2 | settings |
 | `decoy method takes no rule` | 2 | settings |
 | `rule has no single cleavage side` | 2 | settings |
-| `invalid output order` | 2 | settings |
-| `invalid tagged-record policy` | 2 | settings |
 | `invalid decoy tag` | 2 | settings |
-| `invalid identity policy` | 2 | settings |
 | `identity il needs I and L to weigh the same after fixed modifications` | 2 | settings |
 | `the compared rules share a name` | 2 | settings |
 | `the decoy method and entrapment name different rules or seeds` | 2 | settings |
@@ -146,7 +141,6 @@ The table lists the 87 messages of the failure catalog in `src/failure.zig`, wit
 | `too many tags` | 1 | limits |
 | `custom rule residue set is too long` | 2 | limits |
 | `--max-variable must be 0 to 5` | 2 | limits |
-| `--combinations must be 1 or 2` | 2 | limits |
 | `entrapment copies must be 1 to 16` | 2 | limits |
 | `rule file is too large` | 1 | limits |
 | `definition file is too large` | 1 | limits |
@@ -328,19 +322,27 @@ error: custom rule has conflicting directions
 $ zpx digest example.fasta --cut-after k
 error: custom rule has invalid residue set
 $ zpx digest example.fasta --digest trypsin --format maybe
-error: invalid output format
+error: invalid value: "maybe"
+  option: --format
+  detail: expected tsv, fasta, count, or forms
 $ zpx digest example.fasta --digest trypsin --specificity partial
-error: invalid specificity
+error: invalid value: "partial"
+  option: --specificity
+  detail: expected full, semi, or none
 $ zpx digest example.fasta --digest trypsin --ambiguity maybe
-error: invalid ambiguity policy
+error: invalid value: "maybe"
+  option: --ambiguity
+  detail: expected skip or reject
 $ zpx digest example.fasta --digest trypsin --specificity none --missed 1
 error: missed cleavages do not apply to non-specific digestion
 $ zpx digest example.fasta --digest trypsin --length 0:4
 error: invalid length range
 $ zpx digest example.fasta --digest trypsin --mass 1:2:3
-error: invalid mass range
+error: invalid mass range: "1:2:3"
+  option: --mass
 $ zpx mods --mass abc
 error: invalid mass: expected daltons, at most nine decimals: "abc"
+  option: --mass
 $ zpx digest example.fasta --digest trypsin --fixed "[+1]@@" --format count
 error: invalid modification: "[+1]@@"
   detail: expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini
@@ -360,9 +362,12 @@ error: --max-variable needs variable modifications
 $ zpx digest example.fasta --digest trypsin --fixed "[Phospho]@G" --strict-sites --format count --mass 1:2
 error: modification declared outside its Unimod sites: "[Phospho]@G"
 $ zpx digest example.fasta --digest trypsin --missed x
-error: invalid numeric value
+error: invalid numeric value: "x"
+  option: --missed
 $ zpx decoy example.fasta --method bogus
-error: invalid decoy method
+error: invalid value: "bogus"
+  option: --method
+  detail: expected reverse, reverse-switch, pseudo-reverse, or shuffle
 $ zpx decoy example.fasta --method reverse-switch
 error: decoy method needs a rule
 $ zpx decoy example.fasta --digest trypsin
@@ -374,17 +379,25 @@ error: rule has no single cleavage side
 $ zpx decoy example.fasta --method reverse --digest hydroxylamine --entrapment-copies 1 > /dev/null; echo $?
 0
 $ zpx decoy example.fasta --order sideways
-error: invalid output order
+error: invalid value: "sideways"
+  option: --order
+  detail: expected interleaved, targets-first, or decoys-only
 $ zpx decoy example.fasta --tagged maybe
-error: invalid tagged-record policy
+error: invalid value: "maybe"
+  option: --tagged
+  detail: expected fail or pass
 $ zpx check example.fasta --tag "rev "
 error: invalid decoy tag: "rev "
 $ zpx space example.fasta --digest trypsin --identity loose
-error: invalid identity policy
+error: invalid value: "loose"
+  option: --identity
+  detail: expected exact or il
 $ zpx space example.fasta --digest trypsin --fixed "[+1]@I"
 error: identity il needs I and L to weigh the same after fixed modifications
 $ zpx space example.fasta --digest trypsin --decoys reverse
-error: invalid decoy method
+error: invalid value: "reverse"
+  option: --decoys
+  detail: expected enzyme-reverse or none
 $ zpx rules --compare trypsin trypsin example.fasta
 error: the compared rules share a name
 ```
@@ -417,17 +430,9 @@ Status 2. `--cut-after` and `--cut-before` were both given. Choose one.
 
 Status 2. A residue in the list is not an uppercase letter from A to Z. `k` and `0` are refused.
 
-### `invalid output format`
+### `invalid value`
 
-Status 2. `--format` is not a format the command writes. `digest` takes `tsv`, `fasta`, `count`, or `forms`. `space` takes `tsv`, `count`, or `plan`. `rules --compare` takes `tsv` or `count`.
-
-### `invalid specificity`
-
-Status 2. Use `full`, `semi`, or `none`.
-
-### `invalid ambiguity policy`
-
-Status 2. Use `skip` or `reject`.
+Status 2. An option that takes one of a list of words got another; `option` names it, and `detail` lists the words it takes. These options take a list: `--format`, `--specificity`, `--ambiguity`, `--method`, `--decoys`, `--order`, `--tagged`, `--identity`, `--contaminant-decoys`, and `--combinations`. `--format` takes `tsv`, `fasta`, `count`, or `forms` in `digest`, `tsv`, `count`, or `plan` in `space`, and `tsv` or `count` in `rules --compare`.
 
 ### `missed cleavages do not apply to non-specific digestion`
 
@@ -435,7 +440,7 @@ Status 2. `--missed` was given with `--specificity none`. Remove `--missed`.
 
 ### `invalid length range`
 
-Status 2. `--length` is `MIN:MAX`, with MIN at least 1. An empty MAX is unbounded, so `--length 1:` is valid.
+Status 2. `--length` is `MIN:MAX`, with MIN at least 1. An empty MAX is unbounded, so `--length 1:` is valid. Text that is not `MIN:MAX` is followed by the value and the option; a MIN of 0, or one above MAX, by neither.
 
 ### `invalid mass range`
 
@@ -481,10 +486,6 @@ Status 2. With `--strict-sites`, a declaration names a residue that its Unimod r
 
 Status 2. A number option, such as `--missed`, `--max-variable`, or `--seed`, got text that is not digits, or a number too large to hold, as `--missed 99999999999999999999999999` does.
 
-### `invalid decoy method`
-
-Status 2. `--method` is not `reverse`, `reverse-switch`, `pseudo-reverse`, or `shuffle`. For `space`, `--decoys` is `enzyme-reverse` or `none`.
-
 ### `decoy method needs a rule`
 
 Status 2. `reverse-switch` and `pseudo-reverse` need a rule, and so does `--entrapment-copies`.
@@ -497,21 +498,9 @@ Status 2. A rule was given with `reverse` or `shuffle` and no `--entrapment-copi
 
 Status 2. `reverse-switch`, `pseudo-reverse`, and the enzyme-reverse decoys of `space` need a rule with one cleavage side. The test (`src/decoy.zig`, `cleavageOf`) looks at each context of the rule. A context whose two sides hold the same number of letters is skipped. Each other context leans toward the side with fewer letters, and all of them must lean the same way. If no context is left, or they lean both ways, the rule is refused. `formic-acid` (`after DBX` and `before DBX`) and `hydroxylamine` (N before, G after) have equal sides, and the contexts of `pepsin-ph2` lean both ways. `--entrapment-copies` does not run this test, so `decoy --method reverse --entrapment-copies 1` accepts those rules.
 
-### `invalid output order`
-
-Status 2. `--order` is `interleaved`, `targets-first`, or `decoys-only`.
-
-### `invalid tagged-record policy`
-
-Status 2. `--tagged` is `fail` or `pass`.
-
 ### `invalid decoy tag`
 
 Status 2. A tag is 1 to 64 bytes, with no space, control byte, or DEL. The empty string and `rev ` with a space are refused.
-
-### `invalid identity policy`
-
-Status 2. `--identity` is `il` or `exact`.
 
 ### `identity il needs I and L to weigh the same after fixed modifications`
 
@@ -537,10 +526,12 @@ error: too many tags
 $ zpx digest example.fasta --cut-after ABCDEFGHIJKLMNOPQRSTUVWXYZA
 error: custom rule residue set is too long
 $ zpx mods --mass 1 --combinations 3
-error: --combinations must be 1 or 2: "3"
+error: invalid value: "3"
+  option: --combinations
+  detail: expected 1 or 2
 $ zpx digest example.fasta --digest trypsin --variable "[Phospho]@S" --max-variable 6 --format count
 error: --max-variable must be 0 to 5
-$ zpx decoy example.fasta --entrapment-copies 17
+$ zpx decoy example.fasta --digest trypsin --entrapment-copies 17
 error: entrapment copies must be 1 to 16
 $ head -c 1048577 /dev/zero | tr '\0' x > big-rule.json
 $ zpx rules --explain --rule-file big-rule.json
@@ -584,10 +575,6 @@ Status 2. A residue list longer than 26 bytes is refused, before its letters are
 ### `--max-variable must be 0 to 5`
 
 Status 2. The limit on variable modifications per peptidoform is 0 to 5.
-
-### `--combinations must be 1 or 2`
-
-Status 2. `mods --combinations` is 1 or 2.
 
 ### `entrapment copies must be 1 to 16`
 

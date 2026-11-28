@@ -336,13 +336,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *
     };
 }
 
+fn invalidTag(request: Request) ?[]const u8 {
+    if (request.decoy_tag) |tag| decoy.checkTag(tag) catch return tag;
+    for (request.extra_tags) |tag| decoy.checkTag(tag) catch return tag;
+    return null;
+}
+
 fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
     const job_inputs = request.inputs;
     const scratch = request.scratch;
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
     var analysis: ?overlap.Analysis = if (request.definition) |set| overlap.Analysis.init(allocator, set, scratch, .{}) else null;
     defer if (analysis) |*found| found.deinit();
-    var checker = try Checker.init(allocator, request.extra_tags, request.decoy_tag, if (analysis) |*found| found else null, scratch);
+    var checker = Checker.init(allocator, request.extra_tags, request.decoy_tag, if (analysis) |*found| found else null, scratch) catch |err| {
+        if (err == error.InvalidTag) failure.value = invalidTag(request);
+        return err;
+    };
     defer checker.deinit();
     checker.hashed = Hashed.init(allocator, scratch);
     checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;

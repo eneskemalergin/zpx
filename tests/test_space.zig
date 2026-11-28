@@ -802,9 +802,9 @@ test "[integration] - [space command]: the golden fixture's rows match their rev
 test "[failure] - [space command]: rejects requests that do not fit the job" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { args: []const []const u8, err: anyerror }{
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--decoys", "shuffle" }, .err = error.InvalidMethod },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--identity", "loose" }, .err = error.InvalidIdentity },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "fasta" }, .err = error.InvalidFormat },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--decoys", "shuffle" }, .err = error.InvalidChoice },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--identity", "loose" }, .err = error.InvalidChoice },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "fasta" }, .err = error.InvalidChoice },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "tsv", "--format", "count" }, .err = error.RepeatedOption },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy.fa" }, .err = error.DecoyInputWithDecoys },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "formic-acid" }, .err = error.RuleWithoutCleavageSide },

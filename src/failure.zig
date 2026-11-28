@@ -5,12 +5,13 @@
 //!   settings, 1 for input, limits, the system, and zpx's own defects. Every error a command can
 //!   return has one row, so no failure prints as a bare error name.
 //! - Failure: the facts of the one failure a job stops on, each filled once by the layer that
-//!   knows it: the path and value it was given, the reader's position and byte, the record it was
-//!   on (counted from 0), a document's field and message, and the system's cause. For a scratch
-//!   failure the path is the parent given, and `made` the name of the directory zpx made in it.
-//!   A path and a value borrow from the request, which outlives the job; a field is copied, at
-//!   most 128 bytes. A `Failure` takes at most 256 bytes, owned by the caller, and nothing in
-//!   filling or writing it allocates. `write` prints the error's text and each fact it holds.
+//!   knows it: the option, path, and value it was given, the reader's position and byte, the
+//!   record it was on (counted from 0), a document's field and message, and the system's cause.
+//!   For a scratch failure the path is the parent given, and `made` the name of the directory zpx
+//!   made in it. An option is static; a path and a value borrow from the request, which outlives
+//!   the job; a field is copied, at most 128 bytes. A `Failure` takes at most 512 bytes, owned by
+//!   the caller, and nothing in filling or writing it allocates. `write` prints the error's text
+//!   and each fact it holds.
 
 const std = @import("std");
 
@@ -136,14 +137,7 @@ const ROWS = [_]struct { anyerror, Code, []const u8 }{
     .{ error.StatedInDefinition, .@"usage.conflict", "the definition file gives this setting" },
     .{ error.ConflictingDecoySettings, .@"usage.conflict", "the decoy method and entrapment name different rules or seeds" },
     .{ error.RepeatedStandardInput, .@"usage.stdin", "standard input given for more than one input" },
-    .{ error.InvalidFormat, .@"settings.choice", "invalid output format" },
-    .{ error.InvalidSpecificity, .@"settings.choice", "invalid specificity" },
-    .{ error.InvalidAmbiguity, .@"settings.choice", "invalid ambiguity policy" },
-    .{ error.InvalidMethod, .@"settings.choice", "invalid decoy method" },
-    .{ error.InvalidOrder, .@"settings.choice", "invalid output order" },
-    .{ error.InvalidTaggedPolicy, .@"settings.choice", "invalid tagged-record policy" },
-    .{ error.InvalidIdentity, .@"settings.choice", "invalid identity policy" },
-    .{ error.InvalidCombinations, .@"settings.choice", "--combinations must be 1 or 2" },
+    .{ error.InvalidChoice, .@"settings.choice", "invalid value" },
     .{ error.InvalidValue, .@"settings.number", "invalid numeric value" },
     .{ error.InvalidVariableLimit, .@"settings.range", "--max-variable must be 0 to 5" },
     .{ error.InvalidEntrapmentCopies, .@"settings.range", "entrapment copies must be 1 to 16" },
@@ -238,6 +232,7 @@ pub const Text = struct {
 };
 
 pub const Failure = struct {
+    option: ?[]const u8 = null,
     path: ?[]const u8 = null,
     made: ?[20]u8 = null,
     value: ?[]const u8 = null,
@@ -253,6 +248,7 @@ pub const Failure = struct {
         try writer.print("error: {s}", .{text});
         if (self.value) |value| try writer.print(": \"{f}\"", .{std.zig.fmtString(value)});
         try writer.writeByte('\n');
+        if (self.option) |option| try writer.print("  option: {s}\n", .{option});
         if (self.path) |path| {
             try writer.print("  source: \"{f}", .{std.zig.fmtString(path)});
             if (self.made) |*name| try writer.print("{s}{s}", .{ if (path.len == 0 or path[path.len - 1] == '/') "" else "/", name });
@@ -320,6 +316,6 @@ test "[unit] - [failures]: a failure writes its text, then each fact it holds on
     try std.testing.expectEqualStrings("error: MissingExecutableArgument\n  field: \"" ++ "a" ** 128 ++ "\" (truncated)\n", writer.buffered());
 }
 
-test "[unit] - [failures]: a failure is fixed memory, at most 256 bytes" {
-    try std.testing.expect(@sizeOf(Failure) <= 256);
+test "[unit] - [failures]: a failure is fixed memory, at most 512 bytes" {
+    try std.testing.expect(@sizeOf(Failure) <= 512);
 }

@@ -463,7 +463,7 @@ test "[failure] - [mods command]: rejects missing, conflicting, and invalid requ
         .{ .args = &.{ "--list", "--tolerance", "1" }, .err = error.MassOptionsWithoutMass },
         .{ .args = &.{ "--mass", "1e3" }, .err = error.InvalidDaltons },
         .{ .args = &.{ "--mass", "1", "--tolerance", "-1" }, .err = error.InvalidDaltons },
-        .{ .args = &.{ "--mass", "1", "--combinations", "3" }, .err = error.InvalidCombinations },
+        .{ .args = &.{ "--mass", "1", "--combinations", "3" }, .err = error.InvalidChoice },
         .{ .args = &.{ "--mass", "1", "--combinations", "1", "--combinations", "2" }, .err = error.RepeatedOption },
         .{ .args = &.{ "--explain", "Oxidised" }, .err = error.UnknownModification },
         .{ .args = &.{ "--explain", "[Oxidation]@Z" }, .err = error.InvalidModification },

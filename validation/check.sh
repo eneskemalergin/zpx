@@ -260,9 +260,14 @@ expect_error 2 'missing option value: "--explain"' rules --explain
 expect_error 2 'unknown option: "--list-profiles"' digest --list-profiles
 expect_error 2 'missing FASTA input' rules --compare trypsin trypsin-low
 for value in '' -1 +1 ' 1' '1 ' 1x 18446744073709551616; do
-    expect_error 2 'invalid numeric value' digest "$check_dir/missing.fa" --digest trypsin --missed "$value"
+    expect_error 2 "invalid numeric value: \"$value\"
+  option: --missed" digest "$check_dir/missing.fa" --digest trypsin --missed "$value"
 done
-for value in '' :4 4 0:4 5:4 1:-1 1:2:3 1:18446744073709551616; do
+for value in '' :4 4 1:-1 1:2:3 1:18446744073709551616; do
+    expect_error 2 "invalid length range: \"$value\"
+  option: --length" digest "$check_dir/missing.fa" --digest trypsin --length "$value"
+done
+for value in 0:4 5:4; do
     expect_error 2 'invalid length range' digest "$check_dir/missing.fa" --digest trypsin --length "$value"
 done
 expect_error 2 'repeated option: "--digest"' digest tests/data/digest.fa --digest trypsin --digest lys-c
@@ -276,8 +281,8 @@ expect_error 1 "cannot open definition file
 expect_error 2 'profile and custom rule are both specified' digest tests/data/digest.fa --digest trypsin --cut-after K
 expect_error 2 'custom rule has invalid residue set' digest tests/data/digest.fa --cut-after k
 expect_error 2 'empty custom rule' digest tests/data/digest.fa --restrict P
-expect_error 2 'invalid output format' digest "$check_dir/missing.fa" --digest trypsin --format invalid
-expect_error 2 'invalid specificity' digest "$check_dir/missing.fa" --digest trypsin --specificity partial
+expect_error 2 $'invalid value: "invalid"\n  option: --format\n  detail: expected tsv, fasta, count, or forms' digest "$check_dir/missing.fa" --digest trypsin --format invalid
+expect_error 2 $'invalid value: "partial"\n  option: --specificity\n  detail: expected full, semi, or none' digest "$check_dir/missing.fa" --digest trypsin --specificity partial
 expect_error 2 'missed cleavages do not apply to non-specific digestion' digest "$check_dir/missing.fa" --digest trypsin --specificity none --missed 1
 
 printf '>dense\r\nKKKK\r\n> \t\r\nKKKK\r\n' > "$check_dir/empty-id.fa"
@@ -361,7 +366,7 @@ cmp -- "$check_dir/poly-a-count.expected" "$check_dir/poly-a-count.out"
 "$binary" "${poly_args[@]}" > "$check_dir/poly-a.tsv"
 "$binary" "${poly_args[@]}" --in-memory | cmp -- "$check_dir/poly-a.tsv" -
 expect_error 2 'rule has no single cleavage side' space tests/data/digest.fa --digest formic-acid
-expect_error 2 'invalid decoy method' space tests/data/digest.fa --digest trypsin --decoys shuffle
+expect_error 2 $'invalid value: "shuffle"\n  option: --decoys\n  detail: expected enzyme-reverse or none' space tests/data/digest.fa --digest trypsin --decoys shuffle
 
 # --- Shared output files ---
 

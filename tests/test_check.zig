@@ -339,7 +339,7 @@ test "[unit] - [check]: notes each input that starts with a byte-order mark, and
     try std.testing.expectEqual(@as(u64, 4), listed[0].residues);
 }
 
-test "[failure] - [check]: refuses an invalid extra tag and standard input twice" {
+test "[failure] - [check]: refuses an invalid tag, naming it, and standard input twice" {
     const allocator = std.testing.allocator;
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
@@ -348,7 +348,10 @@ test "[failure] - [check]: refuses an invalid extra tag and standard input twice
     var failure: Failure = .{};
     const one = try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .decoy_tag = "", .scratch = &spill_area }, &writer, &failure));
-    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{""}, .scratch = &spill_area }, &writer, &failure));
+    try std.testing.expectEqualStrings("", failure.value.?);
+    failure = .{};
+    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{ "rev_", "a b" }, .scratch = &spill_area }, &writer, &failure));
+    try std.testing.expectEqualStrings("a b", failure.value.?);
     const stdin = fasta.Input{ .path = "-", .role = .target };
     const twice = try fasta.Inputs.init(&.{ stdin, stdin });
     try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, .{ .inputs = &twice, .scratch = &spill_area }, &writer, &failure));
@@ -399,7 +402,7 @@ test "[failure] - [check command]: rejects incomplete and repeated requests" {
         .{ .args = &.{ "a.fa", "--definition", "x", "--definition", "y" }, .err = error.RepeatedOption },
         .{ .args = &.{ "a.fa", "--tag", "a b" }, .err = error.InvalidTag },
         .{ .args = &.{ "a.fa", "--decoy-tag", "rev_" }, .err = error.DecoyTagWithoutDefinition },
-        .{ .args = &.{ "a.fa", "--definition", "x", "--decoy-tag", "a\tb" }, .err = error.InvalidTag },
+        .{ .args = &.{ "a.fa", "--definition", "tests/data/decoy-overlap.json", "--decoy-tag", "a\tb" }, .err = error.InvalidTag },
         .{ .args = &.{ "a.fa", "--definition", "x", "--decoy-tag", "rev_", "--decoy-tag", "rev_" }, .err = error.RepeatedOption },
         .{ .args = &.{ "a.fa", "--mass", "1:2" }, .err = error.UnknownOption },
     };

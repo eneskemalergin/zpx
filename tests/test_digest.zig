@@ -640,6 +640,18 @@ test "[failure] - [definition file]: a field error is located at its key, an ele
     }
 }
 
+test "[failure] - [definition]: the validator refuses a modification past the cap and names it" {
+    var texts: [mods.MAX_DECLARATIONS + 1][16]u8 = undefined;
+    var declarations: [mods.MAX_DECLARATIONS + 1]definition.Declaration = undefined;
+    for (&texts, &declarations, 1..) |*text, *declaration, delta| {
+        declaration.* = .{ .kind = .variable, .text = try std.fmt.bufPrint(text, "[+{d}]@M", .{delta}) };
+    }
+    var fault: definition.Fault = .{};
+    try std.testing.expectError(error.TooManyModifications, definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &declarations, .max_variable = 1 }, &fault));
+    try std.testing.expectEqualStrings("[+33]@M", fault.declaration.?);
+    try std.testing.expectEqualStrings("too many modifications", fault.message);
+}
+
 test "[failure] - [definition]: the validator names the field of every refused setting" {
     const trypsin = try rules.resolve("trypsin");
     const oxidation = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
@@ -897,9 +909,9 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         var cursor = cli.Args.init(args.items);
         var options = command.SetOptions{};
         var failure: Failure = .{};
-        while (cursor.next()) |arg| try options.take(arg, &cursor, &failure);
+        try cli.parse(.{ .options = &command.SetOptions.OPTIONS }, allocator, &cursor, &options, &failure);
         var from_options: ?definition.Definition = null;
-        const request = options.finish(allocator, std.testing.io, &from_options, .set, &failure);
+        const request = options.finish(allocator, std.testing.io, &from_options, &failure);
 
         var diagnostic: DocumentDiagnostic = .{};
         const from_file = definition.parse(allocator, json.written(), &diagnostic);
@@ -1147,6 +1159,7 @@ test "[integration] - [digest job]: the call reads its input as the reader call 
     const variable = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
     const forms_only = try definition.init(.{ .rule = trypsin, .modifications = &variable, .max_variable = 1 }, null);
     try std.testing.expectError(error.ModificationsNeedForms, digest.run(allocator, io, .{ .input = "tests/data/digest.fa", .definition = &forms_only }, &writer, &failure));
+    try std.testing.expectError(error.ModificationsNeedForms, digest.run(allocator, io, .{ .input = "tests/data/no-such-input.fa", .definition = &forms_only }, &writer, &failure));
 
     failure = .{};
     try std.testing.expectError(error.InputOpenFailed, digest.run(allocator, io, .{ .input = "tests/data/no-such-input.fa", .definition = &plain }, &writer, &failure));
