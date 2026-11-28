@@ -7,7 +7,10 @@
 //!   file's rule from its fields only when it succeeds; a `Fault` borrows the fields' declaration
 //!   texts.
 //! - Document diagnostics: for the JSON documents zpx reads, rule files and definition files,
-//!   where a document was refused, by position or by field path, and why.
+//!   where a document was refused and why: the field path, at most 128 bytes; the one-based
+//!   position, from the scanner for a syntax error and, for a field error, from a second scan of
+//!   the bytes along the path to its key, made only when the document fails (`locate`), and null
+//!   when a field has no key in the document; the scanner's error; and a static message.
 
 const std = @import("std");
 
@@ -17,6 +20,8 @@ const mass = @import("mass.zig");
 const mods = @import("mods.zig");
 const rules = @import("rules.zig");
 const decoy = @import("decoy.zig");
+const Position = @import("failure.zig").Position;
+const Text = @import("failure.zig").Text;
 
 // --- The set definition ---
 
@@ -256,15 +261,23 @@ pub fn parse(
     if (diagnostic != null) scanner.enableDiagnostics(&position);
     const value = std.json.parseFromTokenSourceLeaky(std.json.Value, document_allocator, &scanner, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            if (diagnostic) |detail| {
-                detail.line = position.getLine();
-                detail.column = position.getColumn();
-                detail.cause = err;
-            }
+        else => |cause| {
+            if (diagnostic) |detail| detail.* = .{ .position = .{ .line = position.getLine(), .column = position.getColumn() }, .cause = cause };
             return error.InvalidDefinitionFile;
         },
     };
+    return fromValue(allocator, document_allocator, value, diagnostic) catch |err| {
+        if (err == error.InvalidDefinitionFile) if (diagnostic) |detail| locate(document_allocator, bytes, detail);
+        return err;
+    };
+}
+
+fn fromValue(
+    allocator: std.mem.Allocator,
+    document_allocator: std.mem.Allocator,
+    value: std.json.Value,
+    diagnostic: ?*Diagnostic,
+) ParseError!Definition {
     const object = switch (value) {
         .object => |object| object,
         else => return invalid(diagnostic, "$", "expected an object"),
@@ -476,50 +489,132 @@ fn invalidIn(
 
 // --- Document diagnostics ---
 
-pub const Diagnostic = struct {
-    line: u64 = 0,
-    column: u64 = 0,
-    cause: ?anyerror = null,
-    message: ?[]const u8 = null,
-    field_bytes: [128]u8 = undefined,
-    field_len: ?usize = null,
-    field_truncated: bool = false,
+pub const SyntaxError = error{
+    SyntaxError,
+    UnexpectedEndOfInput,
+    BufferUnderrun,
+    ValueTooLong,
+    UnexpectedToken,
+    InvalidNumber,
+    InvalidCharacter,
+    Overflow,
+    InvalidEnumTag,
+    DuplicateField,
+    UnknownField,
+    MissingField,
+    LengthMismatch,
+};
 
-    pub fn field(self: *const Diagnostic) ?[]const u8 {
-        return self.field_bytes[0 .. self.field_len orelse return null];
-    }
+pub const Diagnostic = struct {
+    position: ?Position = null,
+    cause: ?SyntaxError = null,
+    message: ?[]const u8 = null,
+    field: ?Text = null,
 };
 
 pub fn prependKey(diagnostic: ?*Diagnostic, key: []const u8, index: ?usize) void {
     const detail = diagnostic orelse return;
-    const previous = detail.*;
-    const recorded = previous.field() orelse "";
-    const suffix = if (std.mem.eql(u8, recorded, "$")) "" else recorded;
+    const previous = detail.field orelse Text{};
+    const suffix = if (std.mem.eql(u8, previous.slice(), "$")) "" else previous.slice();
     const separator = if (suffix.len != 0 and suffix[0] != '[') "." else "";
-    var writer = std.Io.Writer.fixed(&detail.field_bytes);
+    var field: Text = .{ .truncated = previous.truncated };
+    var writer = std.Io.Writer.fixed(&field.bytes);
     const written = if (index) |at|
         writer.print("{s}[{d}]{s}{s}", .{ key, at, separator, suffix })
     else
         writer.print("{s}{s}{s}", .{ key, separator, suffix });
     written catch {
-        detail.field_truncated = true;
+        field.truncated = true;
     };
-    detail.field_len = writer.end;
+    field.len = @intCast(writer.end);
+    detail.field = field;
 }
 
 pub fn recordField(diagnostic: ?*Diagnostic, key: ?[]const u8, message: []const u8) void {
-    if (diagnostic) |detail| {
-        detail.message = message;
-        detail.field_len = null;
-        detail.field_truncated = false;
-        if (key) |name| {
-            var writer = std.Io.Writer.fixed(&detail.field_bytes);
-            writeField(&writer, name) catch {
-                detail.field_truncated = true;
-            };
-            detail.field_len = writer.end;
+    const detail = diagnostic orelse return;
+    detail.message = message;
+    detail.field = null;
+    const name = key orelse return;
+    var field: Text = .{};
+    var writer = std.Io.Writer.fixed(&field.bytes);
+    writeField(&writer, name) catch {
+        field.truncated = true;
+    };
+    field.len = @intCast(writer.end);
+    detail.field = field;
+}
+
+pub fn locate(allocator: std.mem.Allocator, bytes: []const u8, diagnostic: *Diagnostic) void {
+    if (diagnostic.position != null) return;
+    const field = diagnostic.field orelse return;
+    if (field.truncated) return;
+    var scanner = std.json.Scanner.initCompleteInput(allocator, bytes);
+    defer scanner.deinit();
+    const offset = (keyOffset(allocator, &scanner, field.slice()) catch return) orelse return;
+    const line_start = if (std.mem.lastIndexOfScalar(u8, bytes[0..offset], '\n')) |newline| newline + 1 else 0;
+    diagnostic.position = .{ .line = std.mem.count(u8, bytes[0..offset], "\n") + 1, .column = offset - line_start + 1 };
+}
+
+const Segment = union(enum) { key: []const u8, index: usize };
+
+fn keyOffset(allocator: std.mem.Allocator, scanner: *std.json.Scanner, path: []const u8) !?usize {
+    _ = try scanner.peekNextTokenType();
+    var at = scanner.cursor;
+    var rest: []const u8 = if (std.mem.eql(u8, path, "$")) "" else path;
+    while (rest.len > 0) {
+        switch (try nextSegment(allocator, &rest)) {
+            .key => |name| {
+                if (try scanner.next() != .object_begin) return null;
+                while (try scanner.peekNextTokenType() != .object_end) {
+                    const key_at = scanner.cursor;
+                    const key = switch (try scanner.nextAlloc(allocator, .alloc_if_needed)) {
+                        .string, .allocated_string => |text| text,
+                        else => return null,
+                    };
+                    if (std.mem.eql(u8, key, name)) {
+                        if (rest.len == 0) return key_at;
+                        _ = try scanner.peekNextTokenType();
+                        at = scanner.cursor;
+                        break;
+                    }
+                    try scanner.skipValue();
+                } else return null;
+            },
+            .index => |wanted| {
+                if (try scanner.next() != .array_begin) return null;
+                var index: usize = 0;
+                while (try scanner.peekNextTokenType() != .array_end) : (index += 1) {
+                    if (index == wanted) break;
+                    try scanner.skipValue();
+                } else return null;
+                at = scanner.cursor;
+            },
         }
     }
+    return at;
+}
+
+fn nextSegment(allocator: std.mem.Allocator, rest: *[]const u8) !Segment {
+    var text = rest.*;
+    if (text[0] == '.') text = text[1..];
+    if (text.len == 0) return error.InvalidPath;
+    if (text[0] != '[') {
+        const end = std.mem.indexOfAny(u8, text, ".[") orelse text.len;
+        rest.* = text[end..];
+        return .{ .key = text[0..end] };
+    }
+    if (text.len > 1 and text[1] == '"') {
+        var end: usize = 2;
+        while (end < text.len and text[end] != '"') : (end += 1) {
+            if (text[end] == '\\') end += 1;
+        }
+        if (end + 1 >= text.len or text[end + 1] != ']') return error.InvalidPath;
+        rest.* = text[end + 2 ..];
+        return .{ .key = try std.json.parseFromSliceLeaky([]const u8, allocator, text[1 .. end + 1], .{}) };
+    }
+    const close = std.mem.indexOfScalar(u8, text, ']') orelse return error.InvalidPath;
+    rest.* = text[close + 1 ..];
+    return .{ .index = std.fmt.parseUnsigned(usize, text[1..close], 10) catch return error.InvalidPath };
 }
 
 pub fn unknownKey(object: *const std.json.ObjectMap, allowed: []const []const u8) ?[]const u8 {

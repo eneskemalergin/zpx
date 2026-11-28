@@ -390,8 +390,9 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
     for (cases) |case| {
         var detail: definition.Diagnostic = .{};
         try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, case.document, &detail));
-        try std.testing.expectEqualStrings(case.field, detail.field().?);
+        try std.testing.expectEqualStrings(case.field, detail.field.?.slice());
         try std.testing.expectEqualStrings(case.message, detail.message.?);
+        try oracle.expectFieldPosition(case.document, &detail);
     }
 }
 

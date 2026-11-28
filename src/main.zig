@@ -494,12 +494,9 @@ pub const command = struct {
     }
 
     fn noteDocument(document: *const definition.Diagnostic, failure: *Failure) void {
-        if (document.line != 0) failure.position = .{ .line = document.line, .column = document.column };
+        failure.position = document.position;
         failure.cause = document.cause;
-        if (document.field()) |field| {
-            failure.field = .init(field);
-            failure.field.?.truncated = document.field_truncated;
-        }
+        failure.field = document.field;
         failure.message = document.message;
     }
 
@@ -1672,7 +1669,7 @@ test "[failure] - [digest diagnostics]: reports FASTA positions and file errors"
     }
 }
 
-test "[failure] - [digest diagnostics]: identifies invalid rule fields and JSON positions" {
+test "[failure] - [digest diagnostics]: names an invalid rule field with the position of its key, and a JSON error with its own" {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = "" });
@@ -1681,16 +1678,16 @@ test "[failure] - [digest diagnostics]: identifies invalid rule fields and JSON 
     const prefix =
         \\{"schema":"zpx.rule.v1","name":"diagnostic","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
     ;
-    const cases = [_]struct { document: []const u8, detail: []const u8 }{
+    const cases = [_]struct { document: []const u8, at: ?[]const u8 = null, detail: []const u8 }{
         .{ .document = "{\n]", .detail = ":2:1\n  cause: SyntaxError\n" },
-        .{ .document = "[]", .detail = "\n  field: \"$\"\n  detail: expected an object\n" },
+        .{ .document = "[]", .at = "[]", .detail = "\n  field: \"$\"\n  detail: expected an object\n" },
         .{ .document = "{}", .detail = "\n  field: \"schema\"\n  detail: required field\n" },
-        .{ .document = prefix ++ "\"kind\":\"regex\"}", .detail = "\n  field: \"kind\"\n  detail: expected pockets, context, or no_cleavage\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":true}]}", .detail = "\n  field: \"accept[0].before\"\n  detail: expected an array\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[\"k\"]}]}", .detail = "\n  field: \"accept[0].before[0]\"\n  detail: expected at most 26 uppercase A-Z bytes\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"anchor\":\"start\"}]}", .detail = "\n  field: \"accept[0].anchor\"\n  detail: start requires a nonempty before array\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{}],\"reject\":[{\"reject\":[]}]}", .detail = "\n  field: \"reject[0].reject\"\n  detail: unknown field\n" },
-        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"bad\\nfield\":true}", .detail = "\n  field: \"[\\\"bad\\\\nfield\\\"]\"\n  detail: unknown field\n" },
+        .{ .document = prefix ++ "\"kind\":\"regex\"}", .at = "\"kind\"", .detail = "\n  field: \"kind\"\n  detail: expected pockets, context, or no_cleavage\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":true}]}", .at = "\"before\"", .detail = "\n  field: \"accept[0].before\"\n  detail: expected an array\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[\"k\"]}]}", .at = "\"k\"", .detail = "\n  field: \"accept[0].before[0]\"\n  detail: expected at most 26 uppercase A-Z bytes\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"anchor\":\"start\"}]}", .at = "\"anchor\"", .detail = "\n  field: \"accept[0].anchor\"\n  detail: start requires a nonempty before array\n" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{}],\"reject\":[{\"reject\":[]}]}", .at = "\"reject\":[]", .detail = "\n  field: \"reject[0].reject\"\n  detail: unknown field\n" },
+        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"bad\\nfield\":true}", .at = "\"bad\\nfield\"", .detail = "\n  field: \"[\\\"bad\\\\nfield\\\"]\"\n  detail: unknown field\n" },
         .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"" ++ "x" ** 129 ++ "\":true}", .detail = "\n  field: \"" ++ "x" ** 128 ++ "\" (truncated)\n  detail: unknown field\n" },
     };
     for (cases) |case| {
@@ -1700,8 +1697,10 @@ test "[failure] - [digest diagnostics]: identifies invalid rule fields and JSON 
         const result = try runForTest(&.{ "rules", "--explain", "--rule-file", rule_path }, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.usage, result.exit_code);
         try std.testing.expectEqualStrings("", result.stdout);
+        var position_buffer: [32]u8 = undefined;
+        const position = if (case.at) |at| try std.fmt.bufPrint(&position_buffer, ":1:{d}", .{std.mem.indexOf(u8, case.document, at).? + 1}) else "";
         var expected_buffer: [1024]u8 = undefined;
-        const expected = try std.fmt.bufPrint(&expected_buffer, "error: invalid rule file\n  source: \"{f}\"{s}", .{ std.zig.fmtString(rule_path), case.detail });
+        const expected = try std.fmt.bufPrint(&expected_buffer, "error: invalid rule file\n  source: \"{f}\"{s}{s}", .{ std.zig.fmtString(rule_path), position, case.detail });
         try std.testing.expectEqualStrings(expected, result.stderr);
     }
 }

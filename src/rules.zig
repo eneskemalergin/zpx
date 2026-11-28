@@ -738,16 +738,15 @@ pub fn compile(
         .{},
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            if (diagnostic) |detail| {
-                detail.line = position.getLine();
-                detail.column = position.getColumn();
-                detail.cause = err;
-            }
+        else => |cause| {
+            if (diagnostic) |detail| detail.* = .{ .position = .{ .line = position.getLine(), .column = position.getColumn() }, .cause = cause };
             return error.InvalidRuleFile;
         },
     };
-    const compiled = try compileRuleDocument(rule_allocator, &value, diagnostic);
+    const compiled = compileRuleDocument(rule_allocator, &value, diagnostic) catch |err| {
+        if (err == error.InvalidRuleFile) if (diagnostic) |detail| definition.locate(rule_allocator, bytes, detail);
+        return err;
+    };
     return .{
         .arena = arena,
         .label = compiled.label,
@@ -1902,25 +1901,25 @@ test "[failure] - [custom rule file]: owns diagnostic fields and resets reused d
         @memset(&buffer, 0xdd);
         const copied = diagnostic;
         diagnostic = .{};
-        try std.testing.expectEqualStrings(if (length == 0) "[\"\"]" else long_key[0..@min(length, 128)], copied.field().?);
-        try std.testing.expectEqual(length > 128, copied.field_truncated);
+        try std.testing.expectEqualStrings(if (length == 0) "[\"\"]" else long_key[0..@min(length, 128)], copied.field.?.slice());
+        try std.testing.expectEqual(length > 128, copied.field.?.truncated);
+        if (length > 128) try std.testing.expect(copied.position == null) else try std.testing.expectEqual(@as(u64, prefix.len + 2), copied.position.?.column);
         try std.testing.expectEqualStrings("unknown field", copied.message.?);
     }
 
     try std.testing.expectError(error.InvalidRuleFile, compile(std.testing.allocator, "{\n]", &diagnostic));
-    try std.testing.expectEqual(@as(u64, 2), diagnostic.line);
-    try std.testing.expectEqual(@as(u64, 1), diagnostic.column);
+    try std.testing.expectEqual(@as(u64, 2), diagnostic.position.?.line);
+    try std.testing.expectEqual(@as(u64, 1), diagnostic.position.?.column);
     try std.testing.expectEqual(error.SyntaxError, diagnostic.cause.?);
     var owned = try compile(std.testing.allocator, prefix ++ "}", &diagnostic);
     defer owned.deinit();
-    try std.testing.expect(diagnostic.field() == null);
+    try std.testing.expect(diagnostic.field == null);
     try std.testing.expect(diagnostic.message == null);
     try std.testing.expect(diagnostic.cause == null);
-    try std.testing.expectEqual(@as(u64, 0), diagnostic.line);
-    try std.testing.expectEqual(@as(u64, 0), diagnostic.column);
+    try std.testing.expect(diagnostic.position == null);
     try std.testing.expectError(error.OutOfMemory, compile(std.testing.failing_allocator, prefix ++ "}", &diagnostic));
     try std.testing.expect(diagnostic.cause == null);
-    try std.testing.expect(diagnostic.field() == null);
+    try std.testing.expect(diagnostic.field == null);
 }
 
 test "[failure] - [custom rule file]: rejects unbounded or malformed rule dialects" {

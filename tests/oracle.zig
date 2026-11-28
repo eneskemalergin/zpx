@@ -3,9 +3,13 @@
 //! They read the values a rule and a modification plan hold (residue sets, declarations, the
 //! residue masses) and share no product code beyond them: no site finder, no placer, no
 //! renderer, and no mass kernel. A mass is the plain sum of its residues, water, and deltas.
+//! A document position is checked on the bytes alone: a field error's position must sit on the
+//! quoted key its path ends with, or on a value for an index; none is given only when the key is
+//! nowhere in the document or the path was cut short.
 
 const std = @import("std");
 
+const definition = @import("zpx").definition;
 const fasta = @import("zpx").fasta;
 const mass = @import("zpx").mass;
 const mods = @import("zpx").mods;
@@ -184,4 +188,53 @@ fn enumerate(
         try enumerate(allocator, result, residues, fixed, variable, limit, peptide, fixed_at, options, choice, slot + 1, used + 1);
         choice[slot] = null;
     }
+}
+
+// --- Document positions ---
+
+pub fn expectFieldPosition(document: []const u8, diagnostic: *const definition.Diagnostic) !void {
+    const field = diagnostic.field orelse return;
+    const path = field.slice();
+    const at = diagnostic.position orelse {
+        if (field.truncated or std.mem.eql(u8, path, "$")) return std.testing.expect(field.truncated);
+        if (std.mem.endsWith(u8, path, "]") and path[path.len - 2] != '"') return;
+        var quoted: [160]u8 = undefined;
+        const key = try quotedKey(path, &quoted);
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, document, from, key)) |found| : (from = found + 1) {
+            const after = std.mem.trimStart(u8, document[found + key.len ..], " \t\r\n");
+            if (after.len > 0 and after[0] == ':') return error.KeyInDocumentWithoutPosition;
+        }
+        return;
+    };
+    const offset = try offsetOf(document, at);
+    if (std.mem.eql(u8, path, "$")) {
+        return std.testing.expectEqual(document.len - std.mem.trimStart(u8, document, " \t\r\n").len, offset);
+    }
+    if (std.mem.endsWith(u8, path, "]") and path[path.len - 2] != '"') {
+        return std.testing.expect(std.mem.indexOfScalar(u8, "{[\"-0123456789tfn", document[offset]) != null);
+    }
+    var quoted: [160]u8 = undefined;
+    const key = try quotedKey(path, &quoted);
+    try std.testing.expect(std.mem.startsWith(u8, document[offset..], key));
+    const after = std.mem.trimStart(u8, document[offset + key.len ..], " \t\r\n");
+    try std.testing.expect(after.len > 0 and after[0] == ':');
+}
+
+fn quotedKey(path: []const u8, buffer: []u8) ![]const u8 {
+    if (std.mem.endsWith(u8, path, "\"]")) {
+        const open = std.mem.lastIndexOf(u8, path, "[\"") orelse return error.InvalidPath;
+        return path[open + 1 .. path.len - 1];
+    }
+    const start = if (std.mem.lastIndexOfAny(u8, path, ".]")) |end| end + 1 else 0;
+    return std.fmt.bufPrint(buffer, "\"{s}\"", .{path[start..]});
+}
+
+fn offsetOf(document: []const u8, at: anytype) !usize {
+    var line: u64 = 1;
+    var start: usize = 0;
+    while (line < at.line) : (line += 1) start = (std.mem.indexOfScalarPos(u8, document, start, '\n') orelse return error.LineOutsideDocument) + 1;
+    const offset = start + at.column - 1;
+    if (offset >= document.len) return error.ColumnOutsideDocument;
+    return offset;
 }

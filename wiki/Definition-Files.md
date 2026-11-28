@@ -117,14 +117,14 @@ error: invalid definition file
 ```console
 $ zpx digest example.fasta --definition maxalone.json --format count
 error: invalid definition file
-  source: "maxalone.json"
+  source: "maxalone.json":1:52
   field: "max_variable"
   detail: requires variable modifications
 ```
 
 ## Strict reading
 
-Unknown fields are refused, not ignored. A misspelled field is named in the error:
+Unknown fields are refused, not ignored. A misspelled field is named in the error, at its key's line and column:
 
 <!-- file: bad.json -->
 ```json
@@ -139,7 +139,7 @@ Unknown fields are refused, not ignored. A misspelled field is named in the erro
 ```console
 $ zpx digest example.fasta --definition bad.json
 error: invalid definition file
-  source: "bad.json"
+  source: "bad.json":5:3
   field: "lenght"
   detail: unknown field
 ```
@@ -316,7 +316,7 @@ The schema name carries its version. zpx writes and documents `zpx.definition.v3
 ```console
 $ zpx digest example.fasta --definition v1.json
 error: invalid definition file
-  source: "v1.json"
+  source: "v1.json":1:2
   field: "schema"
   detail: zpx.definition.v1 is no longer read; write zpx.definition.v3
 ```

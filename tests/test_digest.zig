@@ -589,8 +589,9 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
         var detail: DocumentDiagnostic = .{};
         try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, case.document, &detail));
         if (case.field) |field| {
-            try std.testing.expectEqualStrings(field, detail.field() orelse return error.MissingField);
+            try std.testing.expectEqualStrings(field, (detail.field orelse return error.MissingField).slice());
             try std.testing.expectEqualStrings(case.message.?, detail.message orelse return error.MissingMessage);
+            try oracle.expectFieldPosition(case.document, &detail);
         } else {
             try std.testing.expect(detail.cause != null);
         }
@@ -598,8 +599,45 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
 
     var syntax: DocumentDiagnostic = .{};
     try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, "{\n  \"schema\": ,", &syntax));
-    try std.testing.expectEqual(@as(u64, 2), syntax.line);
+    try std.testing.expectEqual(@as(u64, 2), syntax.position.?.line);
     try std.testing.expect(syntax.cause != null);
+}
+
+test "[failure] - [definition file]: a field error is located at its key, an element at its index, and a missing or cut key nowhere" {
+    const rule =
+        \\{"schema":"zpx.rule.v1","name":"located","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
+    ;
+    const Case = struct { document: []const u8, field: []const u8, at: ?[2]u64 };
+    const definitions = [_]Case{
+        .{ .document = "{\n  \"schema\": \"zpx.definition.v3\",\n  \"rule\": \"trypsin\",\n  \"missed\": 2,\n  \"lenght\": { \"min\": 7 }\n}", .field = "lenght", .at = .{ 5, 3 } },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"length\":{\"min\":5,\"max\":3}}", .field = "length.max", .at = .{ 1, 66 } },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"\\u006cenght\":1}", .field = "lenght", .at = .{ 1, 48 } },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":\n" ++ rule ++ "\n\"kind\":\"regex\"}}", .field = "rule.kind", .at = .{ 3, 1 } },
+        .{ .document = "  []", .field = "$", .at = .{ 1, 3 } },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"variable\":[\"[Oxidation]@M\"]}", .field = "max_variable", .at = null },
+        .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"" ++ "x" ** 129 ++ "\":1}", .field = "x" ** 128, .at = null },
+    };
+    for (definitions) |case| {
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidDefinitionFile, definition.parse(std.testing.allocator, case.document, &diagnostic));
+        try std.testing.expectEqualStrings(case.field, diagnostic.field.?.slice());
+        const at = diagnostic.position orelse {
+            try std.testing.expect(case.at == null);
+            continue;
+        };
+        try std.testing.expectEqual(case.at.?, [2]u64{ at.line, at.column });
+    }
+    const rule_files = [_]Case{
+        .{ .document = rule ++ "\"kind\":\"context\",\"accept\":[{}],\"reject\":[{\"reject\":[]}]}", .field = "reject[0].reject", .at = .{ 1, rule.len + 43 } },
+        .{ .document = rule ++ "\"kind\":\"context\",\n\"accept\":[\n  {\"before\":[\"K\", \"k\"]}]}", .field = "accept[0].before[1]", .at = .{ 3, 19 } },
+        .{ .document = rule ++ "\"kind\":\"no_cleavage\",\"bad\\nfield\":true}", .field = "[\"bad\\nfield\"]", .at = .{ 1, rule.len + 22 } },
+    };
+    for (rule_files) |case| {
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, case.document, &diagnostic));
+        try std.testing.expectEqualStrings(case.field, diagnostic.field.?.slice());
+        try std.testing.expectEqual(case.at.?, [2]u64{ diagnostic.position.?.line, diagnostic.position.?.column });
+    }
 }
 
 test "[failure] - [definition]: the validator names the field of every refused setting" {
@@ -892,8 +930,9 @@ test "[property] - [definition]: options, a file, and fields give the same defin
             if (without_these) |_| {} else |shared| try std.testing.expectEqual(shared, err);
             var path_buffer: [64]u8 = undefined;
             const path = if (fault.parent) |parent| try std.fmt.bufPrint(&path_buffer, "{s}.{s}", .{ parent, fault.key }) else fault.key;
-            try std.testing.expectEqualStrings(path, diagnostic.field().?);
+            try std.testing.expectEqualStrings(path, diagnostic.field.?.slice());
             try std.testing.expectEqualStrings(fault.message, diagnostic.message.?);
+            try oracle.expectFieldPosition(json.written(), &diagnostic);
         }
     }
     std.testing.expect(refused > 500 and accepted > 500) catch |err| {
@@ -1804,7 +1843,8 @@ test "[failure] - [custom rule file]: refuses a catalog profile's name, and a co
         defer std.testing.allocator.free(document);
         var diagnostic: DocumentDiagnostic = .{};
         try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, &diagnostic));
-        try std.testing.expectEqualStrings("name", diagnostic.field().?);
+        try std.testing.expectEqualStrings("name", diagnostic.field.?.slice());
+        try oracle.expectFieldPosition(document, &diagnostic);
     }
     var source = std.Io.Reader.fixed(">p\nAAKAARAAKPAA\n");
     var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
@@ -1946,9 +1986,10 @@ test "[failure] - [custom rule file]: identifies nested fields and array element
         defer std.testing.allocator.free(document);
         var diagnostic: DocumentDiagnostic = .{};
         try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, &diagnostic));
-        try std.testing.expectEqualStrings(case.field, diagnostic.field().?);
+        try std.testing.expectEqualStrings(case.field, diagnostic.field.?.slice());
         try std.testing.expectEqualStrings(case.message, diagnostic.message.?);
-        try std.testing.expectEqual(case.truncated, diagnostic.field_truncated);
+        try std.testing.expectEqual(case.truncated, diagnostic.field.?.truncated);
+        try oracle.expectFieldPosition(document, &diagnostic);
         try std.testing.expect(diagnostic.cause == null);
         try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, null));
     }
@@ -2020,8 +2061,9 @@ test "[edge] - [custom rule file]: enforces alternative, pattern, width, and nam
         var owned = rules.compile(std.testing.allocator, writer.buffered(), &diagnostic) catch |err| {
             if (case.valid) return err;
             try std.testing.expectEqual(error.InvalidRuleFile, err);
-            try std.testing.expect(diagnostic.field() != null);
+            try std.testing.expect(diagnostic.field != null);
             try std.testing.expect(diagnostic.message != null);
+            try oracle.expectFieldPosition(writer.buffered(), &diagnostic);
             continue;
         };
         defer owned.deinit();
@@ -2856,6 +2898,7 @@ fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
         error.OutOfMemory => return err,
         else => {
             try std.testing.expect(diagnostic.cause != null or diagnostic.message != null);
+            try oracle.expectFieldPosition(bytes, &diagnostic);
             return;
         },
     };
@@ -2878,6 +2921,7 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
         error.OutOfMemory => return err,
         error.InvalidDefinitionFile => {
             try std.testing.expect(diagnostic.cause != null or diagnostic.message != null);
+            try oracle.expectFieldPosition(bytes, &diagnostic);
             return;
         },
     };

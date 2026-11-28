@@ -55,7 +55,7 @@ Both Python runs close the read end of a pipe before zpx writes to it, so zpx's 
 
 The first line is the message. The headings below are that text. A quoted value after it is what zpx was given: an option's name, a profile, a modification, a tag. Indented lines say where, when zpx knows:
 
-- `source`: the file. `:LINE:COLUMN` follows it for FASTA errors and for a JSON syntax or duplicate-key error in a rule or definition file. A wrong field has no position.
+- `source`: the file. `:LINE:COLUMN` follows it for FASTA errors, for a JSON syntax or duplicate-key error in a rule or definition file, and for a wrong field, at its key. A missing field has no position.
 - `byte`: the byte at that position, in hex.
 - `record`: the record number in the input, counted from zero.
 - `field`: the JSON field path in a rule or definition file. `(truncated)` follows a name longer than 128 bytes.
@@ -72,7 +72,7 @@ The first line is the message. The headings below are that text. A quoted value 
 ```console
 $ zpx rules --explain --definition bad-definition.json
 error: invalid definition file
-  source: "bad-definition.json"
+  source: "bad-definition.json":1:31
   field: "lenght"
   detail: unknown field
 ```
@@ -639,7 +639,7 @@ error: rule file read failed
   cause: IsDir
 $ zpx rules --explain --rule-file bad-rule.json
 error: invalid rule file
-  source: "bad-rule.json"
+  source: "bad-rule.json":1:100
   field: "kind"
   detail: expected pockets, context, or no_cleavage
 $ zpx rules --explain --rule-file dup-rule.json
@@ -656,7 +656,7 @@ error: definition file read failed
   cause: IsDir
 $ zpx rules --explain --definition bad-definition.json
 error: invalid definition file
-  source: "bad-definition.json"
+  source: "bad-definition.json":1:31
   field: "lenght"
   detail: unknown field
 ```
