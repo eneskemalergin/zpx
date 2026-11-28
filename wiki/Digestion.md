@@ -87,7 +87,7 @@ residues=31
 sites=4
 occurrences=12
 $ zpx digest example.fasta --definition peptides.json --missed 1; echo $?
-error: definition file and digestion options are both specified
+zpx: usage error: --missed given with --definition; the file states the settings [usage.conflict]
 2
 ```
 
@@ -220,7 +220,7 @@ Under `none`, `--missed` is refused, not ignored:
 
 ```console
 $ zpx digest example.fasta --digest trypsin --specificity none --missed 1; echo $?
-error: missed cleavages do not apply to non-specific digestion
+zpx: --missed 1: settings error: missed cleavages do not apply to --specificity none [settings.missed]
 2
 ```
 
@@ -344,7 +344,7 @@ A tsv run with a fixed modification is refused without a mass range:
 
 ```console
 $ zpx digest example.fasta --digest trypsin --fixed '[Carbamidomethyl]@C'; echo $?
-error: fixed modifications change span output only with a mass range
+zpx: settings error: a fixed modification changes span output only with --mass [settings.needs-mass]
 2
 ```
 

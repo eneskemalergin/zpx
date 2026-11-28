@@ -20,6 +20,7 @@
 
 const std = @import("std");
 
+const Suggestion = @import("failure.zig").Suggestion;
 const mass = @import("mass.zig");
 const unimod = @import("unimod.zig");
 
@@ -114,6 +115,13 @@ pub fn byName(wanted: []const u8) ?Record {
         if (std.ascii.eqlIgnoreCase(record.name(), wanted)) return record;
     }
     return null;
+}
+
+pub fn suggest(text: []const u8) ?[]const u8 {
+    const close = if (text.len > 0 and text[0] == '[') std.mem.indexOfScalar(u8, text, ']') orelse return null else null;
+    var suggestion: Suggestion = .{ .given = if (close) |end| text[1..end] else text };
+    for (0..UNIMOD_LEN) |index| suggestion.consider(@as(Record, @enumFromInt(index)).name());
+    return suggestion.best;
 }
 
 pub fn writeSite(site: Site, writer: *std.Io.Writer) std.Io.Writer.Error!void {

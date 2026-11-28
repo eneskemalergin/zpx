@@ -1125,7 +1125,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
             defer opened.deinit();
             var failed: TaggedRecord = .{};
             writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed) catch |err| {
-                if (err == error.TaggedInput) failure.* = .{ .path = input.path, .record = failed.record, .value = failed.tag };
+                if (err == error.TaggedInput) failure.* = .{ .path = input.path, .record = failed.record, .identifier = .init(opened.reader.identifier()), .value = failed.tag };
                 if (opened.failure()) |found| failure.* = found;
                 return err;
             };

@@ -13,7 +13,8 @@
 //!   `check`, which opens its own for its two reads, and `decoy`, which sizes them. A job that
 //!   reads its inputs more than once copies standard input to scratch once
 //!   (`spoolStandardInput`), and `open`, given that copy, reads it for `-`. An input that fails to
-//!   open, read, or parse fills the job's `Failure` with its path, and its position when known.
+//!   open, read, or parse fills the job's `Failure` with its path, its position when known, and
+//!   the record it stopped on with its identifier.
 
 const std = @import("std");
 
@@ -197,6 +198,7 @@ pub const Reader = struct {
     has_pending_header: bool = false,
     finished: bool = false,
     failed: ?Error = null,
+    failed_header: ?Stopped = null,
     byte_order_mark: bool = false,
     at: Location = .{},
     consumed: u64 = 0,
@@ -224,6 +226,7 @@ pub const Reader = struct {
         self.has_pending_header = false;
         self.finished = false;
         self.failed = null;
+        self.failed_header = null;
         self.at = .{};
         self.consumed = offset;
     }
@@ -304,6 +307,30 @@ pub const Reader = struct {
     pub fn failure(self: *const Reader) ?Location {
         if (self.failed == null) return null;
         return self.at;
+    }
+
+    pub fn failureIn(self: *const Reader, path: []const u8, cause: ?anyerror) ?Failure {
+        const location = self.failure() orelse return null;
+        var found = location.failure(path, cause);
+        if (self.failed.? == error.ReadFailed) found.position = null;
+        if (self.stoppedRecord()) |record| {
+            found.record = record.record;
+            found.identifier = .init(record.identifier);
+        }
+        return found;
+    }
+
+    pub const Stopped = struct { record: u64, identifier: []const u8 };
+
+    pub fn stoppedRecord(self: *const Reader) ?Stopped {
+        if (self.failed == null) return null;
+        if (self.failed_header) |header| return header;
+        if (!self.have_record) return null;
+        return .{ .record = self.number, .identifier = self.identifier() };
+    }
+
+    pub fn identifier(self: *const Reader) []const u8 {
+        return self.header.items[self.header_split.identifier_start..self.header_split.identifier_end];
     }
 
     pub fn count(self: *const Reader) u32 {
@@ -409,7 +436,11 @@ pub const Reader = struct {
         split.* = copySplitHeader(destination.allocatedSlice(), bytes, &invalid_offset) catch |err| {
             self.at.column = invalid_offset + 2;
             if (err != error.EmptyIdentifier) self.at.byte = bytes[invalid_offset];
-            const issues = self.log() orelse return err;
+            const issues = self.log() orelse {
+                const end = std.mem.indexOfAny(u8, bytes, " \t") orelse bytes.len;
+                self.failed_header = .{ .record = self.number + @intFromBool(self.have_record), .identifier = bytes[0..end] };
+                return err;
+            };
             issues.add(.{
                 .kind = switch (err) {
                     error.EmptyIdentifier => .empty_identifier,
@@ -784,12 +815,12 @@ pub const Opened = struct {
     pub fn stopped(self: *const Opened, at_record: bool) Failure {
         if (self.failure()) |found| return found;
         const count = self.reader.count();
-        return if (at_record and count > 0) .{ .path = self.path, .record = count - 1 } else .{};
+        if (!at_record or count == 0) return .{};
+        return .{ .path = self.path, .record = count - 1, .identifier = .init(self.reader.identifier()) };
     }
 
     pub fn failure(self: *const Opened) ?Failure {
-        const location = self.reader.failure() orelse return null;
-        return location.failure(self.path, switch (self.source) {
+        return self.reader.failureIn(self.path, switch (self.source) {
             .file => |file_reader| file_reader.err,
             .spooled => null,
         });

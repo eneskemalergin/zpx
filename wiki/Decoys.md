@@ -122,13 +122,13 @@ These refusals each exit with status 2. The first two are options the method doe
 
 ```console
 $ zpx decoy example.fasta --seed 3 > out.txt; echo $?
-error: --seed applies only to shuffle and entrapment generation
+zpx: usage error: --seed applies only to --method shuffle and entrapment [usage.not-applicable]
 2
 $ zpx decoy example.fasta --method pseudo-reverse --digest trypsin --keep-initiator > out.txt; echo $?
-error: --keep-initiator applies only to reverse and shuffle
+zpx: usage error: --keep-initiator applies only to reverse and shuffle; got pseudo-reverse [usage.not-applicable]
 2
 $ zpx decoy example.fasta --method reverse-switch --digest formic-acid > out.txt; echo $?
-error: rule has no single cleavage side
+zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]
 2
 ```
 
@@ -202,9 +202,8 @@ ACDEFGHIKLMNPQRSTVWY
 
 ```console
 $ zpx decoy earlier.fasta > out.fasta; echo $?
-error: input record already carries a decoy tag: "rev_"
-  source: "earlier.fasta"
-  record: 1
+zpx: earlier.fasta: input error: record 2 (rev_P2) already carries the decoy tag rev_ [input.decoy-tag]
+  hint: pass --tagged pass, or give its decoys with --decoy-input
 1
 ```
 
@@ -222,9 +221,8 @@ MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
 
 ```console
 $ zpx decoy td.fasta > out.txt; echo $?
-error: input record already carries a decoy tag: "DECOY_"
-  source: "td.fasta"
-  record: 1
+zpx: td.fasta: input error: record 2 (DECOY_P1) already carries the decoy tag DECOY_ [input.decoy-tag]
+  hint: pass --tagged pass, or give its decoys with --decoy-input
 1
 ```
 
@@ -275,7 +273,7 @@ An entrapment protein is absent from the sample but goes on the target side. A s
 
 ```console
 $ zpx decoy example.fasta --entrapment-copies 1 > out.txt; echo $?
-error: decoy method needs a rule
+zpx: usage error: --entrapment-copies needs a rule [usage.missing-rule]
 2
 $ zpx decoy example.fasta --digest trypsin --entrapment-copies 1
 >P1 example protein
@@ -344,7 +342,7 @@ $ jq '.peptides | {entrapment_known_il, entrapment_ratio}' entrapment.json
 
 ```console
 $ zpx decoy example.fasta --overlap peptides.json > out.txt; echo $?
-error: --overlap needs --report
+zpx: usage error: --overlap needs --report [usage.needs]
 2
 ```
 

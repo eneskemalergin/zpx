@@ -116,7 +116,7 @@ Profile names are case-sensitive, so `Trypsin` is refused:
 
 ```console
 $ zpx rules --explain Trypsin
-error: unknown digest profile: "Trypsin"
+zpx: --explain Trypsin: settings error: no profile has this name; did you mean trypsin? [settings.profile]
 ```
 
 > [!NOTE]
@@ -323,9 +323,7 @@ An unknown field is refused, and the error names it. A key given twice is refuse
 
 ```console
 $ zpx rules --explain --rule-file repeated-key.json
-error: invalid rule file
-  source: "repeated-key.json":1:184
-  cause: DuplicateField
+zpx: repeated-key.json:1:184: settings error: invalid JSON: duplicate field [settings.rule-file]
 ```
 
 The column is the byte just after the duplicate key's value. In this one-line file the duplicate `"cut"` key starts at column 174, and column 184 is the closing `}` that follows its value `"K"`. In a file with line breaks, the column is the newline after the value.

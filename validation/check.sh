@@ -72,7 +72,7 @@ set -e
 [[ $unknown_status -eq 2 ]]
 [[ ! -s $check_dir/unknown.out ]]
 IFS= read -r first_line <"$check_dir/unknown.err"
-[[ $first_line == 'error: unknown option: --unknown' ]]
+[[ $first_line == 'zpx: usage error: unknown option --unknown [usage.unknown-option]' ]]
 
 # --- Command behavior checks ---
 
@@ -239,51 +239,48 @@ expect_error() {
     "$binary" "$@" > "$check_dir/error.out" 2> "$check_dir/error.err" || status=$?
     [[ $status -eq $expected_status ]]
     [[ ! -s $check_dir/error.out ]]
-    printf 'error: %s\n' "$message" > "$check_dir/error.expected"
+    printf '%s\n' "$message" > "$check_dir/error.expected"
     cmp -- "$check_dir/error.expected" "$check_dir/error.err"
 }
 
 # --- Digest validation and profile checks ---
 
-expect_error 1 $'sequence before FASTA header\n  source: "tests/data/digest-invalid.fa":1:1' digest tests/data/digest-invalid.fa --digest trypsin-no-proline
-expect_error 2 'missing FASTA input' digest
-expect_error 2 'unknown digest profile: "openms:Trypsin"' digest "$check_dir/missing.fa" --digest 'openms:Trypsin'
-expect_error 1 "cannot open FASTA input
-  source: \"$check_dir/missing.fa\"
-  cause: FileNotFound" digest "$check_dir/missing.fa" --digest trypsin
-expect_error 2 'unexpected argument: "extra"' digest --help extra
-expect_error 2 'unknown option: "--digest=trypsin"' digest tests/data/digest.fa --digest=trypsin
+expect_error 1 'zpx: tests/data/digest-invalid.fa:1:1: input error: sequence before the first header [input.sequence-before-header]' digest tests/data/digest-invalid.fa --digest trypsin-no-proline
+expect_error 2 'zpx: usage error: no FASTA input given [usage.missing-input]' digest
+expect_error 2 'zpx: --digest openms:Trypsin: settings error: no profile has this name [settings.profile]' digest "$check_dir/missing.fa" --digest 'openms:Trypsin'
+expect_error 1 "zpx: $check_dir/missing.fa: system error: cannot open: no such file [system.open]" digest "$check_dir/missing.fa" --digest trypsin
+expect_error 2 'zpx: usage error: unexpected argument extra [usage.unexpected-argument]' digest --help extra
+expect_error 2 'zpx: usage error: unknown option --digest=trypsin [usage.unknown-option]' digest tests/data/digest.fa --digest=trypsin
 for option in --digest --specificity --missed --length --format --cut-after --cut-before --restrict; do
-    expect_error 2 "missing option value: \"$option\"" digest tests/data/digest.fa "$option"
+    expect_error 2 "zpx: usage error: $option needs a value [usage.missing-value]" digest tests/data/digest.fa "$option"
 done
-expect_error 2 'missing option value: "--explain"' rules --explain
-expect_error 2 'unknown option: "--list-profiles"' digest --list-profiles
-expect_error 2 'missing FASTA input' rules --compare trypsin trypsin-low
-for value in '' -1 +1 ' 1' '1 ' 1x 18446744073709551616; do
-    expect_error 2 "invalid numeric value: \"$value\"
-  option: --missed" digest "$check_dir/missing.fa" --digest trypsin --missed "$value"
+expect_error 2 'zpx: usage error: --explain needs a value [usage.missing-value]' rules --explain
+expect_error 2 'zpx: usage error: unknown option --list-profiles [usage.unknown-option]' digest --list-profiles
+expect_error 2 'zpx: usage error: no FASTA input given [usage.missing-input]' rules --compare trypsin trypsin-low
+for value in -1 +1 1x 18446744073709551616; do
+    expect_error 2 "zpx: --missed $value: settings error: expected a non-negative integer [settings.number]" digest "$check_dir/missing.fa" --digest trypsin --missed "$value"
 done
-for value in '' :4 4 1:-1 1:2:3 1:18446744073709551616; do
-    expect_error 2 "invalid length range: \"$value\"
-  option: --length" digest "$check_dir/missing.fa" --digest trypsin --length "$value"
+for value in '' ' 1' '1 '; do
+    expect_error 2 "zpx: --missed \"$value\": settings error: expected a non-negative integer [settings.number]" digest "$check_dir/missing.fa" --digest trypsin --missed "$value"
 done
-for value in 0:4 5:4; do
-    expect_error 2 'invalid length range' digest "$check_dir/missing.fa" --digest trypsin --length "$value"
+for value in :4 4 1:-1 1:2:3 1:18446744073709551616; do
+    expect_error 2 "zpx: --length $value: settings error: expected MIN:MAX, such as 7:50 or 7: [settings.length]" digest "$check_dir/missing.fa" --digest trypsin --length "$value"
 done
-expect_error 2 'repeated option: "--digest"' digest tests/data/digest.fa --digest trypsin --digest lys-c
-expect_error 2 'repeated option: "--length"' digest tests/data/digest.fa --digest trypsin --length 1: --length 2:
-expect_error 2 'repeated option: "--format"' digest tests/data/digest.fa --digest trypsin --format count --format tsv
-expect_error 2 'repeated option: "--initiator-met"' digest tests/data/digest.fa --digest trypsin --initiator-met --initiator-met
-expect_error 2 'definition file and digestion options are both specified' digest tests/data/digest.fa --definition tests/data/digest-definition.json --digest trypsin
-expect_error 1 "cannot open definition file
-  source: \"$check_dir/missing.json\"
-  cause: FileNotFound" digest tests/data/digest.fa --definition "$check_dir/missing.json"
-expect_error 2 'profile and custom rule are both specified' digest tests/data/digest.fa --digest trypsin --cut-after K
-expect_error 2 'custom rule has invalid residue set' digest tests/data/digest.fa --cut-after k
-expect_error 2 'empty custom rule' digest tests/data/digest.fa --restrict P
-expect_error 2 $'invalid value: "invalid"\n  option: --format\n  detail: expected tsv, fasta, count, or forms' digest "$check_dir/missing.fa" --digest trypsin --format invalid
-expect_error 2 $'invalid value: "partial"\n  option: --specificity\n  detail: expected full, semi, or none' digest "$check_dir/missing.fa" --digest trypsin --specificity partial
-expect_error 2 'missed cleavages do not apply to non-specific digestion' digest "$check_dir/missing.fa" --digest trypsin --specificity none --missed 1
+expect_error 2 'zpx: --length "": settings error: expected MIN:MAX, such as 7:50 or 7: [settings.length]' digest "$check_dir/missing.fa" --digest trypsin --length ''
+expect_error 2 'zpx: --length 0:4: settings error: expected a positive integer [settings.length]' digest "$check_dir/missing.fa" --digest trypsin --length 0:4
+expect_error 2 'zpx: --length 5:4: settings error: the minimum is above the maximum [settings.length]' digest "$check_dir/missing.fa" --digest trypsin --length 5:4
+expect_error 2 'zpx: usage error: --digest given twice [usage.repeated-option]' digest tests/data/digest.fa --digest trypsin --digest lys-c
+expect_error 2 'zpx: usage error: --length given twice [usage.repeated-option]' digest tests/data/digest.fa --digest trypsin --length 1: --length 2:
+expect_error 2 'zpx: usage error: --format given twice [usage.repeated-option]' digest tests/data/digest.fa --digest trypsin --format count --format tsv
+expect_error 2 'zpx: usage error: --initiator-met given twice [usage.repeated-option]' digest tests/data/digest.fa --digest trypsin --initiator-met --initiator-met
+expect_error 2 'zpx: usage error: --digest given with --definition; the file states the settings [usage.conflict]' digest tests/data/digest.fa --definition tests/data/digest-definition.json --digest trypsin
+expect_error 1 "zpx: $check_dir/missing.json: system error: cannot open: no such file [system.open]" digest tests/data/digest.fa --definition "$check_dir/missing.json"
+expect_error 2 'zpx: usage error: --digest and --cut-after given together; choose one rule [usage.conflict]' digest tests/data/digest.fa --digest trypsin --cut-after K
+expect_error 2 "zpx: --cut-after k: settings error: 'k' is no residue; residues are A to Z [settings.residues]" digest tests/data/digest.fa --cut-after k
+expect_error 2 'zpx: settings error: a custom rule needs --cut-after or --cut-before [settings.residues]' digest tests/data/digest.fa --restrict P
+expect_error 2 'zpx: --format invalid: settings error: expected tsv, fasta, count, or forms [settings.choice]' digest "$check_dir/missing.fa" --digest trypsin --format invalid
+expect_error 2 'zpx: --specificity partial: settings error: expected full, semi, or none [settings.choice]' digest "$check_dir/missing.fa" --digest trypsin --specificity partial
+expect_error 2 'zpx: --missed 1: settings error: missed cleavages do not apply to --specificity none [settings.missed]' digest "$check_dir/missing.fa" --digest trypsin --specificity none --missed 1
 
 printf '>dense\r\nKKKK\r\n> \t\r\nKKKK\r\n' > "$check_dir/empty-id.fa"
 printf '>dense\nKKKK\n' > "$check_dir/dense.fa"
@@ -294,9 +291,8 @@ core_profiles=(
     lys-c lys-c-with-x lys-c-with-x-no-proline
 )
 for profile in "${core_profiles[@]}"; do
-    expect_error 1 "empty FASTA identifier
-  source: \"$check_dir/empty-id.fa\":3:4" digest "$check_dir/empty-id.fa" --digest "$profile" --format count
-    expect_error 1 $'empty FASTA identifier\n  source: "-":3:4' digest - --digest "$profile" --format tsv < "$check_dir/empty-id.fa"
+    expect_error 1 "zpx: $check_dir/empty-id.fa:3:4: input error: record 2 has an empty identifier [input.empty-identifier]" digest "$check_dir/empty-id.fa" --digest "$profile" --format count
+    expect_error 1 'zpx: (standard input):3:4: input error: record 2 has an empty identifier [input.empty-identifier]' digest - --digest "$profile" --format tsv < "$check_dir/empty-id.fa"
     "$binary" digest "$check_dir/dense.fa" --digest "$profile" --missed 18446744073709551615 --length 2: --format count \
         > "$check_dir/max-missed.out" 2> "$check_dir/max-missed.err"
     cmp -- "$check_dir/max-missed.expected" "$check_dir/max-missed.out"
@@ -309,8 +305,7 @@ while IFS=$'\t' read -r profile kind _; do
         printf 'error: malformed profile listing row\n' >&2
         exit 1
     }
-    expect_error 1 "empty FASTA identifier
-  source: \"$check_dir/empty-id.fa\":3:4" digest "$check_dir/empty-id.fa" --digest "$profile" --format count
+    expect_error 1 "zpx: $check_dir/empty-id.fa:3:4: input error: record 2 has an empty identifier [input.empty-identifier]" digest "$check_dir/empty-id.fa" --digest "$profile" --format count
 done < "$check_dir/profiles.out"
 
 # --- Search space checks ---
@@ -365,8 +360,8 @@ printf '%s\n' $'records=1\tresidues=1600000\toccurrences=1599994\tskipped=0\tpep
 cmp -- "$check_dir/poly-a-count.expected" "$check_dir/poly-a-count.out"
 "$binary" "${poly_args[@]}" > "$check_dir/poly-a.tsv"
 "$binary" "${poly_args[@]}" --in-memory | cmp -- "$check_dir/poly-a.tsv" -
-expect_error 2 'rule has no single cleavage side' space tests/data/digest.fa --digest formic-acid
-expect_error 2 $'invalid value: "shuffle"\n  option: --decoys\n  detail: expected enzyme-reverse or none' space tests/data/digest.fa --digest trypsin --decoys shuffle
+expect_error 2 'zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]' space tests/data/digest.fa --digest formic-acid
+expect_error 2 'zpx: --decoys shuffle: settings error: expected enzyme-reverse or none [settings.choice]' space tests/data/digest.fa --digest trypsin --decoys shuffle
 
 # --- Shared output files ---
 
@@ -383,7 +378,7 @@ cmp -- "$check_dir/shared-err.expected" "$check_dir/shared.err"
 
 # --- Output failure checks ---
 
-printf 'error: output write failed\n' > "$check_dir/write-error.expected"
+printf 'zpx: system error: cannot write the output: no space left on device [system.write]\n' > "$check_dir/write-error.expected"
 awk 'BEGIN { for (i = 0; i < 300; i++) print ">protein\nAAKRR" }' > "$check_dir/many.fa"
 for format in count tsv fasta; do
     # The input line holds the child until the parent closes the output pipe.

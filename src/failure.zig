@@ -3,15 +3,26 @@
 //! - Catalog: a code, `fault.reason`, names one kind of problem; several errors may share one,
 //!   each with its own text. The fault decides the exit status: 2 for argument syntax and
 //!   settings, 1 for input, limits, the system, and zpx's own defects. Every error a command can
-//!   return has one row, so no failure prints as a bare error name.
+//!   return has one row, so no failure prints as a bare error name. A row's text is a template:
+//!   `{name}` prints a fact of the failure, and `{PREFIX name}` prints the prefix and the fact
+//!   only when the fact is known. Five kinds of failure carry a hint, a fix that is known.
 //! - Failure: the facts of the one failure a job stops on, each filled once by the layer that
 //!   knows it: the option, path, and value it was given, the reader's position and byte, the
-//!   record it was on (counted from 0), a document's field and message, and the system's cause.
-//!   For a scratch failure the path is the parent given, and `made` the name of the directory zpx
-//!   made in it. An option is static; a path and a value borrow from the request, which outlives
-//!   the job; a field is copied, at most 128 bytes. A `Failure` takes at most 512 bytes, owned by
-//!   the caller, and nothing in filling or writing it allocates. `write` prints the error's text
-//!   and each fact it holds.
+//!   record it was on (counted from 0) and its identifier, a document's field, a message, a
+//!   suggestion, and the system's cause. For a scratch failure the path is the parent given, and
+//!   `made` the name of the directory zpx made in it. An option, a message, and a suggestion are
+//!   static; a path and a value borrow from the request, which outlives the job; an identifier
+//!   and a field are copied, at most 128 bytes each. A `Failure` takes at most 512 bytes, owned
+//!   by the caller, and nothing in filling or writing it allocates.
+//! - The line: `write` prints `zpx: [WHERE: ]FAULT error: WHAT [CODE]`, then `  hint: HOW` where
+//!   a fix is known, in plain text. WHERE is the path, with `:LINE:COLUMN` when known, or for a
+//!   fault other than usage the option and its value. A path or a value prints as given, quoted
+//!   only when it holds a space, a quote, a backslash, a control byte, bytes that are not UTF-8,
+//!   or for a path a colon, with `\"`, `\\`, and `\xNN` escapes; standard input prints as
+//!   `(standard input)`. A record prints from 1 with its identifier, the first 64 bytes of a
+//!   longer one followed by `...` and its length; a printable byte as its character, `'1'`, else
+//!   as `0x01`; a system cause in words. `Suggestion` finds the name within two edits of one
+//!   given, for `did you mean`.
 
 const std = @import("std");
 
@@ -20,6 +31,7 @@ const std = @import("std");
 pub const Fault = enum { usage, settings, input, limit, system, internal };
 
 pub const Code = enum {
+    @"usage.unknown-command",
     @"usage.unknown-option",
     @"usage.missing-value",
     @"usage.repeated-option",
@@ -110,102 +122,103 @@ pub fn describe(err: anyerror) ?Description {
 }
 
 const ROWS = [_]struct { anyerror, Code, []const u8 }{
-    .{ error.UnknownOption, .@"usage.unknown-option", "unknown option" },
-    .{ error.MissingOptionValue, .@"usage.missing-value", "missing option value" },
-    .{ error.RepeatedOption, .@"usage.repeated-option", "repeated option" },
-    .{ error.UnexpectedArgument, .@"usage.unexpected-argument", "unexpected argument" },
-    .{ error.MissingInput, .@"usage.missing-input", "missing FASTA input" },
-    .{ error.MissingDigest, .@"usage.missing-rule", "missing rule: --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES" },
-    .{ error.MissingDecoyRule, .@"usage.missing-rule", "decoy method needs a rule" },
-    .{ error.MissingMode, .@"usage.mode", "missing --list, --explain, or --mass" },
-    .{ error.MissingRulesMode, .@"usage.mode", "missing --list, --explain, or --compare" },
-    .{ error.ConflictingModes, .@"usage.mode", "choose one of --list, --explain, and --mass" },
+    .{ error.UnknownCommand, .@"usage.unknown-command", "unknown command {value}" },
+    .{ error.UnknownOption, .@"usage.unknown-option", "unknown option {value}{; suggestion}" },
+    .{ error.MissingOptionValue, .@"usage.missing-value", "{value} needs a value" },
+    .{ error.RepeatedOption, .@"usage.repeated-option", "{value} given twice" },
+    .{ error.UnexpectedArgument, .@"usage.unexpected-argument", "unexpected argument {value}{; message}" },
+    .{ error.MissingInput, .@"usage.missing-input", "no FASTA input given" },
+    .{ error.MissingDigest, .@"usage.missing-rule", "no rule given; use --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES" },
+    .{ error.MissingDecoyRule, .@"usage.missing-rule", "{option}{ value} needs a rule" },
+    .{ error.MissingMode, .@"usage.mode", "choose one of --list, --explain, or --mass" },
+    .{ error.MissingRulesMode, .@"usage.mode", "choose one of --list, --explain, or --compare" },
+    .{ error.ConflictingModes, .@"usage.mode", "{option} and {value} given together; choose one" },
     .{ error.MissingComparedRules, .@"usage.mode", "--compare takes two rules, then INPUT" },
-    .{ error.MassOptionsWithoutMass, .@"usage.needs", "--tolerance and --combinations need --mass" },
+    .{ error.MassOptionsWithoutMass, .@"usage.needs", "{option} needs --mass" },
     .{ error.EntrapmentTagWithoutCopies, .@"usage.needs", "--entrapment-tag needs --entrapment-copies" },
     .{ error.OverlapWithoutReport, .@"usage.needs", "--overlap needs --report" },
     .{ error.DecoyTagWithoutDefinition, .@"usage.needs", "--decoy-tag needs --definition" },
-    .{ error.VariableWithoutLimit, .@"usage.needs", "variable modifications need --max-variable" },
-    .{ error.LimitWithoutVariable, .@"usage.needs", "--max-variable needs variable modifications" },
-    .{ error.SeedWithoutShuffle, .@"usage.not-applicable", "--seed applies only to shuffle and entrapment generation" },
-    .{ error.InitiatorNotKept, .@"usage.not-applicable", "--keep-initiator applies only to reverse and shuffle" },
-    .{ error.UnexpectedDecoyRule, .@"usage.not-applicable", "decoy method takes no rule" },
+    .{ error.VariableWithoutLimit, .@"usage.needs", "--variable needs --max-variable" },
+    .{ error.LimitWithoutVariable, .@"usage.needs", "--max-variable needs --variable" },
+    .{ error.SeedWithoutShuffle, .@"usage.not-applicable", "--seed applies only to --method shuffle and entrapment" },
+    .{ error.InitiatorNotKept, .@"usage.not-applicable", "--keep-initiator applies only to reverse and shuffle{; got value}" },
+    .{ error.UnexpectedDecoyRule, .@"usage.not-applicable", "--method {value} takes no rule{; got option}" },
     .{ error.SettingsWithExplain, .@"usage.not-applicable", "--explain takes a rule alone, or a definition file" },
     .{ error.DecoyInputWithDecoys, .@"usage.not-applicable", "--decoy-input needs --decoys none" },
-    .{ error.ConflictingProfileRule, .@"usage.conflict", "profile and custom rule are both specified" },
-    .{ error.ConflictingDefinition, .@"usage.conflict", "definition file and digestion options are both specified" },
-    .{ error.StatedInDefinition, .@"usage.conflict", "the definition file gives this setting" },
+    .{ error.ConflictingProfileRule, .@"usage.conflict", "{option} and {value} given together; choose one rule" },
+    .{ error.ConflictingDefinition, .@"usage.conflict", "{option} given with --definition; the file states the settings" },
+    .{ error.StatedInDefinition, .@"usage.conflict", "{option} given, and the definition file states it" },
     .{ error.ConflictingDecoySettings, .@"usage.conflict", "the decoy method and entrapment name different rules or seeds" },
-    .{ error.RepeatedStandardInput, .@"usage.stdin", "standard input given for more than one input" },
-    .{ error.InvalidChoice, .@"settings.choice", "invalid value" },
-    .{ error.InvalidValue, .@"settings.number", "invalid numeric value" },
-    .{ error.InvalidVariableLimit, .@"settings.range", "--max-variable must be 0 to 5" },
-    .{ error.InvalidEntrapmentCopies, .@"settings.range", "entrapment copies must be 1 to 16" },
-    .{ error.InvalidLength, .@"settings.length", "invalid length range" },
-    .{ error.InvalidDaltons, .@"settings.mass-text", "invalid mass: expected daltons, at most nine decimals" },
-    .{ error.InvalidMass, .@"settings.mass-text", "invalid mass range" },
-    .{ error.InvertedMass, .@"settings.mass-range", "invalid mass range" },
-    .{ error.UnknownProfile, .@"settings.profile", "unknown digest profile" },
-    .{ error.EmptyCustomRule, .@"settings.residues", "empty custom rule" },
-    .{ error.InvalidRuleResidue, .@"settings.residues", "custom rule has invalid residue set" },
-    .{ error.RuleTooLong, .@"settings.residues", "custom rule residue set is too long" },
-    .{ error.ConflictingRuleDirections, .@"settings.residues", "custom rule has conflicting directions" },
-    .{ error.RuleWithoutCleavageSide, .@"settings.cleavage-side", "rule has no single cleavage side" },
-    .{ error.SameRuleNames, .@"settings.same-rule", "the compared rules share a name" },
-    .{ error.MissedWithNonSpecific, .@"settings.missed", "missed cleavages do not apply to non-specific digestion" },
-    .{ error.InvalidModification, .@"settings.modification", "invalid modification" },
-    .{ error.InvalidComposition, .@"settings.formula", "invalid modification" },
-    .{ error.UnknownModification, .@"settings.unknown-modification", "unknown modification" },
-    .{ error.RepeatedModification, .@"settings.repeated-modification", "invalid modification" },
-    .{ error.ConflictingFixedModifications, .@"settings.fixed-clash", "invalid modification" },
-    .{ error.CappedFixedModification, .@"settings.fixed-cap", "invalid modification" },
-    .{ error.OutsideUnimodSites, .@"settings.outside-sites", "modification declared outside its Unimod sites" },
-    .{ error.ResidueWithoutMass, .@"settings.weightless", "fixed modification leaves a residue weighing zero or less" },
-    .{ error.FixedModsWithoutMass, .@"settings.needs-mass", "fixed modifications change span output only with a mass range" },
+    .{ error.RepeatedStandardInput, .@"usage.stdin", "standard input (-) given for two inputs" },
+    .{ error.InvalidChoice, .@"settings.choice", "{message}" },
+    .{ error.InvalidValue, .@"settings.number", "expected a non-negative integer" },
+    .{ error.InvalidVariableLimit, .@"settings.range", "expected 0 to 5" },
+    .{ error.InvalidEntrapmentCopies, .@"settings.range", "expected 1 to 16" },
+    .{ error.InvalidLength, .@"settings.length", "{message}" },
+    .{ error.InvalidDaltons, .@"settings.mass-text", "expected daltons, with at most nine decimals" },
+    .{ error.InvalidMass, .@"settings.mass-text", "expected MIN:MAX in daltons, with at most nine decimals" },
+    .{ error.InvertedMass, .@"settings.mass-range", "{message}" },
+    .{ error.UnknownProfile, .@"settings.profile", "no profile has this name{; suggestion}" },
+    .{ error.EmptyCustomRule, .@"settings.residues", "a custom rule needs --cut-after or --cut-before" },
+    .{ error.InvalidRuleResidue, .@"settings.residues", "{byte} is no residue; residues are A to Z" },
+    .{ error.RuleTooLong, .@"settings.residues", "a residue set holds at most 26 letters" },
+    .{ error.ConflictingRuleDirections, .@"settings.residues", "--cut-after and --cut-before given together; a custom rule cuts on one side" },
+    .{ error.RuleWithoutCleavageSide, .@"settings.cleavage-side", "needs a rule whose cuts sit on one side" },
+    .{ error.SameRuleNames, .@"settings.same-rule", "both compared rules are named {value}" },
+    .{ error.MissedWithNonSpecific, .@"settings.missed", "missed cleavages do not apply to --specificity none" },
+    .{ error.InvalidModification, .@"settings.modification", "expected [TERM]@POSITIONS, such as [Oxidation]@M" },
+    .{ error.InvalidComposition, .@"settings.formula", "the formula holds a symbol that is no element" },
+    .{ error.UnknownModification, .@"settings.unknown-modification", "no Unimod record has this name{; suggestion}" },
+    .{ error.RepeatedModification, .@"settings.repeated-modification", "declared twice" },
+    .{ error.ConflictingFixedModifications, .@"settings.fixed-clash", "a position already carries another fixed modification" },
+    .{ error.CappedFixedModification, .@"settings.fixed-cap", "a fixed modification takes no cap" },
+    .{ error.OutsideUnimodSites, .@"settings.outside-sites", "Unimod lists no such site for it, and --strict-sites is on" },
+    .{ error.ResidueWithoutMass, .@"settings.weightless", "leaves a residue weighing zero or less" },
+    .{ error.FixedModsWithoutMass, .@"settings.needs-mass", "a fixed modification changes span output only with --mass" },
     .{ error.ModificationsNeedForms, .@"settings.needs-forms", "variable and terminal modifications need --format forms or count" },
-    .{ error.IlMassMismatch, .@"settings.il-mass", "identity il needs I and L to weigh the same after fixed modifications" },
-    .{ error.InvalidTag, .@"settings.tag", "invalid decoy tag" },
-    .{ error.InvalidRuleFile, .@"settings.rule-file", "invalid rule file" },
-    .{ error.InvalidDefinitionFile, .@"settings.definition-file", "invalid definition file" },
-    .{ error.SequenceBeforeHeader, .@"input.sequence-before-header", "sequence before FASTA header" },
-    .{ error.EmptyIdentifier, .@"input.empty-identifier", "empty FASTA identifier" },
-    .{ error.InvalidIdentifierByte, .@"input.identifier-byte", "invalid FASTA identifier byte" },
-    .{ error.InvalidDescriptionByte, .@"input.description-byte", "invalid FASTA description byte" },
-    .{ error.InvalidSequenceByte, .@"input.sequence-byte", "invalid FASTA sequence byte" },
-    .{ error.TaggedInput, .@"input.decoy-tag", "input record already carries a decoy tag" },
-    .{ error.InputChangedDuringCheck, .@"input.changed", "an input changed between the check's two reads" },
-    .{ error.ProteinTooHeavy, .@"input.protein-mass", "input too large" },
-    .{ error.PeptideTooLong, .@"input.peptide-length", "a peptide is longer than 65,534 residues" },
-    .{ error.TooManyRecords, .@"limit.records", "an input holds more than 2^32 - 1 records" },
-    .{ error.RecordTooLarge, .@"limit.record-size", "input too large" },
-    .{ error.SpaceTooLarge, .@"limit.space-size", "input too large" },
-    .{ error.SortRecordTooLarge, .@"limit.sort-record", "input too large" },
-    .{ error.OffsetTooLarge, .@"limit.offset", "input too large" },
+    .{ error.IlMassMismatch, .@"settings.il-mass", "I and L weigh differently after the fixed modifications" },
+    .{ error.InvalidTag, .@"settings.tag", "a tag is 1 to 64 bytes, with no space or control byte" },
+    .{ error.InvalidRuleFile, .@"settings.rule-file", "{field}{: message}{invalid JSON: cause}" },
+    .{ error.InvalidDefinitionFile, .@"settings.definition-file", "{field}{: message}{invalid JSON: cause}" },
+    .{ error.SequenceBeforeHeader, .@"input.sequence-before-header", "sequence before the first header" },
+    .{ error.EmptyIdentifier, .@"input.empty-identifier", "{record} has an empty identifier" },
+    .{ error.InvalidIdentifierByte, .@"input.identifier-byte", "identifier byte {byte}{, in record}" },
+    .{ error.InvalidDescriptionByte, .@"input.description-byte", "description byte {byte}{, in record}" },
+    .{ error.InvalidSequenceByte, .@"input.sequence-byte", "byte {byte} is not a residue{, in record}" },
+    .{ error.TaggedInput, .@"input.decoy-tag", "{record} already carries the decoy tag {value}" },
+    .{ error.InputChangedDuringCheck, .@"input.changed", "the file changed between check's two reads" },
+    .{ error.ProteinTooHeavy, .@"input.protein-mass", "{record} weighs more than 2^64 nanodaltons" },
+    .{ error.PeptideTooLong, .@"input.peptide-length", "{record} holds a peptide longer than 65,534 residues" },
+    .{ error.TooManyRecords, .@"limit.records", "more than 4,294,967,295 records" },
+    .{ error.RecordTooLarge, .@"limit.record-size", "{record} is too long to hold" },
+    .{ error.SpaceTooLarge, .@"limit.space-size", "the space holds more than 4,294,967,295 proteins" },
+    .{ error.SortRecordTooLarge, .@"limit.sort-record", "a sort record past 4 GiB" },
+    .{ error.OffsetTooLarge, .@"limit.offset", "a record offset or number too large to hold" },
     .{ error.CounterOverflow, .@"limit.count", "a count passed 2^64 - 1" },
     .{ error.Overflow, .@"limit.count", "a count passed 2^64 - 1" },
-    .{ error.TooManyInputs, .@"limit.inputs", "too many inputs" },
-    .{ error.TooManyTags, .@"limit.tags", "too many tags" },
-    .{ error.TooManyModifications, .@"limit.modifications", "invalid modification" },
-    .{ error.RuleFileTooLarge, .@"limit.file-size", "rule file is too large" },
-    .{ error.DefinitionFileTooLarge, .@"limit.file-size", "definition file is too large" },
-    .{ error.InputOpenFailed, .@"system.open", "cannot open FASTA input" },
-    .{ error.RuleFileOpenFailed, .@"system.open", "cannot open rule file" },
-    .{ error.DefinitionFileOpenFailed, .@"system.open", "cannot open definition file" },
-    .{ error.ReadFailed, .@"system.read", "FASTA read failed" },
-    .{ error.RuleFileReadFailed, .@"system.read", "rule file read failed" },
-    .{ error.DefinitionFileReadFailed, .@"system.read", "definition file read failed" },
-    .{ error.WriteFailed, .@"system.write", "output write failed" },
-    .{ error.ReportWriteFailed, .@"system.write", "cannot write report" },
-    .{ error.ScratchFailed, .@"system.scratch", "scratch directory failed" },
+    .{ error.TooManyInputs, .@"limit.inputs", "more than 64 inputs given" },
+    .{ error.TooManyTags, .@"limit.tags", "more than 16 tags given" },
+    .{ error.TooManyModifications, .@"limit.modifications", "more than 32 fixed or 32 variable modifications declared" },
+    .{ error.RuleFileTooLarge, .@"limit.file-size", "a rule file holds at most 1 MiB" },
+    .{ error.DefinitionFileTooLarge, .@"limit.file-size", "a definition file holds at most 1 MiB" },
+    .{ error.InputOpenFailed, .@"system.open", "cannot open{: cause}" },
+    .{ error.RuleFileOpenFailed, .@"system.open", "cannot open{: cause}" },
+    .{ error.DefinitionFileOpenFailed, .@"system.open", "cannot open{: cause}" },
+    .{ error.ReadFailed, .@"system.read", "read failed{: cause}" },
+    .{ error.RuleFileReadFailed, .@"system.read", "read failed{: cause}" },
+    .{ error.DefinitionFileReadFailed, .@"system.read", "read failed{: cause}" },
+    .{ error.WriteFailed, .@"system.write", "cannot write the output{: cause}" },
+    .{ error.ReportWriteFailed, .@"system.write", "cannot write the report{: cause}" },
+    .{ error.ScratchFailed, .@"system.scratch", "{message}{: cause}" },
     .{ error.OutOfMemory, .@"system.memory", "out of memory" },
-    .{ error.PlanMismatch, .@"internal.plan-mismatch", "internal error: the build differs from its plan" },
-    .{ error.InvalidField, .@"internal.field", "invalid tabular output field" },
-    .{ error.AlreadyPlanned, .@"internal.call-order", "internal error: a call out of order" },
-    .{ error.EntrapmentBeforeBegin, .@"internal.call-order", "internal error: a call out of order" },
-    .{ error.EntrapmentOutOfOrder, .@"internal.call-order", "internal error: a call out of order" },
-    .{ error.TargetAfterFinish, .@"internal.call-order", "internal error: a call out of order" },
-    .{ error.TargetSideAfterEntrapment, .@"internal.call-order", "internal error: a call out of order" },
-    .{ error.GroupPastMemory, .@"internal.call-order", "internal error: a call out of order" },
+    .{ error.PlanMismatch, .@"internal.plan-mismatch", "the search space build differs from its plan" },
+    .{ error.InvalidField, .@"internal.field", "a table field held a tab or control byte" },
+    .{ error.AlreadyPlanned, .@"internal.call-order", "the library was called out of order" },
+    .{ error.EntrapmentBeforeBegin, .@"internal.call-order", "the library was called out of order" },
+    .{ error.EntrapmentOutOfOrder, .@"internal.call-order", "the library was called out of order" },
+    .{ error.TargetAfterFinish, .@"internal.call-order", "the library was called out of order" },
+    .{ error.TargetSideAfterEntrapment, .@"internal.call-order", "the library was called out of order" },
+    .{ error.GroupPastMemory, .@"internal.call-order", "the library was called out of order" },
 };
 
 // --- Failure ---
@@ -216,12 +229,13 @@ pub const Text = struct {
     bytes: [CAPACITY]u8 = undefined,
     len: u8 = 0,
     truncated: bool = false,
+    full: u32 = 0,
 
     pub const CAPACITY = 128;
 
     pub fn init(given: []const u8) Text {
         const len = @min(given.len, CAPACITY);
-        var result: Text = .{ .len = @intCast(len), .truncated = given.len > CAPACITY };
+        var result: Text = .{ .len = @intCast(len), .truncated = given.len > CAPACITY, .full = std.math.cast(u32, given.len) orelse std.math.maxInt(u32) };
         @memcpy(result.bytes[0..len], given[0..len]);
         return result;
     }
@@ -239,29 +253,236 @@ pub const Failure = struct {
     position: ?Position = null,
     byte: ?u8 = null,
     record: ?u64 = null,
+    identifier: ?Text = null,
     field: ?Text = null,
     message: ?[]const u8 = null,
+    suggestion: ?[]const u8 = null,
     cause: ?anyerror = null,
 
     pub fn write(self: *const Failure, err: anyerror, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const text = if (describe(err)) |described| described.text else @errorName(err);
-        try writer.print("error: {s}", .{text});
-        if (self.value) |value| try writer.print(": \"{f}\"", .{std.zig.fmtString(value)});
-        try writer.writeByte('\n');
-        if (self.option) |option| try writer.print("  option: {s}\n", .{option});
-        if (self.path) |path| {
-            try writer.print("  source: \"{f}", .{std.zig.fmtString(path)});
-            if (self.made) |*name| try writer.print("{s}{s}", .{ if (path.len == 0 or path[path.len - 1] == '/') "" else "/", name });
-            try writer.writeByte('"');
-            if (self.position) |at| try writer.print(":{d}:{d}", .{ at.line, at.column });
-            try writer.writeByte('\n');
-        }
-        if (self.byte) |byte| try writer.print("  byte: 0x{x:0>2}\n", .{byte});
-        if (self.record) |record| try writer.print("  record: {d}\n", .{record});
-        if (self.field) |*field| try writer.print("  field: \"{f}\"{s}\n", .{ std.zig.fmtString(field.slice()), if (field.truncated) " (truncated)" else "" });
-        if (self.message) |message| try writer.print("  detail: {s}\n", .{message});
-        if (self.cause) |cause| try writer.print("  cause: {s}\n", .{@errorName(cause)});
+        const described = describe(err) orelse return writer.print("zpx: internal error: {s} [internal.undescribed]\n", .{@errorName(err)});
+        const fault = described.code.fault();
+        try writer.writeAll("zpx: ");
+        if (try self.writeWhere(fault, writer)) try writer.writeAll(": ");
+        try writer.print("{s} error: ", .{@tagName(fault)});
+        try self.writeWhat(described.text, writer);
+        try writer.print(" [{s}]\n", .{@tagName(described.code)});
+        if (hint(described.code)) |text| try writer.print("  hint: {s}\n", .{text});
     }
+
+    fn writeWhere(self: *const Failure, fault: Fault, writer: *std.Io.Writer) std.Io.Writer.Error!bool {
+        if (self.path) |path| {
+            if (std.mem.eql(u8, path, "-")) {
+                try writer.writeAll("(standard input)");
+            } else if (self.made) |*name| {
+                const separator = if (path.len == 0 or path[path.len - 1] == '/') "" else "/";
+                const quoted = needsQuotes(path, .path);
+                if (quoted) try writer.writeByte('"');
+                try writeEscaped(path, quoted, writer);
+                try writer.print("{s}{s}", .{ separator, name });
+                if (quoted) try writer.writeByte('"');
+            } else {
+                try writeQuoted(path, .path, writer);
+            }
+            if (self.position) |at| try writer.print(":{d}:{d}", .{ at.line, at.column });
+            return true;
+        }
+        if (fault == .usage) return false;
+        const option = self.option orelse return false;
+        try writer.writeAll(option);
+        if (self.value) |value| {
+            try writer.writeByte(' ');
+            try writeQuoted(value, .value, writer);
+        }
+        return true;
+    }
+
+    fn writeWhat(self: *const Failure, template: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var rest = template;
+        while (std.mem.indexOfScalar(u8, rest, '{')) |open| {
+            try writer.writeAll(rest[0..open]);
+            const close = std.mem.indexOfScalarPos(u8, rest, open, '}').?;
+            const inner = rest[open + 1 .. close];
+            const space = std.mem.lastIndexOfScalar(u8, inner, ' ');
+            const name = if (space) |at| inner[at + 1 ..] else inner;
+            const prefix = if (space) |at| inner[0 .. at + 1] else "";
+            try self.writeFact(name, prefix, writer);
+            rest = rest[close + 1 ..];
+        }
+        try writer.writeAll(rest);
+    }
+
+    fn writeFact(self: *const Failure, name: []const u8, prefix: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (std.mem.eql(u8, name, "record")) {
+            const record = self.record orelse {
+                if (prefix.len == 0) try writer.writeAll("a record");
+                return;
+            };
+            try writer.print("{s}record {d}", .{ prefix, record + 1 });
+            const identifier = self.identifier orelse return;
+            if (identifier.len == 0) return;
+            try writer.writeAll(" (");
+            const shown = identifier.slice()[0..@min(identifier.len, IDENTIFIER_SHOWN)];
+            try writeEscaped(shown, true, writer);
+            if (identifier.full > shown.len) {
+                try writer.writeAll("...; ");
+                try writeCount(identifier.full, writer);
+                try writer.writeAll(" bytes");
+            }
+            return writer.writeByte(')');
+        }
+        if (std.mem.eql(u8, name, "value")) {
+            const value = self.value orelse return;
+            try writer.writeAll(prefix);
+            return writeQuoted(value, .value, writer);
+        }
+        if (std.mem.eql(u8, name, "option")) {
+            const option = self.option orelse return;
+            return writer.print("{s}{s}", .{ prefix, option });
+        }
+        if (std.mem.eql(u8, name, "byte")) {
+            const byte = self.byte orelse return;
+            try writer.writeAll(prefix);
+            if (byte > ' ' and byte < 0x7f) return writer.print("'{c}'", .{byte});
+            return writer.print("0x{x:0>2}", .{byte});
+        }
+        if (std.mem.eql(u8, name, "field")) {
+            const field = self.field orelse return;
+            try writer.print("{s}\"", .{prefix});
+            try writeEscaped(field.slice(), true, writer);
+            return writer.writeAll(if (field.truncated) "...\"" else "\"");
+        }
+        if (std.mem.eql(u8, name, "message")) {
+            const message = self.message orelse return;
+            return writer.print("{s}{s}", .{ prefix, message });
+        }
+        if (std.mem.eql(u8, name, "suggestion")) {
+            const suggestion = self.suggestion orelse return;
+            return writer.print("{s}did you mean {s}?", .{ prefix, suggestion });
+        }
+        if (std.mem.eql(u8, name, "cause")) {
+            const cause = self.cause orelse return;
+            try writer.writeAll(prefix);
+            return writeCause(cause, writer);
+        }
+        unreachable;
+    }
+};
+
+const IDENTIFIER_SHOWN = 64;
+
+pub fn hint(code: Code) ?[]const u8 {
+    return switch (code) {
+        .@"input.decoy-tag" => "pass --tagged pass, or give its decoys with --decoy-input",
+        .@"input.changed" => "do not write to an input while check runs",
+        .@"input.peptide-length" => "bound the peptide length, such as --length 7:50",
+        .@"system.scratch" => "set TMPDIR to another disk, or pass --in-memory",
+        .@"internal.plan-mismatch", .@"internal.field", .@"internal.call-order" => "this is a zpx bug; please report it with `zpx --version` and the command",
+        else => null,
+    };
+}
+
+const Kind = enum { path, value };
+
+fn needsQuotes(text: []const u8, kind: Kind) bool {
+    if (text.len == 0 or !std.unicode.utf8ValidateSlice(text)) return true;
+    for (text) |byte| {
+        if (byte <= ' ' or byte == 0x7f or byte == '"' or byte == '\\' or (byte == ':' and kind == .path)) return true;
+    }
+    return false;
+}
+
+fn writeQuoted(text: []const u8, kind: Kind, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (!needsQuotes(text, kind)) return writer.writeAll(text);
+    try writer.writeByte('"');
+    try writeEscaped(text, true, writer);
+    try writer.writeByte('"');
+}
+
+fn writeEscaped(text: []const u8, quoted: bool, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (!quoted) return writer.writeAll(text);
+    const valid = std.unicode.utf8ValidateSlice(text);
+    for (text) |byte| {
+        if (byte == '"' or byte == '\\') {
+            try writer.print("\\{c}", .{byte});
+        } else if (byte < ' ' or byte == 0x7f or (byte >= 0x80 and !valid)) {
+            try writer.print("\\x{x:0>2}", .{byte});
+        } else {
+            try writer.writeByte(byte);
+        }
+    }
+}
+
+fn writeCount(count: u64, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    var digits: [20]u8 = undefined;
+    const text = std.fmt.bufPrint(&digits, "{d}", .{count}) catch unreachable;
+    for (text, 0..) |digit, index| {
+        if (index > 0 and (text.len - index) % 3 == 0) try writer.writeByte(',');
+        try writer.writeByte(digit);
+    }
+}
+
+const CAUSES = [_]struct { anyerror, []const u8 }{
+    .{ error.FileNotFound, "no such file" },
+    .{ error.IsDir, "is a directory" },
+    .{ error.NotDir, "not a directory" },
+    .{ error.AccessDenied, "permission denied" },
+    .{ error.PermissionDenied, "permission denied" },
+    .{ error.NoSpaceLeft, "no space left on device" },
+    .{ error.InputOutput, "input/output error" },
+    .{ error.ReadOnlyFileSystem, "read-only file system" },
+    .{ error.DiskQuota, "disk quota exceeded" },
+    .{ error.FileTooBig, "file too large" },
+    .{ error.NameTooLong, "name too long" },
+    .{ error.SymLinkLoop, "too many symbolic links" },
+    .{ error.BrokenPipe, "broken pipe" },
+};
+
+fn writeCause(cause: anyerror, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (CAUSES) |known| {
+        if (cause == known[0]) return writer.writeAll(known[1]);
+    }
+    for (@errorName(cause), 0..) |letter, index| {
+        if (std.ascii.isUpper(letter) and index > 0) try writer.writeByte(' ');
+        try writer.writeByte(std.ascii.toLower(letter));
+    }
+}
+
+pub const Suggestion = struct {
+    given: []const u8,
+    best: ?[]const u8 = null,
+    distance: usize = MAX_EDITS + 1,
+
+    pub const MAX_EDITS = 2;
+
+    pub fn consider(self: *Suggestion, name: []const u8) void {
+        const found = editDistance(self.given, name, self.distance - 1) orelse return;
+        if (found == 0) return;
+        self.best = name;
+        self.distance = found;
+    }
+
+    fn editDistance(a: []const u8, b: []const u8, bound: usize) ?usize {
+        if (b.len >= ROW or a.len >= ROW) return null;
+        if ((if (a.len > b.len) a.len - b.len else b.len - a.len) > bound) return null;
+        var previous: [ROW]usize = undefined;
+        var current: [ROW]usize = undefined;
+        for (0..b.len + 1) |column| previous[column] = column;
+        for (a, 1..) |from, row| {
+            current[0] = row;
+            var smallest = current[0];
+            for (b, 1..) |to, column| {
+                const replaced = previous[column - 1] + @intFromBool(from != to);
+                current[column] = @min(replaced, @min(previous[column], current[column - 1]) + 1);
+                smallest = @min(smallest, current[column]);
+            }
+            if (smallest > bound) return null;
+            @memcpy(previous[0 .. b.len + 1], current[0 .. b.len + 1]);
+        }
+        return if (previous[b.len] <= bound) previous[b.len] else null;
+    }
+
+    const ROW = 64;
 };
 
 // --- Tests ---
@@ -283,37 +504,40 @@ test "[unit] - [failures]: every code has a row, no error two, and each fault it
     try std.testing.expectEqual(@as(?Description, null), describe(error.MissingExecutableArgument));
 }
 
-test "[unit] - [failures]: a failure writes its text, then each fact it holds on its own line" {
+test "[unit] - [failures]: a failure writes one line, where, its fault, what, and its code, then its hint" {
     var buffer: [512]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    const full: Failure = .{
-        .path = "in put.fa",
-        .value = "x\"y",
-        .position = .{ .line = 4, .column = 2 },
-        .byte = 0x01,
-        .record = 3,
-        .field = Text.init("rule.after"),
-        .message = "expects letters",
-        .cause = error.FileNotFound,
+    const Case = struct { failure: Failure, err: anyerror, line: []const u8 };
+    const cases = [_]Case{
+        .{ .failure = .{ .path = "bad.fa", .position = .{ .line = 4, .column = 4 }, .byte = '1', .record = 1, .identifier = Text.init("P2") }, .err = error.InvalidSequenceByte, .line = "zpx: bad.fa:4:4: input error: byte '1' is not a residue, in record 2 (P2) [input.sequence-byte]\n" },
+        .{ .failure = .{ .path = "run 2/x y.fa", .position = .{ .line = 7, .column = 4 }, .byte = 0x01, .record = 2, .identifier = Text.init("P\x01Q") }, .err = error.InvalidIdentifierByte, .line = "zpx: \"run 2/x y.fa\":7:4: input error: identifier byte 0x01, in record 3 (P\\x01Q) [input.identifier-byte]\n" },
+        .{ .failure = .{ .path = "-", .position = .{ .line = 1, .column = 1 } }, .err = error.SequenceBeforeHeader, .line = "zpx: (standard input):1:1: input error: sequence before the first header [input.sequence-before-header]\n" },
+        .{ .failure = .{ .path = "a\x01b.fa", .cause = error.FileNotFound }, .err = error.InputOpenFailed, .line = "zpx: \"a\\x01b.fa\": system error: cannot open: no such file [system.open]\n" },
+        .{ .failure = .{ .path = "tagged.fa", .record = 0, .identifier = Text.init("rev_P1"), .value = "rev_" }, .err = error.TaggedInput, .line = "zpx: tagged.fa: input error: record 1 (rev_P1) already carries the decoy tag rev_ [input.decoy-tag]\n  hint: pass --tagged pass, or give its decoys with --decoy-input\n" },
+        .{ .failure = .{ .path = "big.fa", .record = 1, .identifier = Text.init("A" ** 70) }, .err = error.RecordTooLarge, .line = "zpx: big.fa: limit error: record 2 (" ++ "A" ** 64 ++ "...; 70 bytes) is too long to hold [limit.record-size]\n" },
+        .{ .failure = .{ .option = "--format", .value = "bogus", .message = "expected tsv, fasta, count, or forms" }, .err = error.InvalidChoice, .line = "zpx: --format bogus: settings error: expected tsv, fasta, count, or forms [settings.choice]\n" },
+        .{ .failure = .{ .option = "--tag", .value = "rev P" }, .err = error.InvalidTag, .line = "zpx: --tag \"rev P\": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
+        .{ .failure = .{ .value = "--digets", .suggestion = "--digest" }, .err = error.UnknownOption, .line = "zpx: usage error: unknown option --digets; did you mean --digest? [usage.unknown-option]\n" },
+        .{ .failure = .{ .path = "custom.json", .position = .{ .line = 3, .column = 14 }, .field = Text.init("kind"), .message = "expected pockets, context, or no_cleavage" }, .err = error.InvalidRuleFile, .line = "zpx: custom.json:3:14: settings error: \"kind\": expected pockets, context, or no_cleavage [settings.rule-file]\n" },
+        .{ .failure = .{ .path = "custom.json", .position = .{ .line = 2, .column = 1 }, .cause = error.SyntaxError }, .err = error.InvalidRuleFile, .line = "zpx: custom.json:2:1: settings error: invalid JSON: syntax error [settings.rule-file]\n" },
+        .{ .failure = .{ .path = "/var/tmp", .made = "zpx-0123456789abcdef".*, .message = "scratch failed", .cause = error.NoSpaceLeft }, .err = error.ScratchFailed, .line = "zpx: /var/tmp/zpx-0123456789abcdef: system error: scratch failed: no space left on device [system.scratch]\n  hint: set TMPDIR to another disk, or pass --in-memory\n" },
+        .{ .failure = .{ .cause = error.ConnectionResetByPeer }, .err = error.WriteFailed, .line = "zpx: system error: cannot write the output: connection reset by peer [system.write]\n" },
+        .{ .failure = .{}, .err = error.PlanMismatch, .line = "zpx: internal error: the search space build differs from its plan [internal.plan-mismatch]\n  hint: this is a zpx bug; please report it with `zpx --version` and the command\n" },
+        .{ .failure = .{}, .err = error.MissingExecutableArgument, .line = "zpx: internal error: MissingExecutableArgument [internal.undescribed]\n" },
     };
-    try full.write(error.UnknownOption, &writer);
-    try std.testing.expectEqualStrings(
-        "error: unknown option: \"x\\\"y\"\n  source: \"in put.fa\":4:2\n  byte: 0x01\n  record: 3\n" ++
-            "  field: \"rule.after\"\n  detail: expects letters\n  cause: FileNotFound\n",
-        writer.buffered(),
-    );
-
-    for ([_][]const u8{ "/var/tmp", "/var/tmp/" }) |parent| {
-        writer = std.Io.Writer.fixed(&buffer);
-        const scratch: Failure = .{ .path = parent, .made = "zpx-0123456789abcdef".*, .cause = error.AccessDenied };
-        try scratch.write(error.ScratchFailed, &writer);
-        try std.testing.expectEqualStrings("error: scratch directory failed\n  source: \"/var/tmp/zpx-0123456789abcdef\"\n  cause: AccessDenied\n", writer.buffered());
+    for (cases) |case| {
+        var writer = std.Io.Writer.fixed(&buffer);
+        try case.failure.write(case.err, &writer);
+        try std.testing.expectEqualStrings(case.line, writer.buffered());
     }
+}
 
-    writer = std.Io.Writer.fixed(&buffer);
-    const long: Failure = .{ .field = Text.init("a" ** 130) };
-    try long.write(error.MissingExecutableArgument, &writer);
-    try std.testing.expectEqualStrings("error: MissingExecutableArgument\n  field: \"" ++ "a" ** 128 ++ "\" (truncated)\n", writer.buffered());
+test "[unit] - [failures]: a suggestion is the first name within two edits, and none past them" {
+    const names = [_][]const u8{ "--digest", "--definition", "--missed", "trypsin", "lys-c" };
+    for ([_][2]?[]const u8{ .{ "--digets", "--digest" }, .{ "--misssed", "--missed" }, .{ "Trypsin", "trypsin" }, .{ "trypsine", "trypsin" }, .{ "--bogus", null }, .{ "lysc", "lys-c" }, .{ "ly", null }, .{ "trypsin", null } }) |case| {
+        var suggestion: Suggestion = .{ .given = case[0].? };
+        for (names) |name| suggestion.consider(name);
+        if (case[1]) |wanted| try std.testing.expectEqualStrings(wanted, suggestion.best.?) else try std.testing.expect(suggestion.best == null);
+    }
 }
 
 test "[unit] - [failures]: a failure is fixed memory, at most 512 bytes" {

@@ -77,10 +77,10 @@ MSGK
 
 ```console
 $ zpx digest example.fasta --digest trypsin --fixed '[Carbamidomethyl]@C' --format tsv > /dev/null; echo $?
-error: fixed modifications change span output only with a mass range
+zpx: settings error: a fixed modification changes span output only with --mass [settings.needs-mass]
 2
 $ zpx digest example.fasta --digest trypsin --format tsv --variable '[Oxidation]@M' --max-variable 1 > /dev/null; echo $?
-error: variable and terminal modifications need --format forms or count
+zpx: settings error: variable and terminal modifications need --format forms or count [settings.needs-forms]
 2
 ```
 

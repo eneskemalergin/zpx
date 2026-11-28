@@ -103,10 +103,7 @@ A variable modification needs `max_variable`, and `max_variable` needs a variabl
 
 ```console
 $ zpx digest example.fasta --definition vnomax.json --format count
-error: invalid definition file
-  source: "vnomax.json"
-  field: "max_variable"
-  detail: required with variable modifications
+zpx: vnomax.json: settings error: "max_variable": required with variable modifications [settings.definition-file]
 ```
 
 <!-- file: maxalone.json -->
@@ -116,10 +113,7 @@ error: invalid definition file
 
 ```console
 $ zpx digest example.fasta --definition maxalone.json --format count
-error: invalid definition file
-  source: "maxalone.json":1:52
-  field: "max_variable"
-  detail: requires variable modifications
+zpx: maxalone.json:1:52: settings error: "max_variable": requires variable modifications [settings.definition-file]
 ```
 
 ## Strict reading
@@ -138,15 +132,12 @@ Unknown fields are refused, not ignored. A misspelled field is named in the erro
 
 ```console
 $ zpx digest example.fasta --definition bad.json
-error: invalid definition file
-  source: "bad.json":5:3
-  field: "lenght"
-  detail: unknown field
+zpx: bad.json:5:3: settings error: "lenght": unknown field [settings.definition-file]
 ```
 
 An unknown field inside an object is named by its path, such as `length.lenght`.
 
-A repeated key is refused too. The error gives the line and column just after the repeated key's value, and `cause: DuplicateField`, but it does not name the field:
+A repeated key is refused too. The error gives the line and column just after the repeated key's value, and `invalid JSON: duplicate field`, but it does not name the field:
 
 <!-- file: dup.json -->
 ```json
@@ -160,9 +151,7 @@ A repeated key is refused too. The error gives the line and column just after th
 
 ```console
 $ zpx digest example.fasta --definition dup.json
-error: invalid definition file
-  source: "dup.json":5:14
-  cause: DuplicateField
+zpx: dup.json:5:14: settings error: invalid JSON: duplicate field [settings.definition-file]
 ```
 
 A file may be up to 1 MiB, which is 1,048,576 bytes. A larger file is refused:
@@ -170,15 +159,14 @@ A file may be up to 1 MiB, which is 1,048,576 bytes. A larger file is refused:
 ```console
 $ { printf '{"schema":"zpx.definition.v3","rule":"trypsin"}'; head -c 1048576 /dev/zero | tr '\0' ' '; } > big.json
 $ zpx digest example.fasta --definition big.json --format count
-error: definition file is too large
-  source: "big.json"
+zpx: big.json: limit error: a definition file holds at most 1 MiB [limit.file-size]
 ```
 
 With `--definition`, `digest` accepts only `--format` beside it. The settings belong to the file:
 
 ```console
 $ zpx digest example.fasta --definition peptides.json --missed 1 --format count
-error: definition file and digestion options are both specified
+zpx: usage error: --missed given with --definition; the file states the settings [usage.conflict]
 ```
 
 `space` also takes its input roles (`--contaminants`, `--entrapment`, `--decoy-input`), `--format`, and `--in-memory`. The INPUT is the `target` role; each `--contaminants`, `--entrapment`, and `--decoy-input` file has the role of its option: `contaminant`, `entrapment`, or `decoy`. It takes `--decoys` and `--identity` only for a field the file leaves unstated. For a field the file states, the option is refused, and the error names the option.
@@ -211,7 +199,7 @@ The `tsv` and `forms` tables of `zpx digest`, and the table of `zpx space`, star
 
 ```console
 $ zpx digest example.fasta --definition peptides.json; echo $?
-error: variable and terminal modifications need --format forms or count
+zpx: settings error: variable and terminal modifications need --format forms or count [settings.needs-forms]
 2
 $ zpx digest example.fasta --definition peptides.json --format forms > forms.tsv; echo $?
 0
@@ -228,7 +216,7 @@ A file with a fixed modification on residues and no `mass` window is refused by 
 
 ```console
 $ zpx digest example.fasta --definition cam.json; echo $?
-error: fixed modifications change span output only with a mass range
+zpx: settings error: a fixed modification changes span output only with --mass [settings.needs-mass]
 2
 ```
 
@@ -290,7 +278,7 @@ $ zpx space example.fasta --digest trypsin --length 500: | wc -l
 
 ```console
 $ zpx decoy example.fasta --overlap peptides.json; echo $?
-error: --overlap needs --report
+zpx: usage error: --overlap needs --report [usage.needs]
 2
 $ zpx decoy example.fasta --overlap peptides.json --report report.json > target-decoy.fasta; echo $?
 0
@@ -315,8 +303,5 @@ The schema name carries its version. zpx writes and documents `zpx.definition.v3
 
 ```console
 $ zpx digest example.fasta --definition v1.json
-error: invalid definition file
-  source: "v1.json":1:2
-  field: "schema"
-  detail: zpx.definition.v1 is no longer read; write zpx.definition.v3
+zpx: v1.json:1:2: settings error: "schema": zpx.definition.v1 is no longer read; write zpx.definition.v3 [settings.definition-file]
 ```

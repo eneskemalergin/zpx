@@ -88,7 +88,7 @@ Peak memory follows the longest record, which is held whole while it is read. Me
 - The 300,000-record row gave 3.6 MiB for `>R<n>` headers and for `>P<n> protein <k>` headers, with random residues.
 - [Memory and disk](Memory-and-Disk) compares the commands.
 
-Scratch is a temporary directory on disk, under `$TMPDIR`, else `/var/tmp`, where `check` keeps data that does not fit its in-memory buffers: the duplicate tables, and with `--definition`, the peptide table past 16 MiB. A small input needs no scratch. A file of a million records does, and if the scratch directory cannot be used, the check fails with `error: scratch directory failed` and status 1. The directory is removed when the check exits with status 0, 1, or 3; a killed check leaves it behind.
+Scratch is a temporary directory on disk, under `$TMPDIR`, else `/var/tmp`, where `check` keeps data that does not fit its in-memory buffers: the duplicate tables, and with `--definition`, the peptide table past 16 MiB. A small input needs no scratch. A file of a million records does, and if the scratch directory cannot be used, the check fails with a `system.scratch` error and status 1. The directory is removed when the check exits with status 0, 1, or 3; a killed check leaves it behind.
 
 `--in-memory` keeps that data in memory instead. For a file of 1,000,000 records of 10 residues on one line each, the peak was 3.6 MiB with scratch and 34.1 MiB with `--in-memory`.
 
@@ -98,8 +98,7 @@ Scratch is a temporary directory on disk, under `$TMPDIR`, else `/var/tmp`, wher
 
 ```console
 $ zpx digest messy.fasta --digest trypsin > /dev/null; echo $?
-error: sequence before FASTA header
-  source: "messy.fasta":1:1
+zpx: messy.fasta:1:1: input error: sequence before the first header [input.sequence-before-header]
 1
 ```
 
@@ -187,7 +186,7 @@ The counts are exact. A hash is a number computed from a record's bytes, and rec
 
 ## Decoy tags
 
-`check` looks for the common decoy tags: the prefixes `rev_`, `REV_`, `DECOY_`, `decoy_`, `XXX_`, `##`, `shuffled_`, and `random_`, and the suffixes `_REVERSED`, `-REVERSED`, `_reversed`, `_DECOY`, `_decoy`, `_shuffled`, and `_random`. `--tag TEXT` adds a prefix of your own. Up to 16 distinct extra prefixes are held. A repeat of one adds nothing and is always accepted; a 17th distinct prefix is refused (`error: too many tags`, exit 1, a limit). A tag is 1 to 64 bytes with no space or control byte.
+`check` looks for the common decoy tags: the prefixes `rev_`, `REV_`, `DECOY_`, `decoy_`, `XXX_`, `##`, `shuffled_`, and `random_`, and the suffixes `_REVERSED`, `-REVERSED`, `_reversed`, `_DECOY`, `_decoy`, `_shuffled`, and `_random`. `--tag TEXT` adds a prefix of your own. Up to 16 distinct extra prefixes are held. A repeat of one adds nothing and is always accepted; a 17th distinct prefix is refused (`limit.tags`, exit 1). A tag is 1 to 64 bytes with no space or control byte.
 
 A tag that is found is counted and reported. It moves no record, unless `--decoy-tag` declares it for [the peptide section](#peptides). Save this as `target-decoy.fasta`:
 
@@ -216,9 +215,8 @@ $ zpx check target-decoy.fasta | jq .decoy_tags
 
 ```console
 $ zpx decoy target-decoy.fasta > decoys.fasta; echo $?
-error: input record already carries a decoy tag: "rev_"
-  source: "target-decoy.fasta"
-  record: 1
+zpx: target-decoy.fasta: input error: record 2 (rev_P1) already carries the decoy tag rev_ [input.decoy-tag]
+  hint: pass --tagged pass, or give its decoys with --decoy-input
 1
 ```
 
@@ -232,9 +230,8 @@ RTLDAFKSWGRLNMTQKVYEAPRCEDLKGSM
 
 ```console
 $ zpx decoy decoy-tag.fasta > out.txt; echo $?
-error: input record already carries a decoy tag: "DECOY_"
-  source: "decoy-tag.fasta"
-  record: 0
+zpx: decoy-tag.fasta: input error: record 1 (DECOY_P1) already carries the decoy tag DECOY_ [input.decoy-tag]
+  hint: pass --tagged pass, or give its decoys with --decoy-input
 1
 ```
 
@@ -278,7 +275,7 @@ Per role, the peptide section gives `occurrences`, `distinct`, `shared`, and `un
 $ zpx check - < example.fasta | jq '.inputs[0].path'
 "-"
 $ zpx check - --decoy-input - < example.fasta > /dev/null; echo $?
-error: standard input given for more than one input
+zpx: usage error: standard input (-) given for two inputs [usage.stdin]
 2
 ```
 

@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init) !void {
     if (stdout_writer.err) |err| if (err == error.BrokenPipe) std.process.exit(@intFromEnum(cli.Status.closed));
     if (!flushed) {
         if (exit_code == .success) {
-            (Failure{}).write(error.WriteFailed, &stderr_writer.interface) catch {};
+            (Failure{ .cause = stdout_writer.err }).write(error.WriteFailed, &stderr_writer.interface) catch {};
         }
         exit_code = .failure;
     }
@@ -97,7 +97,8 @@ fn dispatch(
     const help = std.mem.eql(u8, first, "--help");
     if (help or std.mem.eql(u8, first, "--version")) {
         if (args.next()) |extra| {
-            try stderr.print("error: unexpected argument: {s}\n{s}", .{ extra, USAGE_TEXT });
+            try (Failure{ .value = extra }).write(error.UnexpectedArgument, stderr);
+            try stderr.writeAll(USAGE_TEXT);
             return .usage;
         }
         if (help) try stdout.writeAll(USAGE_TEXT) else try stdout.print("{f}\n", .{zpx.version});
@@ -117,8 +118,8 @@ fn dispatch(
         }
     }
 
-    const what = if (first.len > 0 and first[0] == '-') "option" else "command";
-    try stderr.print("error: unknown {s}: {s}\n{s}", .{ what, first, USAGE_TEXT });
+    try (Failure{ .value = first }).write(if (first.len > 0 and first[0] == '-') error.UnknownOption else error.UnknownCommand, stderr);
+    try stderr.writeAll(USAGE_TEXT);
     return .usage;
 }
 
@@ -199,6 +200,14 @@ pub const cli = struct {
         pub fn requireEnd(self: *Args) Error!void {
             if (self.next() != null) return error.UnexpectedArgument;
         }
+
+        pub fn valueAfter(self: *const Args, name: []const u8) ?[]const u8 {
+            var found: ?[]const u8 = null;
+            for (self.values[0..self.values.len -| 1], 1..) |arg, after| {
+                if (std.mem.eql(u8, arg, name)) found = self.values[after];
+            }
+            return found;
+        }
     };
 
     pub const Value = union(enum) {
@@ -233,7 +242,9 @@ pub const cli = struct {
         while (args.next()) |arg| {
             if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
                 if (!try takeOption(grammar.options, allocator, arg, args, request, failure)) {
-                    failure.value = arg;
+                    var suggestion: zpx.failure.Suggestion = .{ .given = arg };
+                    for (comptime optionNames(grammar.options)) |name| suggestion.consider(name);
+                    failure.* = .{ .value = arg, .suggestion = suggestion.best };
                     return error.UnknownOption;
                 }
                 continue;
@@ -246,7 +257,7 @@ pub const cli = struct {
             switch (positional.value) {
                 .text => {
                     if (slot.* != null) {
-                        failure.value = arg;
+                        failure.* = .{ .value = arg, .message = "only one " ++ positional.name ++ " is read" };
                         return error.UnexpectedArgument;
                     }
                     slot.* = arg;
@@ -257,6 +268,12 @@ pub const cli = struct {
             positionals += 1;
         }
         if (grammar.required and positionals == 0) return error.MissingInput;
+    }
+
+    fn optionNames(comptime options: []const Option) [options.len][]const u8 {
+        var result: [options.len][]const u8 = undefined;
+        for (options, &result) |option, *name| name.* = option.name;
+        return result;
     }
 
     fn takeOption(comptime options: []const Option, allocator: std.mem.Allocator, arg: []const u8, args: *Args, request: anytype, failure: *Failure) !bool {
@@ -283,7 +300,7 @@ pub const cli = struct {
         }
         if (slot.* != null) return repeated(option, failure);
         const text = try valueOf(option, args, failure);
-        errdefer failure.* = .{ .option = option.name, .value = text, .message = comptime accepted(option.value) };
+        errdefer failure.* = .{ .option = option.name, .value = text, .message = comptime expected(option.value) };
         slot.* = switch (option.value) {
             .text => text,
             .number => saturate(@typeInfo(@TypeOf(slot.*)).optional.child, try parseDecimal(u64, text)),
@@ -308,9 +325,10 @@ pub const cli = struct {
         return error.RepeatedOption;
     }
 
-    fn accepted(comptime value: Value) ?[]const u8 {
+    fn expected(comptime value: Value) ?[]const u8 {
         const Choice = switch (value) {
             .choice => |Choice| Choice,
+            .length => return "expected MIN:MAX, such as 7:50 or 7:",
             else => return null,
         };
         const names = std.meta.fieldNames(Choice);
@@ -362,6 +380,7 @@ pub const command = struct {
     const digest = zpx.digest;
     const definition = zpx.definition;
     const mass = zpx.mass;
+    const mods = zpx.mods;
     const rules = zpx.rules;
     const spill = zpx.spill;
 
@@ -374,6 +393,13 @@ pub const command = struct {
         .{ .name = "--entrapment", .value = .{ .input = .entrapment }, .field = "inputs" },
         .{ .name = "--decoy-input", .value = .{ .input = .decoy }, .field = "inputs" },
     };
+
+    pub fn ruleArgument(args: *const cli.Args) ?[2][]const u8 {
+        inline for (RuleOptions.OPTIONS) |option| {
+            if (args.valueAfter(option.name)) |value| return .{ option.name, value };
+        }
+        return null;
+    }
 
     pub const RuleOptions = struct {
         profile_name: ?[]const u8 = null,
@@ -399,19 +425,52 @@ pub const command = struct {
         }
 
         pub fn resolve(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, owned: *?rules.OwnedRule, failure: *Failure) !?rules.Profile {
-            if (self.rule_file) |path| {
-                if (self.profile_name != null or self.custom()) return error.ConflictingProfileRule;
-                return try loadRuleFile(allocator, io, path, owned, failure);
+            var sources: [3][]const u8 = undefined;
+            var count: usize = 0;
+            for ([_]struct { []const u8, bool }{ .{ "--digest", self.profile_name != null }, .{ "--rule-file", self.rule_file != null }, .{ self.customName(), self.custom() } }) |source| {
+                if (!source[1]) continue;
+                sources[count] = source[0];
+                count += 1;
             }
+            if (count > 1) {
+                failure.* = .{ .option = sources[0], .value = sources[1] };
+                return error.ConflictingProfileRule;
+            }
+            if (self.rule_file) |path| return try loadRuleFile(allocator, io, path, owned, failure);
             if (self.custom()) {
-                if (self.profile_name != null) return error.ConflictingProfileRule;
-                return try rules.load(allocator, .{ .residues = .{ .after = self.cut_after orelse "", .before = self.cut_before orelse "", .restrict = self.restrict orelse "" } }, owned, null);
+                return rules.load(allocator, .{ .residues = .{ .after = self.cut_after orelse "", .before = self.cut_before orelse "", .restrict = self.restrict orelse "" } }, owned, null) catch |err| {
+                    self.describeResidues(err, failure);
+                    return err;
+                };
             }
             const name = self.profile_name orelse return null;
             return rules.load(allocator, .{ .profile = name }, owned, null) catch |err| {
-                failure.value = name;
+                failure.* = .{ .option = "--digest", .value = name, .suggestion = rules.suggest(name) };
                 return err;
             };
+        }
+
+        pub fn givenName(self: RuleOptions) ?[]const u8 {
+            if (self.profile_name != null) return "--digest";
+            if (self.rule_file != null) return "--rule-file";
+            return if (self.custom()) self.customName() else null;
+        }
+
+        fn customName(self: RuleOptions) []const u8 {
+            return if (self.cut_after != null) "--cut-after" else if (self.cut_before != null) "--cut-before" else "--restrict";
+        }
+
+        fn describeResidues(self: RuleOptions, err: anyerror, failure: *Failure) void {
+            for ([_]struct { []const u8, ?[]const u8 }{ .{ "--cut-after", self.cut_after }, .{ "--cut-before", self.cut_before }, .{ "--restrict", self.restrict } }) |set| {
+                const text = set[1] orelse continue;
+                if (err == error.RuleTooLong and text.len > 26) failure.* = .{ .option = set[0], .value = text };
+                if (err != error.InvalidRuleResidue) continue;
+                for (text) |byte| {
+                    if (byte >= 'A' and byte <= 'Z') continue;
+                    failure.* = .{ .option = set[0], .value = text, .byte = byte };
+                    return;
+                }
+            }
         }
     };
 
@@ -492,11 +551,15 @@ pub const command = struct {
             self: *const SetOptions,
             allocator: std.mem.Allocator,
             io: std.Io,
+            args: *const cli.Args,
             owned: *?definition.Definition,
             failure: *Failure,
         ) !Made {
             if (self.definition_path) |path| {
-                if (self.rule.given() or self.settingsGiven()) return error.ConflictingDefinition;
+                if (self.rule.given() or self.settingsGiven()) {
+                    failure.* = .{ .option = firstGiven(args) };
+                    return error.ConflictingDefinition;
+                }
                 return .{ .definition = try loadDefinition(allocator, io, path, owned, failure), .from_file = true };
             }
             var owned_rule: ?rules.OwnedRule = null;
@@ -516,15 +579,42 @@ pub const command = struct {
                 .max_variable = self.max_variable,
                 .strict_sites = self.strict_sites,
             }, &fault) catch |err| {
-                failure.value = fault.declaration;
-                switch (err) {
-                    error.InvalidModification, error.InvalidComposition, error.UnknownModification, error.RepeatedModification, error.ConflictingFixedModifications, error.CappedFixedModification, error.TooManyModifications => failure.message = fault.message,
-                    else => {},
+                failure.* = .{ .value = fault.declaration, .message = if (fault.message.len > 0) fault.message else null };
+                if (fault.declaration) |text| {
+                    for (self.declarations.items) |declaration| {
+                        if (declaration.text.ptr == text.ptr) failure.option = if (declaration.kind == .fixed) "--fixed" else "--variable";
+                    }
+                } else if (optionFor(fault.parent orelse fault.key)) |option| {
+                    failure.option = option.name;
+                    if (option.takes_value) failure.value = args.valueAfter(option.name);
                 }
+                if (fault.parent != null and std.mem.eql(u8, fault.key, "max")) failure.message = "the minimum is above the maximum";
+                if (err == error.UnknownModification) failure.suggestion = mods.suggest(fault.declaration orelse "");
                 return err;
             };
             owned_rule = null;
             return .{ .definition = &owned.*.?, .from_file = false };
+        }
+
+        fn optionFor(key: []const u8) ?struct { name: []const u8, takes_value: bool } {
+            inline for (OPTIONS) |option| {
+                const name = option.name[2..];
+                if (name.len == key.len) {
+                    for (name, key) |dashed, underscored| {
+                        if (dashed != underscored and !(dashed == '-' and underscored == '_')) break;
+                    } else return .{ .name = option.name, .takes_value = option.value != .flag };
+                }
+            }
+            return null;
+        }
+
+        fn firstGiven(args: *const cli.Args) ?[]const u8 {
+            for (args.values) |arg| {
+                inline for (OPTIONS) |option| {
+                    if (std.mem.eql(u8, arg, option.name) and !std.mem.eql(u8, arg, "--definition")) return option.name;
+                }
+            }
+            return null;
         }
     };
 
@@ -603,7 +693,7 @@ pub const digest_command = struct {
         var arguments: Arguments = .{};
         defer arguments.set.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
-        const made = try arguments.set.finish(allocator, io, &owned_definition, failure);
+        const made = try arguments.set.finish(allocator, io, args, &owned_definition, failure);
         return digest.run(allocator, io, .{ .input = arguments.input.?, .definition = made.definition, .format = arguments.format orelse .tsv }, writer, failure);
     }
 
@@ -721,12 +811,12 @@ pub const rules_command = struct {
             defer set.deinit(allocator);
             try cli.parse(.{ .options = &command.SetOptions.OPTIONS }, allocator, args, &set, failure);
             if (set.settingsGiven()) return error.SettingsWithExplain;
-            const made = try set.finish(allocator, io, &owned_definition, failure);
+            const made = try set.finish(allocator, io, args, &owned_definition, failure);
             return rules.writeExplanation(writer, made.definition.rule, if (made.from_file) made.definition else null);
         }
         const name = try args.requireValue();
         try args.requireEnd();
-        try rules.writeExplanation(writer, try resolve(name, failure), null);
+        try rules.writeExplanation(writer, try resolve("--explain", name, failure), null);
     }
 
     fn compareRules(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *std.Io.Writer, failure: *Failure) !void {
@@ -740,7 +830,7 @@ pub const rules_command = struct {
             profile.* = if (std.mem.endsWith(u8, text, ".json"))
                 try command.loadRuleFile(allocator, io, text, slot, failure)
             else
-                try resolve(text, failure);
+                try resolve("--compare", text, failure);
         }
 
         var compared: Compared = .{};
@@ -756,9 +846,9 @@ pub const rules_command = struct {
         .required = true,
     };
 
-    fn resolve(name: []const u8, failure: *Failure) !rules.Profile {
+    fn resolve(option: []const u8, name: []const u8, failure: *Failure) !rules.Profile {
         return rules.resolve(name) catch |err| {
-            failure.value = name;
+            failure.* = .{ .option = option, .value = name, .suggestion = rules.suggest(name) };
             return err;
         };
     }
@@ -806,7 +896,17 @@ pub const decoy_command = struct {
             .overlap_path = request.overlap,
             .scratch = &scratch,
         };
-        _ = try decoy.run(allocator, io, job, .{ .data = writer, .report = if (request.report != null) &report.writer else null }, failure);
+        _ = decoy.run(allocator, io, job, .{ .data = writer, .report = if (request.report != null) &report.writer else null }, failure) catch |err| {
+            switch (err) {
+                error.InvalidTag => failure.option = if (failure.value != null and failure.value.?.ptr == request.options.tag.ptr) "--tag" else "--entrapment-tag",
+                error.InvalidEntrapmentCopies => failure.* = .{ .option = "--entrapment-copies", .value = args.valueAfter("--entrapment-copies") },
+                error.RuleWithoutCleavageSide => if (command.ruleArgument(args)) |rule_given| {
+                    failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
+                },
+                else => {},
+            }
+            return err;
+        };
         if (request.report) |path| try writeReportFile(io, path, report.written(), failure);
     }
 
@@ -913,10 +1013,19 @@ pub const decoy_command = struct {
         const has_rule = arguments.rule.given();
         const generates_entrapment = arguments.entrapment_copies != null;
         if (arguments.entrapment_tag != null and !generates_entrapment) return error.EntrapmentTagWithoutCopies;
-        if (has_rule and !uses_rule and !generates_entrapment) return error.UnexpectedDecoyRule;
-        if (!has_rule and (uses_rule or generates_entrapment)) return error.MissingDecoyRule;
+        if (has_rule and !uses_rule and !generates_entrapment) {
+            failure.* = .{ .value = @tagName(chosen), .option = arguments.rule.givenName() };
+            return error.UnexpectedDecoyRule;
+        }
+        if (!has_rule and (uses_rule or generates_entrapment)) {
+            failure.* = if (uses_rule) .{ .option = "--method", .value = @tagName(chosen) } else .{ .option = "--entrapment-copies" };
+            return error.MissingDecoyRule;
+        }
         if (arguments.seed != null and chosen != .shuffle and !generates_entrapment) return error.SeedWithoutShuffle;
-        if (arguments.keep_initiator and uses_rule) return error.InitiatorNotKept;
+        if (arguments.keep_initiator and uses_rule) {
+            failure.* = .{ .value = @tagName(chosen) };
+            return error.InitiatorNotKept;
+        }
         if (arguments.overlap != null and arguments.report == null) return error.OverlapWithoutReport;
 
         const profile = try arguments.rule.resolve(allocator, io, owned_rule, failure);
@@ -979,7 +1088,14 @@ pub const check_command = struct {
         const set = if (arguments.definition_path) |path| try command.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
         const request = check.Request{ .inputs = &arguments.inputs, .extra_tags = arguments.tags.items, .decoy_tag = arguments.decoy_tag, .definition = set, .scratch = &scratch };
-        const summary = try check.run(allocator, io, request, writer, failure);
+        const summary = check.run(allocator, io, request, writer, failure) catch |err| {
+            switch (err) {
+                error.InvalidTag => failure.option = if (failure.value != null and arguments.decoy_tag != null and failure.value.?.ptr == arguments.decoy_tag.?.ptr) "--decoy-tag" else "--tag",
+                error.TooManyTags => failure.option = "--tag",
+                else => {},
+            }
+            return err;
+        };
         return summary.valid();
     }
 
@@ -1037,14 +1153,30 @@ pub const mods_command = struct {
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
         const modes = @as(u8, @intFromBool(arguments.list)) + @intFromBool(arguments.explain != null) + @intFromBool(arguments.mass != null);
         if (modes == 0) return error.MissingMode;
-        if (modes > 1) return error.ConflictingModes;
-        if (arguments.mass == null and (arguments.tolerance != null or arguments.combinations != null)) return error.MassOptionsWithoutMass;
+        if (modes > 1) {
+            var modes_given: [2][]const u8 = undefined;
+            var count: usize = 0;
+            for (args.values) |arg| {
+                for ([_][]const u8{ "--list", "--explain", "--mass" }) |name| {
+                    if (count < 2 and std.mem.eql(u8, arg, name)) {
+                        modes_given[count] = name;
+                        count += 1;
+                    }
+                }
+            }
+            failure.* = .{ .option = modes_given[0], .value = modes_given[1] };
+            return error.ConflictingModes;
+        }
+        if (arguments.mass == null and (arguments.tolerance != null or arguments.combinations != null)) {
+            failure.* = .{ .option = if (arguments.tolerance != null) "--tolerance" else "--combinations" };
+            return error.MassOptionsWithoutMass;
+        }
         const chosen: Mode = if (arguments.list) .list else if (arguments.explain != null) .explain else .mass;
         const explained = arguments.explain orelse "";
         switch (chosen) {
             .list => try mods.writeTable(writer),
             .explain => mods.writeExplanation(writer, explained) catch |err| {
-                if (err != error.WriteFailed) failure.value = explained;
+                if (err != error.WriteFailed) failure.* = .{ .option = "--explain", .value = explained, .suggestion = if (err == error.UnknownModification) mods.suggest(explained) else null };
                 return err;
             },
             .mass => try mods.writeMatches(allocator, writer, arguments.mass.?, arguments.tolerance orelse mods.DEFAULT_TOLERANCE, arguments.combinations == .@"2"),
@@ -1109,7 +1241,7 @@ pub const space_command = struct {
         var arguments: Arguments = .{};
         defer arguments.set.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
-        const made = try arguments.set.finish(allocator, io, &owned_definition, failure);
+        const made = try arguments.set.finish(allocator, io, args, &owned_definition, failure);
 
         var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
@@ -1122,7 +1254,10 @@ pub const space_command = struct {
             .scratch = &scratch,
         };
         _ = space.run(allocator, io, job, writer, failure) catch |err| {
-            if (err == error.StatedInDefinition) failure.value = if (arguments.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
+            if (err == error.StatedInDefinition) failure.option = if (arguments.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
+            if (err == error.RuleWithoutCleavageSide) if (command.ruleArgument(args)) |rule_given| {
+                failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
+            };
             return err;
         };
     }
@@ -1178,6 +1313,27 @@ pub const space_command = struct {
 
 // --- Tests ---
 
+test "[unit] - [failures]: the limits a failure's text states are the library's constants" {
+    const Limit = struct { err: anyerror, stated: []const u8 };
+    const limits = [_]Limit{
+        .{ .err = error.TooManyInputs, .stated = std.fmt.comptimePrint("more than {d} inputs", .{zpx.fasta.MAX_INPUTS}) },
+        .{ .err = error.TooManyModifications, .stated = std.fmt.comptimePrint("{d} fixed or {d} variable", .{ zpx.mods.MAX_DECLARATIONS, zpx.mods.MAX_DECLARATIONS }) },
+        .{ .err = error.InvalidVariableLimit, .stated = std.fmt.comptimePrint("0 to {d}", .{zpx.mods.MAX_VARIABLE_LIMIT}) },
+        .{ .err = error.InvalidEntrapmentCopies, .stated = std.fmt.comptimePrint("1 to {d}", .{zpx.decoy.MAX_ENTRAPMENT_COPIES}) },
+        .{ .err = error.InvalidTag, .stated = std.fmt.comptimePrint("1 to {d} bytes", .{zpx.decoy.MAX_TAG_LEN}) },
+        .{ .err = error.PeptideTooLong, .stated = std.fmt.comptimePrint("{d},{d:0>3} residues", .{ zpx.mods.MAX_PEPTIDE_LEN / 1000, zpx.mods.MAX_PEPTIDE_LEN % 1000 }) },
+        .{ .err = error.RuleFileTooLarge, .stated = std.fmt.comptimePrint("{d} MiB", .{zpx.rules.MAX_BYTES >> 20}) },
+        .{ .err = error.DefinitionFileTooLarge, .stated = std.fmt.comptimePrint("{d} MiB", .{zpx.definition.MAX_BYTES >> 20}) },
+    };
+    for (limits) |limit| {
+        const text = zpx.failure.describe(limit.err).?.text;
+        if (std.mem.indexOf(u8, text, limit.stated) == null) {
+            std.debug.print("{s}: \"{s}\" does not state \"{s}\"\n", .{ @errorName(limit.err), text, limit.stated });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "[unit] - [failures]: every error a command can return has a row of the catalog" {
     var missing: usize = 0;
     inline for (COMMANDS) |entry| {
@@ -1225,34 +1381,34 @@ fn runForTest(args: []const []const u8, stdout_buffer: []u8, stderr_buffer: []u8
 test "[cli] - [syntax]: each syntax error exits 2 with its own text" {
     const fa = "tests/data/digest.fa";
     const cases = [_]struct { args: []const []const u8, stderr: []const u8 }{
-        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--bogus" }, .stderr = "error: unknown option: \"--bogus\"\n" },
-        .{ .args = &.{ "digest", fa, "--digest" }, .stderr = "error: missing option value: \"--digest\"\n" },
-        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--digest", "lys-c" }, .stderr = "error: repeated option: \"--digest\"\n" },
-        .{ .args = &.{ "space", fa, "--digest", "trypsin", "--in-memory", "--in-memory" }, .stderr = "error: repeated option: \"--in-memory\"\n" },
-        .{ .args = &.{ "digest", fa, "extra.fa", "--digest", "trypsin" }, .stderr = "error: unexpected argument: \"extra.fa\"\n" },
-        .{ .args = &.{ "mods", "--list", "extra" }, .stderr = "error: unexpected argument: \"extra\"\n" },
-        .{ .args = &.{"check"}, .stderr = "error: missing FASTA input\n" },
-        .{ .args = &.{ "decoy", fa, "--order", "sideways" }, .stderr = "error: invalid value: \"sideways\"\n  option: --order\n  detail: expected interleaved, targets-first, or decoys-only\n" },
-        .{ .args = &.{ "decoy", fa, "--method", "shuffle", "--seed", "1x" }, .stderr = "error: invalid numeric value: \"1x\"\n  option: --seed\n" },
-        .{ .args = &.{ "mods", "--mass", "1", "--tolerance", "x" }, .stderr = "error: invalid mass: expected daltons, at most nine decimals: \"x\"\n  option: --tolerance\n" },
-        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--length", "1:2:3" }, .stderr = "error: invalid length range: \"1:2:3\"\n  option: --length\n" },
-        .{ .args = &.{ "space", fa, "--digest", "trypsin", "--mass", "1:x" }, .stderr = "error: invalid mass range: \"1:x\"\n  option: --mass\n" },
-        .{ .args = &.{"mods"}, .stderr = "error: missing --list, --explain, or --mass\n" },
-        .{ .args = &.{ "mods", "--list", "--mass", "1" }, .stderr = "error: choose one of --list, --explain, and --mass\n" },
-        .{ .args = &.{ "mods", "--list", "--tolerance", "1" }, .stderr = "error: --tolerance and --combinations need --mass\n" },
-        .{ .args = &.{"rules"}, .stderr = "error: missing --list, --explain, or --compare\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin" }, .stderr = "error: --compare takes two rules, then INPUT\n" },
-        .{ .args = &.{ "rules", "--explain", "--digest", "trypsin", "--missed", "1" }, .stderr = "error: --explain takes a rule alone, or a definition file\n" },
-        .{ .args = &.{ "digest", fa }, .stderr = "error: missing rule: --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES\n" },
-        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--cut-after", "K" }, .stderr = "error: profile and custom rule are both specified\n" },
-        .{ .args = &.{ "digest", fa, "--definition", "tests/data/digest-definition.json", "--missed", "1" }, .stderr = "error: definition file and digestion options are both specified\n" },
-        .{ .args = &.{ "decoy", fa, "--digest", "trypsin" }, .stderr = "error: decoy method takes no rule\n" },
-        .{ .args = &.{ "decoy", fa, "--method", "reverse-switch" }, .stderr = "error: decoy method needs a rule\n" },
-        .{ .args = &.{ "decoy", fa, "--seed", "1" }, .stderr = "error: --seed applies only to shuffle and entrapment generation\n" },
-        .{ .args = &.{ "decoy", fa, "--method", "pseudo-reverse", "--digest", "trypsin", "--keep-initiator" }, .stderr = "error: --keep-initiator applies only to reverse and shuffle\n" },
-        .{ .args = &.{ "decoy", fa, "--entrapment-tag", "e_" }, .stderr = "error: --entrapment-tag needs --entrapment-copies\n" },
-        .{ .args = &.{ "decoy", fa, "--overlap", "tests/data/decoy-overlap.json" }, .stderr = "error: --overlap needs --report\n" },
-        .{ .args = &.{ "check", fa, "--decoy-tag", "rev_" }, .stderr = "error: --decoy-tag needs --definition\n" },
+        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--bogus" }, .stderr = "zpx: usage error: unknown option --bogus [usage.unknown-option]\n" },
+        .{ .args = &.{ "digest", fa, "--digest" }, .stderr = "zpx: usage error: --digest needs a value [usage.missing-value]\n" },
+        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--digest", "lys-c" }, .stderr = "zpx: usage error: --digest given twice [usage.repeated-option]\n" },
+        .{ .args = &.{ "space", fa, "--digest", "trypsin", "--in-memory", "--in-memory" }, .stderr = "zpx: usage error: --in-memory given twice [usage.repeated-option]\n" },
+        .{ .args = &.{ "digest", fa, "extra.fa", "--digest", "trypsin" }, .stderr = "zpx: usage error: unexpected argument extra.fa; only one INPUT is read [usage.unexpected-argument]\n" },
+        .{ .args = &.{ "mods", "--list", "extra" }, .stderr = "zpx: usage error: unexpected argument extra [usage.unexpected-argument]\n" },
+        .{ .args = &.{"check"}, .stderr = "zpx: usage error: no FASTA input given [usage.missing-input]\n" },
+        .{ .args = &.{ "decoy", fa, "--order", "sideways" }, .stderr = "zpx: --order sideways: settings error: expected interleaved, targets-first, or decoys-only [settings.choice]\n" },
+        .{ .args = &.{ "decoy", fa, "--method", "shuffle", "--seed", "1x" }, .stderr = "zpx: --seed 1x: settings error: expected a non-negative integer [settings.number]\n" },
+        .{ .args = &.{ "mods", "--mass", "1", "--tolerance", "x" }, .stderr = "zpx: --tolerance x: settings error: expected daltons, with at most nine decimals [settings.mass-text]\n" },
+        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--length", "1:2:3" }, .stderr = "zpx: --length 1:2:3: settings error: expected MIN:MAX, such as 7:50 or 7: [settings.length]\n" },
+        .{ .args = &.{ "space", fa, "--digest", "trypsin", "--mass", "1:x" }, .stderr = "zpx: --mass 1:x: settings error: expected MIN:MAX in daltons, with at most nine decimals [settings.mass-text]\n" },
+        .{ .args = &.{"mods"}, .stderr = "zpx: usage error: choose one of --list, --explain, or --mass [usage.mode]\n" },
+        .{ .args = &.{ "mods", "--list", "--mass", "1" }, .stderr = "zpx: usage error: --list and --mass given together; choose one [usage.mode]\n" },
+        .{ .args = &.{ "mods", "--list", "--tolerance", "1" }, .stderr = "zpx: usage error: --tolerance needs --mass [usage.needs]\n" },
+        .{ .args = &.{"rules"}, .stderr = "zpx: usage error: choose one of --list, --explain, or --compare [usage.mode]\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin" }, .stderr = "zpx: usage error: --compare takes two rules, then INPUT [usage.mode]\n" },
+        .{ .args = &.{ "rules", "--explain", "--digest", "trypsin", "--missed", "1" }, .stderr = "zpx: usage error: --explain takes a rule alone, or a definition file [usage.not-applicable]\n" },
+        .{ .args = &.{ "digest", fa }, .stderr = "zpx: usage error: no rule given; use --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES [usage.missing-rule]\n" },
+        .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--cut-after", "K" }, .stderr = "zpx: usage error: --digest and --cut-after given together; choose one rule [usage.conflict]\n" },
+        .{ .args = &.{ "digest", fa, "--definition", "tests/data/digest-definition.json", "--missed", "1" }, .stderr = "zpx: usage error: --missed given with --definition; the file states the settings [usage.conflict]\n" },
+        .{ .args = &.{ "decoy", fa, "--digest", "trypsin" }, .stderr = "zpx: usage error: --method reverse takes no rule; got --digest [usage.not-applicable]\n" },
+        .{ .args = &.{ "decoy", fa, "--method", "reverse-switch" }, .stderr = "zpx: usage error: --method reverse-switch needs a rule [usage.missing-rule]\n" },
+        .{ .args = &.{ "decoy", fa, "--seed", "1" }, .stderr = "zpx: usage error: --seed applies only to --method shuffle and entrapment [usage.not-applicable]\n" },
+        .{ .args = &.{ "decoy", fa, "--method", "pseudo-reverse", "--digest", "trypsin", "--keep-initiator" }, .stderr = "zpx: usage error: --keep-initiator applies only to reverse and shuffle; got pseudo-reverse [usage.not-applicable]\n" },
+        .{ .args = &.{ "decoy", fa, "--entrapment-tag", "e_" }, .stderr = "zpx: usage error: --entrapment-tag needs --entrapment-copies [usage.needs]\n" },
+        .{ .args = &.{ "decoy", fa, "--overlap", "tests/data/decoy-overlap.json" }, .stderr = "zpx: usage error: --overlap needs --report [usage.needs]\n" },
+        .{ .args = &.{ "check", fa, "--decoy-tag", "rev_" }, .stderr = "zpx: usage error: --decoy-tag needs --definition [usage.needs]\n" },
     };
     for (cases) |case| {
         var stdout_buffer: [256]u8 = undefined;
@@ -1262,6 +1418,110 @@ test "[cli] - [syntax]: each syntax error exits 2 with its own text" {
         try std.testing.expectEqual(cli.Status.usage, result.exit_code);
         try std.testing.expectEqualStrings("", result.stdout);
         try std.testing.expectEqualStrings(case.stderr, result.stderr);
+    }
+}
+
+test "[cli] - [errors]: each failure prints one line, where, its fault, what, and its code, and a hint where its fix is known" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const files = [_][2][]const u8{
+        .{ "seq.fa", ">P1\nMK\n>P2\nAAA\nMS1GK\n" },
+        .{ "idbyte.fa", ">P1\nMK\n>P2\nAA\n>P\x01Q x\nKK\n" },
+        .{ "emptyid.fa", ">P1\nMK\n>P2\nAA\n> \nKK\n" },
+        .{ "desc.fa", ">P1\nMK\n>P2\nAA\n>P3 de\x07sc\nKK\n" },
+        .{ "nohead.fa", "MK\n" },
+        .{ "tagged.fa", ">rev_P1\nMK\n" },
+        .{ "def2.json", "{\"schema\":\"zpx.definition.v3\",\n \"missed\":\"two\",\"rule\":\"trypsin\"}" },
+        .{ "def.json", "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"length\":{\"min\":5,\"max\":3}}" },
+        .{ "custom.json", "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\n\"cut\":\"K\",\n  \"kind\": \"regex\"}" },
+    };
+    for (files) |file| try directory.dir.writeFile(std.testing.io, .{ .sub_path = file[0], .data = file[1] });
+    const protein = try allocator.alloc(u8, 66_000);
+    defer allocator.free(protein);
+    @memset(protein, 'A');
+    const long = try std.mem.concat(allocator, u8, &.{ ">short\nMK\n>long\n", protein, "\n" });
+    defer allocator.free(long);
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "long.fa", .data = long });
+    const big = try allocator.alloc(u8, zpx.rules.MAX_BYTES + 1);
+    defer allocator.free(big);
+    @memset(big, ' ');
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "big.json", .data = big });
+    const dir = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    const dir_slash = try std.fmt.allocPrint(allocator, "{s}/", .{dir});
+    defer allocator.free(dir_slash);
+
+    const Case = struct { args: []const []const u8, status: cli.Status, stderr: []const u8 };
+    const cases = [_]Case{
+        .{ .args = &.{ "digest", "%seq.fa", "--digets", "trypsin" }, .status = .usage, .stderr = "zpx: usage error: unknown option --digets; did you mean --digest? [usage.unknown-option]\n" },
+        .{ .args = &.{ "decoy", "%seq.fa", "--method", "shuffle", "--digest", "trypsin" }, .status = .usage, .stderr = "zpx: usage error: --method shuffle takes no rule; got --digest [usage.not-applicable]\n" },
+        .{ .args = &.{ "space", "%seq.fa", "--definition", "tests/data/space-definition-decoys.json", "--decoys", "none" }, .status = .usage, .stderr = "zpx: usage error: --decoys given, and the definition file states it [usage.conflict]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--format", "bogus" }, .status = .usage, .stderr = "zpx: --format bogus: settings error: expected tsv, fasta, count, or forms [settings.choice]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--missed", "two" }, .status = .usage, .stderr = "zpx: --missed two: settings error: expected a non-negative integer [settings.number]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "9", "--format", "count" }, .status = .usage, .stderr = "zpx: --max-variable 9: settings error: expected 0 to 5 [settings.range]\n" },
+        .{ .args = &.{ "decoy", "%seq.fa", "--digest", "trypsin", "--entrapment-copies", "40" }, .status = .usage, .stderr = "zpx: --entrapment-copies 40: settings error: expected 1 to 16 [settings.range]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--length", "5" }, .status = .usage, .stderr = "zpx: --length 5: settings error: expected MIN:MAX, such as 7:50 or 7: [settings.length]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--length", "9:3" }, .status = .usage, .stderr = "zpx: --length 9:3: settings error: the minimum is above the maximum [settings.length]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--mass", "1.0000000001:" }, .status = .usage, .stderr = "zpx: --mass 1.0000000001:: settings error: expected MIN:MAX in daltons, with at most nine decimals [settings.mass-text]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--mass", "900:500" }, .status = .usage, .stderr = "zpx: --mass 900:500: settings error: the minimum is above the maximum [settings.mass-range]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsine" }, .status = .usage, .stderr = "zpx: --digest trypsine: settings error: no profile has this name; did you mean trypsin? [settings.profile]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--cut-after", "K1" }, .status = .usage, .stderr = "zpx: --cut-after K1: settings error: '1' is no residue; residues are A to Z [settings.residues]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--cut-after", "K", "--cut-before", "R" }, .status = .usage, .stderr = "zpx: settings error: --cut-after and --cut-before given together; a custom rule cuts on one side [settings.residues]\n" },
+        .{ .args = &.{ "decoy", "%seq.fa", "--method", "reverse-switch", "--digest", "formic-acid" }, .status = .usage, .stderr = "zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin", "%seq.fa" }, .status = .usage, .stderr = "zpx: settings error: both compared rules are named trypsin [settings.same-rule]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--specificity", "none", "--missed", "1" }, .status = .usage, .stderr = "zpx: --missed 1: settings error: missed cleavages do not apply to --specificity none [settings.missed]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]M", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Oxidation]M: settings error: expected [TERM]@POSITIONS, such as [Oxidation]@M [settings.modification]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Formula:C2H3NQ]@K", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Formula:C2H3NQ]@K: settings error: the formula holds a symbol that is no element [settings.formula]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxydation]@M", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Oxydation]@M: settings error: no Unimod record has this name; did you mean Oxidation? [settings.unknown-modification]\n" },
+        .{ .args = &.{ "mods", "--explain", "Oxydation" }, .status = .usage, .stderr = "zpx: --explain Oxydation: settings error: no Unimod record has this name; did you mean Oxidation? [settings.unknown-modification]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C", "--fixed", "[Carbamidomethyl]@C", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Carbamidomethyl]@C: settings error: declared twice [settings.repeated-modification]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C", "--fixed", "[Oxidation]@C", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Oxidation]@C: settings error: a position already carries another fixed modification [settings.fixed-clash]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Oxidation]@M^2", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Oxidation]@M^2: settings error: a fixed modification takes no cap [settings.fixed-cap]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Phospho]@G", "--strict-sites", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Phospho]@G: settings error: Unimod lists no such site for it, and --strict-sites is on [settings.outside-sites]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[-200.0]@G", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [-200.0]@G: settings error: leaves a residue weighing zero or less [settings.weightless]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C" }, .status = .usage, .stderr = "zpx: settings error: a fixed modification changes span output only with --mass [settings.needs-mass]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "1" }, .status = .usage, .stderr = "zpx: settings error: variable and terminal modifications need --format forms or count [settings.needs-forms]\n" },
+        .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--fixed", "[+1]@I", "--identity", "il" }, .status = .usage, .stderr = "zpx: settings error: I and L weigh differently after the fixed modifications [settings.il-mass]\n" },
+        .{ .args = &.{ "check", "%seq.fa", "--tag", "rev P" }, .status = .usage, .stderr = "zpx: --tag \"rev P\": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
+        .{ .args = &.{ "rules", "--explain", "--rule-file", "%custom.json" }, .status = .usage, .stderr = "zpx: %custom.json:3:3: settings error: \"kind\": expected pockets, context, or no_cleavage [settings.rule-file]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--definition", "%def2.json" }, .status = .usage, .stderr = "zpx: %def2.json:2:2: settings error: \"missed\": expected a non-negative integer [settings.definition-file]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--definition", "%def.json" }, .status = .usage, .stderr = "zpx: %def.json:1:66: settings error: \"length.max\": expected null or at least min [settings.definition-file]\n" },
+        .{ .args = &.{ "digest", "%nohead.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %nohead.fa:1:1: input error: sequence before the first header [input.sequence-before-header]\n" },
+        .{ .args = &.{ "digest", "%emptyid.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %emptyid.fa:5:3: input error: record 3 has an empty identifier [input.empty-identifier]\n" },
+        .{ .args = &.{ "digest", "%idbyte.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %idbyte.fa:5:3: input error: identifier byte 0x01, in record 3 (P\\x01Q) [input.identifier-byte]\n" },
+        .{ .args = &.{ "digest", "%desc.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %desc.fa:5:7: input error: description byte 0x07, in record 3 (P3) [input.description-byte]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %seq.fa:5:3: input error: byte '1' is not a residue, in record 2 (P2) [input.sequence-byte]\n" },
+        .{ .args = &.{ "decoy", "%tagged.fa" }, .status = .failure, .stderr = "zpx: %tagged.fa: input error: record 1 (rev_P1) already carries the decoy tag rev_ [input.decoy-tag]\n  hint: pass --tagged pass, or give its decoys with --decoy-input\n" },
+        .{ .args = &.{ "digest", "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+1000000000]@W", "--mass", "1:" }, .status = .failure, .stderr = "zpx: tests/data/mass-overflow.fa: input error: record 2 (heavy) weighs more than 2^64 nanodaltons [input.protein-mass]\n" },
+        .{ .args = &.{ "digest", "%long.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "1", "--format", "forms" }, .status = .failure, .stderr = "zpx: %long.fa: input error: record 2 (long) holds a peptide longer than 65,534 residues [input.peptide-length]\n  hint: bound the peptide length, such as --length 7:50\n" },
+        .{ .args = &.{ "rules", "--explain", "--rule-file", "%big.json" }, .status = .failure, .stderr = "zpx: %big.json: limit error: a rule file holds at most 1 MiB [limit.file-size]\n" },
+        .{ .args = &.{ "digest", "%missing.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %missing.fa: system error: cannot open: no such file [system.open]\n" },
+        .{ .args = &.{ "digest", "tests/data", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: tests/data: system error: read failed: is a directory [system.read]\n" },
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--report", "%missing/report.json" }, .status = .failure, .stderr = "zpx: %missing/report.json: system error: cannot write the report: no such file [system.write]\n" },
+    };
+    for (cases) |case| {
+        var args: [16][]const u8 = undefined;
+        var owned: [16][]u8 = undefined;
+        var owned_len: usize = 0;
+        defer for (owned[0..owned_len]) |text| allocator.free(text);
+        for (case.args, 0..) |arg, index| {
+            if (arg[0] != '%') {
+                args[index] = arg;
+                continue;
+            }
+            owned[owned_len] = try std.fs.path.join(allocator, &.{ dir, arg[1..] });
+            args[index] = owned[owned_len];
+            owned_len += 1;
+        }
+        const expected = try std.mem.replaceOwned(u8, allocator, case.stderr, "%", dir_slash);
+        defer allocator.free(expected);
+        var stdout_buffer: [4096]u8 = undefined;
+        var stderr_buffer: [1024]u8 = undefined;
+        const result = try runForTest(args[0..case.args.len], &stdout_buffer, &stderr_buffer);
+        errdefer std.debug.print("args: {f}\n", .{std.json.fmt(case.args, .{})});
+        try std.testing.expectEqual(case.status, result.exit_code);
+        try std.testing.expectEqualStrings(expected, result.stderr);
     }
 }
 
@@ -1317,14 +1577,14 @@ test "[unit] - [zpx]: rejects unknown arguments on stderr with usage status" {
     try std.testing.expectEqual(cli.Status.usage, result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout);
     try std.testing.expectEqualStrings(
-        "error: unknown option: --unknown\n" ++ USAGE_TEXT,
+        "zpx: usage error: unknown option --unknown [usage.unknown-option]\n" ++ USAGE_TEXT,
         result.stderr,
     );
 
     const command_args = [_][]const u8{"search"};
     const unknown_command = try runForTest(command_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.usage, unknown_command.exit_code);
-    try std.testing.expectEqualStrings("error: unknown command: search\n" ++ USAGE_TEXT, unknown_command.stderr);
+    try std.testing.expectEqualStrings("zpx: usage error: unknown command search [usage.unknown-command]\n" ++ USAGE_TEXT, unknown_command.stderr);
 }
 
 test "[unit] - [zpx]: rejects extra arguments without partial output" {
@@ -1337,7 +1597,7 @@ test "[unit] - [zpx]: rejects extra arguments without partial output" {
     try std.testing.expectEqual(cli.Status.usage, result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout);
     try std.testing.expectEqualStrings(
-        "error: unexpected argument: extra\n" ++ USAGE_TEXT,
+        "zpx: usage error: unexpected argument extra [usage.unexpected-argument]\n" ++ USAGE_TEXT,
         result.stderr,
     );
 }
@@ -1349,11 +1609,11 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
     }{
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa" },
-            .message = "error: missing rule: --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES\n",
+            .message = "zpx: usage error: no rule given; use --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES [usage.missing-rule]\n",
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "unknown" },
-            .message = "error: unknown digest profile: \"unknown\"\n",
+            .message = "zpx: --digest unknown: settings error: no profile has this name [settings.profile]\n",
         },
         .{
             .args = &[_][]const u8{
@@ -1364,7 +1624,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
                 "--length",
                 "0:4",
             },
-            .message = "error: invalid length range\n",
+            .message = "zpx: --length 0:4: settings error: expected a positive integer [settings.length]\n",
         },
         .{
             .args = &[_][]const u8{
@@ -1377,19 +1637,19 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
                 "--missed",
                 "2",
             },
-            .message = "error: repeated option: \"--missed\"\n",
+            .message = "zpx: usage error: --missed given twice [usage.repeated-option]\n",
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--missed", "1" },
-            .message = "error: definition file and digestion options are both specified\n",
+            .message = "zpx: usage error: --missed given with --definition; the file states the settings [usage.conflict]\n",
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "partial" },
-            .message = "error: invalid value: \"partial\"\n  option: --specificity\n  detail: expected full, semi, or none\n",
+            .message = "zpx: --specificity partial: settings error: expected full, semi, or none [settings.choice]\n",
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "none", "--missed", "1" },
-            .message = "error: missed cleavages do not apply to non-specific digestion\n",
+            .message = "zpx: --missed 1: settings error: missed cleavages do not apply to --specificity none [settings.missed]\n",
         },
         .{
             .args = &[_][]const u8{
@@ -1399,11 +1659,11 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
                 "--digest",
                 "trypsin",
             },
-            .message = "error: unexpected argument: \"tests/data/digest.fa\"\n",
+            .message = "zpx: usage error: unexpected argument tests/data/digest.fa; only one INPUT is read [usage.unexpected-argument]\n",
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M^1", "--variable", "[Oxidation]@W^1", "--max-variable", "2", "--format", "count" },
-            .message = "error: invalid modification: \"[Oxidation]@W^1\"\n  detail: declared twice\n",
+            .message = "zpx: --variable [Oxidation]@W^1: settings error: declared twice [settings.repeated-modification]\n",
         },
     };
 
@@ -1440,10 +1700,10 @@ test "[cli] - [decoy]: the command's defaults are the library's" {
 
 test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
     const usage_cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--method", "pseudo-reverse" }, .message = "error: decoy method needs a rule\n" },
-        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--digest", "trypsin" }, .message = "error: decoy method takes no rule\n" },
-        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--method", "reverse-switch", "--digest", "formic-acid" }, .message = "error: rule has no single cleavage side\n" },
-        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--tag", "rev " }, .message = "error: invalid decoy tag: \"rev \"\n" },
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--method", "pseudo-reverse" }, .message = "zpx: usage error: --method pseudo-reverse needs a rule [usage.missing-rule]\n" },
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--digest", "trypsin" }, .message = "zpx: usage error: --method reverse takes no rule; got --digest [usage.not-applicable]\n" },
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--method", "reverse-switch", "--digest", "formic-acid" }, .message = "zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]\n" },
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--tag", "rev " }, .message = "zpx: --tag \"rev \": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
     };
     for (usage_cases) |case| {
         var stdout_buffer: [256]u8 = undefined;
@@ -1464,7 +1724,7 @@ test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
     const result = try runForTest(&.{ "decoy", input_path }, &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.failure, result.exit_code);
     var expected_buffer: [512]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buffer, "error: input record already carries a decoy tag: \"rev_\"\n  source: \"{f}\"\n  record: 1\n", .{std.zig.fmtString(input_path)});
+    const expected = try std.fmt.bufPrint(&expected_buffer, "zpx: {s}: input error: record 2 (rev_P1) already carries the decoy tag rev_ [input.decoy-tag]\n  hint: pass --tagged pass, or give its decoys with --decoy-input\n", .{input_path});
     try std.testing.expectEqualStrings(expected, result.stderr);
 }
 
@@ -1482,9 +1742,9 @@ test "[cli] - [limits]: too many inputs, tags, and modifications exit 1, as limi
     declarations[5] = "1";
     for (&masses, 0..) |*text, index| declarations[6 + 2 * index ..][0..2].* = .{ "--variable", std.fmt.bufPrint(text, "[+{d}]@M", .{index + 1}) catch unreachable };
     const cases = [_]struct { args: []const []const u8, first_line: []const u8 }{
-        .{ .args = &inputs, .first_line = "error: too many inputs\n" },
-        .{ .args = &tags, .first_line = "error: too many tags\n" },
-        .{ .args = &declarations, .first_line = "error: invalid modification: \"[+33]@M\"\n" },
+        .{ .args = &inputs, .first_line = "zpx: limit error: more than 64 inputs given [limit.inputs]\n" },
+        .{ .args = &tags, .first_line = "zpx: --tag: limit error: more than 16 tags given [limit.tags]\n" },
+        .{ .args = &declarations, .first_line = "zpx: --variable [+33]@M: limit error: more than 32 fixed or 32 variable modifications declared [limit.modifications]\n" },
     };
     for (cases) |case| {
         var stdout_buffer: [256]u8 = undefined;
@@ -1510,9 +1770,9 @@ test "[cli] - [check]: exits 0 for a clean database, 3 for malformed records, 2 
     try std.testing.expectEqualStrings("", malformed.stderr);
 
     const usage_cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{"check"}, .message = "error: missing FASTA input\n" },
-        .{ .args = &.{ "check", "-", "--decoy-input", "-" }, .message = "error: standard input given for more than one input\n" },
-        .{ .args = &.{ "check", "tests/data/decoy.fa", "--tag", "rev " }, .message = "error: invalid decoy tag: \"rev \"\n" },
+        .{ .args = &.{"check"}, .message = "zpx: usage error: no FASTA input given [usage.missing-input]\n" },
+        .{ .args = &.{ "check", "-", "--decoy-input", "-" }, .message = "zpx: usage error: standard input (-) given for two inputs [usage.stdin]\n" },
+        .{ .args = &.{ "check", "tests/data/decoy.fa", "--tag", "rev " }, .message = "zpx: --tag \"rev \": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
     };
     for (usage_cases) |case| {
         const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
@@ -1524,7 +1784,7 @@ test "[cli] - [check]: exits 0 for a clean database, 3 for malformed records, 2 
     const missing = try runForTest(&.{ "check", "tests/data/missing.fa" }, &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.failure, missing.exit_code);
     try std.testing.expectEqualStrings("", missing.stdout);
-    try std.testing.expectEqualStrings("error: cannot open FASTA input\n  source: \"tests/data/missing.fa\"\n  cause: FileNotFound\n", missing.stderr);
+    try std.testing.expectEqualStrings("zpx: tests/data/missing.fa: system error: cannot open: no such file [system.open]\n", missing.stderr);
 }
 
 test "[cli] - [mods]: explains a modification, and reports usage errors with status 2" {
@@ -1535,9 +1795,9 @@ test "[cli] - [mods]: explains a modification, and reports usage errors with sta
     try std.testing.expect(std.mem.startsWith(u8, explained.stdout, "term: UNIMOD:21\naccession: 21\nname: Phospho\ndelta: 79.966330887\n"));
     try std.testing.expectEqualStrings("", explained.stderr);
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{"mods"}, .message = "error: missing --list, --explain, or --mass\n" },
-        .{ .args = &.{ "mods", "--mass", "1", "--combinations", "3" }, .message = "error: invalid value: \"3\"\n  option: --combinations\n  detail: expected 1 or 2\n" },
-        .{ .args = &.{ "mods", "--explain", "Oxidised" }, .message = "error: unknown modification: \"Oxidised\"\n" },
+        .{ .args = &.{"mods"}, .message = "zpx: usage error: choose one of --list, --explain, or --mass [usage.mode]\n" },
+        .{ .args = &.{ "mods", "--mass", "1", "--combinations", "3" }, .message = "zpx: --combinations 3: settings error: expected 1 or 2 [settings.choice]\n" },
+        .{ .args = &.{ "mods", "--explain", "Oxidised" }, .message = "zpx: --explain Oxidised: settings error: no Unimod record has this name [settings.unknown-modification]\n" },
     };
     for (cases) |case| {
         const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
@@ -1556,12 +1816,12 @@ test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
     try std.testing.expectEqualStrings("", counts.stderr);
 
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--identity", "loose" }, .message = "error: invalid value: \"loose\"\n  option: --identity\n  detail: expected exact or il\n" },
-        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy-decoys.fa" }, .message = "error: --decoy-input needs --decoys none\n" },
-        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--fixed", "[+1]@L" }, .message = "error: identity il needs I and L to weigh the same after fixed modifications\n" },
-        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "formic-acid" }, .message = "error: rule has no single cleavage side\n" },
-        .{ .args = &.{ "space", "tests/data/space.fa", "--definition", "tests/data/space-definition-decoys.json", "--decoys", "none" }, .message = "error: the definition file gives this setting: \"--decoys\"\n" },
-        .{ .args = &.{ "space", "tests/data/space.fa", "--definition", "tests/data/digest-definition.json", "--digest", "trypsin" }, .message = "error: definition file and digestion options are both specified\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--identity", "loose" }, .message = "zpx: --identity loose: settings error: expected exact or il [settings.choice]\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy-decoys.fa" }, .message = "zpx: usage error: --decoy-input needs --decoys none [usage.not-applicable]\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--fixed", "[+1]@L" }, .message = "zpx: settings error: I and L weigh differently after the fixed modifications [settings.il-mass]\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "formic-acid" }, .message = "zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--definition", "tests/data/space-definition-decoys.json", "--decoys", "none" }, .message = "zpx: usage error: --decoys given, and the definition file states it [usage.conflict]\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--definition", "tests/data/digest-definition.json", "--digest", "trypsin" }, .message = "zpx: usage error: --digest given with --definition; the file states the settings [usage.conflict]\n" },
     };
     for (cases) |case| {
         const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
@@ -1650,7 +1910,7 @@ test "[cli] - [profile inspection]: rejects unknown names without output" {
 
     try std.testing.expectEqual(cli.Status.usage, result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout);
-    try std.testing.expectEqualStrings("error: unknown digest profile: \"unknown\"\n", result.stderr);
+    try std.testing.expectEqualStrings("zpx: --explain unknown: settings error: no profile has this name [settings.profile]\n", result.stderr);
 }
 
 test "[failure] - [digest diagnostics]: reports FASTA positions and file errors" {
@@ -1660,13 +1920,13 @@ test "[failure] - [digest diagnostics]: reports FASTA positions and file errors"
     const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
     defer std.testing.allocator.free(input_path);
 
-    const cases = [_]struct { input: []const u8, message: []const u8, location: []const u8 }{
-        .{ .input = "\n \tAC\n", .message = "sequence before FASTA header", .location = ":2:3\n" },
-        .{ .input = ">id\r\n \tAc* \r\n", .message = "invalid FASTA sequence byte", .location = ":2:5\n  byte: 0x2a\n" },
-        .{ .input = ">bad\x7f\nA\n", .message = "invalid FASTA identifier byte", .location = ":1:5\n  byte: 0x7f\n" },
-        .{ .input = "\n> \t\n", .message = "empty FASTA identifier", .location = ":2:4\n" },
-        .{ .input = ">first\r\nAK\r\n>next\r\nAT\x00\r\n", .message = "invalid FASTA sequence byte", .location = ":4:3\n  byte: 0x00\n" },
-        .{ .input = ">id\nA\xc3", .message = "invalid FASTA sequence byte", .location = ":2:2\n  byte: 0xc3\n" },
+    const cases = [_]struct { input: []const u8, line: []const u8 }{
+        .{ .input = "\n \tAC\n", .line = ":2:3: input error: sequence before the first header [input.sequence-before-header]\n" },
+        .{ .input = ">id\r\n \tAc* \r\n", .line = ":2:5: input error: byte '*' is not a residue, in record 1 (id) [input.sequence-byte]\n" },
+        .{ .input = ">bad\x7f\nA\n", .line = ":1:5: input error: identifier byte 0x7f, in record 1 (bad\\x7f) [input.identifier-byte]\n" },
+        .{ .input = "\n> \t\n", .line = ":2:4: input error: record 1 has an empty identifier [input.empty-identifier]\n" },
+        .{ .input = ">first\r\nAK\r\n>next\r\nAT\x00\r\n", .line = ":4:3: input error: byte 0x00 is not a residue, in record 2 (next) [input.sequence-byte]\n" },
+        .{ .input = ">id\nA\xc3", .line = ":2:2: input error: byte 0xc3 is not a residue, in record 1 (id) [input.sequence-byte]\n" },
     };
     var stdout_buffer: [256]u8 = undefined;
     var stderr_buffer: [1024]u8 = undefined;
@@ -1676,20 +1936,16 @@ test "[failure] - [digest diagnostics]: reports FASTA positions and file errors"
         const result = try runForTest(&.{ "digest", input_path, "--digest", "trypsin", "--format", "count" }, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.failure, result.exit_code);
         try std.testing.expectEqualStrings("", result.stdout);
-        const expected = try std.fmt.bufPrint(&expected_buffer, "error: {s}\n  source: \"{f}\"{s}", .{ case.message, std.zig.fmtString(input_path), case.location });
+        const expected = try std.fmt.bufPrint(&expected_buffer, "zpx: {s}{s}", .{ input_path, case.line });
         try std.testing.expectEqualStrings(expected, result.stderr);
     }
 
     try directory.dir.deleteFile(std.testing.io, "input.fa");
-    const file_cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{ "digest", input_path, "--digest", "trypsin" }, .message = "cannot open FASTA input" },
-        .{ .args = &.{ "rules", "--explain", "--rule-file", input_path }, .message = "cannot open rule file" },
-    };
-    for (file_cases) |case| {
-        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
+    for ([_][]const []const u8{ &.{ "digest", input_path, "--digest", "trypsin" }, &.{ "rules", "--explain", "--rule-file", input_path } }) |args| {
+        const result = try runForTest(args, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.failure, result.exit_code);
         try std.testing.expectEqualStrings("", result.stdout);
-        const expected = try std.fmt.bufPrint(&expected_buffer, "error: {s}\n  source: \"{f}\"\n  cause: FileNotFound\n", .{ case.message, std.zig.fmtString(input_path) });
+        const expected = try std.fmt.bufPrint(&expected_buffer, "zpx: {s}: system error: cannot open: no such file [system.open]\n", .{input_path});
         try std.testing.expectEqualStrings(expected, result.stderr);
     }
 }
@@ -1703,17 +1959,17 @@ test "[failure] - [digest diagnostics]: names an invalid rule field with the pos
     const prefix =
         \\{"schema":"zpx.rule.v1","name":"diagnostic","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
     ;
-    const cases = [_]struct { document: []const u8, at: ?[]const u8 = null, detail: []const u8 }{
-        .{ .document = "{\n]", .detail = ":2:1\n  cause: SyntaxError\n" },
-        .{ .document = "[]", .at = "[]", .detail = "\n  field: \"$\"\n  detail: expected an object\n" },
-        .{ .document = "{}", .detail = "\n  field: \"schema\"\n  detail: required field\n" },
-        .{ .document = prefix ++ "\"kind\":\"regex\"}", .at = "\"kind\"", .detail = "\n  field: \"kind\"\n  detail: expected pockets, context, or no_cleavage\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":true}]}", .at = "\"before\"", .detail = "\n  field: \"accept[0].before\"\n  detail: expected an array\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[\"k\"]}]}", .at = "\"k\"", .detail = "\n  field: \"accept[0].before[0]\"\n  detail: expected at most 26 uppercase A-Z bytes\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"anchor\":\"start\"}]}", .at = "\"anchor\"", .detail = "\n  field: \"accept[0].anchor\"\n  detail: start requires a nonempty before array\n" },
-        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{}],\"reject\":[{\"reject\":[]}]}", .at = "\"reject\":[]", .detail = "\n  field: \"reject[0].reject\"\n  detail: unknown field\n" },
-        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"bad\\nfield\":true}", .at = "\"bad\\nfield\"", .detail = "\n  field: \"[\\\"bad\\\\nfield\\\"]\"\n  detail: unknown field\n" },
-        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"" ++ "x" ** 129 ++ "\":true}", .detail = "\n  field: \"" ++ "x" ** 128 ++ "\" (truncated)\n  detail: unknown field\n" },
+    const cases = [_]struct { document: []const u8, at: ?[]const u8 = null, position: []const u8 = "", what: []const u8 }{
+        .{ .document = "{\n]", .position = ":2:1", .what = "invalid JSON: syntax error" },
+        .{ .document = "[]", .at = "[]", .what = "\"$\": expected an object" },
+        .{ .document = "{}", .what = "\"schema\": required field" },
+        .{ .document = prefix ++ "\"kind\":\"regex\"}", .at = "\"kind\"", .what = "\"kind\": expected pockets, context, or no_cleavage" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":true}]}", .at = "\"before\"", .what = "\"accept[0].before\": expected an array" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[\"k\"]}]}", .at = "\"k\"", .what = "\"accept[0].before[0]\": expected at most 26 uppercase A-Z bytes" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{\"anchor\":\"start\"}]}", .at = "\"anchor\"", .what = "\"accept[0].anchor\": start requires a nonempty before array" },
+        .{ .document = prefix ++ "\"kind\":\"context\",\"accept\":[{}],\"reject\":[{\"reject\":[]}]}", .at = "\"reject\":[]", .what = "\"reject[0].reject\": unknown field" },
+        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"bad\\nfield\":true}", .at = "\"bad\\nfield\"", .what = "\"[\\\"bad\\\\nfield\\\"]\": unknown field" },
+        .{ .document = prefix ++ "\"kind\":\"no_cleavage\",\"" ++ "x" ** 129 ++ "\":true}", .what = "\"" ++ "x" ** 128 ++ "...\": unknown field" },
     };
     for (cases) |case| {
         try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = case.document });
@@ -1723,9 +1979,9 @@ test "[failure] - [digest diagnostics]: names an invalid rule field with the pos
         try std.testing.expectEqual(cli.Status.usage, result.exit_code);
         try std.testing.expectEqualStrings("", result.stdout);
         var position_buffer: [32]u8 = undefined;
-        const position = if (case.at) |at| try std.fmt.bufPrint(&position_buffer, ":1:{d}", .{std.mem.indexOf(u8, case.document, at).? + 1}) else "";
+        const position = if (case.at) |at| try std.fmt.bufPrint(&position_buffer, ":1:{d}", .{std.mem.indexOf(u8, case.document, at).? + 1}) else case.position;
         var expected_buffer: [1024]u8 = undefined;
-        const expected = try std.fmt.bufPrint(&expected_buffer, "error: invalid rule file\n  source: \"{f}\"{s}{s}", .{ std.zig.fmtString(rule_path), position, case.detail });
+        const expected = try std.fmt.bufPrint(&expected_buffer, "zpx: {s}{s}: settings error: {s} [settings.rule-file]\n", .{ rule_path, position, case.what });
         try std.testing.expectEqualStrings(expected, result.stderr);
     }
 }
@@ -1830,8 +2086,8 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
             "  kind: pockets\n  direction: after\n  cut: [KR]\n  restrict: [P]\n",
     ));
     for ([_][2][]const u8{
-        .{ "input.fa", "error: unexpected argument: \"input.fa\"\n" },
-        .{ "--format", "error: unknown option: \"--format\"\n" },
+        .{ "input.fa", "zpx: usage error: unexpected argument input.fa [usage.unexpected-argument]\n" },
+        .{ "--format", "zpx: usage error: unknown option --format [usage.unknown-option]\n" },
     }) |case| {
         const refused = try runForTest(&.{ "rules", "--explain", "--cut-before", "D", case[0] }, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.usage, refused.exit_code);
@@ -1846,7 +2102,7 @@ test "[cli] - [profile inspection]: accepts residue flags and rejects digestion 
         const invalid = try runForTest(args, &stdout_buffer, &stderr_buffer);
         try std.testing.expectEqual(cli.Status.usage, invalid.exit_code);
         try std.testing.expectEqualStrings("", invalid.stdout);
-        try std.testing.expectEqualStrings("error: --explain takes a rule alone, or a definition file\n", invalid.stderr);
+        try std.testing.expectEqualStrings("zpx: usage error: --explain takes a rule alone, or a definition file [usage.not-applicable]\n", invalid.stderr);
     }
 }
 
@@ -1877,7 +2133,7 @@ test "[cli] - [digest]: executes and rejects bounded custom rules" {
     const conflict_result = try runForTest(conflict_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.usage, conflict_result.exit_code);
     try std.testing.expectEqualStrings(
-        "error: profile and custom rule are both specified\n",
+        "zpx: usage error: --digest and --cut-after given together; choose one rule [usage.conflict]\n",
         conflict_result.stderr,
     );
 
@@ -1889,7 +2145,7 @@ test "[cli] - [digest]: executes and rejects bounded custom rules" {
     };
     const invalid_result = try runForTest(invalid_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.usage, invalid_result.exit_code);
-    try std.testing.expectEqualStrings("error: custom rule has invalid residue set\n", invalid_result.stderr);
+    try std.testing.expectEqualStrings("zpx: --cut-after k: settings error: 'k' is no residue; residues are A to Z [settings.residues]\n", invalid_result.stderr);
 }
 
 test "[cli] - [digest]: loads a bounded versioned rule file" {
@@ -1953,17 +2209,17 @@ test "[cli] - [rule comparison]: reports the bonds only one rule cuts, with cont
 
 test "[cli] - [rule comparison]: rejects incomplete and unknown requests with usage status" {
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{"rules"}, .message = "error: missing --list, --explain, or --compare\n" },
-        .{ .args = &.{ "rules", "trypsin" }, .message = "error: unexpected argument: \"trypsin\"\n" },
-        .{ .args = &.{ "rules", "--list", "extra" }, .message = "error: unexpected argument: \"extra\"\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin" }, .message = "error: --compare takes two rules, then INPUT\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low" }, .message = "error: missing FASTA input\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin", "Trypsin", "tests/data/digest.fa" }, .message = "error: unknown digest profile: \"Trypsin\"\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin", "tests/data/digest.fa" }, .message = "error: unknown digest profile: \"tests/data/digest.fa\"\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "fasta" }, .message = "error: invalid value: \"fasta\"\n  option: --format\n  detail: expected tsv or count\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "tsv", "--format", "count" }, .message = "error: repeated option: \"--format\"\n" },
-        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "tests/data/digest.fa" }, .message = "error: unexpected argument: \"tests/data/digest.fa\"\n" },
-        .{ .args = &.{ "digest", "--list-profiles" }, .message = "error: unknown option: \"--list-profiles\"\n" },
+        .{ .args = &.{"rules"}, .message = "zpx: usage error: choose one of --list, --explain, or --compare [usage.mode]\n" },
+        .{ .args = &.{ "rules", "trypsin" }, .message = "zpx: usage error: unexpected argument trypsin [usage.unexpected-argument]\n" },
+        .{ .args = &.{ "rules", "--list", "extra" }, .message = "zpx: usage error: unexpected argument extra [usage.unexpected-argument]\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin" }, .message = "zpx: usage error: --compare takes two rules, then INPUT [usage.mode]\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low" }, .message = "zpx: usage error: no FASTA input given [usage.missing-input]\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "Trypsin", "tests/data/digest.fa" }, .message = "zpx: --compare Trypsin: settings error: no profile has this name; did you mean trypsin? [settings.profile]\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "tests/data/digest.fa" }, .message = "zpx: --compare tests/data/digest.fa: settings error: no profile has this name [settings.profile]\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "fasta" }, .message = "zpx: --format fasta: settings error: expected tsv or count [settings.choice]\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "--format", "tsv", "--format", "count" }, .message = "zpx: usage error: --format given twice [usage.repeated-option]\n" },
+        .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin-low", "tests/data/digest.fa", "tests/data/digest.fa" }, .message = "zpx: usage error: unexpected argument tests/data/digest.fa; only one INPUT is read [usage.unexpected-argument]\n" },
+        .{ .args = &.{ "digest", "--list-profiles" }, .message = "zpx: usage error: unknown option --list-profiles [usage.unknown-option]\n" },
     };
     for (cases) |case| {
         var stdout_buffer: [256]u8 = undefined;

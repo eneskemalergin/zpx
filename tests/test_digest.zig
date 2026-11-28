@@ -911,7 +911,7 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         var failure: Failure = .{};
         try cli.parse(.{ .options = &command.SetOptions.OPTIONS }, allocator, &cursor, &options, &failure);
         var from_options: ?definition.Definition = null;
-        const request = options.finish(allocator, std.testing.io, &from_options, &failure);
+        const request = options.finish(allocator, std.testing.io, &cursor, &from_options, &failure);
 
         var diagnostic: DocumentDiagnostic = .{};
         const from_file = definition.parse(allocator, json.written(), &diagnostic);

@@ -241,6 +241,7 @@ pub const Scratch = struct {
                 .memory => null,
             },
             .made = if (self.created) self.name else null,
+            .message = if (self.created) "scratch failed" else "cannot make a scratch directory",
             .cause = self.cause,
         };
     }
@@ -2360,7 +2361,7 @@ test "[failure] - [spill]: a failure names the scratch directory it made, after 
     var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try failure.write(error.ScratchFailed, &writer);
-    const expected = try std.fmt.allocPrint(allocator, "error: scratch directory failed\n  source: \"{s}/{s}\"\n", .{ parent, &made });
+    const expected = try std.fmt.allocPrint(allocator, "zpx: {s}/{s}: system error: scratch failed [system.scratch]\n  hint: set TMPDIR to another disk, or pass --in-memory\n", .{ parent, &made });
     defer allocator.free(expected);
     try std.testing.expectEqualStrings(expected, writer.buffered());
 }

@@ -33,8 +33,7 @@ QTMNLR
 
 ```console
 $ zpx digest peptide.fasta --digest trypsin --variable '<[Oxidation]@M>' --max-variable 1 --format forms; echo $?
-error: invalid modification: "<[Oxidation]@M>"
-  detail: expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini
+zpx: --variable <[Oxidation]@M>: settings error: expected [TERM]@POSITIONS, such as [Oxidation]@M [settings.modification]
 2
 ```
 
@@ -172,13 +171,13 @@ peptidoforms=15
 
 ```console
 $ zpx digest peptide.fasta --digest trypsin --variable '[Oxidation]@M,A' --max-variable 1 --strict-sites --format forms; echo $?
-error: modification declared outside its Unimod sites: "[Oxidation]@M,A"
+zpx: --variable [Oxidation]@M,A: settings error: Unimod lists no such site for it, and --strict-sites is on [settings.outside-sites]
 2
 ```
 
 ```console
 $ zpx digest peptide.fasta --digest trypsin --variable '[Oxidation]@A' --max-variable 1 --strict-sites --format forms; echo $?
-error: modification declared outside its Unimod sites: "[Oxidation]@A"
+zpx: --variable [Oxidation]@A: settings error: Unimod lists no such site for it, and --strict-sites is on [settings.outside-sites]
 2
 ```
 
@@ -250,7 +249,7 @@ $ zpx digest peptide.fasta --digest trypsin --fixed '[Oxidation]@M' --mass 770:7
 record  identifier  start  end  missed  peptide
 0       P1          0      6    0       QTMNLR
 $ zpx digest peptide.fasta --digest trypsin --fixed '[Oxidation]@M' --format tsv; echo $?
-error: fixed modifications change span output only with a mass range
+zpx: settings error: a fixed modification changes span output only with --mass [settings.needs-mass]
 2
 ```
 

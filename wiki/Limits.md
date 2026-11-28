@@ -19,11 +19,11 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Peptide length in `space`, or modified | 65,534 residues             |
 | Rule file, definition file             | 1 MiB                       |
 
-- A record past the 2^32 - 1 of one input stops the job with `an input holds more than 2^32 - 1 records`.
+- A record past the 2^32 - 1 of one input stops the job with `limit.records`.
 - `space` refuses a peptide longer than 65,534 residues only among the peptides `--length` and `--mass` admit, so a bound such as `--length 7:50` or `--mass 0:1000` avoids it.
 - A `space` job counts the records it keeps: those `--ambiguity reject` leaves out do not count.
 - A peptide section is what `decoy --overlap` and `check --definition` count; its records include the decoys and entrapment proteins `decoy` writes.
-- The mass of one protein, its residues and one water, summed when a job needs masses, ends near 1.8 × 10^10 Da: one record of 90 million W passes `digest --mass`, and one of 100 million fails with `input too large`. `space` always sums masses.
+- The mass of one protein, its residues and one water, summed when a job needs masses, ends near 1.8 × 10^10 Da: one record of 90 million W passes `digest --mass`, and one of 100 million fails with `input.protein-mass`. `space` always sums masses.
 - Spaces and tabs at either end of a sequence line, and a carriage return before its line feed, are dropped. Any other byte in a sequence line that is not a letter fails the job, except in `check`, which logs it, drops it, and reads on ([Checking a database](Checking-a-Database#malformed-records)).
 - Standard input cannot be read twice, so `check`, `decoy --order targets-first`, and `decoy --entrapment-copies` copy it to scratch first and read the copy. `space` reads each input once.
 - A byte-order mark at the very start of an input is skipped.
@@ -82,8 +82,7 @@ MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
 ```console
 $ gzip -k example.fasta
 $ zpx digest example.fasta.gz --digest trypsin --format count
-error: sequence before FASTA header
-  source: "example.fasta.gz":1:1
+zpx: example.fasta.gz:1:1: input error: sequence before the first header [input.sequence-before-header]
 $ gzip -dc example.fasta.gz | zpx digest - --digest trypsin --format count
 records=1	residues=31	sites=4	occurrences=5
 ```

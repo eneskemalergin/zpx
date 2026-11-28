@@ -24,6 +24,7 @@ const catalog = @import("rules_catalog.zig");
 const digest = @import("digest.zig");
 const Definition = @import("definition.zig").Definition;
 const Failure = @import("failure.zig").Failure;
+const Suggestion = @import("failure.zig").Suggestion;
 const mass = @import("mass.zig");
 const mods = @import("mods.zig");
 
@@ -197,6 +198,12 @@ pub fn resolve(name: []const u8) ResolveError!Profile {
         return .{ .canonical_id = entry.canonical_id, .rule = entry.rule, .summary = entry.summary, .evidence = entry.evidence };
     }
     return error.UnknownProfile;
+}
+
+pub fn suggest(name: []const u8) ?[]const u8 {
+    var suggestion: Suggestion = .{ .given = name };
+    for (CATALOG_IDS) |id| suggestion.consider(id);
+    return suggestion.best;
 }
 
 pub fn compileCustom(
@@ -1208,6 +1215,10 @@ pub const CompareRequest = struct {
 };
 
 pub fn compare(allocator: std.mem.Allocator, io: std.Io, request: CompareRequest, writer: *std.Io.Writer, failure: *Failure) !Summary {
+    if (std.mem.eql(u8, request.first.canonical_id, request.second.canonical_id)) {
+        failure.value = request.first.canonical_id;
+        return error.SameRuleNames;
+    }
     var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);
     defer opened.deinit();
     return compareReader(allocator, &opened.reader, request.first, request.second, request.format, writer) catch |err| {

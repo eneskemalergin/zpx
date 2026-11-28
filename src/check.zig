@@ -303,28 +303,33 @@ fn confirmCandidates(
             open_input = input;
         }
         if (offset != records.nextOffset()) {
-            try source.seekTo(offset);
+            source.seekTo(offset) catch |err| return if (err == error.InputChangedDuringCheck) changed(job_inputs, input, failure) else err;
             records.restart(0, offset);
         }
         const record = while (true) {
             const found = (records.next() catch |err| {
-                if (records.failure()) |location| failure.* = location.failure(job_inputs.items()[input].path, source.cause());
+                if (records.failureIn(job_inputs.items()[input].path, source.cause())) |found| failure.* = found;
                 return err;
-            }) orelse return error.InputChangedDuringCheck;
+            }) orelse return changed(job_inputs, input, failure);
             if (found.offset == offset) break found;
-            if (found.offset > offset) return error.InputChangedDuringCheck;
+            if (found.offset > offset) return changed(job_inputs, input, failure);
         };
         var kinds: u8 = 0;
         while (next) |same| {
             if (same.key != at) break;
             const kind = Hashed.kindOf(same.value);
             const bytes = if (kind == overlap.Duplicates.KIND_IDENTIFIER) record.identifier else record.sequence;
-            if (Hashed.key(kind, bytes) != same.value) return error.InputChangedDuringCheck;
+            if (Hashed.key(kind, bytes) != same.value) return changed(job_inputs, input, failure);
             kinds |= kind;
             next = try reader.next();
         }
         try checker.duplicates.addAt(at, kinds, "", record.identifier, record.sequence);
     }
+}
+
+fn changed(job_inputs: *const fasta.Inputs, input: u16, failure: *Failure) error{InputChangedDuringCheck} {
+    failure.* = .{ .path = job_inputs.items()[input].path };
+    return error.InputChangedDuringCheck;
 }
 
 const SECOND_READ_BYTES = 64 << 10;
@@ -370,7 +375,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
         var reader = fasta.Reader.init(allocator, source.interface(), @intCast(index), .{ .lenient = &checker.issues });
         defer reader.deinit();
         checker.readInput(&reader, &counts[index]) catch |err| {
-            if (reader.failure()) |location| failure.* = location.failure(input.path, source.cause());
+            if (reader.failureIn(input.path, source.cause())) |found| failure.* = found;
             return err;
         };
     }

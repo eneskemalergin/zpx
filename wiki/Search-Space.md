@@ -148,7 +148,7 @@ The default needs a rule with one cleavage side: each of its patterns reaches fu
 
 ```console
 $ zpx space two.fasta --digest formic-acid --format count; echo $?
-error: rule has no single cleavage side
+zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]
 2
 ```
 
@@ -198,7 +198,7 @@ Under `il` a fixed modification has to leave I and L weighing the same. One on L
 
 ```console
 $ zpx space two.fasta --digest trypsin --length 3: --fixed '[Methyl]@L' --format count; echo $?
-error: identity il needs I and L to weigh the same after fixed modifications
+zpx: settings error: I and L weigh differently after the fixed modifications [settings.il-mass]
 2
 $ zpx space two.fasta --digest trypsin --length 3: --fixed '[Methyl]@I,L' --format count > /dev/null; echo $?
 0
@@ -239,7 +239,7 @@ As in [`zpx decoy`](Decoys#more-inputs), inputs have roles: targets, `--contamin
 
 ```console
 $ zpx space two.fasta --decoy-input contaminants.fasta --digest trypsin --length 3: --format count; echo $?
-error: --decoy-input needs --decoys none
+zpx: usage error: --decoy-input needs --decoys none [usage.not-applicable]
 2
 ```
 
@@ -283,9 +283,8 @@ A peptide longer than 65,534 residues fails the build, unless `--length` or `--m
 ```console
 $ printf '>P1 long\n%s\n' "$(head -c 70000 /dev/zero | tr '\0' A)" > long.fasta
 $ zpx space long.fasta --digest trypsin --format count; echo $?
-error: a peptide is longer than 65,534 residues
-  source: "long.fasta"
-  record: 0
+zpx: long.fasta: input error: record 1 holds a peptide longer than 65,534 residues [input.peptide-length]
+  hint: bound the peptide length, such as --length 7:50
 1
 ```
 
