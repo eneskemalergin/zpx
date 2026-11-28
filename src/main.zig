@@ -5,8 +5,8 @@
 //!   current offset) and standard error, takes the scratch parent from `TMPDIR` (`/var/tmp` when
 //!   it is unset or empty), runs the command the first argument names, prints the
 //!   diagnostic of a failed job, and exits: 0 success, 1 failure, 2 usage error, 3 when `check`
-//!   logs a problem, 141 when the reader closes standard output early. The failure table gives
-//!   each error its message and whether it is a usage error.
+//!   logs a problem, 141 when the reader closes standard output early. The library's catalog
+//!   (`zpx.failure`) gives each error its text and its status.
 //! - Arguments: the argument cursor every command parses with, and the exit statuses.
 //! - Shared options: what every command shares: its diagnostic, opening inputs and recording
 //!   where they failed, the scratch place on disk or in memory, the rule and set options, and
@@ -107,7 +107,7 @@ fn dispatch(
             const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &diagnostic) else entry[1](allocator, io, args, stdout, &diagnostic)) catch |err| {
                 if (diagnostic.value == null and cli.namesArgument(err)) diagnostic.value = args.last;
                 try writeDiagnostic(stderr, err, diagnostic);
-                return if (isUsageError(err)) .usage else .failure;
+                return exitStatus(err);
             };
             return if (@TypeOf(outcome) == bool and !outcome) .findings else .success;
         }
@@ -145,105 +145,14 @@ fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: command.Diagno
     if (detail.cause) |cause| try writer.print("  cause: {s}\n", .{@errorName(cause)});
 }
 
-const FAILURES = [_]struct { anyerror, enum { usage, failure }, []const u8 }{
-    .{ error.MissingInput, .usage, "missing FASTA input" },
-    .{ error.MissingDigest, .usage, "missing rule: --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES" },
-    .{ error.MissingOptionValue, .usage, "missing option value" },
-    .{ error.RepeatedOption, .usage, "repeated option" },
-    .{ error.UnexpectedArgument, .usage, "unexpected argument" },
-    .{ error.UnknownOption, .usage, "unknown option" },
-    .{ error.UnknownProfile, .usage, "unknown digest profile" },
-    .{ error.ConflictingProfileRule, .usage, "profile and custom rule are both specified" },
-    .{ error.EmptyCustomRule, .usage, "empty custom rule" },
-    .{ error.ConflictingRuleDirections, .usage, "custom rule has conflicting directions" },
-    .{ error.InvalidRuleResidue, .usage, "custom rule has invalid residue set" },
-    .{ error.RuleTooLong, .usage, "custom rule residue set is too long" },
-    .{ error.InvalidFormat, .usage, "invalid output format" },
-    .{ error.InvalidSpecificity, .usage, "invalid specificity" },
-    .{ error.InvalidAmbiguity, .usage, "invalid ambiguity policy" },
-    .{ error.ScratchFailed, .failure, "scratch directory failed" },
-    .{ error.MissedWithNonSpecific, .usage, "missed cleavages do not apply to non-specific digestion" },
-    .{ error.InvalidLength, .usage, "invalid length range" },
-    .{ error.InvalidMass, .usage, "invalid mass range" },
-    .{ error.InvalidDaltons, .usage, "invalid mass: expected daltons, at most nine decimals" },
-    .{ error.InvalidModification, .usage, "invalid modification" },
-    .{ error.ResidueWithoutMass, .usage, "fixed modification leaves a residue weighing zero or less" },
-    .{ error.UnknownModification, .usage, "unknown modification" },
-    .{ error.FixedModsWithoutMass, .usage, "fixed modifications change span output only with a mass range" },
-    .{ error.ModificationsNeedForms, .usage, "variable and terminal modifications need --format forms or count" },
-    .{ error.VariableWithoutLimit, .usage, "variable modifications need --max-variable" },
-    .{ error.LimitWithoutVariable, .usage, "--max-variable needs variable modifications" },
-    .{ error.InvalidVariableLimit, .usage, "--max-variable must be 0 to 5" },
-    .{ error.OutsideUnimodSites, .usage, "modification declared outside its Unimod sites" },
-    .{ error.ConflictingModes, .usage, "choose one of --list, --explain, and --mass" },
-    .{ error.MissingMode, .usage, "missing --list, --explain, or --mass" },
-    .{ error.MissingRulesMode, .usage, "missing --list, --explain, or --compare" },
-    .{ error.MissingComparedRules, .usage, "--compare takes two rules, then INPUT" },
-    .{ error.MassOptionsWithoutMass, .usage, "--tolerance and --combinations need --mass" },
-    .{ error.SettingsWithExplain, .usage, "--explain takes a rule alone, or a definition file" },
-    .{ error.InvalidCombinations, .usage, "--combinations must be 1 or 2" },
-    .{ error.InvalidValue, .usage, "invalid numeric value" },
-    .{ error.InvalidMethod, .usage, "invalid decoy method" },
-    .{ error.InvalidOrder, .usage, "invalid output order" },
-    .{ error.InvalidTaggedPolicy, .usage, "invalid tagged-record policy" },
-    .{ error.InvalidTag, .usage, "invalid decoy tag" },
-    .{ error.MissingDecoyRule, .usage, "decoy method needs a rule" },
-    .{ error.UnexpectedDecoyRule, .usage, "decoy method takes no rule" },
-    .{ error.RuleWithoutCleavageSide, .usage, "rule has no single cleavage side" },
-    .{ error.SeedWithoutShuffle, .usage, "--seed applies only to shuffle and entrapment generation" },
-    .{ error.InitiatorNotKept, .usage, "--keep-initiator applies only to reverse and shuffle" },
-    .{ error.RepeatedStandardInput, .usage, "standard input given for more than one input" },
-    .{ error.TooManyInputs, .usage, "too many inputs" },
-    .{ error.InvalidEntrapmentCopies, .usage, "entrapment copies must be 1 to 16" },
-    .{ error.EntrapmentTagWithoutCopies, .usage, "--entrapment-tag needs --entrapment-copies" },
-    .{ error.OverlapWithoutReport, .usage, "--overlap needs --report" },
-    .{ error.TooManyTags, .usage, "too many tags" },
-    .{ error.InvalidIdentity, .usage, "invalid identity policy" },
-    .{ error.DecoyInputWithDecoys, .usage, "--decoy-input needs --decoys none" },
-    .{ error.IlMassMismatch, .usage, "identity il needs I and L to weigh the same after fixed modifications" },
-    .{ error.PeptideTooLong, .failure, "a peptide is longer than 65,534 residues" },
-    .{ error.PlanMismatch, .failure, "internal error: the build differs from its plan" },
-    .{ error.TaggedInput, .failure, "input record already carries a decoy tag" },
-    .{ error.ReportWriteFailed, .failure, "cannot write report" },
-    .{ error.InputOpenFailed, .failure, "cannot open FASTA input" },
-    .{ error.InputChangedDuringCheck, .failure, "an input changed between the check's two reads" },
-    .{ error.RuleFileOpenFailed, .failure, "cannot open rule file" },
-    .{ error.RuleFileReadFailed, .failure, "rule file read failed" },
-    .{ error.RuleFileTooLarge, .usage, "rule file is too large" },
-    .{ error.InvalidRuleFile, .usage, "invalid rule file" },
-    .{ error.SameRuleNames, .usage, "the compared rules share a name" },
-    .{ error.InvalidDefinitionFile, .usage, "invalid definition file" },
-    .{ error.DefinitionFileOpenFailed, .failure, "cannot open definition file" },
-    .{ error.DefinitionFileReadFailed, .failure, "definition file read failed" },
-    .{ error.DefinitionFileTooLarge, .usage, "definition file is too large" },
-    .{ error.ConflictingDefinition, .usage, "definition file and digestion options are both specified" },
-    .{ error.StatedInDefinition, .usage, "the definition file gives this setting" },
-    .{ error.ReadFailed, .failure, "FASTA read failed" },
-    .{ error.SequenceBeforeHeader, .failure, "sequence before FASTA header" },
-    .{ error.EmptyIdentifier, .failure, "empty FASTA identifier" },
-    .{ error.InvalidIdentifierByte, .failure, "invalid FASTA identifier byte" },
-    .{ error.InvalidDescriptionByte, .failure, "invalid FASTA description byte" },
-    .{ error.DecoyTagWithoutDefinition, .usage, "--decoy-tag needs --definition" },
-    .{ error.InvalidSequenceByte, .failure, "invalid FASTA sequence byte" },
-    .{ error.InputTooLarge, .failure, "input too large" },
-    .{ error.TooManyRecords, .failure, "an input holds more than 2^32 - 1 records" },
-    .{ error.CounterOverflow, .failure, "a count passed 2^64 - 1" },
-    .{ error.InvalidField, .failure, "invalid tabular output field" },
-    .{ error.WriteFailed, .failure, "output write failed" },
-};
-
-fn isUsageError(err: anyerror) bool {
-    inline for (FAILURES) |entry| {
-        if (err == entry[0]) return entry[1] == .usage;
-    }
-    return false;
+fn errorText(err: anyerror) []const u8 {
+    const described = zpx.failure.describe(err) orelse return @errorName(err);
+    return described.text;
 }
 
-fn errorText(err: anyerror) []const u8 {
-    inline for (FAILURES) |entry| {
-        if (err == entry[0]) return entry[2];
-    }
-    return @errorName(err);
+fn exitStatus(err: anyerror) cli.Status {
+    const described = zpx.failure.describe(err) orelse return .failure;
+    return if (zpx.failure.exitStatus(described.code.fault()) == 2) .usage else .failure;
 }
 
 // --- Arguments ---
@@ -512,7 +421,7 @@ pub const command = struct {
                         detail.value = value;
                         detail.rule.message = definition.modificationMessage(error.TooManyModifications);
                     }
-                    return error.InvalidModification;
+                    return error.TooManyModifications;
                 }
                 self.declarations[self.declaration_count] = .{ .kind = if (arg[2] == 'f') .fixed else .variable, .text = value };
                 self.declaration_count += 1;
@@ -586,7 +495,10 @@ pub const command = struct {
             }, &fault) catch |err| {
                 if (diagnostic) |detail| {
                     detail.value = fault.declaration;
-                    if (err == error.InvalidModification or err == error.UnknownModification) detail.rule.message = fault.message;
+                    switch (err) {
+                        error.InvalidModification, error.InvalidComposition, error.UnknownModification, error.RepeatedModification, error.ConflictingFixedModifications, error.CappedFixedModification, error.TooManyModifications => detail.rule.message = fault.message,
+                        else => {},
+                    }
                 }
                 return err;
             };
@@ -1366,6 +1278,21 @@ pub const space_command = struct {
 
 // --- Tests ---
 
+test "[unit] - [failures]: every error a command can return has a row of the catalog" {
+    var missing: usize = 0;
+    inline for (COMMANDS) |entry| {
+        const Return = @typeInfo(@TypeOf(entry[1])).@"fn".return_type.?;
+        const errors = @typeInfo(@typeInfo(Return).error_union.error_set).error_set orelse @compileError("an open error set: " ++ entry[0]);
+        inline for (errors) |each| {
+            if (zpx.failure.describe(@field(anyerror, each.name)) == null) {
+                std.debug.print("zpx {s} can return {s}, which has no row\n", .{ entry[0], each.name });
+                missing += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
+}
+
 const TestRun = struct {
     exit_code: cli.Status,
     stdout: []const u8,
@@ -1595,6 +1522,34 @@ test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
     var expected_buffer: [512]u8 = undefined;
     const expected = try std.fmt.bufPrint(&expected_buffer, "error: input record already carries a decoy tag: \"rev_\"\n  source: \"{f}\"\n  record: 1\n", .{std.zig.fmtString(input_path)});
     try std.testing.expectEqualStrings(expected, result.stderr);
+}
+
+test "[cli] - [limits]: too many inputs, tags, and modifications exit 1, as limits" {
+    var inputs: [2 + zpx.fasta.MAX_INPUTS][]const u8 = undefined;
+    inputs[0] = "check";
+    for (inputs[1..]) |*input| input.* = "tests/data/decoy.fa";
+    var tag_names: [17][4]u8 = undefined;
+    var tags: [2 + 2 * tag_names.len][]const u8 = undefined;
+    tags[0..2].* = .{ "check", "tests/data/decoy.fa" };
+    for (&tag_names, 0..) |*name, index| tags[2 + 2 * index ..][0..2].* = .{ "--tag", std.fmt.bufPrint(name, "t{d}_", .{index}) catch unreachable };
+    var masses: [33][8]u8 = undefined;
+    var declarations: [6 + 2 * masses.len][]const u8 = undefined;
+    declarations[0..5].* = .{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--max-variable" };
+    declarations[5] = "1";
+    for (&masses, 0..) |*text, index| declarations[6 + 2 * index ..][0..2].* = .{ "--variable", std.fmt.bufPrint(text, "[+{d}]@M", .{index + 1}) catch unreachable };
+    const cases = [_]struct { args: []const []const u8, first_line: []const u8 }{
+        .{ .args = &inputs, .first_line = "error: too many inputs\n" },
+        .{ .args = &tags, .first_line = "error: too many tags\n" },
+        .{ .args = &declarations, .first_line = "error: invalid modification: \"[+33]@M\"\n" },
+    };
+    for (cases) |case| {
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [512]u8 = undefined;
+        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expect(std.mem.startsWith(u8, result.stderr, case.first_line));
+    }
 }
 
 test "[cli] - [check]: exits 0 for a clean database, 3 for malformed records, 2 for usage errors" {

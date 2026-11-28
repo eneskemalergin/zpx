@@ -145,7 +145,7 @@ pub fn covers(listed: Site, wanted: Site) bool {
     };
 }
 
-pub const TermError = error{ InvalidModification, UnknownModification };
+pub const TermError = error{ InvalidModification, InvalidComposition, UnknownModification };
 
 pub const Term = struct {
     text: []const u8,
@@ -161,7 +161,7 @@ pub fn resolve(text: []const u8) TermError!Term {
         return .{ .text = text, .delta = record.delta(), .record = record };
     }
     if (std.mem.startsWith(u8, text, "Formula:")) {
-        return .{ .text = text, .delta = mass.formulaDelta(text["Formula:".len..]) catch return error.InvalidModification };
+        return .{ .text = text, .delta = try mass.formulaDelta(text["Formula:".len..]) };
     }
     if (text[0] == '+' or text[0] == '-') {
         return .{ .text = text, .delta = mass.parseSignedDaltons(text) catch return error.InvalidModification };
@@ -1650,14 +1650,15 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:x]@M", "[UNIMOD:99999]@M", "[UNIMOD:3_5]@M", "[UNIMOD:+35]@M", "[UNIMOD:]@M" };
     for (unknown) |text| try std.testing.expectError(error.UnknownModification, parseDeclaration(text));
     const invalid = [_][]const u8{
-        "",                 "Oxidation@M",       "[Oxidation]",        "[Oxidation]@",    "[Oxidation]M",
-        "[Oxidation]@m",    "[Oxidation]@X",     "[Oxidation]@B",      "[Oxidation]@MM",  "[Oxidation]@M,M",
-        "[Oxidation]@M,",   "[]@M",              "[Formula:Xx]@M",     "[+1e3]@M",        "[Oxidation]@n-term",
-        "[Acetyl]@N-term:", "[Acetyl]@N-term:X", "[Acetyl]@Protein-N", "[Oxidation@M",    "[[Oxidation]@M",
-        "[Oxidation]@M^0",  "[Oxidation]@M^6",   "[Oxidation]@M^",     "[Oxidation]@M^x", "[Oxidation]@M^+1",
-        "[Oxidation]@^1",   "[Oxidation]@M^1^1", "[Oxidation]@M^0_2",
+        "",                  "Oxidation@M",        "[Oxidation]",     "[Oxidation]@",       "[Oxidation]M",
+        "[Oxidation]@m",     "[Oxidation]@X",      "[Oxidation]@B",   "[Oxidation]@MM",     "[Oxidation]@M,M",
+        "[Oxidation]@M,",    "[]@M",               "[+1e3]@M",        "[Oxidation]@n-term", "[Acetyl]@N-term:",
+        "[Acetyl]@N-term:X", "[Acetyl]@Protein-N", "[Oxidation@M",    "[[Oxidation]@M",     "[Oxidation]@M^0",
+        "[Oxidation]@M^6",   "[Oxidation]@M^",     "[Oxidation]@M^x", "[Oxidation]@M^+1",   "[Oxidation]@^1",
+        "[Oxidation]@M^1^1", "[Oxidation]@M^0_2",
     };
     for (invalid) |text| try std.testing.expectError(error.InvalidModification, parseDeclaration(text));
+    try std.testing.expectError(error.InvalidComposition, parseDeclaration("[Formula:Xx]@M"));
 }
 
 test "[edge] - [declarations]: one declaration lists every position the grammar allows, each once" {

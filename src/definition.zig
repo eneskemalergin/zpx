@@ -164,12 +164,10 @@ pub const Fields = struct {
     identity: ?overlap.Policy = null,
 };
 
-pub const Error = error{
+pub const Error = mods.Plan.AddError || error{
     InvalidLength,
     MissedWithNonSpecific,
-    InvalidMass,
-    InvalidModification,
-    UnknownModification,
+    InvertedMass,
     LimitWithoutVariable,
     VariableWithoutLimit,
     InvalidVariableLimit,
@@ -192,7 +190,7 @@ pub fn init(fields: Fields, fault: ?*Fault) Error!Definition {
     if (fields.length.min == 0) return refuse(fault, error.InvalidLength, "length", "min", "expected a positive integer", null);
     if (fields.length.max) |max| if (max < fields.length.min) return refuse(fault, error.InvalidLength, "length", "max", "expected null or at least min", null);
     if (fields.mass) |window| {
-        if (window.max) |max| if (max < window.min) return refuse(fault, error.InvalidMass, "mass", "max", "expected null or at least min", null);
+        if (window.max) |max| if (max < window.min) return refuse(fault, error.InvertedMass, "mass", "max", "expected null or at least min", null);
     }
     var result: Definition = .{
         .rule = fields.rule,
@@ -207,10 +205,7 @@ pub fn init(fields: Fields, fault: ?*Fault) Error!Definition {
     };
     const plan = &result.modifications;
     for (fields.modifications) |declaration| {
-        plan.add(declaration.kind, declaration.text) catch |err| {
-            const named = if (err == error.UnknownModification) error.UnknownModification else error.InvalidModification;
-            return refuse(fault, named, null, @tagName(declaration.kind), modificationMessage(err), declaration.text);
-        };
+        plan.add(declaration.kind, declaration.text) catch |err| return refuse(fault, err, null, @tagName(declaration.kind), modificationMessage(err), declaration.text);
     }
     plan.finish(fields.max_variable, fields.strict_sites) catch |err| return switch (err) {
         error.LimitWithoutVariable => refuse(fault, err, null, "max_variable", "requires variable modifications", null),
@@ -378,7 +373,7 @@ pub fn parse(
 
 pub fn modificationMessage(err: mods.Plan.AddError) []const u8 {
     return switch (err) {
-        error.InvalidModification => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
+        error.InvalidModification, error.InvalidComposition => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
         error.UnknownModification => "names no Unimod record",
         error.ConflictingFixedModifications => "two fixed modifications on one position",
         error.CappedFixedModification => "a fixed modification takes no cap",

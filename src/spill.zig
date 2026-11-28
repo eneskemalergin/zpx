@@ -195,7 +195,7 @@ pub const Place = union(enum) {
     memory,
 };
 
-pub const Error = std.mem.Allocator.Error || error{ ScratchFailed, InputTooLarge };
+pub const Error = std.mem.Allocator.Error || error{ ScratchFailed, SortRecordTooLarge };
 
 pub const Scratch = struct {
     allocator: std.mem.Allocator,
@@ -343,7 +343,7 @@ pub const Sorter = struct {
     pub fn reserve(self: *Sorter, len: usize) Error![]u8 {
         const used = self.bytes.items.len + self.entries.items.len * entry_cost;
         if (self.entries.items.len > 0 and used + len + entry_cost > self.capacity) try self.spill();
-        if (self.bytes.items.len + len > std.math.maxInt(u32)) return error.InputTooLarge;
+        if (self.bytes.items.len + len > std.math.maxInt(u32)) return error.SortRecordTooLarge;
         try self.bytes.ensureUnusedCapacity(self.allocator, len);
         return self.bytes.unusedCapacitySlice()[0..len];
     }
@@ -808,7 +808,7 @@ pub const Spool = struct {
         if (self.run == null) {
             const key_len = joinedLen(key);
             const value_len = joinedLen(value);
-            if (key_len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32)) return error.InputTooLarge;
+            if (key_len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32)) return error.SortRecordTooLarge;
             var lengths: [10]u8 = undefined;
             const key_end = putVarint(&lengths, @intCast(key_len));
             const end = key_end + putVarint(lengths[key_end..], @intCast(value_len));
@@ -1068,7 +1068,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
         fn reserve(self: *Self, key_len: usize) Error!bool {
             const entries_need = self.entries.items.len + 1;
             const keys_need = self.keys.items.len + key_len;
-            if (keys_need > std.math.maxInt(u32)) return error.InputTooLarge;
+            if (keys_need > std.math.maxInt(u32)) return error.SortRecordTooLarge;
             const slots_need = if (entries_need * 2 > self.slots.len) @max(TALLY_MIN_SLOTS, self.slots.len * 2) else self.slots.len;
             const entries_cap = if (entries_need > self.entries.capacity) @max(entries_need, self.entries.capacity * 2) else self.entries.capacity;
             const keys_cap = if (keys_need > self.keys.capacity) @max(keys_need, self.keys.capacity * 2, 4096) else self.keys.capacity;
@@ -1183,7 +1183,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             if (try self.put(hash, key, state)) return;
             const exact = partitions.exact or self.oneHash(hash);
             const shift: u7 = if (exact and !partitions.exact) 64 else partitions.shift;
-            if (shift == 0) return error.InputTooLarge;
+            if (shift == 0) return error.SortRecordTooLarge;
             const parts = std.math.ceilPowerOfTwoAssert(u64, @max(2, std.math.divCeil(u64, 3 * bytes, self.budget) catch unreachable));
             const bits: u4 = @intCast(@min(@min(std.math.log2_int(u64, parts), TALLY_BITS), shift));
             sub.* = try Shelf.init(self.allocator, self.scratch, @intCast(shift - bits), bits, TALLY_SUB_POOL_BYTES);
@@ -1647,7 +1647,7 @@ const RunWriter = struct {
         const out = self.writer();
         const key_len = joinedLen(key);
         const value_len = joinedLen(value);
-        if (key_len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32)) return error.InputTooLarge;
+        if (key_len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32)) return error.SortRecordTooLarge;
         var lengths: [10]u8 = undefined;
         const key_end = putVarint(&lengths, @intCast(key_len));
         const end = key_end + putVarint(lengths[key_end..], @intCast(value_len));

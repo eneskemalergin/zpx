@@ -22,15 +22,15 @@ flowchart TD
 
 ## Exit status
 
-| Status | Meaning                                                   |
-| ------ | --------------------------------------------------------- |
-| 0      | success                                                   |
-| 1      | the job failed: input, scratch, output, or the system     |
-| 2      | usage error: the command line, a setting, or a rule file  |
-| 3      | `check` only: report complete, a problem was logged       |
-| 141    | the reader of the output closed it early                  |
+| Status | Meaning                                                        |
+| ------ | -------------------------------------------------------------- |
+| 0      | success                                                        |
+| 1      | the job failed: input, a limit, scratch, output, or the system |
+| 2      | usage error: the command line, a setting, or a rule file       |
+| 3      | `check` only: report complete, a problem was logged            |
+| 141    | the reader of the output closed it early                       |
 
-- Status 2 covers the command line, its settings, and a rule file or definition file ([below](#rule-and-definition-files)) whose contents are wrong or larger than 1 MiB. One that cannot be opened or read is status 1.
+- Status 2 covers the command line, its settings, and a rule file or definition file ([below](#rule-and-definition-files)) whose contents are wrong. One that cannot be opened or read, or is larger than 1 MiB, is status 1, as is every other limit ([Limits](#limits)).
 - Status 3 comes from `check` alone: its report is complete and logs a problem, so the report's `valid` key, its last key, is `false`. That covers malformed records and a line of text before the first header, which is not a record. A pipeline can read the report of a status-3 run and then stop on the status ([Checking a database](Checking-a-Database#exit-status)).
 - Status 141 is what a shell reports for a program stopped by a closed pipe, as in `zpx digest ... | head`. A job that finishes while its reader has closed exits 141 with no message, and so does a job that fails after it has written output: its diagnostic is dropped, because the program exits before the error text is flushed (`src/main.zig`). A job that fails before writing keeps its message and its status. A flush failure that is not a closed pipe is status 1 ([`output write failed`](#output-write-failed)).
 
@@ -84,7 +84,7 @@ error: invalid definition file
 
 ## Every message
 
-The table lists the 86 messages of the error table in `src/main.zig`, with the status each one exits with, and `unknown command`, which the program prints itself. Three messages come from the program's argument check rather than from a command: `unknown command`, `unknown option` when no command name comes first, and `unexpected argument` after `--help` or `--version`. `output write failed` is printed when a write to standard output fails, during the run or at its final flush. Unimod, named in some messages, is the modification database that the names and accessions come from ([Modifications and masses](Modifications-and-Masses#look-modifications-up)).
+The table lists the 87 messages of the failure catalog in `src/failure.zig`, with the status each one exits with, and `unknown command`, which the program prints itself. Three messages come from the program's argument check rather than from a command: `unknown command`, `unknown option` when no command name comes first, and `unexpected argument` after `--help` or `--version`. `output write failed` is printed when a write to standard output fails, during the run or at its final flush. Unimod, named in some messages, is the modification database that the names and accessions come from ([Modifications and masses](Modifications-and-Masses#look-modifications-up)).
 
 | Message | Status | Group |
 | ------- | ------ | ----- |
@@ -141,14 +141,15 @@ The table lists the 86 messages of the error table in `src/main.zig`, with the s
 | `invalid identity policy` | 2 | settings |
 | `identity il needs I and L to weigh the same after fixed modifications` | 2 | settings |
 | `the compared rules share a name` | 2 | settings |
-| `too many inputs` | 2 | limits |
-| `too many tags` | 2 | limits |
+| `the decoy method and entrapment name different rules or seeds` | 2 | settings |
+| `too many inputs` | 1 | limits |
+| `too many tags` | 1 | limits |
 | `custom rule residue set is too long` | 2 | limits |
 | `--max-variable must be 0 to 5` | 2 | limits |
 | `--combinations must be 1 or 2` | 2 | limits |
 | `entrapment copies must be 1 to 16` | 2 | limits |
-| `rule file is too large` | 2 | limits |
-| `definition file is too large` | 2 | limits |
+| `rule file is too large` | 1 | limits |
+| `definition file is too large` | 1 | limits |
 | `input too large` | 1 | limits |
 | `an input holds more than 2^32 - 1 records` | 1 | limits |
 | `a count passed 2^64 - 1` | 1 | limits |
@@ -172,7 +173,9 @@ The table lists the 86 messages of the error table in `src/main.zig`, with the s
 | `cannot write report` | 1 | scratch and output |
 | `output write failed` | 1 | scratch and output |
 | `invalid tabular output field` | 1 | scratch and output |
+| `out of memory` | 1 | scratch and output |
 | `internal error: the build differs from its plan` | 1 | internal |
+| `internal error: a call out of order` | 1 | internal |
 
 ## Command line
 
@@ -444,7 +447,7 @@ Status 2. A mass given to `mods --mass` or `--tolerance` is not a decimal number
 
 ### `invalid modification`
 
-Status 2. The detail line says what is wrong with the declaration: it is not in the form `[TERM]@POSITIONS`, two fixed modifications sit on one position, or one modification was declared twice in one kind. A `--variable` set holds at most 32 declarations: the 33rd gives the detail `too many modifications`. Fixed declarations cannot reach that limit, because two fixed declarations on one residue conflict. The command line holds at most 65 declarations of both kinds, and the 66th gives the same detail. A cap written on a fixed declaration, as in `[Oxidation]@M^1`, gives the detail `a fixed modification takes no cap`.
+Status 2. The detail line says what is wrong with the declaration: it is not in the form `[TERM]@POSITIONS`, two fixed modifications sit on one position, or one modification was declared twice in one kind. A `--variable` set holds at most 32 declarations: the 33rd gives the detail `too many modifications`, with status 1, a limit. Fixed declarations cannot reach that limit, because two fixed declarations on one residue conflict. The command line holds at most 65 declarations of both kinds, and the 66th gives the same detail. A cap written on a fixed declaration, as in `[Oxidation]@M^1`, gives the detail `a fixed modification takes no cap`.
 
 ### `fixed modification leaves a residue weighing zero or less`
 
@@ -514,6 +517,10 @@ Status 2. `--identity` is `il` or `exact`.
 
 Status 2. Under the identity policy `il`, which is the default, the collision check reads I as L ([Search space](Search-Space#decoys-and-collisions)), so I and L must weigh the same after the fixed modifications. Give the same modification to both, or use `--identity exact`, which compares residues as written. The message is the same whether or not `--identity` is given, as in the transcript above.
 
+### `the decoy method and entrapment name different rules or seeds`
+
+Status 2. Entrapment proteins are made with the decoy method's rule and seed, and the decoy job refuses a request whose entrapment names another. `zpx decoy` passes its one rule and one seed to both, so only a library call can reach this, and no command is shown.
+
 ### `the compared rules share a name`
 
 Status 2. `rules --compare` needs two rules with different names.
@@ -564,11 +571,11 @@ error: an input holds more than 2^32 - 1 records
 
 ### `too many inputs`
 
-Status 2. A command takes at most 64 inputs, counting targets, contaminants, entrapment, and decoy inputs together. Split the job.
+Status 1. A command takes at most 64 inputs, counting targets, contaminants, entrapment, and decoy inputs together. Split the job.
 
 ### `too many tags`
 
-Status 2. `check` has built-in tags and takes up to 16 distinct `--tag` values in addition. A repeat of one of them is accepted; a 17th distinct value is refused.
+Status 1. `check` has built-in tags and takes up to 16 distinct `--tag` values in addition. A repeat of one of them is accepted; a 17th distinct value is refused.
 
 ### `custom rule residue set is too long`
 
@@ -588,11 +595,11 @@ Status 2. `--entrapment-copies` is 1 to 16.
 
 ### `rule file is too large`
 
-Status 2. A rule file is read up to 1 MiB, which is 1,048,576 bytes. A larger file is refused before it is parsed.
+Status 1. A rule file is read up to 1 MiB, which is 1,048,576 bytes. A larger file is refused before it is parsed.
 
 ### `definition file is too large`
 
-Status 2. A definition file has the same 1 MiB limit.
+Status 1. A definition file has the same 1 MiB limit.
 
 ### `input too large`
 
@@ -853,6 +860,10 @@ Status 1. Writing standard output failed, for example on a full disk, so the out
 
 Status 1. A field of a tab-separated row holds a control byte (0x00 to 0x1f) or DEL (0x7f). The FASTA reader refuses those bytes in identifiers, so an input is not expected to produce this, and no command is shown for it. If it appears, report the command and the input.
 
+### `out of memory`
+
+Status 1. The system refused memory zpx asked for. A job's memory is set by constants, except that it grows with the longest protein, and in `space` with a peptide mass that occurs very often ([Memory and disk](Memory-and-Disk)); `--in-memory` adds the sorted data. Free memory, or leave out `--in-memory`. No command is shown.
+
 ### A scratch directory was left behind
 
 A job stopped by SIGKILL (`kill -9`), SIGTERM, or SIGINT cannot remove its scratch directory, since zpx installs no signal handler. The directory is named `zpx-` followed by 16 hexadecimal digits, under `TMPDIR` or `/var/tmp`, and holds `run-N` files. A `space` run stopped by a signal during a spill leaves one behind. No command is shown, because the stop has to land during the spill; the check was made by hand with a 14 MB input held open on a pipe. `pgrep -x zpx` prints the process IDs of running zpx jobs, and prints nothing when none runs. Once it prints nothing, such a directory holds only scratch: its `run-N` files and the directory can be deleted.
@@ -862,3 +873,7 @@ A job stopped by SIGKILL (`kill -9`), SIGTERM, or SIGINT cannot remove its scrat
 ### `internal error: the build differs from its plan`
 
 Status 1. `space` checks its own plan against the data it builds (`src/space.zig`, in many places), and this message means a check failed. No input is known to reach it, so no command is shown. Report the command, the input, and the build.
+
+### `internal error: a call out of order`
+
+Status 1. A library caller called a job's parts out of order, such as adding proteins to a search space after planning it, or making entrapment proteins before their pass began. The command line calls them in order, so no command is shown.

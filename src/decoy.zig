@@ -487,7 +487,7 @@ const Decoyer = struct {
 
     fn apply(self: *Decoyer, record: fasta.Record) ![]const u8 {
         const sequence = record.sequence;
-        try self.out.resize(self.allocator, std.math.add(usize, sequence.len, ROOM) catch return error.InputTooLarge);
+        try self.out.resize(self.allocator, std.math.add(usize, sequence.len, ROOM) catch return error.RecordTooLarge);
         const out = self.out.items;
         switch (self.options.method) {
             .reverse => |settings| reverse(out, sequence, settings.keep_initiator),

@@ -867,7 +867,7 @@ test "[failure] - [search space job]: refuses stated settings, standard input tw
     const heavy = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &.{.{ .kind = .fixed, .text = "[+1000000000]@W" }} }, null);
     const overflow = try fasta.Inputs.init(&.{.{ .path = "tests/data/mass-overflow.fa", .role = .target }});
     failure = .{};
-    try std.testing.expectError(error.InputTooLarge, space.run(allocator, io, .{ .inputs = &overflow, .definition = &heavy, .scratch = &scratch }, &discard.writer, &failure));
+    try std.testing.expectError(error.ProteinTooHeavy, space.run(allocator, io, .{ .inputs = &overflow, .definition = &heavy, .scratch = &scratch }, &discard.writer, &failure));
     try std.testing.expectEqual(@as(?usize, 0), failure.input);
     try std.testing.expectEqual(@as(?usize, 1), failure.record);
 }
@@ -877,7 +877,7 @@ test "[failure] - [space command]: a protein whose mass sum overflows names its 
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     var diagnostic: command.Diagnostic = .{};
-    try std.testing.expectError(error.InputTooLarge, runSpace(std.testing.allocator, &args, &output.writer, &diagnostic));
+    try std.testing.expectError(error.ProteinTooHeavy, runSpace(std.testing.allocator, &args, &output.writer, &diagnostic));
     try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", diagnostic.source.?);
     try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
 }

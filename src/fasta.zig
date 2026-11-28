@@ -125,7 +125,7 @@ pub const Error = error{
     InvalidIdentifierByte,
     InvalidDescriptionByte,
     InvalidSequenceByte,
-    InputTooLarge,
+    RecordTooLarge,
     TooManyRecords,
     CounterOverflow,
     ReadFailed,
@@ -390,7 +390,7 @@ pub const Reader = struct {
     }
 
     fn storeHeader(self: *Reader, destination: *std.ArrayList(u8), split: *HeaderSplit, bytes: []const u8) Error!void {
-        const room = std.math.add(usize, bytes.len, SIMD_CHUNK) catch return error.InputTooLarge;
+        const room = std.math.add(usize, bytes.len, SIMD_CHUNK) catch return error.RecordTooLarge;
         destination.clearRetainingCapacity();
         try destination.ensureTotalCapacity(self.allocator, room);
         destination.items.len = bytes.len;
@@ -421,7 +421,7 @@ pub const Reader = struct {
         const window = self.reader.buffer[self.reader.seek..self.reader.end];
         if (window.len < 2 * SIMD_CHUNK) return;
         const start = self.sequence.items.len;
-        const room = std.math.add(usize, start, window.len + SIMD_CHUNK) catch return error.InputTooLarge;
+        const room = std.math.add(usize, start, window.len + SIMD_CHUNK) catch return error.RecordTooLarge;
         try self.sequence.ensureTotalCapacity(self.allocator, room);
         const out_bytes = self.sequence.allocatedSlice();
         var in: usize = 0;
@@ -493,7 +493,7 @@ pub const Reader = struct {
         if (trimmed.len == 0) return;
 
         const start = self.sequence.items.len;
-        const new_len = std.math.add(usize, start, trimmed.len) catch return error.InputTooLarge;
+        const new_len = std.math.add(usize, start, trimmed.len) catch return error.RecordTooLarge;
         try self.sequence.ensureTotalCapacity(self.allocator, new_len);
         self.sequence.items.len = new_len;
         const destination = self.sequence.items[start..];
@@ -676,9 +676,9 @@ fn appendChecked(
     allocator: std.mem.Allocator,
     destination: *std.ArrayList(u8),
     bytes: []const u8,
-) (error{InputTooLarge} || std.mem.Allocator.Error)!void {
+) (error{RecordTooLarge} || std.mem.Allocator.Error)!void {
     const new_len = std.math.add(usize, destination.items.len, bytes.len) catch
-        return error.InputTooLarge;
+        return error.RecordTooLarge;
     try destination.ensureTotalCapacity(allocator, new_len);
     destination.appendSliceAssumeCapacity(bytes);
 }

@@ -512,12 +512,12 @@ pub const Space = struct {
                 self.plan_counts.rejected += 1;
                 continue;
             }
-            if (self.stored == std.math.maxInt(u32)) return error.InputTooLarge;
+            if (self.stored == std.math.maxInt(u32)) return error.SpaceTooLarge;
             switch (self.layout) {
                 .store => {
                     const offset = self.residues.items.len;
-                    if (protein.sequence.len > std.math.maxInt(u32) - offset) return error.InputTooLarge;
-                    if (protein.identifier.len > std.math.maxInt(u32) - self.names.items.len) return error.InputTooLarge;
+                    if (protein.sequence.len > std.math.maxInt(u32) - offset) return error.SpaceTooLarge;
+                    if (protein.identifier.len > std.math.maxInt(u32) - self.names.items.len) return error.SpaceTooLarge;
                     const name_offset = self.names.items.len;
                     try self.residues.appendSlice(self.allocator, protein.sequence);
                     try self.names.appendSlice(self.allocator, protein.identifier);
@@ -709,7 +709,7 @@ pub const Space = struct {
         var proteins = try ProteinReader.init(self);
         defer proteins.deinit();
         while (try proteins.next()) |stored| {
-            errdefer |err| if (err == error.InputTooLarge or err == error.PeptideTooLong) {
+            errdefer |err| if (err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.PeptideTooLong) {
                 self.stopped = stored.index;
             };
             const protein = stored.residues;
@@ -3302,7 +3302,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *
         var opened = try fasta.open(allocator, io, job_inputs, index, .strict, null, failure);
         defer opened.deinit();
         built.add(&opened.reader, input.role) catch |err| {
-            failure.* = opened.stopped(index, err == error.InputTooLarge or err == error.PeptideTooLong);
+            failure.* = opened.stopped(index, err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.SpaceTooLarge or err == error.PeptideTooLong);
             return err;
         };
     }

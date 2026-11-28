@@ -608,7 +608,7 @@ test "[failure] - [definition]: the validator names the field of every refused s
         .{ .fields = .{ .rule = trypsin, .length = .{ .min = 0 } }, .err = error.InvalidLength, .parent = "length", .key = "min" },
         .{ .fields = .{ .rule = trypsin, .length = .{ .min = 5, .max = 4 } }, .err = error.InvalidLength, .parent = "length", .key = "max" },
         .{ .fields = .{ .rule = trypsin, .specificity = .none, .missed = 0 }, .err = error.MissedWithNonSpecific, .key = "missed" },
-        .{ .fields = .{ .rule = trypsin, .mass = .{ .min = 2, .max = 1 } }, .err = error.InvalidMass, .parent = "mass", .key = "max" },
+        .{ .fields = .{ .rule = trypsin, .mass = .{ .min = 2, .max = 1 } }, .err = error.InvertedMass, .parent = "mass", .key = "max" },
         .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[Oxidation]" }} }, .err = error.InvalidModification, .key = "fixed", .declaration = "[Oxidation]" },
         .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .variable, .text = "[NoSuchName]@K" }}, .max_variable = 1 }, .err = error.UnknownModification, .key = "variable", .declaration = "[NoSuchName]@K" },
         .{ .fields = .{ .rule = trypsin, .modifications = &oxidation }, .err = error.VariableWithoutLimit, .key = "max_variable" },
@@ -1115,7 +1115,7 @@ test "[integration] - [digest job]: the call reads its input as the reader call 
     failure = .{};
     const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+1000000000]@W" }};
     const overflow = try definition.init(.{ .rule = trypsin, .modifications = &heavy, .mass = .{ .min = mass.PER_DALTON } }, null);
-    try std.testing.expectError(error.InputTooLarge, digest.run(allocator, io, .{ .input = "tests/data/mass-overflow.fa", .definition = &overflow }, &writer, &failure));
+    try std.testing.expectError(error.ProteinTooHeavy, digest.run(allocator, io, .{ .input = "tests/data/mass-overflow.fa", .definition = &overflow }, &writer, &failure));
     try std.testing.expectEqual(@as(?usize, 1), failure.record);
 }
 
@@ -1124,7 +1124,7 @@ test "[failure] - [digest command]: a protein whose mass sum overflows names its
     var buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     var diagnostic: command.Diagnostic = .{};
-    try std.testing.expectError(error.InputTooLarge, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &diagnostic));
+    try std.testing.expectError(error.ProteinTooHeavy, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &diagnostic));
     try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", diagnostic.source.?);
     try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
 }
@@ -2501,7 +2501,7 @@ test "[failure] - [mass window]: refuses proteins too heavy to sum exactly, and 
     var too_heavy = digest.Spans.init(std.testing.allocator, &heavy, .all);
     defer too_heavy.deinit();
     try too_heavy.prepare("GK");
-    try std.testing.expectError(error.InputTooLarge, too_heavy.prepare("GGK"));
+    try std.testing.expectError(error.ProteinTooHeavy, too_heavy.prepare("GGK"));
     const unbounded = try definition.init(.{ .rule = profile, .mass = .{} }, null);
     var open = digest.Spans.init(std.testing.allocator, &unbounded, .all);
     defer open.deinit();
@@ -2641,7 +2641,7 @@ test "[failure] - [mass window]: rejects malformed mass options" {
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "6", "--format", "forms" }, .err = error.InvalidVariableLimit },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidised]@M", "--max-variable", "1", "--format", "forms" }, .err = error.UnknownModification },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--fixed", "[-60]@G", "--format", "forms" }, .err = error.ResidueWithoutMass },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "5:1" }, .err = error.InvalidMass },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "5:1" }, .err = error.InvertedMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "500" }, .err = error.InvalidMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", ":500" }, .err = error.InvalidMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "1.0000000001:" }, .err = error.InvalidMass },

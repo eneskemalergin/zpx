@@ -292,8 +292,8 @@ pub const SiteFinder = struct {
         };
     }
 
-    pub fn boundaries(self: *const SiteFinder, allocator: std.mem.Allocator, buffer: *std.ArrayList(usize), sequence: []const u8) error{ OutOfMemory, InputTooLarge }![]const usize {
-        try buffer.resize(allocator, @max(std.math.add(usize, sequence.len, 1) catch return error.InputTooLarge, 2));
+    pub fn boundaries(self: *const SiteFinder, allocator: std.mem.Allocator, buffer: *std.ArrayList(usize), sequence: []const u8) error{ OutOfMemory, RecordTooLarge }![]const usize {
+        try buffer.resize(allocator, @max(std.math.add(usize, sequence.len, 1) catch return error.RecordTooLarge, 2));
         const slots = buffer.items;
         const count = if (sequence.len == 0) 0 else self.find(sequence, slots[1..]);
         slots[0] = 0;
@@ -1211,7 +1211,7 @@ pub fn compare(allocator: std.mem.Allocator, io: std.Io, request: CompareRequest
     var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);
     defer opened.deinit();
     return compareReader(allocator, &opened.reader, request.first, request.second, request.format, writer) catch |err| {
-        failure.* = opened.stopped(0, err == error.InputTooLarge);
+        failure.* = opened.stopped(0, err == error.RecordTooLarge);
         return err;
     };
 }

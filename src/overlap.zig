@@ -97,7 +97,7 @@ pub const Analysis = struct {
     pub fn add(self: *Analysis, role: fasta.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
         if (self.duplicates) |*duplicates| try duplicates.add(prefix, identifier, sequence);
         const record = self.records;
-        if (record >= 1 << 40) return error.InputTooLarge;
+        if (record >= 1 << 40) return error.OffsetTooLarge;
         self.records += 1;
         if (self.spans.definition.rejects(sequence)) return;
         try self.spans.prepare(sequence);

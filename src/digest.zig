@@ -928,8 +928,8 @@ pub const Spans = struct {
         self.unknown_buffer.deinit(self.allocator);
     }
 
-    pub fn prepare(self: *Spans, sequence: []const u8) error{ OutOfMemory, InputTooLarge }!void {
-        if (sequence.len > MAX_RESIDUES) return error.InputTooLarge;
+    pub fn prepare(self: *Spans, sequence: []const u8) error{ OutOfMemory, RecordTooLarge, ProteinTooHeavy }!void {
+        if (sequence.len > MAX_RESIDUES) return error.RecordTooLarge;
         const set = self.definition;
         const without_sites = set.rule.rule == .no_cleavage or (set.specificity == .none and self.sites_found == .bounding);
         if (without_sites) {
@@ -948,7 +948,7 @@ pub const Spans = struct {
         if (self.window != null) try self.prepareMasses(sequence);
     }
 
-    fn prepareMasses(self: *Spans, sequence: []const u8) error{ OutOfMemory, InputTooLarge }!void {
+    fn prepareMasses(self: *Spans, sequence: []const u8) error{ OutOfMemory, ProteinTooHeavy }!void {
         try self.running_buffer.resize(self.allocator, sequence.len + 1);
         self.unknown_buffer.clearRetainingCapacity();
         const running = self.running_buffer.items;
@@ -960,10 +960,10 @@ pub const Spans = struct {
                 @branchHint(.unlikely);
                 try self.unknown_buffer.append(self.allocator, position);
             }
-            sum = std.math.add(mass.Mass, sum, residue_mass) catch return error.InputTooLarge;
+            sum = std.math.add(mass.Mass, sum, residue_mass) catch return error.ProteinTooHeavy;
             slot.* = sum;
         }
-        if (sum > std.math.maxInt(mass.Mass) - mass.WATER) return error.InputTooLarge;
+        if (sum > std.math.maxInt(mass.Mass) - mass.WATER) return error.ProteinTooHeavy;
         self.options.mass = .{ .running = running, .unknown = self.unknown_buffer.items, .min = self.residue_min, .max = self.residue_max };
     }
 
@@ -1107,7 +1107,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *
     var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);
     defer opened.deinit();
     return runReader(allocator, &opened.reader, request.definition, request.format, writer) catch |err| {
-        failure.* = opened.stopped(0, err == error.InputTooLarge or err == error.PeptideTooLong);
+        failure.* = opened.stopped(0, err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.PeptideTooLong);
         return err;
     };
 }
@@ -1398,14 +1398,12 @@ const Emitter = struct {
 };
 
 fn writeCount(writer: *std.Io.Writer, counts: Summary, set: *const Definition, with_forms: bool) !void {
-    var buffer: [160]u8 = undefined;
-    const line = try std.fmt.bufPrint(&buffer, "records={d}\tresidues={d}\tsites={d}\toccurrences={d}", .{
+    try writer.print("records={d}\tresidues={d}\tsites={d}\toccurrences={d}", .{
         counts.records,
         counts.residues,
         counts.sites,
         counts.occurrences,
     });
-    try writer.writeAll(line);
     if (set.mass != null or with_forms) try writer.print("\tskipped={d}", .{counts.skipped});
     if (set.ambiguity == .reject) try writer.print("\trejected={d}", .{counts.rejected});
     if (with_forms) try writer.print("\tpeptidoforms={d}\tmodifiable={d}\tmost_forms={d}", .{ counts.peptidoforms, counts.modifiable, counts.most_forms });
@@ -1555,7 +1553,7 @@ test "[failure] - [spans]: a protein over 2^32 - 1 residues is refused before it
     var spans = Spans.init(std.testing.allocator, &set, .all);
     defer spans.deinit();
     const residue = [_]u8{'A'};
-    try std.testing.expectError(error.InputTooLarge, spans.prepare(@as([*]const u8, &residue)[0 .. MAX_RESIDUES + 1]));
+    try std.testing.expectError(error.RecordTooLarge, spans.prepare(@as([*]const u8, &residue)[0 .. MAX_RESIDUES + 1]));
 }
 
 test "[failure] - [counts]: a job total past 2^64 - 1 fails as CounterOverflow, and one at it is exact" {

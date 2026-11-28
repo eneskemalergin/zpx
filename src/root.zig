@@ -7,6 +7,7 @@ const std = @import("std");
 pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("build_options").version) catch
     @compileError("build.zig.zon's version is not a semantic version");
 
+pub const failure = @import("failure.zig");
 pub const fasta = @import("fasta.zig");
 pub const rules = @import("rules.zig");
 pub const digest = @import("digest.zig");

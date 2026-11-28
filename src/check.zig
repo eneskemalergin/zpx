@@ -185,14 +185,14 @@ const Hashed = struct {
         self.pairs.deinit();
     }
 
-    fn add(self: *Hashed, record: fasta.Record, sequence: []const u8) (spill.Error || error{InputTooLarge})!void {
+    fn add(self: *Hashed, record: fasta.Record, sequence: []const u8) (spill.Error || error{OffsetTooLarge})!void {
         const at = try place(record.input, record.offset);
         try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_IDENTIFIER, record.identifier), .value = at });
         try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_SEQUENCE, sequence), .value = at });
     }
 
-    fn place(input: u16, offset: u64) error{InputTooLarge}!u64 {
-        if (offset >> 48 != 0) return error.InputTooLarge;
+    fn place(input: u16, offset: u64) error{OffsetTooLarge}!u64 {
+        if (offset >> 48 != 0) return error.OffsetTooLarge;
         return @as(u64, input) << 48 | offset;
     }
 

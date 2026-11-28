@@ -215,6 +215,8 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
   - `check`: the check job.
   - `space`: the search space.
   - `spill`: sorting, spooling, and grouping, with runs in a scratch directory or in memory.
+- **Failures**
+  - `failure`: every failure a job can end with, as a code, a fault, and a text.
 
 `zpx.version` is the package's version, a `std.SemanticVersion`.
 

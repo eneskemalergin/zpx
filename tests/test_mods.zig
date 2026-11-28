@@ -499,7 +499,7 @@ fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
     for ([_]mods.Kind{ .fixed, .variable }, &texts) |kind, *buffer| {
         const text = buffer[0..smith.slice(buffer)];
         const declaration = mods.parseDeclaration(text) catch |err| switch (err) {
-            error.InvalidModification, error.UnknownModification => continue,
+            error.InvalidModification, error.InvalidComposition, error.UnknownModification => continue,
         };
         plan.add(kind, text) catch |err| switch (err) {
             error.InvalidModification, error.UnknownModification => return error.TestUnexpectedResult,
