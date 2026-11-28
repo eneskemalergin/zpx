@@ -14,6 +14,7 @@ const std = @import("std");
 
 const definition = @import("definition.zig");
 const fasta = @import("fasta.zig");
+const Failure = @import("failure.zig").Failure;
 const rules = @import("rules.zig");
 const mass = @import("mass.zig");
 const mods = @import("mods.zig");
@@ -1103,11 +1104,11 @@ pub const Request = struct {
     format: Format = .tsv,
 };
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *fasta.Failure) !Summary {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
     var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);
     defer opened.deinit();
     return runReader(allocator, &opened.reader, request.definition, request.format, writer) catch |err| {
-        failure.* = opened.stopped(0, err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.PeptideTooLong);
+        failure.* = opened.stopped(err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.PeptideTooLong);
         return err;
     };
 }

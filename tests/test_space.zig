@@ -12,6 +12,7 @@ const digest = @import("zpx").digest;
 const definition = @import("zpx").definition;
 const cli = @import("main").cli;
 const command = @import("main").command;
+const Failure = @import("zpx").failure.Failure;
 const fasta = @import("zpx").fasta;
 const overlap = @import("zpx").overlap;
 const InputRole = @import("zpx").fasta.Role;
@@ -679,12 +680,12 @@ test "[failure] - [search space]: refuses definitions it cannot build and inputs
     try std.testing.expectError(error.AlreadyPlanned, built.add(&late_reader, .target));
 }
 
-fn runSpace(allocator: std.mem.Allocator, args: *cli.Args, writer: *std.Io.Writer, diagnostic: ?*command.Diagnostic) !void {
+fn runSpace(allocator: std.mem.Allocator, args: *cli.Args, writer: *std.Io.Writer, failure: ?*Failure) !void {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(parent);
-    try space_command.run(allocator, std.testing.io, args, parent, writer, diagnostic);
+    try space_command.run(allocator, std.testing.io, args, parent, writer, failure);
 }
 
 fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
@@ -813,7 +814,7 @@ test "[failure] - [space command]: rejects requests that do not fit the job" {
     for (cases) |case| try std.testing.expectError(case.err, runCommand(allocator, case.args));
 }
 
-fn runJob(allocator: std.mem.Allocator, request: space.Request, failure: *fasta.Failure) !struct { output: []u8, summary: space.Summary } {
+fn runJob(allocator: std.mem.Allocator, request: space.Request, failure: *Failure) !struct { output: []u8, summary: space.Summary } {
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
     const summary = try space.run(allocator, std.testing.io, request, &output.writer, failure);
@@ -827,7 +828,7 @@ test "[integration] - [search space job]: each format through the call writes th
     for ([_]space.Format{ .tsv, .count, .plan }) |format| {
         var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer scratch.deinit();
-        var failure: fasta.Failure = .{};
+        var failure: Failure = .{};
         const job = try runJob(allocator, .{ .inputs = &job_inputs, .definition = &set, .format = format, .scratch = &scratch }, &failure);
         defer allocator.free(job.output);
         const command_output = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", @tagName(format) });
@@ -852,7 +853,7 @@ test "[failure] - [search space job]: refuses stated settings, standard input tw
     var scratch = spill.Scratch.init(allocator, io, .memory);
     defer scratch.deinit();
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     const plain = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
     const stated = try definition.init(.{ .rule = try rules.resolve("trypsin"), .decoys = .{ .method = .none }, .identity = .exact }, null);
     const one = try fasta.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
@@ -868,18 +869,40 @@ test "[failure] - [search space job]: refuses stated settings, standard input tw
     const overflow = try fasta.Inputs.init(&.{.{ .path = "tests/data/mass-overflow.fa", .role = .target }});
     failure = .{};
     try std.testing.expectError(error.ProteinTooHeavy, space.run(allocator, io, .{ .inputs = &overflow, .definition = &heavy, .scratch = &scratch }, &discard.writer, &failure));
-    try std.testing.expectEqual(@as(?usize, 0), failure.input);
-    try std.testing.expectEqual(@as(?usize, 1), failure.record);
+    try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", failure.path.?);
+    try std.testing.expectEqual(@as(?u64, 1), failure.record);
+}
+
+test "[failure] - [search space job]: a scratch parent that cannot be opened is named with the system's cause" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    for (0..400) |index| try text.writer.print(">P{d}\n{s}\n", .{ index, "MAEGKLPR" ** 64 });
+    try directory.dir.writeFile(io, .{ .sub_path = "large.fa", .data = text.written() });
+    const path = try directory.dir.realPathFileAlloc(io, "large.fa", allocator);
+    defer allocator.free(path);
+    const job_inputs = try fasta.Inputs.init(&.{.{ .path = path, .role = .target }});
+    var scratch = spill.Scratch.init(allocator, io, .{ .disk = "/nonexistent/zpx-scratch-parent" });
+    defer scratch.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var failure: Failure = .{};
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    try std.testing.expectError(error.ScratchFailed, space.run(allocator, io, .{ .inputs = &job_inputs, .definition = &set, .scratch = &scratch }, &discard.writer, &failure));
+    try std.testing.expectEqualStrings("/nonexistent/zpx-scratch-parent", failure.path.?);
+    try std.testing.expectEqual(error.FileNotFound, failure.cause.?);
 }
 
 test "[failure] - [space command]: a protein whose mass sum overflows names its record" {
     var args = cli.Args.init(&.{ "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+1000000000]@W" });
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    var diagnostic: command.Diagnostic = .{};
-    try std.testing.expectError(error.ProteinTooHeavy, runSpace(std.testing.allocator, &args, &output.writer, &diagnostic));
-    try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", diagnostic.source.?);
-    try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
+    var failure: Failure = .{};
+    try std.testing.expectError(error.ProteinTooHeavy, runSpace(std.testing.allocator, &args, &output.writer, &failure));
+    try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", failure.path.?);
+    try std.testing.expectEqual(@as(?u64, 1), failure.record);
 }
 
 test "[property] - [search space]: under reject, records holding ambiguity codes leave the entries they would add" {

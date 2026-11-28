@@ -9,6 +9,7 @@ const decoy = @import("zpx").decoy;
 const decoy_command = @import("main").decoy_command;
 const definition = @import("zpx").definition;
 const mass = @import("zpx").mass;
+const Failure = @import("zpx").failure.Failure;
 const fasta = @import("zpx").fasta;
 const overlap = @import("zpx").overlap;
 const rules = @import("zpx").rules;
@@ -506,11 +507,11 @@ fn runJob(input: []const u8, settings: decoy.Options, order: decoy.Order, buffer
 }
 
 fn runRole(input: []const u8, role: fasta.Role, settings: decoy.Options, order: decoy.Order, buffer: []u8) !JobRun {
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     return runFailing(input, role, settings, order, buffer, &failure);
 }
 
-fn runFailing(input: []const u8, role: fasta.Role, settings: decoy.Options, order: decoy.Order, buffer: []u8, failure: *fasta.Failure) !JobRun {
+fn runFailing(input: []const u8, role: fasta.Role, settings: decoy.Options, order: decoy.Order, buffer: []u8, failure: *Failure) !JobRun {
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
@@ -544,11 +545,11 @@ test "[integration] - [decoy job]: writes each pass in record order with normali
 test "[integration] - [decoy job]: stops at tagged records unless told to pass them" {
     const input = ">P1\nAK\n>rev_P0 kept\nKA\n>P2\nCD\n";
     var buffer: [512]u8 = undefined;
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     try std.testing.expectError(error.TaggedInput, runFailing(input, .target, .{}, .interleaved, &buffer, &failure));
-    try std.testing.expectEqual(@as(?usize, 0), failure.input);
-    try std.testing.expectEqual(@as(?usize, 1), failure.record);
-    try std.testing.expectEqualStrings("rev_", failure.tag.?);
+    try std.testing.expect(failure.path != null);
+    try std.testing.expectEqual(@as(?u64, 1), failure.record);
+    try std.testing.expectEqualStrings("rev_", failure.value.?);
 
     const passed = try runJob(input, .{ .tagged = .pass }, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">P1\nAK\n>rev_P1\nKA\n>rev_P0 kept\nKA\n>P2\nCD\n>rev_P2\nDC\n", passed.output);
@@ -562,10 +563,10 @@ test "[integration] - [decoy job]: stops at tagged records unless told to pass t
 test "[regression] - [decoy job]: stops at a record carrying a common decoy tag other than its own" {
     var buffer: [512]u8 = undefined;
     for ([_][2][]const u8{ .{ ">P1\nAK\n>DECOY_P2\nKA\n", "DECOY_" }, .{ ">P1\nAK\n>P2_REVERSED\nKA\n", "_REVERSED" } }) |case| {
-        var failure: fasta.Failure = .{};
+        var failure: Failure = .{};
         try std.testing.expectError(error.TaggedInput, runFailing(case[0], .target, .{}, .interleaved, &buffer, &failure));
-        try std.testing.expectEqual(@as(?usize, 1), failure.record);
-        try std.testing.expectEqualStrings(case[1], failure.tag.?);
+        try std.testing.expectEqual(@as(?u64, 1), failure.record);
+        try std.testing.expectEqualStrings(case[1], failure.value.?);
     }
 
     const passed = try runJob(">P1\nAK\n>DECOY_P2\nKA\n", .{ .tagged = .pass }, .interleaved, &buffer);
@@ -615,7 +616,7 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
     const allocator = std.testing.allocator;
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     const input = fasta.Input{ .path = "tests/data/decoy.fa", .role = .target };
     const many = [_]fasta.Input{input} ** (fasta.MAX_INPUTS + 1);
     try std.testing.expectError(error.TooManyInputs, fasta.Inputs.init(&many));
@@ -646,6 +647,28 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
     try std.testing.expectError(error.RepeatedStandardInput, decoy.run(allocator, std.testing.io, .{ .inputs = &(try fasta.Inputs.init(&.{ stdin, stdin })), .settings = .{}, .scratch = &spill_area }, .{ .data = &writer }, &failure));
 }
 
+test "[failure] - [decoy job]: a scratch parent that cannot be opened is named with the system's cause" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    for (0..400) |index| try text.writer.print(">P{d}\n{s}\n", .{ index, "MAEGKLPR" ** 64 });
+    try directory.dir.writeFile(io, .{ .sub_path = "large.fa", .data = text.written() });
+    const path = try directory.dir.realPathFileAlloc(io, "large.fa", allocator);
+    defer allocator.free(path);
+    const job_inputs = try fasta.Inputs.init(&.{.{ .path = path, .role = .target }});
+    var scratch = spill.Scratch.init(allocator, io, .{ .disk = "/nonexistent/zpx-scratch-parent" });
+    defer scratch.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var failure: Failure = .{};
+    const options: decoy.Options = .{ .entrapment = .{ .copies = 1, .rule = try rules.resolve("trypsin") } };
+    try std.testing.expectError(error.ScratchFailed, decoy.run(allocator, io, .{ .inputs = &job_inputs, .settings = options, .scratch = &scratch }, .{ .data = &discard.writer }, &failure));
+    try std.testing.expectEqualStrings("/nonexistent/zpx-scratch-parent", failure.path.?);
+    try std.testing.expectEqual(error.FileNotFound, failure.cause.?);
+}
+
 test "[edge] - [decoy job]: entrapment names keep their copy numbers with the longest tags" {
     const allocator = std.testing.allocator;
     const options: decoy.Options = .{
@@ -654,7 +677,7 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
     };
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
     _ = try decoy.run(allocator, std.testing.io, .{ .inputs = &(try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }})), .settings = options, .scratch = &scratch }, .{ .data = &output.writer }, &failure);
@@ -684,14 +707,14 @@ test "[unit] - [decoy job]: rejects unusable tags and rules without one cleavage
     try std.testing.expectError(error.RuleWithoutCleavageSide, runJob(">P1\nAK\n", .{ .method = .{ .@"pseudo-reverse" = try rules.resolve("formic-acid") } }, .interleaved, &buffer));
 }
 
-fn runCommand(args: []const []const u8, buffer: []u8, diagnostic: *command.Diagnostic) ![]const u8 {
+fn runCommand(args: []const []const u8, buffer: []u8, failure: *Failure) ![]const u8 {
     var cursor = cli.Args.init(args);
     var writer = std.Io.Writer.fixed(buffer);
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(parent);
-    try decoy_command.run(std.testing.allocator, std.testing.io, &cursor, parent, &writer, diagnostic);
+    try decoy_command.run(std.testing.allocator, std.testing.io, &cursor, parent, &writer, failure);
     return writer.buffered();
 }
 
@@ -709,8 +732,8 @@ test "[integration] - [decoy command]: every method and order matches its review
     };
     for (cases) |case| {
         var buffer: [4096]u8 = undefined;
-        var diagnostic: command.Diagnostic = .{};
-        const output = try runCommand(case.args, &buffer, &diagnostic);
+        var failure: Failure = .{};
+        const output = try runCommand(case.args, &buffer, &failure);
         try std.testing.expectEqualStrings(case.golden, output);
     }
 }
@@ -746,8 +769,8 @@ test "[failure] - [decoy command]: rejects requests that do not fit the method" 
     };
     for (cases) |case| {
         var buffer: [256]u8 = undefined;
-        var diagnostic: command.Diagnostic = .{};
-        try std.testing.expectError(case.err, runCommand(case.args, &buffer, &diagnostic));
+        var failure: Failure = .{};
+        try std.testing.expectError(case.err, runCommand(case.args, &buffer, &failure));
     }
 }
 
@@ -758,8 +781,8 @@ test "[integration] - [decoy command]: the peptide section counts every role's p
     const report_path = try directory.dir.realPathFileAlloc(std.testing.io, "report.json", std.testing.allocator);
     defer std.testing.allocator.free(report_path);
     var buffer: [8192]u8 = undefined;
-    var diagnostic: command.Diagnostic = .{};
-    _ = try runCommand(&.{ FIXTURE_PATH, "--contaminants", "tests/data/decoy-contaminants.fa", "--digest", "trypsin-low", "--entrapment-copies", "1", "--overlap", "tests/data/decoy-overlap.json", "--report", report_path }, &buffer, &diagnostic);
+    var failure: Failure = .{};
+    _ = try runCommand(&.{ FIXTURE_PATH, "--contaminants", "tests/data/decoy-contaminants.fa", "--digest", "trypsin-low", "--entrapment-copies", "1", "--overlap", "tests/data/decoy-overlap.json", "--report", report_path }, &buffer, &failure);
     var report_buffer: [8192]u8 = undefined;
     const report = try directory.dir.readFile(std.testing.io, "report.json", &report_buffer);
     const expected =
@@ -817,8 +840,8 @@ test "[integration] - [decoy command]: writes the report next to the records" {
     defer std.testing.allocator.free(report_path);
 
     var buffer: [4096]u8 = undefined;
-    var diagnostic: command.Diagnostic = .{};
-    _ = try runCommand(&.{ FIXTURE_PATH, "--method", "shuffle", "--report", report_path }, &buffer, &diagnostic);
+    var failure: Failure = .{};
+    _ = try runCommand(&.{ FIXTURE_PATH, "--method", "shuffle", "--report", report_path }, &buffer, &failure);
     var report_buffer: [1024]u8 = undefined;
     const report = try directory.dir.readFile(std.testing.io, "report.json", &report_buffer);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"method\": \"shuffle\",\n    \"rule\": null,\n    \"seed\": 0,") != null);
@@ -851,9 +874,9 @@ test "[integration] - [decoy command]: two target inputs give what their concate
 
     var split_buffer: [4096]u8 = undefined;
     var whole_buffer: [4096]u8 = undefined;
-    var diagnostic: command.Diagnostic = .{};
-    const split = try runCommand(&.{ paths[0], paths[1], "--overlap", "tests/data/decoy-overlap.json", "--report", split_report }, &split_buffer, &diagnostic);
-    const whole = try runCommand(&.{ paths[2], "--overlap", "tests/data/decoy-overlap.json", "--report", whole_report }, &whole_buffer, &diagnostic);
+    var failure: Failure = .{};
+    const split = try runCommand(&.{ paths[0], paths[1], "--overlap", "tests/data/decoy-overlap.json", "--report", split_report }, &split_buffer, &failure);
+    const whole = try runCommand(&.{ paths[2], "--overlap", "tests/data/decoy-overlap.json", "--report", whole_report }, &whole_buffer, &failure);
     try std.testing.expectEqualStrings(whole, split);
 
     var split_text: [8192]u8 = undefined;

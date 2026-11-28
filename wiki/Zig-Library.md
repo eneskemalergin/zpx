@@ -216,7 +216,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
   - `space`: the search space.
   - `spill`: sorting, spooling, and grouping, with runs in a scratch directory or in memory.
 - **Failures**
-  - `failure`: every failure a job can end with, as a code, a fault, and a text.
+  - `failure`: every failure a job can end with, as a code, a fault, and a text; and the `Failure` a job fills where it stops, which `write` prints as the command line does.
 
 `zpx.version` is the package's version, a `std.SemanticVersion`.
 
@@ -225,6 +225,6 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - **Files open where a job names them.** `fasta.openPath` and `fasta.open` open a FASTA input by path, and `-` is standard input. `check` and `decoy` also open input files themselves: `check` to read them, `decoy` to add up their sizes. The command line reads rule and definition files, and `definition.parse` takes their bytes.
 - **Scratch is a directory you name.** `spill.Scratch` with `.disk` writes its runs to a directory it creates inside the parent you give; with `.memory` it keeps them in memory. `deinit` deletes the runs and the directory.
 - **Jobs take an allocator.** `fasta.openPath`, `digest.runReader`, and `space.Space.init` each take one. A record borrows its reader's buffer until the next call to `next`. An entry's `residues` and `occurrences` borrow the iterator's buffers, so copy what must outlive the next call to `next`.
-- **A failure names where it happened.** A strict read stops at the first malformed record with an error value, such as `InvalidSequenceByte`. `fasta.openPath` returns an `Opened`, whose `failure(index)` method gives an optional `fasta.Failure`, null when the reader has no failure. A failure has the input, line, column, and byte: for a FASTA file whose fourth line is `MS1GK`, input 0, line 4, column 3, byte 49, the `1`. A refused definition field is named in its `Fault` by `parent` and `key`, such as `length` and `min`.
+- **A failure names where it happened.** A strict read stops at the first malformed record with an error value, such as `InvalidSequenceByte`. `fasta.openPath` returns an `Opened`, whose `failure()` method gives an optional `failure.Failure`, null when the reader has no failure. A failure has the path, position, and byte: for a FASTA file whose fourth line is `MS1GK`, its path, line 4, column 3, byte 49, the `1`. A refused definition field is named in its `Fault` by `parent` and `key`, such as `length` and `min`.
 - **One thread.** The library starts none.
 - **Input is untrusted.** `zig build test` runs the protein reader, the modification declarations, and the rule and definition file parsers each on a corpus and then on seeded mutations of it: 2,000 mutations by default.

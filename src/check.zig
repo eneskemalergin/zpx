@@ -18,6 +18,7 @@ const overlap = @import("overlap.zig");
 const spill = @import("spill.zig");
 
 const Definition = @import("definition.zig").Definition;
+const Failure = @import("failure.zig").Failure;
 
 const Tag = decoy.Tag;
 
@@ -226,13 +227,13 @@ const Source = struct {
     file_reader: std.Io.File.Reader = undefined,
     copy: ?spill.LogReader = null,
 
-    fn open(self: *Source, io: std.Io, job_inputs: *const fasta.Inputs, index: u16, copy: ?*const spill.Log, buffer: []u8, failure: *fasta.Failure) !void {
+    fn open(self: *Source, io: std.Io, job_inputs: *const fasta.Inputs, index: u16, copy: ?*const spill.Log, buffer: []u8, failure: *Failure) !void {
         if (std.mem.eql(u8, job_inputs.items()[index].path, "-")) {
             self.* = .{ .copy = try copy.?.reader(buffer) };
             return;
         }
         const file = std.Io.Dir.cwd().openFile(io, job_inputs.items()[index].path, .{}) catch |err| {
-            failure.* = .{ .input = index, .cause = err };
+            failure.* = .{ .path = job_inputs.items()[index].path, .cause = err };
             return error.InputOpenFailed;
         };
         self.* = .{ .file = file };
@@ -271,7 +272,7 @@ fn confirmCandidates(
     checker: *Checker,
     candidates: *spill.PairSorter,
     copy: ?*const spill.Log,
-    failure: *fasta.Failure,
+    failure: *Failure,
 ) !void {
     var reader = try candidates.finish();
     defer reader.deinit();
@@ -307,7 +308,7 @@ fn confirmCandidates(
         }
         const record = while (true) {
             const found = (records.next() catch |err| {
-                if (records.failure()) |location| failure.* = .{ .input = input, .line = location.line, .column = location.column, .byte = location.byte, .cause = source.cause() };
+                if (records.failure()) |location| failure.* = location.failure(job_inputs.items()[input].path, source.cause());
                 return err;
             }) orelse return error.InputChangedDuringCheck;
             if (found.offset == offset) break found;
@@ -328,7 +329,14 @@ fn confirmCandidates(
 
 const SECOND_READ_BYTES = 64 << 10;
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *fasta.Failure) !Summary {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
+    return runJob(allocator, io, request, writer, failure) catch |err| {
+        if (err == error.ScratchFailed) request.scratch.describe(failure);
+        return err;
+    };
+}
+
+fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
     const job_inputs = request.inputs;
     const scratch = request.scratch;
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
@@ -353,7 +361,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *
         var reader = fasta.Reader.init(allocator, source.interface(), @intCast(index), .{ .lenient = &checker.issues });
         defer reader.deinit();
         checker.readInput(&reader, &counts[index]) catch |err| {
-            if (reader.failure()) |location| failure.* = .{ .input = index, .line = location.line, .column = location.column, .byte = location.byte, .cause = source.cause() };
+            if (reader.failure()) |location| failure.* = location.failure(input.path, source.cause());
             return err;
         };
     }
@@ -497,7 +505,7 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     var checker = try Checker.init(allocator, &.{}, null, null, &spill_area);
     defer checker.deinit();
     checker.hashed = Hashed.init(allocator, &spill_area);
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     {
         var opened = try fasta.open(allocator, std.testing.io, &job_inputs, 0, .{ .lenient = &checker.issues }, null, &failure);
         defer opened.deinit();
@@ -561,7 +569,7 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
         var candidates = spill.PairSorter.init(allocator, &spill_area);
         defer candidates.deinit();
         try checker.hashed.?.collect(&candidates);
-        var failure: fasta.Failure = .{};
+        var failure: Failure = .{};
         try confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copy, &failure);
         var report = try checker.finish(&.{.{ .path = "-", .role = .target }});
         defer report.deinit(allocator);

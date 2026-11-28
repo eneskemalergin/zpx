@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const cli = @import("main").cli;
+const Failure = @import("zpx").failure.Failure;
 const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
 const DocumentDiagnostic = @import("zpx").definition.Diagnostic;
@@ -857,9 +858,10 @@ test "[property] - [definition]: options, a file, and fields give the same defin
 
         var cursor = cli.Args.init(args.items);
         var options = command.SetOptions{};
-        while (cursor.next()) |arg| try options.take(arg, &cursor, null);
+        var failure: Failure = .{};
+        while (cursor.next()) |arg| try options.take(arg, &cursor, &failure);
         var from_options: ?definition.Definition = null;
-        const request = options.finish(allocator, std.testing.io, &from_options, .set, null);
+        const request = options.finish(allocator, std.testing.io, &from_options, .set, &failure);
 
         var diagnostic: DocumentDiagnostic = .{};
         const from_file = definition.parse(allocator, json.written(), &diagnostic);
@@ -1074,10 +1076,10 @@ test "[failure] - [digest command]: a span past 65,534 residues with modificatio
     for ([_][]const u8{ "forms", "count" }) |format| {
         var args = cli.Args.init(&.{ path, "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "1", "--format", format });
         var discard: std.Io.Writer.Discarding = .init(&.{});
-        var diagnostic: command.Diagnostic = .{};
-        try std.testing.expectError(error.PeptideTooLong, digest_command.run(allocator, io, &args, &discard.writer, &diagnostic));
-        try std.testing.expectEqualStrings(path, diagnostic.source.?);
-        try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
+        var failure: Failure = .{};
+        try std.testing.expectError(error.PeptideTooLong, digest_command.run(allocator, io, &args, &discard.writer, &failure));
+        try std.testing.expectEqualStrings(path, failure.path.?);
+        try std.testing.expectEqual(@as(?u64, 1), failure.record);
     }
     var plain_args = cli.Args.init(&.{ path, "--digest", "trypsin", "--format", "count" });
     var buffer: [128]u8 = undefined;
@@ -1093,7 +1095,7 @@ test "[integration] - [digest job]: the call reads its input as the reader call 
     const plain = try definition.init(.{ .rule = trypsin, .missed = 1 }, null);
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     const counts = try digest.run(allocator, io, .{ .input = "tests/data/digest.fa", .definition = &plain }, &writer, &failure);
     var source = std.Io.Reader.fixed(VALID_FIXTURE);
     var reader = fasta.Reader.init(allocator, &source, 0, .strict);
@@ -1109,24 +1111,24 @@ test "[integration] - [digest job]: the call reads its input as the reader call 
 
     failure = .{};
     try std.testing.expectError(error.InputOpenFailed, digest.run(allocator, io, .{ .input = "tests/data/no-such-input.fa", .definition = &plain }, &writer, &failure));
-    try std.testing.expectEqual(@as(?usize, 0), failure.input);
+    try std.testing.expectEqualStrings("tests/data/no-such-input.fa", failure.path.?);
     try std.testing.expect(failure.cause != null);
 
     failure = .{};
     const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+1000000000]@W" }};
     const overflow = try definition.init(.{ .rule = trypsin, .modifications = &heavy, .mass = .{ .min = mass.PER_DALTON } }, null);
     try std.testing.expectError(error.ProteinTooHeavy, digest.run(allocator, io, .{ .input = "tests/data/mass-overflow.fa", .definition = &overflow }, &writer, &failure));
-    try std.testing.expectEqual(@as(?usize, 1), failure.record);
+    try std.testing.expectEqual(@as(?u64, 1), failure.record);
 }
 
 test "[failure] - [digest command]: a protein whose mass sum overflows names its record" {
     var args = cli.Args.init(&.{ "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+1000000000]@W", "--mass", "1:" });
     var buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var diagnostic: command.Diagnostic = .{};
-    try std.testing.expectError(error.ProteinTooHeavy, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &diagnostic));
-    try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", diagnostic.source.?);
-    try std.testing.expectEqual(@as(?usize, 1), diagnostic.record);
+    var failure: Failure = .{};
+    try std.testing.expectError(error.ProteinTooHeavy, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &failure));
+    try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", failure.path.?);
+    try std.testing.expectEqual(@as(?u64, 1), failure.record);
 }
 
 fn runCustomFileWithAllocator(
@@ -1143,11 +1145,11 @@ fn runCustomFileWithAllocator(
         &.{ input_path, "--rule-file", rule_path, "--format", format });
     var output_buffer: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
-    var diagnostic: command.Diagnostic = .{};
+    var failure: Failure = .{};
     if (inspection) {
-        try rules_command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
+        try rules_command.run(allocator, std.testing.io, &args, &writer, &failure);
     } else {
-        const counts = try digest_command.run(allocator, std.testing.io, &args, &writer, &diagnostic);
+        const counts = try digest_command.run(allocator, std.testing.io, &args, &writer, &failure);
         try std.testing.expectEqual(digest.Summary{
             .records = 3,
             .residues = 11,
@@ -1820,7 +1822,7 @@ test "[integration] - [rule comparison]: the call reads its input as the reader 
     const lys_c = try rules.resolve("lys-c");
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     const counts = try rules.compare(allocator, io, .{ .input = "tests/data/digest.fa", .first = trypsin, .second = lys_c }, &writer, &failure);
     var source = std.Io.Reader.fixed(VALID_FIXTURE);
     var reader = fasta.Reader.init(allocator, &source, 0, .strict);

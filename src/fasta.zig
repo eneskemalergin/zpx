@@ -12,10 +12,12 @@
 //!   in reading order, and opening one as a FASTA reader. Commands open their inputs here, except
 //!   `check`, which opens its own for its two reads, and `decoy`, which sizes them. A job that
 //!   reads its inputs more than once copies standard input to scratch once
-//!   (`spoolStandardInput`), and `open`, given that copy, reads it for `-`.
+//!   (`spoolStandardInput`), and `open`, given that copy, reads it for `-`. An input that fails to
+//!   open, read, or parse fills the job's `Failure` with its path, and its position when known.
 
 const std = @import("std");
 
+const Failure = @import("failure.zig").Failure;
 const spill = @import("spill.zig");
 
 // --- Residues ---
@@ -117,6 +119,15 @@ pub const Location = struct {
     line: usize = 0,
     column: usize = 1,
     byte: ?u8 = null,
+
+    pub fn failure(self: Location, path: []const u8, cause: ?anyerror) Failure {
+        return .{
+            .path = path,
+            .position = if (self.line == 0) null else .{ .line = self.line, .column = self.column },
+            .byte = self.byte,
+            .cause = cause,
+        };
+    }
 };
 
 pub const Error = error{
@@ -743,19 +754,10 @@ pub const Inputs = struct {
     }
 };
 
-pub const Failure = struct {
-    input: ?usize = null,
-    line: usize = 0,
-    column: usize = 0,
-    byte: ?u8 = null,
-    cause: ?anyerror = null,
-    record: ?usize = null,
-    tag: ?[]const u8 = null,
-};
-
 pub const Opened = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    path: []const u8,
     file: ?std.Io.File,
     buffer: []u8,
     source: Source,
@@ -779,24 +781,18 @@ pub const Opened = struct {
         if (self.file) |file| file.close(self.io);
     }
 
-    pub fn stopped(self: *const Opened, index: usize, at_record: bool) Failure {
-        if (self.failure(index)) |found| return found;
+    pub fn stopped(self: *const Opened, at_record: bool) Failure {
+        if (self.failure()) |found| return found;
         const count = self.reader.count();
-        return if (at_record and count > 0) .{ .input = index, .record = count - 1 } else .{};
+        return if (at_record and count > 0) .{ .path = self.path, .record = count - 1 } else .{};
     }
 
-    pub fn failure(self: *const Opened, index: usize) ?Failure {
+    pub fn failure(self: *const Opened) ?Failure {
         const location = self.reader.failure() orelse return null;
-        return .{
-            .input = index,
-            .line = location.line,
-            .column = location.column,
-            .byte = location.byte,
-            .cause = switch (self.source) {
-                .file => |file_reader| file_reader.err,
-                .spooled => null,
-            },
-        };
+        return location.failure(self.path, switch (self.source) {
+            .file => |file_reader| file_reader.err,
+            .spooled => null,
+        });
     }
 };
 
@@ -811,6 +807,7 @@ pub fn openPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, inpu
     return .{
         .allocator = allocator,
         .io = io,
+        .path = path,
         .file = if (is_stdin) null else file,
         .buffer = buffer,
         .source = .{ .file = file_reader },
@@ -835,6 +832,7 @@ fn openSpooled(allocator: std.mem.Allocator, io: std.Io, log: *const spill.Log, 
     return .{
         .allocator = allocator,
         .io = io,
+        .path = "-",
         .file = null,
         .buffer = buffer,
         .source = .{ .spooled = log_reader },
@@ -843,16 +841,14 @@ fn openSpooled(allocator: std.mem.Allocator, io: std.Io, log: *const spill.Log, 
 }
 
 pub fn spoolStandardInput(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, scratch: *spill.Scratch, failure: *Failure) (spill.Error || error{ReadFailed})!?spill.Log {
-    const index = for (list.items(), 0..) |input, at| {
-        if (std.mem.eql(u8, input.path, "-")) break at;
-    } else return null;
+    if (list.standardInputs() == 0) return null;
     var log = try spill.Log.init(allocator, scratch, READ_BYTES);
     errdefer log.deinit();
     const buffer = try allocator.alloc(u8, READ_BYTES);
     defer allocator.free(buffer);
     var stdin = std.Io.File.stdin().readerStreaming(io, buffer);
     spool(&stdin.interface, &log) catch |err| {
-        if (err == error.ReadFailed) failure.* = .{ .input = index, .cause = stdin.err };
+        if (err == error.ReadFailed) failure.* = .{ .path = "-", .cause = stdin.err };
         return err;
     };
     return log;
@@ -873,7 +869,7 @@ fn spool(source: *std.Io.Reader, log: *spill.Log) (spill.Error || error{ReadFail
 pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, index: u16, mode: Mode, failure: *Failure) error{ OutOfMemory, InputOpenFailed }!Opened {
     return openPath(allocator, io, path, index, mode) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        failure.* = .{ .input = index, .cause = err };
+        failure.* = .{ .path = path, .cause = err };
         return error.InputOpenFailed;
     };
 }

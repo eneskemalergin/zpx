@@ -24,6 +24,7 @@ const overlap = @import("overlap.zig");
 const rules = @import("rules.zig");
 const spill = @import("spill.zig");
 const Definition = @import("definition.zig").Definition;
+const Failure = @import("failure.zig").Failure;
 
 // --- Seeded generators ---
 
@@ -1051,7 +1052,14 @@ pub const Summary = struct {
     duplicates: ?overlap.DuplicateCounts = null,
 };
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: Outputs, failure: *fasta.Failure) !Summary {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: Outputs, failure: *Failure) !Summary {
+    return runJob(allocator, io, request, outputs, failure) catch |err| {
+        if (err == error.ScratchFailed) request.scratch.describe(failure);
+        return err;
+    };
+}
+
+fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: Outputs, failure: *Failure) !Summary {
     const settings = request.settings;
     const job_inputs = request.inputs;
     if (settings.entrapment) |entrapment| {
@@ -1082,7 +1090,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: 
                 var opened = try fasta.open(allocator, io, job_inputs, index, .strict, spooled, failure);
                 defer opened.deinit();
                 while (opened.reader.next() catch |err| {
-                    if (opened.failure(index)) |found| failure.* = found;
+                    if (opened.failure()) |found| failure.* = found;
                     return err;
                 }) |record| {
                     if (target_side) {
@@ -1111,8 +1119,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: 
             defer opened.deinit();
             var failed: TaggedRecord = .{};
             writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed) catch |err| {
-                if (err == error.TaggedInput) failure.* = .{ .input = index, .record = failed.record, .tag = failed.tag };
-                if (opened.failure(index)) |found| failure.* = found;
+                if (err == error.TaggedInput) failure.* = .{ .path = input.path, .record = failed.record, .value = failed.tag };
+                if (opened.failure()) |found| failure.* = found;
                 return err;
             };
         }
@@ -1122,7 +1130,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: 
         var opened = try fasta.open(allocator, io, job_inputs, index, .strict, spooled, failure);
         defer opened.deinit();
         writeDecoyInput(&opened.reader, settings.tag, output) catch |err| {
-            if (opened.failure(index)) |found| failure.* = found;
+            if (opened.failure()) |found| failure.* = found;
             return err;
         };
     }
@@ -1727,7 +1735,7 @@ test "[property] - [entrapment]: every generated protein and count equals the se
         const job_inputs = try fasta.Inputs.init(&.{ .{ .path = target_path, .role = .target }, .{ .path = extra_path, .role = .entrapment } });
         var output: std.Io.Writer.Allocating = .init(allocator);
         defer output.deinit();
-        var failure: fasta.Failure = .{};
+        var failure: Failure = .{};
         var scratch = spill.Scratch.init(allocator, io, .{ .disk = parent });
         defer scratch.deinit();
         const summary = try run(allocator, io, .{ .inputs = &job_inputs, .settings = .{ .entrapment = .{ .copies = copies, .rule = profile, .seed = seed } }, .scratch = &scratch }, .{ .data = &output.writer }, &failure);

@@ -23,6 +23,7 @@ const fasta = @import("fasta.zig");
 const catalog = @import("rules_catalog.zig");
 const digest = @import("digest.zig");
 const Definition = @import("definition.zig").Definition;
+const Failure = @import("failure.zig").Failure;
 const mass = @import("mass.zig");
 const mods = @import("mods.zig");
 
@@ -1207,11 +1208,11 @@ pub const CompareRequest = struct {
     format: Format = .tsv,
 };
 
-pub fn compare(allocator: std.mem.Allocator, io: std.Io, request: CompareRequest, writer: *std.Io.Writer, failure: *fasta.Failure) !Summary {
+pub fn compare(allocator: std.mem.Allocator, io: std.Io, request: CompareRequest, writer: *std.Io.Writer, failure: *Failure) !Summary {
     var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);
     defer opened.deinit();
     return compareReader(allocator, &opened.reader, request.first, request.second, request.format, writer) catch |err| {
-        failure.* = opened.stopped(0, err == error.RecordTooLarge);
+        failure.* = opened.stopped(err == error.RecordTooLarge);
         return err;
     };
 }

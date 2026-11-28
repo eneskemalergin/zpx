@@ -4,13 +4,13 @@
 //! - Dispatch: `main` makes buffered writers for standard output (64 KiB, written at the file's
 //!   current offset) and standard error, takes the scratch parent from `TMPDIR` (`/var/tmp` when
 //!   it is unset or empty), runs the command the first argument names, prints the
-//!   diagnostic of a failed job, and exits: 0 success, 1 failure, 2 usage error, 3 when `check`
+//!   failure a job stopped on, and exits: 0 success, 1 failure, 2 usage error, 3 when `check`
 //!   logs a problem, 141 when the reader closes standard output early. The library's catalog
 //!   (`zpx.failure`) gives each error its text and its status.
 //! - Arguments: the argument cursor every command parses with, and the exit statuses.
-//! - Shared options: what every command shares: its diagnostic, opening inputs and recording
-//!   where they failed, the scratch place on disk or in memory, the rule and set options, and
-//!   reading rule and definition files.
+//! - Shared options: what every command shares: the scratch place on disk or in memory, the
+//!   rule and set options, and reading rule and definition files, whose place and position a
+//!   failure names.
 //! - One part per command, `zpx digest`, `rules`, `decoy`, `check`, `mods`, and `space`: each
 //!   parses its arguments into its job's library call and writes what the job returns. `check`
 //!   reads its inputs leniently; `space` writes the table, its counts, or its plan.
@@ -18,6 +18,7 @@
 const std = @import("std");
 
 const zpx = @import("zpx");
+const Failure = zpx.failure.Failure;
 
 // --- Dispatch ---
 
@@ -44,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
     if (stdout_writer.err) |err| if (err == error.BrokenPipe) std.process.exit(@intFromEnum(cli.Status.closed));
     if (!flushed) {
         if (exit_code == .success) {
-            stderr_writer.interface.print("error: {s}\n", .{errorText(error.WriteFailed)}) catch {};
+            (Failure{}).write(error.WriteFailed, &stderr_writer.interface) catch {};
         }
         exit_code = .failure;
     }
@@ -102,11 +103,11 @@ fn dispatch(
 
     inline for (COMMANDS) |entry| {
         if (std.mem.eql(u8, first, entry[0])) {
-            var diagnostic: command.Diagnostic = .{};
+            var failure: Failure = .{};
             const spills = @typeInfo(@TypeOf(entry[1])).@"fn".params.len == 6;
-            const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &diagnostic) else entry[1](allocator, io, args, stdout, &diagnostic)) catch |err| {
-                if (diagnostic.value == null and cli.namesArgument(err)) diagnostic.value = args.last;
-                try writeDiagnostic(stderr, err, diagnostic);
+            const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &failure) else entry[1](allocator, io, args, stdout, &failure)) catch |err| {
+                if (failure.value == null and cli.namesArgument(err)) failure.value = args.last;
+                try failure.write(err, stderr);
                 return exitStatus(err);
             };
             return if (@TypeOf(outcome) == bool and !outcome) .findings else .success;
@@ -126,29 +127,6 @@ const COMMANDS = .{
     .{ "mods", mods_command.run },
     .{ "space", space_command.run },
 };
-
-fn writeDiagnostic(writer: *std.Io.Writer, err: anyerror, detail: command.Diagnostic) !void {
-    try writer.print("error: {s}", .{errorText(err)});
-    if (detail.value) |value| try writer.print(": \"{f}\"", .{std.zig.fmtString(value)});
-    try writer.writeByte('\n');
-    if (detail.source) |source| {
-        try writer.print("  source: \"{f}\"", .{std.zig.fmtString(source)});
-        if (detail.line != 0) try writer.print(":{d}:{d}", .{ detail.line, detail.column });
-        try writer.writeByte('\n');
-    }
-    if (detail.byte) |byte| try writer.print("  byte: 0x{x:0>2}\n", .{byte});
-    if (detail.record) |record| try writer.print("  record: {d}\n", .{record});
-    if (detail.rule.field()) |field| {
-        try writer.print("  field: \"{f}\"{s}\n", .{ std.zig.fmtString(field), if (detail.rule.field_truncated) " (truncated)" else "" });
-    }
-    if (detail.rule.message) |message| try writer.print("  detail: {s}\n", .{message});
-    if (detail.cause) |cause| try writer.print("  cause: {s}\n", .{@errorName(cause)});
-}
-
-fn errorText(err: anyerror) []const u8 {
-    const described = zpx.failure.describe(err) orelse return @errorName(err);
-    return described.text;
-}
 
 fn exitStatus(err: anyerror) cli.Status {
     const described = zpx.failure.describe(err) orelse return .failure;
@@ -227,33 +205,8 @@ pub const command = struct {
     const rules = zpx.rules;
     const spill = zpx.spill;
 
-    pub const Diagnostic = struct {
-        source: ?[]const u8 = null,
-        value: ?[]const u8 = null,
-        line: u64 = 0,
-        column: u64 = 0,
-        byte: ?u8 = null,
-        record: ?usize = null,
-        cause: ?anyerror = null,
-        rule: definition.Diagnostic = .{},
-        scratch_path: [std.fs.max_path_bytes]u8 = undefined,
-    };
-
     pub fn scratchPlace(parent: []const u8, in_memory: bool) spill.Place {
         return if (in_memory) .memory else .{ .disk = parent };
-    }
-
-    pub fn describeScratch(scratch: *const spill.Scratch, diagnostic: ?*Diagnostic) void {
-        const detail = diagnostic orelse return;
-        const len = @min(scratch.path.len, detail.scratch_path.len);
-        @memcpy(detail.scratch_path[0..len], scratch.path[0..len]);
-        detail.source = detail.scratch_path[0..len];
-        detail.cause = scratch.cause;
-    }
-
-    pub fn describeFailure(failure: fasta.Failure, job_inputs: []const fasta.Input, diagnostic: ?*Diagnostic) void {
-        const index = failure.input orelse return;
-        describeInput(failure, job_inputs[index].path, diagnostic);
     }
 
     pub fn parseInspection(
@@ -261,11 +214,11 @@ pub const command = struct {
         io: std.Io,
         args: *cli.Args,
         owned: *?definition.Definition,
-        diagnostic: ?*Diagnostic,
+        failure: *Failure,
     ) !Request {
         var options = SetOptions{};
-        while (args.next()) |arg| try options.take(arg, args, diagnostic);
-        return options.finish(allocator, io, owned, .inspection, diagnostic);
+        while (args.next()) |arg| try options.take(arg, args, failure);
+        return options.finish(allocator, io, owned, .inspection, failure);
     }
 
     pub const RuleOptions = struct {
@@ -300,10 +253,10 @@ pub const command = struct {
             return self.cut_after != null or self.cut_before != null or self.restrict != null;
         }
 
-        pub fn resolve(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, owned: *?rules.OwnedRule, diagnostic: ?*Diagnostic) !?rules.Profile {
+        pub fn resolve(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, owned: *?rules.OwnedRule, failure: *Failure) !?rules.Profile {
             if (self.rule_file) |path| {
                 if (self.profile_name != null or self.custom()) return error.ConflictingProfileRule;
-                return try loadRuleFile(allocator, io, path, owned, diagnostic);
+                return try loadRuleFile(allocator, io, path, owned, failure);
             }
             if (self.custom()) {
                 if (self.profile_name != null) return error.ConflictingProfileRule;
@@ -311,7 +264,7 @@ pub const command = struct {
             }
             const name = self.profile_name orelse return null;
             return rules.load(allocator, .{ .profile = name }, owned, null) catch |err| {
-                if (diagnostic) |detail| detail.value = name;
+                failure.value = name;
                 return err;
             };
         }
@@ -342,15 +295,14 @@ pub const command = struct {
         io: std.Io,
         path: []const u8,
         owned: *?rules.OwnedRule,
-        diagnostic: ?*Diagnostic,
+        failure: *Failure,
     ) !rules.Profile {
-        errdefer if (diagnostic) |detail| {
-            detail.source = path;
-        };
-        const bytes = try readDocument(allocator, io, path, .rule_file, diagnostic);
+        errdefer failure.path = path;
+        const bytes = try readDocument(allocator, io, path, .rule_file, failure);
         defer allocator.free(bytes);
-        return rules.load(allocator, .{ .file = bytes }, owned, if (diagnostic) |detail| &detail.rule else null) catch |err| {
-            notePosition(diagnostic);
+        var document: definition.Diagnostic = .{};
+        return rules.load(allocator, .{ .file = bytes }, owned, &document) catch |err| {
+            noteDocument(&document, failure);
             return err;
         };
     }
@@ -360,29 +312,17 @@ pub const command = struct {
         io: std.Io,
         path: []const u8,
         owned: *?definition.Definition,
-        diagnostic: ?*Diagnostic,
+        failure: *Failure,
     ) !*const definition.Definition {
-        errdefer if (diagnostic) |detail| {
-            detail.source = path;
-        };
-        const bytes = try readDocument(allocator, io, path, .definition, diagnostic);
+        errdefer failure.path = path;
+        const bytes = try readDocument(allocator, io, path, .definition, failure);
         defer allocator.free(bytes);
-        owned.* = definition.parse(allocator, bytes, if (diagnostic) |detail| &detail.rule else null) catch |err| {
-            notePosition(diagnostic);
+        var document: definition.Diagnostic = .{};
+        owned.* = definition.parse(allocator, bytes, &document) catch |err| {
+            noteDocument(&document, failure);
             return err;
         };
         return &owned.*.?;
-    }
-
-    fn describeInput(failure: fasta.Failure, path: []const u8, diagnostic: ?*Diagnostic) void {
-        if (failure.input == null) return;
-        const detail = diagnostic orelse return;
-        detail.source = path;
-        detail.line = failure.line;
-        detail.column = failure.column;
-        detail.byte = failure.byte;
-        detail.cause = failure.cause;
-        detail.record = failure.record;
     }
 
     pub const Mode = enum { digest, inspection, set };
@@ -403,7 +343,7 @@ pub const command = struct {
         declarations: [2 * mods.MAX_DECLARATIONS + 1]definition.Declaration = undefined,
         declaration_count: usize = 0,
 
-        pub fn take(self: *SetOptions, arg: []const u8, args: *cli.Args, diagnostic: ?*Diagnostic) !void {
+        pub fn take(self: *SetOptions, arg: []const u8, args: *cli.Args, failure: *Failure) !void {
             if (try self.rule.take(arg, args)) return;
             if (std.mem.eql(u8, arg, "--missed")) {
                 if (self.missed != null) return error.RepeatedOption;
@@ -417,10 +357,8 @@ pub const command = struct {
             } else if (std.mem.eql(u8, arg, "--fixed") or std.mem.eql(u8, arg, "--variable")) {
                 const value = try args.requireValue();
                 if (self.declaration_count == self.declarations.len) {
-                    if (diagnostic) |detail| {
-                        detail.value = value;
-                        detail.rule.message = definition.modificationMessage(error.TooManyModifications);
-                    }
+                    failure.value = value;
+                    failure.message = definition.modificationMessage(error.TooManyModifications);
                     return error.TooManyModifications;
                 }
                 self.declarations[self.declaration_count] = .{ .kind = if (arg[2] == 'f') .fixed else .variable, .text = value };
@@ -465,20 +403,20 @@ pub const command = struct {
             io: std.Io,
             owned: *?definition.Definition,
             mode: Mode,
-            diagnostic: ?*Diagnostic,
+            failure: *Failure,
         ) !Request {
             if (mode == .inspection and (self.input != null or self.format != null or self.settingsGiven())) return error.SettingsWithExplain;
             const input_value = if (mode == .digest) self.input orelse return error.MissingInput else "";
             const format = self.format orelse .tsv;
             if (self.definition_path) |path| {
                 if (self.rule.given() or self.settingsGiven()) return error.ConflictingDefinition;
-                const parsed = try loadDefinition(allocator, io, path, owned, diagnostic);
+                const parsed = try loadDefinition(allocator, io, path, owned, failure);
                 if (mode == .digest) try digest.checkFormat(parsed, format);
                 return .{ .input = input_value, .definition = parsed, .format = format, .from_file = true };
             }
             var owned_rule: ?rules.OwnedRule = null;
             errdefer if (owned_rule) |*rule| rule.deinit();
-            const profile = try self.rule.resolve(allocator, io, &owned_rule, diagnostic) orelse return error.MissingDigest;
+            const profile = try self.rule.resolve(allocator, io, &owned_rule, failure) orelse return error.MissingDigest;
             var fault: definition.Fault = .{};
             owned.* = definition.init(.{
                 .rule = profile,
@@ -493,12 +431,10 @@ pub const command = struct {
                 .max_variable = self.max_variable,
                 .strict_sites = self.strict_sites,
             }, &fault) catch |err| {
-                if (diagnostic) |detail| {
-                    detail.value = fault.declaration;
-                    switch (err) {
-                        error.InvalidModification, error.InvalidComposition, error.UnknownModification, error.RepeatedModification, error.ConflictingFixedModifications, error.CappedFixedModification, error.TooManyModifications => detail.rule.message = fault.message,
-                        else => {},
-                    }
+                failure.value = fault.declaration;
+                switch (err) {
+                    error.InvalidModification, error.InvalidComposition, error.UnknownModification, error.RepeatedModification, error.ConflictingFixedModifications, error.CappedFixedModification, error.TooManyModifications => failure.message = fault.message,
+                    else => {},
                 }
                 return err;
             };
@@ -522,7 +458,7 @@ pub const command = struct {
         io: std.Io,
         path: []const u8,
         comptime kind: Document,
-        diagnostic: ?*Diagnostic,
+        failure: *Failure,
     ) (error{
         RuleFileOpenFailed,
         RuleFileReadFailed,
@@ -536,7 +472,7 @@ pub const command = struct {
             .definition => definition.MAX_BYTES,
         };
         const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-            if (diagnostic) |detail| detail.cause = err;
+            failure.cause = err;
             return if (kind == .rule_file) error.RuleFileOpenFailed else error.DefinitionFileOpenFailed;
         };
         defer file.close(io);
@@ -548,7 +484,7 @@ pub const command = struct {
             error.OutOfMemory => error.OutOfMemory,
             error.StreamTooLong => too_large,
             else => blk: {
-                if (diagnostic) |detail| detail.cause = file_reader.err;
+                failure.cause = file_reader.err;
                 break :blk if (kind == .rule_file) error.RuleFileReadFailed else error.DefinitionFileReadFailed;
             },
         };
@@ -557,11 +493,14 @@ pub const command = struct {
         return bytes;
     }
 
-    fn notePosition(diagnostic: ?*Diagnostic) void {
-        const detail = diagnostic orelse return;
-        detail.line = detail.rule.line;
-        detail.column = detail.rule.column;
-        detail.cause = detail.rule.cause;
+    fn noteDocument(document: *const definition.Diagnostic, failure: *Failure) void {
+        if (document.line != 0) failure.position = .{ .line = document.line, .column = document.column };
+        failure.cause = document.cause;
+        if (document.field()) |field| {
+            failure.field = .init(field);
+            failure.field.?.truncated = document.field_truncated;
+        }
+        failure.message = document.message;
     }
 
     fn parseMass(text: []const u8) error{InvalidMass}!mass.Window {
@@ -592,22 +531,20 @@ pub const digest_command = struct {
         io: std.Io,
         args: *cli.Args,
         writer: *std.Io.Writer,
-        diagnostic: ?*command.Diagnostic,
+        given: ?*Failure,
     ) !digest.Summary {
-        if (diagnostic) |detail| detail.* = .{};
+        var unused: Failure = .{};
+        const failure = given orelse &unused;
+        failure.* = .{};
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
 
         if (try args.help(writer, HELP_TEXT)) return .{};
 
         var set = command.SetOptions{};
-        while (args.next()) |arg| try set.take(arg, args, diagnostic);
-        const request = try set.finish(allocator, io, &owned_definition, .digest, diagnostic);
-        var failure: fasta.Failure = .{};
-        return digest.run(allocator, io, .{ .input = request.input, .definition = request.definition, .format = request.format }, writer, &failure) catch |err| {
-            command.describeFailure(failure, &.{.{ .path = request.input, .role = .target }}, diagnostic);
-            return err;
-        };
+        while (args.next()) |arg| try set.take(arg, args, failure);
+        const request = try set.finish(allocator, io, &owned_definition, .digest, failure);
+        return digest.run(allocator, io, .{ .input = request.input, .definition = request.definition, .format = request.format }, writer, failure);
     }
 
     const HELP_TEXT =
@@ -659,7 +596,6 @@ pub const digest_command = struct {
 // --- zpx rules ---
 
 pub const rules_command = struct {
-    const fasta = zpx.fasta;
     const rules = zpx.rules;
     const definition = zpx.definition;
 
@@ -668,17 +604,19 @@ pub const rules_command = struct {
         io: std.Io,
         args: *cli.Args,
         writer: *std.Io.Writer,
-        diagnostic: ?*command.Diagnostic,
+        given: ?*Failure,
     ) !void {
-        if (diagnostic) |detail| detail.* = .{};
+        var unused: Failure = .{};
+        const failure = given orelse &unused;
+        failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
         const request = args.next() orelse return error.MissingRulesMode;
         if (std.mem.eql(u8, request, "--list")) {
             try args.requireEnd();
             return rules.writeCatalog(writer);
         }
-        if (std.mem.eql(u8, request, "--explain")) return explain(allocator, io, args, writer, diagnostic);
-        if (std.mem.eql(u8, request, "--compare")) return compareRules(allocator, io, args, writer, diagnostic);
+        if (std.mem.eql(u8, request, "--explain")) return explain(allocator, io, args, writer, failure);
+        if (std.mem.eql(u8, request, "--compare")) return compareRules(allocator, io, args, writer, failure);
         if (request.len > 0 and request[0] == '-') return error.UnknownOption;
         return error.UnexpectedArgument;
     }
@@ -701,21 +639,21 @@ pub const rules_command = struct {
         "Profile names are case-sensitive: trypsin, not Trypsin.\n" ++
         "Output from a failed command may be partial and must be discarded.\n";
 
-    fn explain(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *std.Io.Writer, diagnostic: ?*command.Diagnostic) !void {
+    fn explain(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *std.Io.Writer, failure: *Failure) !void {
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
 
         const next = args.peek() orelse return error.MissingOptionValue;
         if (std.mem.startsWith(u8, next, "--")) {
-            const request = try command.parseInspection(allocator, io, args, &owned_definition, diagnostic);
+            const request = try command.parseInspection(allocator, io, args, &owned_definition, failure);
             return rules.writeExplanation(writer, request.definition.rule, if (request.from_file) request.definition else null);
         }
         const name = try args.requireValue();
         try args.requireEnd();
-        try rules.writeExplanation(writer, try resolve(name, diagnostic), null);
+        try rules.writeExplanation(writer, try resolve(name, failure), null);
     }
 
-    fn compareRules(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *std.Io.Writer, diagnostic: ?*command.Diagnostic) !void {
+    fn compareRules(allocator: std.mem.Allocator, io: std.Io, args: *cli.Args, writer: *std.Io.Writer, failure: *Failure) !void {
         var owned: [2]?rules.OwnedRule = .{ null, null };
         defer for (&owned) |*slot| {
             if (slot.*) |*rule| rule.deinit();
@@ -724,9 +662,9 @@ pub const rules_command = struct {
         for (&profiles, &owned) |*profile, *slot| {
             const text = args.next() orelse return error.MissingComparedRules;
             profile.* = if (std.mem.endsWith(u8, text, ".json"))
-                try command.loadRuleFile(allocator, io, text, slot, diagnostic)
+                try command.loadRuleFile(allocator, io, text, slot, failure)
             else
-                try resolve(text, diagnostic);
+                try resolve(text, failure);
         }
 
         var input: ?[]const u8 = null;
@@ -743,16 +681,12 @@ pub const rules_command = struct {
             }
         }
         const path = input orelse return error.MissingInput;
-        var failure: fasta.Failure = .{};
-        _ = rules.compare(allocator, io, .{ .input = path, .first = profiles[0], .second = profiles[1], .format = format orelse .tsv }, writer, &failure) catch |err| {
-            command.describeFailure(failure, &.{.{ .path = path, .role = .target }}, diagnostic);
-            return err;
-        };
+        _ = try rules.compare(allocator, io, .{ .input = path, .first = profiles[0], .second = profiles[1], .format = format orelse .tsv }, writer, failure);
     }
 
-    fn resolve(name: []const u8, diagnostic: ?*command.Diagnostic) !rules.Profile {
+    fn resolve(name: []const u8, failure: *Failure) !rules.Profile {
         return rules.resolve(name) catch |err| {
-            if (diagnostic) |detail| detail.value = name;
+            failure.value = name;
             return err;
         };
     }
@@ -773,31 +707,32 @@ pub const decoy_command = struct {
         args: *cli.Args,
         scratch_parent: []const u8,
         writer: *std.Io.Writer,
-        diagnostic: ?*command.Diagnostic,
+        given: ?*Failure,
     ) !void {
-        if (diagnostic) |detail| detail.* = .{};
+        var unused: Failure = .{};
+        const failure = given orelse &unused;
+        failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
 
         var owned_rule: ?rules.OwnedRule = null;
         defer if (owned_rule) |*rule| rule.deinit();
-        const request = try parse(allocator, io, args, &owned_rule, diagnostic);
+        const request = try parse(allocator, io, args, &owned_rule, failure);
 
         var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, request.in_memory));
         defer scratch.deinit();
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
-        const set = if (request.overlap) |path| try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic) else null;
+        const set = if (request.overlap) |path| try command.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
         const entrapment_tag = if (request.options.entrapment) |entrapment| entrapment.tag else null;
         const tags = [_][]const u8{ request.options.tag, entrapment_tag orelse "" };
         for (tags[0..if (entrapment_tag != null) 2 else 1]) |tag| {
             decoy.checkTag(tag) catch |err| {
-                if (diagnostic) |detail| detail.value = tag;
+                failure.value = tag;
                 return err;
             };
         }
 
-        var failure: fasta.Failure = .{};
         var report: std.Io.Writer.Allocating = .init(allocator);
         defer report.deinit();
         const job = decoy.Request{
@@ -808,14 +743,8 @@ pub const decoy_command = struct {
             .overlap_path = request.overlap,
             .scratch = &scratch,
         };
-        _ = decoy.run(allocator, io, job, .{ .data = writer, .report = if (request.report != null) &report.writer else null }, &failure) catch |err| {
-            if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, request.inputs.items(), diagnostic);
-            if (err == error.TaggedInput) if (diagnostic) |detail| {
-                detail.value = failure.tag orelse request.options.tag;
-            };
-            return err;
-        };
-        if (request.report) |path| try writeReportFile(io, path, report.written(), diagnostic);
+        _ = try decoy.run(allocator, io, job, .{ .data = writer, .report = if (request.report != null) &report.writer else null }, failure);
+        if (request.report) |path| try writeReportFile(io, path, report.written(), failure);
     }
 
     const HELP_TEXT =
@@ -861,12 +790,9 @@ pub const decoy_command = struct {
         in_memory: bool = false,
     };
 
-    fn writeReportFile(io: std.Io, path: []const u8, report: []const u8, diagnostic: ?*command.Diagnostic) !void {
+    fn writeReportFile(io: std.Io, path: []const u8, report: []const u8, failure: *Failure) !void {
         std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = report }) catch |err| {
-            if (diagnostic) |detail| {
-                detail.source = path;
-                detail.cause = err;
-            }
+            failure.* = .{ .path = path, .cause = err };
             return error.ReportWriteFailed;
         };
     }
@@ -876,7 +802,7 @@ pub const decoy_command = struct {
         io: std.Io,
         args: *cli.Args,
         owned_rule: *?rules.OwnedRule,
-        diagnostic: ?*command.Diagnostic,
+        failure: *Failure,
     ) !Request {
         var targets: usize = 0;
         var method: ?std.meta.Tag(decoy.Method) = null;
@@ -970,7 +896,7 @@ pub const decoy_command = struct {
         var request: Request = .{ .options = undefined, .order = chosen_order, .report = report, .overlap = overlap_path, .inputs = job_inputs, .in_memory = in_memory };
         if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
-        const profile = try rule.resolve(allocator, io, owned_rule, diagnostic);
+        const profile = try rule.resolve(allocator, io, owned_rule, failure);
 
         var options: decoy.Options = .{ .method = switch (chosen) {
             .reverse => .{ .reverse = .{ .keep_initiator = keep_initiator } },
@@ -997,7 +923,6 @@ pub const check_command = struct {
     const decoy = zpx.decoy;
     const definition = zpx.definition;
     const fasta = zpx.fasta;
-    const overlap = zpx.overlap;
     const spill = zpx.spill;
 
     pub fn run(
@@ -1006,9 +931,11 @@ pub const check_command = struct {
         args: *cli.Args,
         scratch_parent: []const u8,
         writer: *std.Io.Writer,
-        diagnostic: ?*command.Diagnostic,
+        given: ?*Failure,
     ) !bool {
-        if (diagnostic) |detail| detail.* = .{};
+        var unused: Failure = .{};
+        const failure = given orelse &unused;
+        failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return true;
 
         var job_inputs: fasta.Inputs = .{};
@@ -1023,7 +950,7 @@ pub const check_command = struct {
             if (std.mem.eql(u8, arg, "--tag")) {
                 const tag = try args.requireValue();
                 decoy.checkTag(tag) catch |err| {
-                    if (diagnostic) |detail| detail.value = tag;
+                    failure.value = tag;
                     return err;
                 };
                 try tags.append(allocator, tag);
@@ -1031,7 +958,7 @@ pub const check_command = struct {
                 if (decoy_tag != null) return error.RepeatedOption;
                 const tag = try args.requireValue();
                 decoy.checkTag(tag) catch |err| {
-                    if (diagnostic) |detail| detail.value = tag;
+                    failure.value = tag;
                     return err;
                 };
                 decoy_tag = tag;
@@ -1056,14 +983,10 @@ pub const check_command = struct {
         defer scratch.deinit();
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
-        const set = if (definition_path) |path| try command.loadDefinition(allocator, io, path, &owned_definition, diagnostic) else null;
+        const set = if (definition_path) |path| try command.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
-        var failure: fasta.Failure = .{};
         const request = check.Request{ .inputs = &job_inputs, .extra_tags = tags.items, .decoy_tag = decoy_tag, .definition = set, .scratch = &scratch };
-        const summary = check.run(allocator, io, request, writer, &failure) catch |err| {
-            if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, job_inputs.items(), diagnostic);
-            return err;
-        };
+        const summary = try check.run(allocator, io, request, writer, failure);
         return summary.valid();
     }
 
@@ -1092,9 +1015,11 @@ pub const mods_command = struct {
         _: std.Io,
         args: *cli.Args,
         writer: *std.Io.Writer,
-        diagnostic: ?*command.Diagnostic,
+        given: ?*Failure,
     ) !void {
-        if (diagnostic) |detail| detail.* = .{};
+        var unused: Failure = .{};
+        const failure = given orelse &unused;
+        failure.* = .{};
         const Mode = enum { list, explain, mass };
         var mode: ?Mode = null;
         var explained: []const u8 = "";
@@ -1115,21 +1040,21 @@ pub const mods_command = struct {
                 mode = .mass;
                 const value = try args.requireValue();
                 target = mass.parseSignedDaltons(value) catch {
-                    if (diagnostic) |detail| detail.value = value;
+                    failure.value = value;
                     return error.InvalidDaltons;
                 };
             } else if (std.mem.eql(u8, arg, "--tolerance")) {
                 if (tolerance != null) return error.RepeatedOption;
                 const value = try args.requireValue();
                 tolerance = mass.parseDaltons(value) catch {
-                    if (diagnostic) |detail| detail.value = value;
+                    failure.value = value;
                     return error.InvalidDaltons;
                 };
             } else if (std.mem.eql(u8, arg, "--combinations")) {
                 if (combinations != null) return error.RepeatedOption;
                 const value = try args.requireValue();
                 combinations = if (std.mem.eql(u8, value, "1")) 1 else if (std.mem.eql(u8, value, "2")) 2 else {
-                    if (diagnostic) |detail| detail.value = value;
+                    failure.value = value;
                     return error.InvalidCombinations;
                 };
             } else if (arg.len > 0 and arg[0] == '-') {
@@ -1143,9 +1068,7 @@ pub const mods_command = struct {
         switch (chosen) {
             .list => try mods.writeTable(writer),
             .explain => mods.writeExplanation(writer, explained) catch |err| {
-                if (err != error.WriteFailed) if (diagnostic) |detail| {
-                    detail.value = explained;
-                };
+                if (err != error.WriteFailed) failure.value = explained;
                 return err;
             },
             .mass => try mods.writeMatches(allocator, writer, target, tolerance orelse mods.DEFAULT_TOLERANCE, (combinations orelse 1) == 2),
@@ -1180,9 +1103,11 @@ pub const space_command = struct {
         args: *cli.Args,
         scratch_parent: []const u8,
         writer: *std.Io.Writer,
-        diagnostic: ?*command.Diagnostic,
+        given: ?*Failure,
     ) !void {
-        if (diagnostic) |detail| detail.* = .{};
+        var unused: Failure = .{};
+        const failure = given orelse &unused;
+        failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
 
         var owned_definition: ?definition.Definition = null;
@@ -1190,16 +1115,15 @@ pub const space_command = struct {
         var request: Request = .{};
         var set = command.SetOptions{};
         while (args.next()) |arg| {
-            if (!try request.take(arg, args)) try set.take(arg, args, diagnostic);
+            if (!try request.take(arg, args)) try set.take(arg, args, failure);
         }
-        _ = try set.finish(allocator, io, &owned_definition, .set, diagnostic);
+        _ = try set.finish(allocator, io, &owned_definition, .set, failure);
 
         if (request.targets == 0) return error.MissingInput;
         if (request.inputs.standardInputs() > 1) return error.RepeatedStandardInput;
 
         var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, request.in_memory));
         defer scratch.deinit();
-        var failure: fasta.Failure = .{};
         const job = space.Request{
             .inputs = &request.inputs,
             .definition = &owned_definition.?,
@@ -1208,11 +1132,8 @@ pub const space_command = struct {
             .format = request.format orelse .tsv,
             .scratch = &scratch,
         };
-        _ = space.run(allocator, io, job, writer, &failure) catch |err| {
-            if (err == error.ScratchFailed) command.describeScratch(&scratch, diagnostic) else command.describeFailure(failure, request.inputs.items(), diagnostic);
-            if (err == error.StatedInDefinition) if (diagnostic) |detail| {
-                detail.value = if (request.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
-            };
+        _ = space.run(allocator, io, job, writer, failure) catch |err| {
+            if (err == error.StatedInDefinition) failure.value = if (request.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
             return err;
         };
     }
@@ -1477,8 +1398,9 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
 test "[cli] - [decoy]: the command's defaults are the library's" {
     const zpx_decoy = zpx.decoy;
     var owned: ?zpx.rules.OwnedRule = null;
+    var failure: Failure = .{};
     var plain_args = cli.Args.init(&.{"tests/data/decoy.fa"});
-    const plain = (try decoy_command.parse(std.testing.allocator, std.testing.io, &plain_args, &owned, null)).options;
+    const plain = (try decoy_command.parse(std.testing.allocator, std.testing.io, &plain_args, &owned, &failure)).options;
     const defaults = zpx_decoy.Options{};
     try std.testing.expectEqual(std.meta.activeTag(defaults.method), std.meta.activeTag(plain.method));
     try std.testing.expectEqual(defaults.method.keepsInitiator(), plain.method.keepsInitiator());
@@ -1487,7 +1409,7 @@ test "[cli] - [decoy]: the command's defaults are the library's" {
     try std.testing.expectEqual(defaults.contaminant_decoys, plain.contaminant_decoys);
     try std.testing.expectEqual(null, plain.entrapment);
     var entrapment_args = cli.Args.init(&.{ "tests/data/decoy.fa", "--entrapment-copies", "1", "--digest", "trypsin" });
-    const entrapment = (try decoy_command.parse(std.testing.allocator, std.testing.io, &entrapment_args, &owned, null)).options.entrapment.?;
+    const entrapment = (try decoy_command.parse(std.testing.allocator, std.testing.io, &entrapment_args, &owned, &failure)).options.entrapment.?;
     const library = zpx_decoy.Entrapment{ .copies = 1, .rule = entrapment.rule };
     try std.testing.expectEqualStrings(library.tag, entrapment.tag);
     try std.testing.expectEqual(library.seed, entrapment.seed);

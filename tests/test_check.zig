@@ -5,10 +5,10 @@ const std = @import("std");
 const check = @import("zpx").check;
 const check_command = @import("main").check_command;
 const cli = @import("main").cli;
-const command = @import("main").command;
 const decoy = @import("zpx").decoy;
 const definition = @import("zpx").definition;
 const digest = @import("zpx").digest;
+const Failure = @import("zpx").failure.Failure;
 const fasta = @import("zpx").fasta;
 const overlap = @import("zpx").overlap;
 const rules = @import("zpx").rules;
@@ -70,7 +70,7 @@ fn checkRecords(allocator: std.mem.Allocator, directory: std.Io.Dir, set: *const
     defer scratch.deinit();
     var report: std.Io.Writer.Allocating = .init(allocator);
     defer report.deinit();
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     const summary = try check.run(allocator, io, .{ .inputs = &job_inputs, .decoy_tag = "rev_", .definition = set, .scratch = &scratch }, &report.writer, &failure);
     return .{ .summary = summary, .report = try std.json.parseFromSlice(ReportParts, allocator, report.written(), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) };
 }
@@ -221,12 +221,12 @@ test "[property] - [check]: record order leaves every count unchanged" {
 fn runCheck(args: []const []const u8, buffer: []u8) !struct { valid: bool, output: []const u8 } {
     var cursor = cli.Args.init(args);
     var writer = std.Io.Writer.fixed(buffer);
-    var diagnostic: command.Diagnostic = .{};
+    var failure: Failure = .{};
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(parent);
-    const valid = try check_command.run(std.testing.allocator, std.testing.io, &cursor, parent, &writer, &diagnostic);
+    const valid = try check_command.run(std.testing.allocator, std.testing.io, &cursor, parent, &writer, &failure);
     return .{ .valid = valid, .output = writer.buffered() };
 }
 
@@ -255,7 +255,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 3, .max = 30 } }, null);
     var scratch = spill.Scratch.init(allocator, io, .memory);
     defer scratch.deinit();
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
 
     var written: std.Io.Writer.Allocating = .init(allocator);
     defer written.deinit();
@@ -326,7 +326,7 @@ test "[unit] - [check]: notes each input that starts with a byte-order mark, and
     defer scratch.deinit();
     var report: std.Io.Writer.Allocating = .init(allocator);
     defer report.deinit();
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     const summary = try check.run(allocator, io, .{ .inputs = &job_inputs, .scratch = &scratch }, &report.writer, &failure);
     try std.testing.expect(summary.valid());
     try std.testing.expectEqual(check.RoleCounts{ .records = 2, .residues = 6 }, summary.roles.get(.target));
@@ -345,13 +345,34 @@ test "[failure] - [check]: refuses an invalid extra tag and standard input twice
     defer spill_area.deinit();
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
     const one = try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .decoy_tag = "", .scratch = &spill_area }, &writer, &failure));
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{""}, .scratch = &spill_area }, &writer, &failure));
     const stdin = fasta.Input{ .path = "-", .role = .target };
     const twice = try fasta.Inputs.init(&.{ stdin, stdin });
     try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, .{ .inputs = &twice, .scratch = &spill_area }, &writer, &failure));
+}
+
+test "[failure] - [check]: a scratch parent that cannot be opened is named with the system's cause" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    for (0..2200) |index| try text.writer.print(">P{d}\n{s}\n", .{ index, "ACDEFGHIKL" ** 100 });
+    try directory.dir.writeFile(io, .{ .sub_path = "repeated.fa", .data = text.written() });
+    const path = try directory.dir.realPathFileAlloc(io, "repeated.fa", allocator);
+    defer allocator.free(path);
+    const job_inputs = try fasta.Inputs.init(&.{.{ .path = path, .role = .target }});
+    var scratch = spill.Scratch.init(allocator, io, .{ .disk = "/nonexistent/zpx-scratch-parent" });
+    defer scratch.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var failure: Failure = .{};
+    try std.testing.expectError(error.ScratchFailed, check.run(allocator, io, .{ .inputs = &job_inputs, .scratch = &scratch }, &discard.writer, &failure));
+    try std.testing.expectEqualStrings("/nonexistent/zpx-scratch-parent", failure.path.?);
+    try std.testing.expectEqual(error.FileNotFound, failure.cause.?);
 }
 
 test "[edge] - [check]: a repeated extra tag is accepted at the cap, and a 17th distinct tag is refused" {
@@ -363,7 +384,7 @@ test "[edge] - [check]: a repeated extra tag is accepted at the cap, and a 17th 
     for (&names, &tags, 0..) |*name, *tag, index| tag.* = std.fmt.bufPrint(name, "t{d}_", .{index}) catch unreachable;
     const one = try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var failure: fasta.Failure = .{};
+    var failure: Failure = .{};
 
     var at_cap = tags;
     at_cap[16] = tags[5];
@@ -468,28 +489,4 @@ test "[property] - [check]: two reads of path inputs count the duplicates a naiv
         try std.testing.expectEqual(@as(u64, naiveDuplicates(names.items)), counts.identifiers);
         try std.testing.expectEqual(@as(u64, naiveDuplicates(sequences.items)), counts.sequences);
     }
-}
-
-test "[failure] - [command]: a scratch directory's path in a diagnostic outlives the scratch" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(parent);
-    var diagnostic: command.Diagnostic = .{};
-    var made: [std.fs.max_path_bytes]u8 = undefined;
-    var made_len: usize = 0;
-    {
-        var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .{ .disk = parent });
-        defer scratch.deinit();
-        var sorter = spill.Sorter.init(std.testing.allocator, &scratch);
-        defer sorter.deinit();
-        sorter.capacity = 1;
-        try sorter.add(&.{"a"}, &.{});
-        try sorter.add(&.{"b"}, &.{});
-        @memcpy(made[0..scratch.path.len], scratch.path);
-        made_len = scratch.path.len;
-        command.describeScratch(&scratch, &diagnostic);
-    }
-    try std.testing.expect(std.mem.startsWith(u8, made[0..made_len], parent));
-    try std.testing.expectEqualStrings(made[0..made_len], diagnostic.source.?);
 }

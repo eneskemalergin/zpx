@@ -8,7 +8,7 @@
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
 //! line; it returns the plan's or the build's counts, and when it stops at a record names it in
-//! its `fasta.Failure`.
+//! its `Failure`.
 
 const std = @import("std");
 
@@ -16,6 +16,7 @@ const mods = @import("mods.zig");
 const digest = @import("digest.zig");
 const definition = @import("definition.zig");
 const fasta = @import("fasta.zig");
+const Failure = @import("failure.zig").Failure;
 const overlap = @import("overlap.zig");
 const mass = @import("mass.zig");
 const rules = @import("rules.zig");
@@ -3284,7 +3285,14 @@ pub const Request = struct {
 
 pub const Summary = union(enum) { plan: Plan, built: Built };
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *fasta.Failure) !Summary {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
+    return runJob(allocator, io, request, writer, failure) catch |err| {
+        if (err == error.ScratchFailed) request.scratch.describe(failure);
+        return err;
+    };
+}
+
+fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
     const job_inputs = request.inputs;
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
     const given = request.definition;
@@ -3302,14 +3310,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *
         var opened = try fasta.open(allocator, io, job_inputs, index, .strict, null, failure);
         defer opened.deinit();
         built.add(&opened.reader, input.role) catch |err| {
-            failure.* = opened.stopped(index, err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.SpaceTooLarge or err == error.PeptideTooLong);
+            failure.* = opened.stopped(err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.SpaceTooLarge or err == error.PeptideTooLong);
             return err;
         };
     }
     return writeOutput(&built, request.format, writer) catch |err| {
         if (built.stopped) |index| {
             const stored = built.record(index) catch return err;
-            failure.* = .{ .input = stored.input, .record = stored.ordinal };
+            failure.* = .{ .path = job_inputs.items()[stored.input].path, .record = stored.ordinal };
         }
         return err;
     };

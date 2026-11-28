@@ -1,11 +1,20 @@
-//! Every failure a job or the command line can end with: its code, the fault it is, and its text.
+//! Every failure a job or the command line can end with: what it is, where, and how it prints.
 //!
-//! A code, `fault.reason`, names one kind of problem; several errors may share one, each with its
-//! own text. The fault decides the exit status: 2 for argument syntax and settings, 1 for input,
-//! limits, the system, and zpx's own defects. Every error a command can return has one row, so no
-//! failure prints as a bare error name.
+//! - Catalog: a code, `fault.reason`, names one kind of problem; several errors may share one,
+//!   each with its own text. The fault decides the exit status: 2 for argument syntax and
+//!   settings, 1 for input, limits, the system, and zpx's own defects. Every error a command can
+//!   return has one row, so no failure prints as a bare error name.
+//! - Failure: the facts of the one failure a job stops on, each filled once by the layer that
+//!   knows it: the path and value it was given, the reader's position and byte, the record it was
+//!   on (counted from 0), a document's field and message, and the system's cause. For a scratch
+//!   failure the path is the parent given, and `made` the name of the directory zpx made in it.
+//!   A path and a value borrow from the request, which outlives the job; a field is copied, at
+//!   most 128 bytes. A `Failure` takes at most 256 bytes, owned by the caller, and nothing in
+//!   filling or writing it allocates. `write` prints the error's text and each fact it holds.
 
 const std = @import("std");
+
+// --- Catalog ---
 
 pub const Fault = enum { usage, settings, input, limit, system, internal };
 
@@ -205,6 +214,60 @@ const ROWS = [_]struct { anyerror, Code, []const u8 }{
     .{ error.GroupPastMemory, .@"internal.call-order", "internal error: a call out of order" },
 };
 
+// --- Failure ---
+
+pub const Position = struct { line: u64, column: u64 };
+
+pub const Text = struct {
+    bytes: [CAPACITY]u8 = undefined,
+    len: u8 = 0,
+    truncated: bool = false,
+
+    pub const CAPACITY = 128;
+
+    pub fn init(given: []const u8) Text {
+        const len = @min(given.len, CAPACITY);
+        var result: Text = .{ .len = @intCast(len), .truncated = given.len > CAPACITY };
+        @memcpy(result.bytes[0..len], given[0..len]);
+        return result;
+    }
+
+    pub fn slice(self: *const Text) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+pub const Failure = struct {
+    path: ?[]const u8 = null,
+    made: ?[20]u8 = null,
+    value: ?[]const u8 = null,
+    position: ?Position = null,
+    byte: ?u8 = null,
+    record: ?u64 = null,
+    field: ?Text = null,
+    message: ?[]const u8 = null,
+    cause: ?anyerror = null,
+
+    pub fn write(self: *const Failure, err: anyerror, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const text = if (describe(err)) |described| described.text else @errorName(err);
+        try writer.print("error: {s}", .{text});
+        if (self.value) |value| try writer.print(": \"{f}\"", .{std.zig.fmtString(value)});
+        try writer.writeByte('\n');
+        if (self.path) |path| {
+            try writer.print("  source: \"{f}", .{std.zig.fmtString(path)});
+            if (self.made) |*name| try writer.print("{s}{s}", .{ if (path.len == 0 or path[path.len - 1] == '/') "" else "/", name });
+            try writer.writeByte('"');
+            if (self.position) |at| try writer.print(":{d}:{d}", .{ at.line, at.column });
+            try writer.writeByte('\n');
+        }
+        if (self.byte) |byte| try writer.print("  byte: 0x{x:0>2}\n", .{byte});
+        if (self.record) |record| try writer.print("  record: {d}\n", .{record});
+        if (self.field) |*field| try writer.print("  field: \"{f}\"{s}\n", .{ std.zig.fmtString(field.slice()), if (field.truncated) " (truncated)" else "" });
+        if (self.message) |message| try writer.print("  detail: {s}\n", .{message});
+        if (self.cause) |cause| try writer.print("  cause: {s}\n", .{@errorName(cause)});
+    }
+};
+
 // --- Tests ---
 
 test "[unit] - [failures]: every code has a row, no error two, and each fault its exit status" {
@@ -222,4 +285,41 @@ test "[unit] - [failures]: every code has a row, no error two, and each fault it
     try std.testing.expectEqual(@as(u8, 2), exitStatus(Code.@"settings.choice".fault()));
     try std.testing.expectEqual(@as(u8, 2), exitStatus(Code.@"usage.stdin".fault()));
     try std.testing.expectEqual(@as(?Description, null), describe(error.MissingExecutableArgument));
+}
+
+test "[unit] - [failures]: a failure writes its text, then each fact it holds on its own line" {
+    var buffer: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const full: Failure = .{
+        .path = "in put.fa",
+        .value = "x\"y",
+        .position = .{ .line = 4, .column = 2 },
+        .byte = 0x01,
+        .record = 3,
+        .field = Text.init("rule.after"),
+        .message = "expects letters",
+        .cause = error.FileNotFound,
+    };
+    try full.write(error.UnknownOption, &writer);
+    try std.testing.expectEqualStrings(
+        "error: unknown option: \"x\\\"y\"\n  source: \"in put.fa\":4:2\n  byte: 0x01\n  record: 3\n" ++
+            "  field: \"rule.after\"\n  detail: expects letters\n  cause: FileNotFound\n",
+        writer.buffered(),
+    );
+
+    for ([_][]const u8{ "/var/tmp", "/var/tmp/" }) |parent| {
+        writer = std.Io.Writer.fixed(&buffer);
+        const scratch: Failure = .{ .path = parent, .made = "zpx-0123456789abcdef".*, .cause = error.AccessDenied };
+        try scratch.write(error.ScratchFailed, &writer);
+        try std.testing.expectEqualStrings("error: scratch directory failed\n  source: \"/var/tmp/zpx-0123456789abcdef\"\n  cause: AccessDenied\n", writer.buffered());
+    }
+
+    writer = std.Io.Writer.fixed(&buffer);
+    const long: Failure = .{ .field = Text.init("a" ** 130) };
+    try long.write(error.MissingExecutableArgument, &writer);
+    try std.testing.expectEqualStrings("error: MissingExecutableArgument\n  field: \"" ++ "a" ** 128 ++ "\" (truncated)\n", writer.buffered());
+}
+
+test "[unit] - [failures]: a failure is fixed memory, at most 256 bytes" {
+    try std.testing.expect(@sizeOf(Failure) <= 256);
 }

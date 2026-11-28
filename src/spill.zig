@@ -6,9 +6,12 @@
 //!   outgrows a buffer goes to a scratch directory, or in memory mode to a run held in memory, and
 //!   records that fit one buffer never leave it. Sorted records come out by key bytes, then value
 //!   bytes: one total order, so output never depends on the buffer size, the fan-in, or the place.
-//!   The scratch directory is removed when its owner is deinitialized.
+//!   The scratch directory is removed when its owner is deinitialized. The first scratch failure
+//!   keeps its cause, and `describe` gives it with the parent and the name of the directory made.
 
 const std = @import("std");
+
+const Failure = @import("failure.zig").Failure;
 
 // --- Sorting ---
 
@@ -204,18 +207,14 @@ pub const Scratch = struct {
     dir: ?std.Io.Dir = null,
     parent: ?std.Io.Dir = null,
     name: [20]u8 = undefined,
-    path: []const u8 = &.{},
-    owned_path: ?[]u8 = null,
+    created: bool = false,
     memory_runs: std.ArrayList(std.ArrayList(u8)) = .empty,
     files: std.ArrayList(bool) = .empty,
     written: u64 = 0,
     cause: ?anyerror = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, place: Place) Scratch {
-        return .{ .allocator = allocator, .io = io, .place = place, .path = switch (place) {
-            .disk => |parent| parent,
-            .memory => "",
-        } };
+        return .{ .allocator = allocator, .io = io, .place = place };
     }
 
     pub fn deinit(self: *Scratch) void {
@@ -232,8 +231,18 @@ pub const Scratch = struct {
         }
         if (self.parent) |parent| parent.close(self.io);
         self.files.deinit(self.allocator);
-        if (self.owned_path) |path| self.allocator.free(path);
         self.* = undefined;
+    }
+
+    pub fn describe(self: *const Scratch, failure: *Failure) void {
+        failure.* = .{
+            .path = switch (self.place) {
+                .disk => |parent| parent,
+                .memory => null,
+            },
+            .made = if (self.created) self.name else null,
+            .cause = self.cause,
+        };
     }
 
     fn fail(self: *Scratch, err: anyerror) error{ScratchFailed} {
@@ -254,8 +263,7 @@ pub const Scratch = struct {
         const parent = std.Io.Dir.cwd().openDir(io, self.place.disk, .{}) catch |err| return self.fail(err);
         self.parent = parent;
         parent.createDir(io, &self.name, .default_dir) catch |err| return self.fail(err);
-        self.owned_path = try std.fs.path.join(self.allocator, &.{ self.place.disk, &self.name });
-        self.path = self.owned_path.?;
+        self.created = true;
         self.dir = parent.openDir(io, &self.name, .{}) catch |err| {
             parent.deleteDir(io, &self.name) catch {};
             return self.fail(err);
@@ -2320,8 +2328,41 @@ test "[failure] - [spill]: an unusable scratch parent fails with its path and ca
     sorter.capacity = 1;
     try sorter.add(&.{"a"}, &.{});
     try std.testing.expectError(error.ScratchFailed, sorter.add(&.{"b"}, &.{}));
-    try std.testing.expectEqualStrings("/nonexistent/zpx-scratch-parent", scratch.path);
-    try std.testing.expectEqual(error.FileNotFound, scratch.cause.?);
+    var failure: Failure = .{};
+    scratch.describe(&failure);
+    try std.testing.expectEqualStrings("/nonexistent/zpx-scratch-parent", failure.path.?);
+    try std.testing.expectEqual(@as(?[20]u8, null), failure.made);
+    try std.testing.expectEqual(error.FileNotFound, failure.cause.?);
+}
+
+test "[failure] - [spill]: a failure names the scratch directory it made, after the scratch is gone" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(parent);
+    var failure: Failure = .{};
+    var made: [20]u8 = undefined;
+    {
+        var scratch = Scratch.init(allocator, std.testing.io, .{ .disk = parent });
+        defer scratch.deinit();
+        var sorter = Sorter.init(allocator, &scratch);
+        defer sorter.deinit();
+        sorter.capacity = 1;
+        try sorter.add(&.{"a"}, &.{});
+        try sorter.add(&.{"b"}, &.{});
+        var entries = directory.dir.iterate();
+        const entry = (try entries.next(std.testing.io)).?;
+        try std.testing.expectEqual(made.len, entry.name.len);
+        @memcpy(&made, entry.name);
+        scratch.describe(&failure);
+    }
+    var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try failure.write(error.ScratchFailed, &writer);
+    const expected = try std.fmt.allocPrint(allocator, "error: scratch directory failed\n  source: \"{s}/{s}\"\n", .{ parent, &made });
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, writer.buffered());
 }
 
 const OrderState = struct {
