@@ -2,9 +2,10 @@
 //! an exit status.
 //!
 //! - Main: the executable's root. It makes buffered writers for standard output (64 KiB, written
-//!   at the file's current offset) and standard error, calls `cli.run` with the arguments and
-//!   `TMPDIR`, flushes, and exits with the status `run` gives: 0 success, 1 failure, 2 usage
-//!   error, 3 when `check` logs a problem, 141 when the reader closes standard output early.
+//!   at the file's current offset) and standard error, calls `cli.run` with the arguments,
+//!   `TMPDIR`, and where the output's writer keeps the system's cause of a failed write, flushes,
+//!   and exits with the status `run` gives: 0 success, 1 failure, 2 usage error, 3 when `check`
+//!   logs a problem, 141 when the reader closes standard output early.
 //! - Command line (`cli`): `run` takes the scratch parent from `TMPDIR` (`/var/tmp` when it is
 //!   unset or empty), runs the command the first argument names, and prints the failure a job
 //!   stopped on as its line; the library's catalog (`zpx.failure`) gives each error its text and
@@ -37,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
     var stderr_buffer: [4096]u8 = undefined;
     var stderr_writer = std.Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
 
-    var exit_code = cli.run(init.gpa, init.io, args[1..], init.environ_map.get("TMPDIR"), &stdout_writer.interface, &stderr_writer.interface);
+    var exit_code = cli.run(init.gpa, init.io, args[1..], init.environ_map.get("TMPDIR"), &stdout_writer.interface, &stdout_writer.err, &stderr_writer.interface);
     const flushed = if (stdout_writer.interface.flush()) true else |_| false;
     if (stdout_writer.err) |err| if (err == error.BrokenPipe) std.process.exit(@intFromEnum(cli.Status.closed));
     if (!flushed) {
@@ -100,10 +101,11 @@ pub const cli = struct {
         args: []const []const u8,
         tmpdir: ?[]const u8,
         stdout: *std.Io.Writer,
+        stdout_error: ?*const ?std.Io.File.Writer.Error,
         stderr: *std.Io.Writer,
     ) Status {
         var cursor = Args.init(args);
-        return dispatch(allocator, io, &cursor, scratchParent(tmpdir), stdout, stderr) catch .failure;
+        return dispatch(allocator, io, &cursor, scratchParent(tmpdir), stdout, stdout_error, stderr) catch .failure;
     }
 
     fn dispatch(
@@ -112,6 +114,7 @@ pub const cli = struct {
         args: *Args,
         scratch_parent: []const u8,
         stdout: *std.Io.Writer,
+        stdout_error: ?*const ?std.Io.File.Writer.Error,
         stderr: *std.Io.Writer,
     ) !Status {
         const first = args.next() orelse {
@@ -136,6 +139,9 @@ pub const cli = struct {
                 const spills = @typeInfo(@TypeOf(entry[1])).@"fn".params.len == 6;
                 const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &failure) else entry[1](allocator, io, args, stdout, &failure)) catch |err| {
                     if (failure.value == null and namesArgument(err)) failure.value = args.last;
+                    if (err == error.WriteFailed and failure.cause == null) if (stdout_error) |cause| if (cause.*) |found| {
+                        failure.cause = found;
+                    };
                     try failure.write(err, stderr);
                     return exitStatus(err);
                 };
@@ -208,14 +214,6 @@ pub const cli = struct {
 
         pub fn requireEnd(self: *Args) Error!void {
             if (self.next() != null) return error.UnexpectedArgument;
-        }
-
-        pub fn valueAfter(self: *const Args, name: []const u8) ?[]const u8 {
-            var found: ?[]const u8 = null;
-            for (self.values[0..self.values.len -| 1], 1..) |arg, after| {
-                if (std.mem.eql(u8, arg, name)) found = self.values[after];
-            }
-            return found;
         }
     };
 
@@ -367,6 +365,32 @@ pub const cli = struct {
         return FieldOf(@FieldType(T, path[0..dot]), path[dot + 1 ..]);
     }
 
+    pub const Given = struct { name: []const u8, value: ?[]const u8 };
+
+    pub fn nextGiven(comptime options: []const Option, args: []const []const u8, index: *usize) ?Given {
+        while (index.* < args.len) {
+            const name = args[index.*];
+            index.* += 1;
+            const takes = inline for (options) |option| {
+                if (std.mem.eql(u8, name, option.name)) break option.value != .flag;
+            } else continue;
+            if (!takes) return .{ .name = name, .value = null };
+            const value = if (index.* < args.len) args[index.*] else null;
+            index.* += 1;
+            return .{ .name = name, .value = value };
+        }
+        return null;
+    }
+
+    pub fn valueGiven(comptime options: []const Option, args: []const []const u8, name: []const u8) ?[]const u8 {
+        var found: ?[]const u8 = null;
+        var index: usize = 0;
+        while (nextGiven(options, args, &index)) |given| {
+            if (std.mem.eql(u8, given.name, name)) found = given.value;
+        }
+        return found;
+    }
+
     fn fieldPtr(base: anytype, comptime path: []const u8) *FieldOf(@TypeOf(base.*), path) {
         const dot = comptime std.mem.indexOfScalar(u8, path, '.');
         if (dot) |at| return fieldPtr(&@field(base, path[0..at]), path[at + 1 ..]);
@@ -404,9 +428,9 @@ pub const cli = struct {
         .{ .name = "--decoy-input", .value = .{ .input = .decoy }, .field = "inputs" },
     };
 
-    pub fn ruleArgument(args: *const cli.Args) ?[2][]const u8 {
+    pub fn ruleArgument(comptime options: []const cli.Option, args: *const cli.Args) ?[2][]const u8 {
         inline for (RuleOptions.OPTIONS) |option| {
-            if (args.valueAfter(option.name)) |value| return .{ option.name, value };
+            if (cli.valueGiven(options, args.values, option.name)) |value| return .{ option.name, value };
         }
         return null;
     }
@@ -568,13 +592,14 @@ pub const cli = struct {
             self: *const SetOptions,
             allocator: std.mem.Allocator,
             io: std.Io,
+            comptime options: []const cli.Option,
             args: *const cli.Args,
             owned: *?definition.Definition,
             failure: *Failure,
         ) !Made {
             if (self.definition_path) |path| {
                 if (self.rule.given() or self.settingsGiven()) {
-                    failure.* = .{ .option = firstGiven(args) };
+                    failure.* = .{ .option = firstGiven(options, args) };
                     return error.ConflictingDefinition;
                 }
                 return .{ .definition = try loadDefinition(allocator, io, path, owned, failure), .from_file = true };
@@ -603,7 +628,7 @@ pub const cli = struct {
                     }
                 } else if (optionFor(fault.parent orelse fault.key)) |option| {
                     failure.option = option.name;
-                    if (option.takes_value) failure.value = args.valueAfter(option.name);
+                    if (option.takes_value) failure.value = cli.valueGiven(options, args.values, option.name);
                 }
                 if (fault.parent != null and std.mem.eql(u8, fault.key, "max")) failure.message = "the minimum is above the maximum";
                 if (err == error.UnknownModification) failure.suggestion = mods.suggest(fault.declaration orelse "");
@@ -625,10 +650,12 @@ pub const cli = struct {
             return null;
         }
 
-        fn firstGiven(args: *const cli.Args) ?[]const u8 {
-            for (args.values) |arg| {
+        fn firstGiven(comptime options: []const cli.Option, args: *const cli.Args) ?[]const u8 {
+            var index: usize = 0;
+            while (cli.nextGiven(options, args.values, &index)) |given| {
                 inline for (OPTIONS) |option| {
-                    if (std.mem.eql(u8, arg, option.name) and !std.mem.eql(u8, arg, "--definition")) return option.name;
+                    if (comptime std.mem.eql(u8, option.name, "--definition")) continue;
+                    if (std.mem.eql(u8, given.name, option.name)) return option.name;
                 }
             }
             return null;
@@ -710,7 +737,7 @@ pub const digest_command = struct {
         var arguments: Arguments = .{};
         defer arguments.set.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
-        const made = try arguments.set.finish(allocator, io, args, &owned_definition, failure);
+        const made = try arguments.set.finish(allocator, io, GRAMMAR.options, args, &owned_definition, failure);
         return digest.run(allocator, io, .{ .input = arguments.input.?, .definition = made.definition, .format = arguments.format orelse .tsv }, writer, failure);
     }
 
@@ -828,7 +855,7 @@ pub const rules_command = struct {
             defer set.deinit(allocator);
             try cli.parse(.{ .options = &cli.SetOptions.OPTIONS }, allocator, args, &set, failure);
             if (set.settingsGiven()) return error.SettingsWithExplain;
-            const made = try set.finish(allocator, io, args, &owned_definition, failure);
+            const made = try set.finish(allocator, io, &cli.SetOptions.OPTIONS, args, &owned_definition, failure);
             return rules.writeExplanation(writer, made.definition.rule, if (made.from_file) made.definition else null);
         }
         const name = try args.requireValue();
@@ -897,6 +924,14 @@ pub const decoy_command = struct {
         defer if (owned_rule) |*rule| rule.deinit();
         const request = try parse(allocator, io, args, &owned_rule, failure);
 
+        decoy.validate(request.options, &request.inputs, failure) catch |err| {
+            if (err == error.InvalidTag) failure.option = if (failure.value != null and failure.value.?.ptr == request.options.tag.ptr) "--tag" else "--entrapment-tag";
+            if (err == error.InvalidEntrapmentCopies) failure.* = .{ .option = "--entrapment-copies", .value = cli.valueGiven(GRAMMAR.options, args.values, "--entrapment-copies") };
+            if (err == error.RuleWithoutCleavageSide) if (cli.ruleArgument(GRAMMAR.options, args)) |rule_given| {
+                failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
+            };
+            return err;
+        };
         var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, request.in_memory));
         defer scratch.deinit();
         var owned_definition: ?definition.Definition = null;
@@ -926,14 +961,6 @@ pub const decoy_command = struct {
                 failure.* = .{ .path = request.report, .cause = cause };
                 return error.ReportWriteFailed;
             };
-            switch (err) {
-                error.InvalidTag => failure.option = if (failure.value != null and failure.value.?.ptr == request.options.tag.ptr) "--tag" else "--entrapment-tag",
-                error.InvalidEntrapmentCopies => failure.* = .{ .option = "--entrapment-copies", .value = args.valueAfter("--entrapment-copies") },
-                error.RuleWithoutCleavageSide => if (cli.ruleArgument(args)) |rule_given| {
-                    failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
-                },
-                else => {},
-            }
             return err;
         };
         if (report) |*opened| opened.interface.flush() catch {
@@ -1105,6 +1132,10 @@ pub const check_command = struct {
         defer arguments.tags.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
         if (arguments.decoy_tag != null and arguments.definition_path == null) return error.DecoyTagWithoutDefinition;
+        check.validate(&arguments.inputs, arguments.tags.items, arguments.decoy_tag, failure) catch |err| {
+            if (err == error.InvalidTag) failure.option = if (failure.value != null and arguments.decoy_tag != null and failure.value.?.ptr == arguments.decoy_tag.?.ptr) "--decoy-tag" else "--tag";
+            return err;
+        };
 
         var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
@@ -1115,7 +1146,6 @@ pub const check_command = struct {
         const request = check.Request{ .inputs = &arguments.inputs, .extra_tags = arguments.tags.items, .decoy_tag = arguments.decoy_tag, .definition = set, .scratch = &scratch };
         const summary = check.run(allocator, io, request, writer, failure) catch |err| {
             switch (err) {
-                error.InvalidTag => failure.option = if (failure.value != null and arguments.decoy_tag != null and failure.value.?.ptr == arguments.decoy_tag.?.ptr) "--decoy-tag" else "--tag",
                 error.TooManyTags => failure.option = "--tag",
                 else => {},
             }
@@ -1181,15 +1211,14 @@ pub const mods_command = struct {
         if (modes > 1) {
             var modes_given: [2][]const u8 = undefined;
             var count: usize = 0;
-            for (args.values) |arg| {
-                for ([_][]const u8{ "--list", "--explain", "--mass" }) |name| {
-                    if (count < 2 and std.mem.eql(u8, arg, name)) {
-                        modes_given[count] = name;
-                        count += 1;
-                    }
-                }
+            var index: usize = 0;
+            while (cli.nextGiven(GRAMMAR.options, args.values, &index)) |option| {
+                const mode = std.mem.eql(u8, option.name, "--list") or std.mem.eql(u8, option.name, "--explain") or std.mem.eql(u8, option.name, "--mass");
+                if (!mode or count == 2) continue;
+                modes_given[count] = option.name;
+                count += 1;
             }
-            failure.* = .{ .option = modes_given[0], .value = modes_given[1] };
+            if (count == 2) failure.* = .{ .option = modes_given[0], .value = modes_given[1] };
             return error.ConflictingModes;
         }
         if (arguments.mass == null and (arguments.tolerance != null or arguments.combinations != null)) {
@@ -1266,7 +1295,7 @@ pub const space_command = struct {
         var arguments: Arguments = .{};
         defer arguments.set.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
-        const made = try arguments.set.finish(allocator, io, args, &owned_definition, failure);
+        const made = try arguments.set.finish(allocator, io, GRAMMAR.options, args, &owned_definition, failure);
 
         var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
@@ -1280,7 +1309,7 @@ pub const space_command = struct {
         };
         _ = space.run(allocator, io, job, writer, failure) catch |err| {
             if (err == error.StatedInDefinition) failure.option = if (arguments.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
-            if (err == error.RuleWithoutCleavageSide) if (cli.ruleArgument(args)) |rule_given| {
+            if (err == error.RuleWithoutCleavageSide) if (cli.ruleArgument(GRAMMAR.options, args)) |rule_given| {
                 failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
             };
             return err;

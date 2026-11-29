@@ -283,7 +283,7 @@ A peptide longer than 65,534 residues fails the build, unless `--length` or `--m
 ```console
 $ printf '>P1 long\n%s\n' "$(head -c 70000 /dev/zero | tr '\0' A)" > long.fasta
 $ zpx space long.fasta --digest trypsin --format count; echo $?
-zpx: long.fasta: input error: record 1 holds a peptide longer than 65,534 residues [input.peptide-length]
+zpx: long.fasta: input error: record 1 (P1) holds a peptide longer than 65,534 residues [input.peptide-length]
   hint: bound the peptide length, such as --length 7:50
 1
 ```

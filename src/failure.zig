@@ -14,15 +14,15 @@
 //!   static; a path and a value borrow from the request, which outlives the job; an identifier
 //!   and a field are copied, at most 128 bytes each. A `Failure` takes at most 512 bytes, owned
 //!   by the caller, and nothing in filling or writing it allocates.
-//! - The line: `write` prints `zpx: [WHERE: ]FAULT error: WHAT [CODE]`, then `  hint: HOW` where
-//!   a fix is known, in plain text. WHERE is the path, with `:LINE:COLUMN` when known, or for a
-//!   fault other than usage the option and its value. A path or a value prints as given, quoted
-//!   only when it holds a space, a quote, a backslash, a control byte, bytes that are not UTF-8,
+//! - The line: `write` prints `zpx: [WHERE: ]FAULT error: WHAT [CODE]`, then `  hint: HOW` where a
+//!   fix is known, in plain text. WHERE is the path, with `:LINE:COLUMN` when known, or for a fault
+//!   other than usage the option and its value. A path or a value prints as given, quoted only when
+//!   it is empty or holds a space, a quote, a backslash, a control byte, bytes that are not UTF-8,
 //!   or for a path a colon, with `\"`, `\\`, and `\xNN` escapes; standard input prints as
-//!   `(standard input)`. A record prints from 1 with its identifier, the first 64 bytes of a
-//!   longer one followed by `...` and its length; a printable byte as its character, `'1'`, else
-//!   as `0x01`; a system cause in words. `Suggestion` finds the name within two edits of one
-//!   given, for `did you mean`.
+//!   `(standard input)`. A record prints from 1 with its identifier, the first 64 bytes of a longer
+//!   one followed by `...` and its length; a visible byte as its character, `'1'`, else as `0x01`;
+//!   a system cause in words. `Suggestion` finds the name within two edits of one given, for
+//!   `did you mean`.
 
 const std = @import("std");
 
@@ -95,6 +95,7 @@ pub const Code = enum {
     @"internal.plan-mismatch",
     @"internal.field",
     @"internal.call-order",
+    @"internal.undescribed",
 
     pub fn fault(code: Code) Fault {
         const name = @tagName(code);
@@ -164,10 +165,10 @@ const ROWS = [_]struct { anyerror, Code, []const u8 }{
     .{ error.RuleTooLong, .@"settings.residues", "a residue set holds at most 26 letters" },
     .{ error.ConflictingRuleDirections, .@"settings.residues", "--cut-after and --cut-before given together; a custom rule cuts on one side" },
     .{ error.RuleWithoutCleavageSide, .@"settings.cleavage-side", "needs a rule whose cuts sit on one side" },
-    .{ error.SameRuleNames, .@"settings.same-rule", "both compared rules are named {value}" },
+    .{ error.SameRuleNames, .@"settings.same-rule", "both compared rules are named {identifier}" },
     .{ error.MissedWithNonSpecific, .@"settings.missed", "missed cleavages do not apply to --specificity none" },
     .{ error.InvalidModification, .@"settings.modification", "expected [TERM]@POSITIONS, such as [Oxidation]@M" },
-    .{ error.InvalidComposition, .@"settings.formula", "the formula holds a symbol that is no element" },
+    .{ error.InvalidComposition, .@"settings.formula", "expected elements with counts, such as Formula:C2H3NO" },
     .{ error.UnknownModification, .@"settings.unknown-modification", "no Unimod record has this name{; suggestion}" },
     .{ error.RepeatedModification, .@"settings.repeated-modification", "declared twice" },
     .{ error.ConflictingFixedModifications, .@"settings.fixed-clash", "a position already carries another fixed modification" },
@@ -260,7 +261,7 @@ pub const Failure = struct {
     cause: ?anyerror = null,
 
     pub fn write(self: *const Failure, err: anyerror, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const described = describe(err) orelse return writer.print("zpx: internal error: {s} [internal.undescribed]\n", .{@errorName(err)});
+        const described = describe(err) orelse return writer.print("zpx: internal error: {s} [internal.undescribed]\n  hint: {s}\n", .{ @errorName(err), hint(.@"internal.undescribed").? });
         const fault = described.code.fault();
         try writer.writeAll("zpx: ");
         if (try self.writeWhere(fault, writer)) try writer.writeAll(": ");
@@ -322,7 +323,9 @@ pub const Failure = struct {
             const identifier = self.identifier orelse return;
             if (identifier.len == 0) return;
             try writer.writeAll(" (");
-            const shown = identifier.slice()[0..@min(identifier.len, IDENTIFIER_SHOWN)];
+            var cut: usize = @min(identifier.len, IDENTIFIER_SHOWN);
+            while (cut > 0 and cut < identifier.len and identifier.bytes[cut] & 0xc0 == 0x80) cut -= 1;
+            const shown = identifier.slice()[0..cut];
             try writeEscaped(shown, true, writer);
             if (identifier.full > shown.len) {
                 try writer.writeAll("...; ");
@@ -330,6 +333,11 @@ pub const Failure = struct {
                 try writer.writeAll(" bytes");
             }
             return writer.writeByte(')');
+        }
+        if (std.mem.eql(u8, name, "identifier")) {
+            const identifier = self.identifier orelse return;
+            try writer.writeAll(prefix);
+            return writeEscaped(identifier.slice(), true, writer);
         }
         if (std.mem.eql(u8, name, "value")) {
             const value = self.value orelse return;
@@ -377,7 +385,7 @@ pub fn hint(code: Code) ?[]const u8 {
         .@"input.changed" => "do not write to an input while check runs",
         .@"input.peptide-length" => "bound the peptide length, such as --length 7:50",
         .@"system.scratch" => "set TMPDIR to another disk, or pass --in-memory",
-        .@"internal.plan-mismatch", .@"internal.field", .@"internal.call-order" => "this is a zpx bug; please report it with `zpx --version` and the command",
+        .@"internal.plan-mismatch", .@"internal.field", .@"internal.call-order", .@"internal.undescribed" => "this is a zpx bug; please report it with `zpx --version` and the command",
         else => null,
     };
 }
@@ -490,6 +498,7 @@ pub const Suggestion = struct {
 test "[unit] - [failures]: every code has a row, no error two, and each fault its exit status" {
     @setEvalBranchQuota(100_000);
     var used = std.EnumSet(Code){};
+    used.insert(.@"internal.undescribed");
     inline for (ROWS, 0..) |row, index| {
         used.insert(row[1]);
         inline for (ROWS[0..index]) |earlier| {
@@ -522,7 +531,7 @@ test "[unit] - [failures]: a failure writes one line, where, its fault, what, an
         .{ .failure = .{ .path = "/var/tmp", .made = "zpx-0123456789abcdef".*, .message = "scratch failed", .cause = error.NoSpaceLeft }, .err = error.ScratchFailed, .line = "zpx: /var/tmp/zpx-0123456789abcdef: system error: scratch failed: no space left on device [system.scratch]\n  hint: set TMPDIR to another disk, or pass --in-memory\n" },
         .{ .failure = .{ .cause = error.ConnectionResetByPeer }, .err = error.WriteFailed, .line = "zpx: system error: cannot write the output: connection reset by peer [system.write]\n" },
         .{ .failure = .{}, .err = error.PlanMismatch, .line = "zpx: internal error: the search space build differs from its plan [internal.plan-mismatch]\n  hint: this is a zpx bug; please report it with `zpx --version` and the command\n" },
-        .{ .failure = .{}, .err = error.MissingExecutableArgument, .line = "zpx: internal error: MissingExecutableArgument [internal.undescribed]\n" },
+        .{ .failure = .{}, .err = error.MissingExecutableArgument, .line = "zpx: internal error: MissingExecutableArgument [internal.undescribed]\n  hint: this is a zpx bug; please report it with `zpx --version` and the command\n" },
     };
     for (cases) |case| {
         var writer = std.Io.Writer.fixed(&buffer);

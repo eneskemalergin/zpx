@@ -314,7 +314,7 @@ record  identifier  start  end  missed  peptide
 0       kakakar     1      7    0       AKAKAR
 ```
 
-An unknown field is refused, and the error names it. A key given twice is refused too, with its line, column, and the cause `DuplicateField`, but the error does not name the field:
+An unknown field is refused, and the error names it. A key given twice is refused too, with its line, column, and `duplicate field`, but the error does not name the field:
 
 <!-- file: repeated-key.json -->
 ```json

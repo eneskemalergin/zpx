@@ -437,8 +437,9 @@ pub const Reader = struct {
             self.at.column = invalid_offset + 2;
             if (err != error.EmptyIdentifier) self.at.byte = bytes[invalid_offset];
             const issues = self.log() orelse {
-                const end = std.mem.indexOfAny(u8, bytes, " \t") orelse bytes.len;
-                self.failed_header = .{ .record = self.number + @intFromBool(self.have_record), .identifier = bytes[0..end] };
+                const named = std.mem.trimStart(u8, bytes, " \t");
+                const end = std.mem.indexOfAny(u8, named, " \t") orelse named.len;
+                self.failed_header = .{ .record = self.number + @intFromBool(self.have_record), .identifier = named[0..end] };
                 return err;
             };
             issues.add(.{

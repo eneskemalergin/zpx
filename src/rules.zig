@@ -1216,7 +1216,7 @@ pub const CompareRequest = struct {
 
 pub fn compare(allocator: std.mem.Allocator, io: std.Io, request: CompareRequest, writer: *std.Io.Writer, failure: *Failure) !Summary {
     if (std.mem.eql(u8, request.first.canonical_id, request.second.canonical_id)) {
-        failure.value = request.first.canonical_id;
+        failure.identifier = .init(request.first.canonical_id);
         return error.SameRuleNames;
     }
     var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);

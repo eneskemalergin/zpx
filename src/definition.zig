@@ -379,7 +379,21 @@ fn fromValue(
 
     fields.owned_rule = owned_rule;
     var fault: Fault = .{};
-    const result = init(fields, &fault) catch return invalidIn(diagnostic, fault.parent, fault.key, fault.message);
+    const result = init(fields, &fault) catch {
+        if (fault.declaration) |text| {
+            var counts = [2]usize{ 0, 0 };
+            for (fields.modifications) |declaration| {
+                const kind: usize = @intFromBool(declaration.kind == .variable);
+                if (declaration.text.ptr == text.ptr and declaration.text.len == text.len) {
+                    recordField(diagnostic, null, fault.message);
+                    prependKey(diagnostic, @tagName(declaration.kind), counts[kind]);
+                    return error.InvalidDefinitionFile;
+                }
+                counts[kind] += 1;
+            }
+        }
+        return invalidIn(diagnostic, fault.parent, fault.key, fault.message);
+    };
     owned_rule = null;
     return result;
 }

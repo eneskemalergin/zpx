@@ -309,7 +309,7 @@ fn confirmCandidates(
         }
         const record = while (true) {
             const found = (records.next() catch |err| {
-                if (records.failureIn(job_inputs.items()[input].path, source.cause())) |found| failure.* = found;
+                if (records.failureIn(job_inputs.items()[input].path, source.cause())) |found| failure.* = .{ .path = found.path, .byte = found.byte, .cause = found.cause };
                 return err;
             }) orelse return changed(job_inputs, input, failure);
             if (found.offset == offset) break found;
@@ -342,22 +342,25 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *
     };
 }
 
-fn invalidTag(request: Request) ?[]const u8 {
-    if (request.decoy_tag) |tag| decoy.checkTag(tag) catch return tag;
-    for (request.extra_tags) |tag| decoy.checkTag(tag) catch return tag;
-    return null;
+pub fn validate(job_inputs: *const fasta.Inputs, extra_tags: []const []const u8, decoy_tag: ?[]const u8, failure: *Failure) !void {
+    if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
+    if (decoy_tag) |tag| decoy.checkTag(tag) catch |err| {
+        failure.value = tag;
+        return err;
+    };
+    for (extra_tags) |tag| decoy.checkTag(tag) catch |err| {
+        failure.value = tag;
+        return err;
+    };
 }
 
 fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
     const job_inputs = request.inputs;
     const scratch = request.scratch;
-    if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
+    try validate(job_inputs, request.extra_tags, request.decoy_tag, failure);
     var analysis: ?overlap.Analysis = if (request.definition) |set| overlap.Analysis.init(allocator, set, scratch, .{}) else null;
     defer if (analysis) |*found| found.deinit();
-    var checker = Checker.init(allocator, request.extra_tags, request.decoy_tag, if (analysis) |*found| found else null, scratch) catch |err| {
-        if (err == error.InvalidTag) failure.value = invalidTag(request);
-        return err;
-    };
+    var checker = try Checker.init(allocator, request.extra_tags, request.decoy_tag, if (analysis) |*found| found else null, scratch);
     defer checker.deinit();
     checker.hashed = Hashed.init(allocator, scratch);
     checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;
@@ -376,7 +379,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
         var reader = fasta.Reader.init(allocator, source.interface(), @intCast(index), .{ .lenient = &checker.issues });
         defer reader.deinit();
         checker.readInput(&reader, &counts[index]) catch |err| {
-            if (reader.failureIn(input.path, source.cause())) |found| failure.* = found;
+            if (reader.failureIn(input.path, source.cause())) |found| failure.* = found else if (err == error.OffsetTooLarge) failure.* = .{ .path = input.path };
             return err;
         };
     }

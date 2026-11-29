@@ -567,6 +567,19 @@ fn canonicalText(allocator: std.mem.Allocator, set: *const definition.Definition
     return text.written();
 }
 
+const Placed = struct { kind: mods.Kind, index: usize };
+
+fn declarationAt(declarations: []const definition.Declaration, wanted: ?[]const u8) ?Placed {
+    const text = wanted orelse return null;
+    for (declarations, 0..) |declaration, at| {
+        if (declaration.text.ptr != text.ptr) continue;
+        var index: usize = 0;
+        for (declarations[0..at]) |earlier| index += @intFromBool(earlier.kind == declaration.kind);
+        return .{ .kind = declaration.kind, .index = index };
+    }
+    return null;
+}
+
 test "[unit] - [definition]: the canonical text writes every field, and reads back to an equal definition" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -693,7 +706,7 @@ test "[property] - [definition]: options, a file, and fields give the same defin
             var listed: usize = 0;
             for (declarations.items) |declaration| {
                 if (declaration.kind != kind) continue;
-                try ordered.append(allocator, declaration);
+                try ordered.append(allocator, .{ .kind = declaration.kind, .text = try allocator.dupe(u8, declaration.text) });
                 try args.appendSlice(allocator, &.{ if (kind == .fixed) "--fixed" else "--variable", declaration.text });
                 try file.print("{s}\"{s}\"", .{ if (listed > 0) "," else "", declaration.text });
                 listed += 1;
@@ -735,7 +748,7 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         var failure: Failure = .{};
         try cli.parse(.{ .options = &cli.SetOptions.OPTIONS }, allocator, &cursor, &options, &failure);
         var from_options: ?definition.Definition = null;
-        const request = options.finish(allocator, std.testing.io, &cursor, &from_options, &failure);
+        const request = options.finish(allocator, std.testing.io, &cli.SetOptions.OPTIONS, &cursor, &from_options, &failure);
 
         var diagnostic: DocumentDiagnostic = .{};
         const from_file = definition.parse(allocator, json.written(), &diagnostic);
@@ -765,7 +778,12 @@ test "[property] - [definition]: options, a file, and fields give the same defin
             try std.testing.expectError(error.InvalidDefinitionFile, from_file);
             if (without_these) |_| {} else |shared| try std.testing.expectEqual(shared, err);
             var path_buffer: [64]u8 = undefined;
-            const path = if (fault.parent) |parent| try std.fmt.bufPrint(&path_buffer, "{s}.{s}", .{ parent, fault.key }) else fault.key;
+            const path = if (declarationAt(fields.modifications, fault.declaration)) |at|
+                try std.fmt.bufPrint(&path_buffer, "{t}[{d}]", .{ at.kind, at.index })
+            else if (fault.parent) |parent|
+                try std.fmt.bufPrint(&path_buffer, "{s}.{s}", .{ parent, fault.key })
+            else
+                fault.key;
             try std.testing.expectEqualStrings(path, diagnostic.field.?.slice());
             try std.testing.expectEqualStrings(fault.message, diagnostic.message.?);
             try oracle.expectFieldPosition(json.written(), &diagnostic);

@@ -3317,7 +3317,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     return writeOutput(&built, request.format, writer) catch |err| {
         if (built.stopped) |index| {
             const stored = built.record(index) catch return err;
-            failure.* = .{ .path = job_inputs.items()[stored.input].path, .record = stored.ordinal };
+            failure.* = .{ .path = job_inputs.items()[stored.input].path, .record = stored.ordinal, .identifier = .init(stored.identifier) };
         }
         return err;
     };

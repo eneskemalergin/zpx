@@ -820,6 +820,7 @@ test "[integration] - [rule comparison]: the call reads its input as the reader 
     try std.testing.expectEqual(try rules.compareReader(allocator, &reader, trypsin, lys_c, .tsv, &expected), counts);
     try std.testing.expectEqualStrings(expected.buffered(), writer.buffered());
     try std.testing.expectError(error.SameRuleNames, rules.compare(allocator, io, .{ .input = "tests/data/digest.fa", .first = trypsin, .second = trypsin }, &writer, &failure));
+    try std.testing.expectEqualStrings("trypsin", failure.identifier.?.slice());
 }
 
 test "[failure] - [custom rule file]: rejects nested exclusion fields" {

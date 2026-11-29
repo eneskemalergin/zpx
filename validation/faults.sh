@@ -19,8 +19,8 @@ fault_verdict() { # label expected-status pattern status
 # taken literally.
 literal() { sed 's/[][\\.*^$+?(){}|]/\\&/g' <<<"$1"; }
 # The diagnostic of a failed scratch directory.
-scratch_failure() { # path-pattern cause
-    printf 'error: scratch directory failed\n  source: "%s"\n  cause: %s\n' "$1" "$2"
+scratch_failure() { # path-pattern message cause
+    printf 'zpx: %s: system error: %s: %s \\[system\\.scratch\\]\n  hint: set TMPDIR to another disk, or pass --in-memory' "$1" "$2" "$3"
 }
 stage_faults() { faults_of "$DEBUG"; }
 faults_of() { # binary
@@ -36,7 +36,7 @@ faults_of() { # binary
         case_argv "${arguments[$name]}" "$INPUT"
         status=0
         (trap '' XFSZ; ulimit -f 64; exec "$zpx" "${ARGV[@]}") >/dev/null 2>"$CASE_WORK/err" || status=$?
-        fault_verdict "$name, scratch disk full" 1 "$(scratch_failure "$(literal "$TMPDIR")/zpx-[0-9a-f]{16}" FileTooBig)" "$status"
+        fault_verdict "$name, scratch disk full" 1 "$(scratch_failure "$(literal "$TMPDIR")/zpx-[0-9a-f]{16}" "scratch failed" "file too large")" "$status"
         case_done
     done
 
@@ -45,12 +45,12 @@ faults_of() { # binary
     case_argv "${arguments[space]}" "$INPUT"
     status=0
     TMPDIR="$CASE_WORK/absent" "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err" || status=$?
-    fault_verdict "space, scratch parent missing" 1 "$(scratch_failure "$(literal "$CASE_WORK/absent")" FileNotFound)" "$status"
+    fault_verdict "space, scratch parent missing" 1 "$(scratch_failure "$(literal "$CASE_WORK/absent")" "cannot make a scratch directory" "no such file")" "$status"
     chmod 555 -- "$TMPDIR"
     status=0
     "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err" || status=$?
     chmod 755 -- "$TMPDIR"
-    fault_verdict "space, scratch parent read-only" 1 "$(scratch_failure "$(literal "$TMPDIR")" AccessDenied)" "$status"
+    fault_verdict "space, scratch parent read-only" 1 "$(scratch_failure "$(literal "$TMPDIR")" "cannot make a scratch directory" "permission denied")" "$status"
     case_done
 
     # The reader of the output leaves after its first 64 KiB.
@@ -75,7 +75,7 @@ faults_of() { # binary
         case_argv "${arguments[$name]}" "$INPUT"
         status=0
         "$zpx" "${ARGV[@]}" >/dev/full 2>"$CASE_WORK/err" || status=$?
-        fault_verdict "$name, output device full" 1 'error: output write failed' "$status"
+        fault_verdict "$name, output device full" 1 'zpx: system error: cannot write the output: no space left on device \[system\.write\]' "$status"
         case_done
     done
 }

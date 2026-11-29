@@ -65,7 +65,7 @@ fn runForTest(args: []const []const u8, stdout_buffer: []u8, stderr_buffer: []u8
     var stdout = std.Io.Writer.fixed(stdout_buffer);
     var stderr = std.Io.Writer.fixed(stderr_buffer);
 
-    const exit_code = cli.run(std.testing.allocator, std.testing.io, args, "/nonexistent/zpx-scratch-parent", &stdout, &stderr);
+    const exit_code = cli.run(std.testing.allocator, std.testing.io, args, "/nonexistent/zpx-scratch-parent", &stdout, null, &stderr);
     try stdout.flush();
     try stderr.flush();
 
@@ -133,6 +133,11 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ "def2.json", "{\"schema\":\"zpx.definition.v3\",\n \"missed\":\"two\",\"rule\":\"trypsin\"}" },
         .{ "def.json", "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"length\":{\"min\":5,\"max\":3}}" },
         .{ "custom.json", "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\n\"cut\":\"K\",\n  \"kind\": \"regex\"}" },
+        .{ "mods.json", "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"fixed\":[\"[Carbamidomethyl]@C\",\"[Acetyl]@C\"]}" },
+        .{ "same-a.json", "{\"schema\":\"zpx.rule.v1\",\"name\":\"same\",\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"K\"}" },
+        .{ "same-b.json", "{\"schema\":\"zpx.rule.v1\",\"name\":\"same\",\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"R\"}" },
+        .{ "lead.fa", "> P\x01Q x\nKK\n" },
+        .{ "wide.fa", ">" ++ "\u{20ac}" ** 30 ++ "\nM1K\n" },
     };
     for (files) |file| try directory.dir.writeFile(std.testing.io, .{ .sub_path = file[0], .data = file[1] });
     const protein = try allocator.alloc(u8, 66_000);
@@ -168,9 +173,14 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "digest", "%seq.fa", "--cut-after", "K", "--cut-before", "R" }, .status = .usage, .stderr = "zpx: settings error: --cut-after and --cut-before given together; a custom rule cuts on one side [settings.residues]\n" },
         .{ .args = &.{ "decoy", "%seq.fa", "--method", "reverse-switch", "--digest", "formic-acid" }, .status = .usage, .stderr = "zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "trypsin", "%seq.fa" }, .status = .usage, .stderr = "zpx: settings error: both compared rules are named trypsin [settings.same-rule]\n" },
+        .{ .args = &.{ "rules", "--compare", "%same-a.json", "%same-b.json", "%seq.fa" }, .status = .usage, .stderr = "zpx: settings error: both compared rules are named same [settings.same-rule]\n" },
+        .{ .args = &.{ "mods", "--explain", "--list", "--mass", "1" }, .status = .usage, .stderr = "zpx: usage error: --explain and --mass given together; choose one [usage.mode]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--definition", "--digest", "--missed", "1" }, .status = .usage, .stderr = "zpx: usage error: --missed given with --definition; the file states the settings [usage.conflict]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--definition", "%def.json", "--length", "7:", "--digest", "trypsin" }, .status = .usage, .stderr = "zpx: usage error: --length given with --definition; the file states the settings [usage.conflict]\n" },
+        .{ .args = &.{ "decoy", "%seq.fa", "--digest", "formic-acid", "--method", "reverse-switch", "--tag", "--digest" }, .status = .usage, .stderr = "zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--specificity", "none", "--missed", "1" }, .status = .usage, .stderr = "zpx: --missed 1: settings error: missed cleavages do not apply to --specificity none [settings.missed]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]M", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Oxidation]M: settings error: expected [TERM]@POSITIONS, such as [Oxidation]@M [settings.modification]\n" },
-        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Formula:C2H3NQ]@K", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Formula:C2H3NQ]@K: settings error: the formula holds a symbol that is no element [settings.formula]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Formula:C2H3NQ]@K", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Formula:C2H3NQ]@K: settings error: expected elements with counts, such as Formula:C2H3NO [settings.formula]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxydation]@M", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Oxydation]@M: settings error: no Unimod record has this name; did you mean Oxidation? [settings.unknown-modification]\n" },
         .{ .args = &.{ "mods", "--explain", "Oxydation" }, .status = .usage, .stderr = "zpx: --explain Oxydation: settings error: no Unimod record has this name; did you mean Oxidation? [settings.unknown-modification]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C", "--fixed", "[Carbamidomethyl]@C", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Carbamidomethyl]@C: settings error: declared twice [settings.repeated-modification]\n" },
@@ -182,17 +192,22 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "1" }, .status = .usage, .stderr = "zpx: settings error: variable and terminal modifications need --format forms or count [settings.needs-forms]\n" },
         .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--fixed", "[+1]@I", "--identity", "il" }, .status = .usage, .stderr = "zpx: settings error: I and L weigh differently after the fixed modifications [settings.il-mass]\n" },
         .{ .args = &.{ "check", "%seq.fa", "--tag", "rev P" }, .status = .usage, .stderr = "zpx: --tag \"rev P\": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
+        .{ .args = &.{ "check", "%seq.fa", "--tag", "", "--definition", "%absent.json" }, .status = .usage, .stderr = "zpx: --tag \"\": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
         .{ .args = &.{ "rules", "--explain", "--rule-file", "%custom.json" }, .status = .usage, .stderr = "zpx: %custom.json:3:3: settings error: \"kind\": expected pockets, context, or no_cleavage [settings.rule-file]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--definition", "%def2.json" }, .status = .usage, .stderr = "zpx: %def2.json:2:2: settings error: \"missed\": expected a non-negative integer [settings.definition-file]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--definition", "%def.json" }, .status = .usage, .stderr = "zpx: %def.json:1:66: settings error: \"length.max\": expected null or at least min [settings.definition-file]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--definition", "%mods.json" }, .status = .usage, .stderr = "zpx: %mods.json:1:79: settings error: \"fixed[1]\": two fixed modifications on one position [settings.definition-file]\n" },
         .{ .args = &.{ "digest", "%nohead.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %nohead.fa:1:1: input error: sequence before the first header [input.sequence-before-header]\n" },
         .{ .args = &.{ "digest", "%emptyid.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %emptyid.fa:5:3: input error: record 3 has an empty identifier [input.empty-identifier]\n" },
         .{ .args = &.{ "digest", "%idbyte.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %idbyte.fa:5:3: input error: identifier byte 0x01, in record 3 (P\\x01Q) [input.identifier-byte]\n" },
+        .{ .args = &.{ "digest", "%lead.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %lead.fa:1:4: input error: identifier byte 0x01, in record 1 (P\\x01Q) [input.identifier-byte]\n" },
+        .{ .args = &.{ "digest", "%wide.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %wide.fa:2:2: input error: byte '1' is not a residue, in record 1 (" ++ "\u{20ac}" ** 21 ++ "...; 90 bytes) [input.sequence-byte]\n" },
         .{ .args = &.{ "digest", "%desc.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %desc.fa:5:7: input error: description byte 0x07, in record 3 (P3) [input.description-byte]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %seq.fa:5:3: input error: byte '1' is not a residue, in record 2 (P2) [input.sequence-byte]\n" },
         .{ .args = &.{ "decoy", "%tagged.fa" }, .status = .failure, .stderr = "zpx: %tagged.fa: input error: record 1 (rev_P1) already carries the decoy tag rev_ [input.decoy-tag]\n  hint: pass --tagged pass, or give its decoys with --decoy-input\n" },
         .{ .args = &.{ "digest", "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+1000000000]@W", "--mass", "1:" }, .status = .failure, .stderr = "zpx: tests/data/mass-overflow.fa: input error: record 2 (heavy) weighs more than 2^64 nanodaltons [input.protein-mass]\n" },
         .{ .args = &.{ "digest", "%long.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "1", "--format", "forms" }, .status = .failure, .stderr = "zpx: %long.fa: input error: record 2 (long) holds a peptide longer than 65,534 residues [input.peptide-length]\n  hint: bound the peptide length, such as --length 7:50\n" },
+        .{ .args = &.{ "space", "%long.fa", "--digest", "trypsin", "--format", "count" }, .status = .failure, .stderr = "zpx: %long.fa: input error: record 2 (long) holds a peptide longer than 65,534 residues [input.peptide-length]\n  hint: bound the peptide length, such as --length 7:50\n" },
         .{ .args = &.{ "rules", "--explain", "--rule-file", "%big.json" }, .status = .failure, .stderr = "zpx: %big.json: limit error: a rule file holds at most 1 MiB [limit.file-size]\n" },
         .{ .args = &.{ "digest", "%missing.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %missing.fa: system error: cannot open: no such file [system.open]\n" },
         .{ .args = &.{ "digest", "tests/data", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: tests/data: system error: read failed: is a directory [system.read]\n" },
@@ -204,7 +219,7 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         var owned_len: usize = 0;
         defer for (owned[0..owned_len]) |text| allocator.free(text);
         for (case.args, 0..) |arg, index| {
-            if (arg[0] != '%') {
+            if (arg.len == 0 or arg[0] != '%') {
                 args[index] = arg;
                 continue;
             }
@@ -253,6 +268,67 @@ test "[cli] - [decoy]: an unwritable report path fails before any output, naming
     try std.testing.expectEqual(cli.Status.failure, result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout);
     try std.testing.expectEqualStrings("zpx: /nonexistent/zpx-report-dir/report.json: system error: cannot write the report: no such file [system.write]\n", result.stderr);
+}
+
+test "[cli] - [errors]: a failed output write names the cause its writer kept" {
+    var stdout_buffer: [8]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    var stdout = std.Io.Writer.fixed(&stdout_buffer);
+    var stderr = std.Io.Writer.fixed(&stderr_buffer);
+    const kept: ?std.Io.File.Writer.Error = error.NoSpaceLeft;
+    const status = cli.run(std.testing.allocator, std.testing.io, &.{ "digest", "tests/data/digest.fa", "--digest", "trypsin" }, "/nonexistent/zpx-scratch-parent", &stdout, &kept, &stderr);
+    try std.testing.expectEqual(cli.Status.failure, status);
+    try std.testing.expectEqualStrings("zpx: system error: cannot write the output: no space left on device [system.write]\n", stderr.buffered());
+}
+
+test "[cli] - [decoy]: a refused request leaves the report path as it was" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "report.json", .data = "kept\n" });
+    const dir = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    const kept = try std.fs.path.join(allocator, &.{ dir, "report.json" });
+    defer allocator.free(kept);
+    const absent = try std.fs.path.join(allocator, &.{ dir, "absent.json" });
+    defer allocator.free(absent);
+    const refusals = [_][]const []const u8{
+        &.{ "--tag", "a b" },
+        &.{ "--method", "reverse-switch", "--digest", "formic-acid" },
+        &.{ "--digest", "trypsin", "--entrapment-copies", "17" },
+        &.{ "--digest", "trypsin", "--entrapment-copies", "1", "--entrapment-tag", "e e" },
+    };
+    for (refusals) |refusal| {
+        for ([_][]const u8{ kept, absent }) |report| {
+            var args: [12][]const u8 = undefined;
+            args[0..2].* = .{ "decoy", FIXTURE_PATH };
+            @memcpy(args[2..][0..refusal.len], refusal);
+            args[2 + refusal.len ..][0..2].* = .{ "--report", report };
+            var stdout_buffer: [256]u8 = undefined;
+            var stderr_buffer: [512]u8 = undefined;
+            const result = try runForTest(args[0 .. refusal.len + 4], &stdout_buffer, &stderr_buffer);
+            try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+            try std.testing.expectEqualStrings("", result.stdout);
+        }
+        const text = try directory.dir.readFileAlloc(std.testing.io, "report.json", allocator, .limited(64));
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings("kept\n", text);
+        try std.testing.expectError(error.FileNotFound, directory.dir.access(std.testing.io, "absent.json", .{}));
+    }
+}
+
+test "[unit] - [arguments]: an option and its value are found by the grammar, in the order given" {
+    const options = decoy_command.GRAMMAR.options;
+    const args = [_][]const u8{ "in.fa", "--digest", "formic-acid", "--tag", "--digest", "--keep-initiator", "--report" };
+    try std.testing.expectEqualStrings("formic-acid", cli.valueGiven(options, &args, "--digest").?);
+    try std.testing.expectEqualStrings("--digest", cli.valueGiven(options, &args, "--tag").?);
+    try std.testing.expectEqual(null, cli.valueGiven(options, &args, "--report"));
+    try std.testing.expectEqual(null, cli.valueGiven(options, &args, "--seed"));
+    var index: usize = 0;
+    for ([_][]const u8{ "--digest", "--tag", "--keep-initiator", "--report" }) |name| {
+        try std.testing.expectEqualStrings(name, cli.nextGiven(options, &args, &index).?.name);
+    }
+    try std.testing.expectEqual(null, cli.nextGiven(options, &args, &index));
 }
 
 test "[unit] - [zpx]: the scratch parent is TMPDIR when set and nonempty, else /var/tmp" {

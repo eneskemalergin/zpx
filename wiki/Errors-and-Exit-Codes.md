@@ -68,10 +68,10 @@ zpx: [WHERE: ]FAULT error: WHAT [CODE]
 
 Paths and values print in these forms:
 
-- A path or value prints as given. It is quoted when it holds a space, a quote, a backslash, a control byte, or bytes that are not UTF-8, and a path is also quoted when it holds a colon. Inside the quotes, `"` and `\` gain a backslash, and other unprintable bytes print as `\xNN`.
+- A path or value prints as given. It is quoted when it is empty or holds a space, a quote, a backslash, a control byte, or bytes that are not UTF-8, and a path is also quoted when it holds a colon. Inside the quotes, `"` and `\` gain a backslash, and other unprintable bytes print as `\xNN`.
 - Standard input prints as `(standard input)`.
 - A record prints counted from 1, with its identifier, as `record 2 (P2)`. An identifier longer than 64 bytes prints its first 64 bytes, then `...; N bytes` with its full length.
-- A printable byte prints as its character in quotes, as `'*'`. Any other byte prints in hex, as `0x01`.
+- A visible byte prints as its character in quotes, as `'*'`. Any other byte prints in hex, as `0x01`.
 - A system cause prints in words: `no such file`, `is a directory`, `permission denied`, `no space left on device`.
 - An unknown option, an unknown digest profile, and an unknown Unimod name within two edits of a known one add `did you mean X?`.
 
@@ -161,6 +161,7 @@ The table lists every code in `src/failure.zig`, with the fault it belongs to an
 | `internal.plan-mismatch` | internal | 1 |
 | `internal.field` | internal | 1 |
 | `internal.call-order` | internal | 1 |
+| `internal.undescribed` | internal | 1 |
 
 `usage.unknown-command`, and `usage.unknown-option` when it comes before any command, come from the program's own argument check. So does `usage.unexpected-argument` after `--help` or `--version`.
 
@@ -311,7 +312,7 @@ zpx: --mass 5:2: settings error: the minimum is above the maximum [settings.mass
 $ zpx digest example.fasta --digest trypsin --fixed "[+1]@@" --format count
 zpx: --fixed [+1]@@: settings error: expected [TERM]@POSITIONS, such as [Oxidation]@M [settings.modification]
 $ zpx digest example.fasta --digest trypsin --fixed "[Formula:Q2H3O]@K" --format count
-zpx: --fixed [Formula:Q2H3O]@K: settings error: the formula holds a symbol that is no element [settings.formula]
+zpx: --fixed [Formula:Q2H3O]@K: settings error: expected elements with counts, such as Formula:C2H3NO [settings.formula]
 $ zpx digest example.fasta --digest trypsin --fixed "[Nope]@K" --format count
 zpx: --fixed [Nope]@K: settings error: no Unimod record has this name [settings.unknown-modification]
 $ zpx digest example.fasta --digest trypsin --fixed "[Phosphoo]@S" --format count
@@ -422,7 +423,7 @@ Status 2. A declaration is not in the form `[TERM]@POSITIONS`, such as `[Oxidati
 
 ### `settings.formula`
 
-Status 2. A formula term in brackets, `[Formula:...]`, holds a symbol that is no element. `[Formula:Q2H3O]@K` is refused, and `[Formula:C2H3O]@K` is accepted.
+Status 2. A formula term in brackets, `[Formula:...]`, is not a list of elements with counts, as when it holds a symbol that is no element. `[Formula:Q2H3O]@K` is refused, and `[Formula:C2H3O]@K` is accepted.
 
 ### `settings.unknown-modification`
 
@@ -470,7 +471,7 @@ Status 2. A rule file holds one cleavage rule, as one JSON document of at most 1
 
 ### `settings.definition-file`
 
-Status 2. A definition file holds a rule and every digestion setting, as one JSON document of at most 1 MiB ([Definition files](Definition-Files)). Either the field named in WHAT is not one zpx reads, and unknown fields are refused, not ignored (a misspelled field is the usual cause), or a known field has a value of the wrong type or range, with its own detail. A `missed` given as text gets `"missed": expected a non-negative integer`. A key repeated in an object gives a position and `invalid JSON: duplicate field`, with no field name, as for `settings.rule-file`. `zpx rules --explain --definition FILE` prints the definition as zpx read it.
+Status 2. A definition file holds a rule and every digestion setting, as one JSON document of at most 1 MiB ([Definition files](Definition-Files)). Either the field named in WHAT is not one zpx reads, and unknown fields are refused, not ignored (a misspelled field is the usual cause), or a known field has a value of the wrong type or range, with its own detail. A `missed` given as text gets `"missed": expected a non-negative integer`. A refused modification is named by its entry, as `"fixed[1]"`. A key repeated in an object gives a position and `invalid JSON: duplicate field`, with no field name, as for `settings.rule-file`. `zpx rules --explain --definition FILE` prints the definition as zpx read it.
 
 ## Input
 
@@ -515,7 +516,7 @@ $ jq -c .malformed report.json
 {"count":{"sequence_before_header":1,"empty_identifier":0,"invalid_identifier_byte":0,"invalid_description_byte":0,"invalid_sequence_byte":0},"first":[{"input":"commented.fasta","line":1,"column":1,"kind":"sequence_before_header","byte":null}]}
 $ { echo '>big protein'; head -c 70000 /dev/zero | tr '\0' A; echo; } > big.fasta
 $ zpx space big.fasta --cut-after K --format count
-zpx: big.fasta: input error: record 1 holds a peptide longer than 65,534 residues [input.peptide-length]
+zpx: big.fasta: input error: record 1 (big) holds a peptide longer than 65,534 residues [input.peptide-length]
   hint: bound the peptide length, such as --length 7:50
 $ zpx space big.fasta --cut-after K --length 1:1000 --format count
 records=1	residues=70000	occurrences=0	skipped=0	peptidoforms=0	targets=0	decoys=0	collisions=0
@@ -724,3 +725,7 @@ Status 1. A field of a tab-separated output row holds a control byte (0x00 to 0x
 ### `internal.call-order`
 
 Status 1. A library caller called a job's parts out of order, such as adding proteins to a search space after planning it, or making entrapment proteins before their pass began. The command line calls them in order, so no command is shown.
+
+### `internal.undescribed`
+
+Status 1. A job returned an error that has no row in the catalog of `src/failure.zig`. The line names the error itself, as in `zpx: internal error: NAME [internal.undescribed]`. No input is known to reach it, so no command is shown. Report the command and the input.

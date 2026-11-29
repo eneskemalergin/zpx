@@ -14,7 +14,7 @@ edge_verdict() { # job status
         0) [[ ! -s "$CASE_WORK/err" ]] || { printf 'exits 0 and writes to stderr: %s' "$(head -c 200 -- "$CASE_WORK/err")"; return; } ;;
         3) [[ "$1" == check* ]] || { printf 'exits 3, which only check may'; return; }
            [[ ! -s "$CASE_WORK/err" ]] || { printf 'exits 3 and writes to stderr: %s' "$(head -c 200 -- "$CASE_WORK/err")"; return; } ;;
-        1 | 2) [[ "$first" == 'error: '* ]] || { printf 'exits %s without a diagnostic: %s' "$2" "$(head -c 200 -- "$CASE_WORK/err")"; return; }
+        1 | 2) [[ "$first" == 'zpx: '* ]] || { printf 'exits %s without a diagnostic: %s' "$2" "$(head -c 200 -- "$CASE_WORK/err")"; return; }
            ! grep -q 'xaa\\xaa\\xaa\\xaa' -- "$CASE_WORK/err" || { printf 'its diagnostic reads freed memory: %s' "$first"; return; } ;;
         *) printf 'exits %s: %s' "$2" "$(head -c 300 -- "$CASE_WORK/err" | tr '\n' '|')"; return ;;
     esac

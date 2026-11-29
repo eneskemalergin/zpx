@@ -377,6 +377,9 @@ test "[failure] - [check]: refuses an invalid tag, naming it, and standard input
     failure = .{};
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{ "rev_", "a b" }, .scratch = &spill_area }, &writer, &failure));
     try std.testing.expectEqualStrings("a b", failure.value.?);
+    failure = .{};
+    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{""}, .scratch = &spill_area }, &writer, &failure));
+    try std.testing.expectEqualStrings("", failure.value.?);
     const stdin = fasta.Input{ .path = "-", .role = .target };
     const twice = try fasta.Inputs.init(&.{ stdin, stdin });
     try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, .{ .inputs = &twice, .scratch = &spill_area }, &writer, &failure));

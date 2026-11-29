@@ -95,7 +95,7 @@ $ TMPDIR=$PWD/missing zpx space example.fasta --digest trypsin --format count > 
 0
 ```
 
-On the human proteome, `space --definition` with a `TMPDIR` that does not exist stops with status 1 and `error: scratch directory failed`, because its proteins do not fit in the 128 KiB buffer.
+On the human proteome, `space --definition` with a `TMPDIR` that does not exist stops with status 1 and the `system.scratch` code, because its proteins do not fit in the 128 KiB buffer.
 
 ## How much scratch
 
