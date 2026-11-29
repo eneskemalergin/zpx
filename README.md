@@ -18,7 +18,13 @@
   <a href="#commands">Commands</a> | <a href="#quick-start">Quick start</a> | <a href="#definition-files">Definition files</a> | <a href="#rule-files">Rule files</a> | <a href="#zig-api">Zig API</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#status">Status</a>
 </p>
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/footer-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/footer-light.svg">
+    <img src="assets/footer-light.svg" alt="" width="480">
+  </picture>
+</p>
 
 zpx turns a protein database into the peptides a proteomics search will look for, and says exactly which ones: the enzyme rule, the specificity, the missed cleavages, the length and mass limits, and where each peptide sits in its protein. I am building it as the peptide side of my Zig mass-spectrometry tools, next to [zmz](https://github.com/eneskemalergin/zmz) and mzBridge: digestion, decoys, and database checks for search engines and for people preparing their databases.
 
