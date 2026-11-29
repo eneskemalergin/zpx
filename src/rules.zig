@@ -21,6 +21,7 @@ const std = @import("std");
 const definition = @import("definition.zig");
 const fasta = @import("fasta.zig");
 const streams = @import("streams.zig");
+const tsv = @import("tsv.zig");
 const catalog = @import("rules_catalog.zig");
 const digest = @import("digest.zig");
 const Definition = @import("definition.zig").Definition;
@@ -1257,7 +1258,7 @@ pub fn compareReader(
         try digest.addCounter(&counts.second_sites, b.len - 2);
 
         var differences = Differences{ .first = a[1 .. a.len - 1], .second = b[1 .. b.len - 1] };
-        if (format == .tsv) try digest.checkField(record.identifier);
+        if (format == .tsv) try tsv.checkField(record.identifier);
         while (differences.next()) |difference| {
             try digest.addCounter(if (difference.first) &counts.first_only else &counts.second_only, 1);
             if (format != .tsv) continue;

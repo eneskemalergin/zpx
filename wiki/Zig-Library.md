@@ -204,7 +204,8 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
   - `streams`: a job's inputs in reading order, and opening one as a reader, standard input included.
 - **Rules and digestion**
   - `rules`: the profile catalog, custom rules, rule files, and a protein's cleavage sites; the bonds that exactly one of two rules cuts; and the `rules` job: the catalog listing and the explanation of one rule.
-  - `digest`: the spans of a protein under a digest's limits, and the digest job with its table output.
+  - `digest`: the spans of a protein under a digest's limits, and the digest job.
+  - `tsv`: the table format every table writes: decimal fields, rows rendered into the writer's buffer, and the refusal of control bytes in a field.
   - `definition`: the set definition, its validation, and definition files.
 - **Modifications and masses**
   - `mass`: exact masses as integers of nanodaltons.

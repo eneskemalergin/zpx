@@ -17,6 +17,7 @@ const digest = @import("digest.zig");
 const definition = @import("definition.zig");
 const fasta = @import("fasta.zig");
 const streams = @import("streams.zig");
+const tsv = @import("tsv.zig");
 const Failure = @import("failure.zig").Failure;
 const overlap = @import("overlap.zig");
 const mass = @import("mass.zig");
@@ -3362,11 +3363,6 @@ fn writeCounts(writer: *std.Io.Writer, counts: anytype, set: *const Definition) 
 
 const TABLE_HEADER = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
 
-fn writeDecimal(writer: *std.Io.Writer, value: usize) std.Io.Writer.Error!void {
-    const digits = digest.decimalLength(value);
-    digest.writeDecimal(try writer.writableSlice(digits), value);
-}
-
 fn writeTable(entries: *Iterator, writer: *std.Io.Writer) !void {
     const built = entries.space;
     var wrote_header = false;
@@ -3397,37 +3393,37 @@ fn writeTableHead(built: *const Space, writer: *std.Io.Writer) std.Io.Writer.Err
     try writer.writeAll(TABLE_HEADER);
 }
 
-const ROW_FIELDS_BYTES = 9 * digest.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t1".len + "target,contaminant,entrapment,decoy".len + 16;
+const ROW_FIELDS_BYTES = 9 * tsv.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t1".len + "target,contaminant,entrapment,decoy".len + 16;
 
 fn renderRow(built: *const Space, entry: Entry, spread: Spread, out: []u8) usize {
-    var at = putDecimal(out, 0, entry.id);
-    at = put(out, at, if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
+    var at = tsv.putDecimal(out, 0, entry.id);
+    at = tsv.put(out, at, if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
     at += mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, out[at..]);
     out[at] = '\t';
     at += 1;
     at += mass.renderDaltons(entry.mass, out[at..]);
     out[at] = '\t';
     at += 1;
-    if (entry.pair) |pair| at = putDecimal(out, at, pair);
-    at = put(out, at, if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
+    if (entry.pair) |pair| at = tsv.putDecimal(out, at, pair);
+    at = tsv.put(out, at, if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
     out[at] = '\t';
-    at = putDecimal(out, at + 1, spread.records);
+    at = tsv.putDecimal(out, at + 1, spread.records);
     out[at] = '\t';
-    at = putDecimal(out, at + 1, entry.occurrences.len());
+    at = tsv.putDecimal(out, at + 1, entry.occurrences.len());
     out[at] = '\t';
     at += 1;
-    at = put(out, at, SOURCE_TEXT[spread.sources.bits.mask]);
+    at = tsv.put(out, at, SOURCE_TEXT[spread.sources.bits.mask]);
     const holder = spread.holder;
     out[at] = '\t';
-    at = putDecimal(out, at + 1, holder.input);
+    at = tsv.putDecimal(out, at + 1, holder.input);
     out[at] = '\t';
-    at = putDecimal(out, at + 1, holder.ordinal);
+    at = tsv.putDecimal(out, at + 1, holder.ordinal);
     out[at] = '\t';
-    at = put(out, at + 1, holder.identifier);
+    at = tsv.put(out, at + 1, holder.identifier);
     out[at] = '\t';
-    at = putDecimal(out, at + 1, spread.first.start);
+    at = tsv.putDecimal(out, at + 1, spread.first.start);
     out[at] = '\t';
-    at = putDecimal(out, at + 1, spread.first.end);
+    at = tsv.putDecimal(out, at + 1, spread.first.end);
     out[at] = '\n';
     return at + 1;
 }
@@ -3448,43 +3444,32 @@ const SOURCE_TEXT = blk: {
     break :blk texts;
 };
 
-inline fn put(out: []u8, at: usize, bytes: []const u8) usize {
-    digest.copyShort(out[at..][0..bytes.len], bytes);
-    return at + bytes.len;
-}
-
-inline fn putDecimal(out: []u8, at: usize, value: usize) usize {
-    const len = digest.decimalLength(value);
-    digest.writeDecimal(out[at..][0..len], value);
-    return at + len;
-}
-
 fn writeRow(built: *const Space, entry: Entry, spread: Spread, writer: *std.Io.Writer) !void {
-    try writeDecimal(writer, entry.id);
+    try tsv.writeNumber(writer, entry.id);
     try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
     try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, writer);
     try writer.writeByte('\t');
     try mass.formatDaltons(entry.mass, writer);
     try writer.writeByte('\t');
-    if (entry.pair) |pair| try writeDecimal(writer, pair);
+    if (entry.pair) |pair| try tsv.writeNumber(writer, pair);
     try writer.writeAll(if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
     try writer.writeByte('\t');
-    try writeDecimal(writer, spread.records);
+    try tsv.writeNumber(writer, spread.records);
     try writer.writeByte('\t');
-    try writeDecimal(writer, entry.occurrences.len());
+    try tsv.writeNumber(writer, entry.occurrences.len());
     try writer.writeByte('\t');
     try writer.writeAll(SOURCE_TEXT[spread.sources.bits.mask]);
     const holder = spread.holder;
     try writer.writeByte('\t');
-    try writeDecimal(writer, holder.input);
+    try tsv.writeNumber(writer, holder.input);
     try writer.writeByte('\t');
-    try writeDecimal(writer, holder.ordinal);
+    try tsv.writeNumber(writer, holder.ordinal);
     try writer.writeByte('\t');
     try writer.writeAll(holder.identifier);
     try writer.writeByte('\t');
-    try writeDecimal(writer, spread.first.start);
+    try tsv.writeNumber(writer, spread.first.start);
     try writer.writeByte('\t');
-    try writeDecimal(writer, spread.first.end);
+    try tsv.writeNumber(writer, spread.first.end);
     try writer.writeByte('\n');
 }
 
