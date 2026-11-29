@@ -5,6 +5,7 @@
 //! summed from elemental compositions in picodaltons and rounded once to nanodaltons.
 
 const std = @import("std");
+const tsv = @import("tsv.zig");
 
 pub const Mass = u64;
 pub const Delta = i64;
@@ -216,7 +217,7 @@ pub fn renderDaltons(value: Mass, out: []u8) usize {
         if (whole == 0) break;
     }
     const len = text.len - at;
-    @memcpy(out[0..len], text[at..]);
+    tsv.copyShort(out[0..len], text[at..]);
     return len;
 }
 

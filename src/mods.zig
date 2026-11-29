@@ -22,6 +22,7 @@ const std = @import("std");
 
 const Suggestion = @import("failure.zig").Suggestion;
 const mass = @import("mass.zig");
+const tsv = @import("tsv.zig");
 const unimod = @import("unimod.zig");
 
 pub const MAX_DECLARATIONS = 32;
@@ -1326,7 +1327,7 @@ const SliceSink = struct {
     at: usize = 0,
 
     inline fn writeAll(self: *SliceSink, bytes: []const u8) error{}!void {
-        @memcpy(self.out[self.at..][0..bytes.len], bytes);
+        tsv.copyShort(self.out[self.at..][0..bytes.len], bytes);
         self.at += bytes.len;
     }
 
@@ -1396,7 +1397,7 @@ inline fn fixedHits(plan: *const Plan, residues: []const u8, start: usize) u16 {
     if (plan.fixed_letter_count == 0) return 0;
     var padded: [16]u8 = @splat(0);
     const count = @min(16, residues.len - start);
-    @memcpy(padded[0..count], residues[start..][0..count]);
+    tsv.copyShort(padded[0..count], residues[start..][0..count]);
     const block: @Vector(16, u8) = padded;
     var hits: u16 = 0;
     for (plan.fixed_letters[0..plan.fixed_letter_count]) |letter| {
