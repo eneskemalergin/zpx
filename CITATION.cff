@@ -9,6 +9,7 @@ authors:
     given-names: "Enes K."
     orcid: "https://orcid.org/0000-0001-9810-7399"
 license: "Apache-2.0"
+repository-code: "https://github.com/eneskemalergin/zpx"
 keywords:
   - mass-spectrometry
   - proteomics
