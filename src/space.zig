@@ -454,7 +454,7 @@ pub const Space = struct {
     fn initTuned(allocator: std.mem.Allocator, set: *const Definition, scratch: *spill.Scratch, tuning: Tuning) !Space {
         const decoys = set.decoys orelse DEFAULT_DECOYS;
         const policy = set.identity orelse DEFAULT_IDENTITY;
-        if (set.decoys == null or set.identity == null) try set.admits(decoys, policy);
+        try set.admits(decoys, policy);
         const modifications = &set.modifications;
         const side: rules.Direction = if (decoys.method == .none) .after else decoy.cleavageOf(set.rule.rule).?.side;
         const window = set.mass orelse mass.Window{};
@@ -3970,6 +3970,15 @@ test "[failure] - [search space]: a plan and build failing at any allocation fre
         try std.testing.checkAllAllocationFailures(std.testing.allocator, buildCrowdedMass, .{layout});
         try std.testing.checkAllAllocationFailures(std.testing.allocator, buildLargeGroups, .{layout});
     }
+}
+
+test "[failure] - [search space]: a definition stating its decoys outside the validator is checked before its space" {
+    var set = try definition.init(.{ .rule = try rules.resolve("formic-acid") }, null);
+    set.decoys = .{};
+    set.identity = .il;
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    try std.testing.expectError(error.RuleWithoutCleavageSide, Space.init(std.testing.allocator, &set, &scratch));
 }
 
 test "[property] - [search space]: a peptidoform renders the same into a slice as a mark at a time" {

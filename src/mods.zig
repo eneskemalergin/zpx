@@ -193,7 +193,7 @@ pub const MassMatches = struct {
                 return UNIMOD_DELTAS[a] < UNIMOD_DELTAS[b] or (UNIMOD_DELTAS[a] == UNIMOD_DELTAS[b] and a < b);
             }
         }.less);
-        const tolerance_signed: i128 = tolerance;
+        const tolerance_signed: i128 = @min(tolerance, std.math.maxInt(Delta));
         const low = @as(i128, target) - tolerance_signed;
         const high = @as(i128, target) + tolerance_signed;
         try result.addRange(allocator, &order, 0, low, high, target, null);
@@ -1587,6 +1587,20 @@ test "[unit] - [unimod]: records are found by name, ignoring case, and by access
     }
     for (UNIMOD_ACCESSIONS[1..], UNIMOD_ACCESSIONS[0 .. UNIMOD_LEN - 1]) |current, previous| try std.testing.expect(previous < current);
     try std.testing.expectEqual(@as(usize, 1560), UNIMOD_LEN);
+}
+
+test "[failure] - [unimod]: a tolerance past 2^63 - 1 nDa searches as that tolerance" {
+    for ([_]Delta{ std.math.minInt(Delta), 0, std.math.maxInt(Delta) }) |target| {
+        var found = try MassMatches.find(std.testing.allocator, target, std.math.maxInt(u64), true);
+        defer found.deinit(std.testing.allocator);
+        var capped = try MassMatches.find(std.testing.allocator, target, std.math.maxInt(Delta), true);
+        defer capped.deinit(std.testing.allocator);
+        try std.testing.expectEqual(capped.matches.items.len, found.matches.items.len);
+        for (found.matches.items) |match| {
+            const sum = @as(i128, match.first.delta()) + (if (match.second) |s| s.delta() else 0);
+            try std.testing.expectEqual(sum - target, match.error_nda);
+        }
+    }
 }
 
 test "[property] - [unimod]: mass matches equal a scan of every record and every pair" {

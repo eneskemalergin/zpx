@@ -382,14 +382,14 @@ const Count = struct {
 
     pub fn decode(bytes: []const u8) Count {
         var value: u64 = 0;
-        var shift: u6 = 0;
-        for (bytes) |byte| {
-            value |= @as(u64, byte & 0x7f) << shift;
+        for (bytes[0..@min(bytes.len, MAX_COUNT_BYTES)], 0..) |byte, at| {
+            value |= @as(u64, byte & 0x7f) << @intCast(7 * at);
             if (byte & 0x80 == 0) break;
-            shift += 7;
         }
         return .{ .records = value };
     }
+
+    const MAX_COUNT_BYTES = (64 + 6) / 7;
 };
 
 fn countLength(allocator: std.mem.Allocator, counts: *std.ArrayList(usize), len: usize) !void {
@@ -555,6 +555,17 @@ fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: u
 }
 
 // --- Tests ---
+
+test "[failure] - [overlap]: a count reads back as written, and a run of continuation bytes stops at the bytes a 64-bit count takes" {
+    var bytes: [Count.MAX_COUNT_BYTES + 2]u8 = undefined;
+    for ([_]u64{ 0, 1, 127, 128, 300, 1 << 35, std.math.maxInt(u64) }) |records| {
+        const count = Count{ .records = records };
+        count.encode(&bytes);
+        try std.testing.expectEqual(records, Count.decode(bytes[0..count.encodedLen()]).records);
+    }
+    @memset(&bytes, 0xff);
+    try std.testing.expectEqual(std.math.maxInt(u64), Count.decode(&bytes).records);
+}
 
 test "[property] - [identity]: the folded order is the order of the residues with I read as L" {
     var prng = std.Random.DefaultPrng.init(0x1d3);
