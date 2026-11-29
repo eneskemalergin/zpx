@@ -370,7 +370,7 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
         .{ .document = "{\"schema\":\"zpx.rule.v1\"}", .field = "schema", .message = schema_message },
         .{ .document = "{\"schema\":3}", .field = "schema", .message = schema_message },
         .{ .document = "{\"schema\":\"zpx.definition.v4\",\"rule\":\"trypsin\"}", .field = "schema", .message = schema_message },
-        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\"}", .field = "schema", .message = "zpx.definition.v1 is no longer read; write zpx.definition.v3" },
+        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\"}", .field = "schema", .message = "zpx.definition.v1 is not read; write zpx.definition.v3" },
         .{ .document = "{\"schema\":\"zpx.definition.v3\"}", .field = "rule", .message = "required field" },
         .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":7}", .field = "rule", .message = "expected a profile name or a zpx.rule.v1 object" },
         .{ .document = "{\"schema\":\"zpx.definition.v3\",\"rule\":\"Trypsin\"}", .field = "rule", .message = "expected a supported profile name" },

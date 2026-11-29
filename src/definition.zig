@@ -3,7 +3,7 @@
 //!
 //! - The set definition: `Definition` with every field that decides a set, `init`, the one
 //!   validator, and the `zpx.definition.v3` file; `zpx.definition.v2`, without `decoys` and
-//!   `identity`, is still read. Omitted fields take the command line's defaults. `init` takes a rule
+//!   `identity`, is also read. Omitted fields take the command line's defaults. `init` takes a rule
 //!   file's rule from its fields only when it succeeds; a `Fault` borrows the fields' declaration
 //!   texts.
 //! - Document diagnostics: for the JSON documents zpx reads, rule files and definition files,
@@ -288,7 +288,7 @@ fn fromValue(
     const current = std.mem.eql(u8, schema.string, SCHEMA);
     if (!current and !std.mem.eql(u8, schema.string, SCHEMA_V2)) {
         const retired = std.mem.eql(u8, schema.string, "zpx.definition.v1");
-        return invalid(diagnostic, "schema", if (retired) "zpx.definition.v1 is no longer read; write zpx.definition.v3" else expected);
+        return invalid(diagnostic, "schema", if (retired) "zpx.definition.v1 is not read; write zpx.definition.v3" else expected);
     }
     try rejectUnknownKeys(&object, if (current) KEYS[0..] else KEYS_V2[0..], null, diagnostic);
 

@@ -294,7 +294,7 @@ Both reports also add a peptide section: the peptides each [role](#strict-readin
 
 ## Versions
 
-The schema name carries its version. zpx writes and documents `zpx.definition.v3`, and still reads `zpx.definition.v2`, which has every field but `decoys` and `identity`. A `zpx.definition.v1` document is refused, and the error names the version to write instead:
+The schema name carries its version. zpx writes and documents `zpx.definition.v3`, and also reads `zpx.definition.v2`, which has every field but `decoys` and `identity`. A `zpx.definition.v1` document is refused, and the error names the version to write instead:
 
 <!-- file: v1.json -->
 ```json
@@ -303,5 +303,5 @@ The schema name carries its version. zpx writes and documents `zpx.definition.v3
 
 ```console
 $ zpx digest example.fasta --definition v1.json
-zpx: v1.json:1:2: settings error: "schema": zpx.definition.v1 is no longer read; write zpx.definition.v3 [settings.definition-file]
+zpx: v1.json:1:2: settings error: "schema": zpx.definition.v1 is not read; write zpx.definition.v3 [settings.definition-file]
 ```

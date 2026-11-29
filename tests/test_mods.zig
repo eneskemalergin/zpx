@@ -386,7 +386,7 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
         .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\",\"[Oxidation]@M\"],\"max_variable\":1}", .field = "variable[1]", .message = "declared twice" },
         .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M^1\",\"[Oxidation]@W^1\"],\"max_variable\":2}", .field = "variable[1]", .message = "declared twice" },
         .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "unknown field" },
-        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed\":[]}", .field = "schema", .message = "zpx.definition.v1 is no longer read; write zpx.definition.v3" },
+        .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed\":[]}", .field = "schema", .message = "zpx.definition.v1 is not read; write zpx.definition.v3" },
     };
     for (cases) |case| {
         var detail: definition.Diagnostic = .{};

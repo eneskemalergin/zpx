@@ -618,7 +618,7 @@ zpx: (standard input):4294967297:1: limit error: more than 4,294,967,295 records
 
 ### `limit.records`
 
-Status 1. Record numbers start at 0, so the record numbered 2^32 - 1, the 4,294,967,296th record, is refused (`src/fasta.zig`). Split the input so that no file holds that many records. The block above was run by hand, with 4,294,967,296 header lines on standard input. It stopped at line 4,294,967,297, column 1, and took 161 seconds.
+Status 1. Record numbers start at 0, so the record numbered 2^32 - 1, the 4,294,967,296th record, is refused (`src/fasta.zig`). Split the input so that no file holds that many records.
 
 ### `limit.record-size`
 
@@ -699,7 +699,7 @@ Status 1. Writing the output or the decoy report failed. `cannot write the outpu
 
 Status 1. The scratch directory could not be made under `TMPDIR`, or a write to it failed. WHERE names the parent directory, and WHAT gives the reason: `no such file` or `permission denied` for a parent that is missing or not writable, or the write's own error. Point `TMPDIR` at an existing writable directory with room, or add `--in-memory` where the machine has the memory.
 
-A job stopped by SIGKILL (`kill -9`), SIGTERM, or SIGINT cannot remove its scratch directory, since zpx installs no signal handler. The directory is named `zpx-` followed by 16 hexadecimal digits, under `TMPDIR` or `/var/tmp`, and holds `run-N` files. A `space` run stopped by a signal during a spill leaves one behind. No command is shown, because the stop has to land during the spill; the check was made by hand with a 14 MB input held open on a pipe. `pgrep -x zpx` prints the process IDs of running zpx jobs, and prints nothing when none runs. Once it prints nothing, such a directory holds only scratch: its `run-N` files and the directory can be deleted.
+A job stopped by SIGKILL (`kill -9`), SIGTERM, or SIGINT cannot remove its scratch directory, since zpx installs no signal handler. The directory is named `zpx-` followed by 16 hexadecimal digits, under `TMPDIR` or `/var/tmp`, and holds `run-N` files. A `space` run stopped by a signal during a spill leaves one behind. No command is shown, because the stop has to land during the spill. `pgrep -x zpx` prints the process IDs of running zpx jobs, and prints nothing when none runs. Once it prints nothing, such a directory holds only scratch: its `run-N` files and the directory can be deleted.
 
 ### `system.memory`
 

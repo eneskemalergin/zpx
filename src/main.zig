@@ -1273,7 +1273,7 @@ pub const mods_command = struct {
         "The Unimod snapshot of " ++ mods.SNAPSHOT ++ ", every record compiled in; deltas sum AME2020 element masses over each composition.\n" ++
         "--list writes TSV: accession, name, delta, unimod_delta (as Unimod tabulates it), formula (usable as Formula:), and unimod_sites (Unimod's specificities as ProForma positions, joined by commas so they read as a declaration's POSITIONS).\n" ++
         "--explain MOD explains a declaration ([Oxidation]@M^2) or a bare term (Oxidation, UNIMOD:35, Formula:C2H3NO, +15.994915), one key per line, in --list's formats: term, accession, name, delta, unimod_delta, formula, and unimod_sites, then for a declaration positions, cap, and within_unimod_sites (whether Unimod's sites cover every position).\n" ++
-        "--mass DELTA writes TSV of every record whose delta is within --tolerance daltons of DELTA (default " ++ cli.daltons(zpx.mods.DEFAULT_TOLERANCE) ++ "); --combinations 2 (default 1) adds every unordered pair of records whose summed delta is.\n" ++
+        "--mass DELTA writes TSV of every record whose delta is within --tolerance daltons of DELTA (default " ++ cli.daltons(zpx.mods.DEFAULT_TOLERANCE) ++ "); --combinations 2 (default 1) adds every unordered pair of records, a record with itself included, whose summed delta is.\n" ++
         "Its columns are error (delta minus DELTA), delta, accessions, and names, a pair's joined by +; the closest come first.\n" ++
         "Masses are read and written as exact decimals with at most nine places.\n";
 };
