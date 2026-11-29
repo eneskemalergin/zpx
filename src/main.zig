@@ -1,34 +1,35 @@
 //! The `zpx` command: one invocation runs one job, and `main` turns its outcome into output and
 //! an exit status.
 //!
-//! - Dispatch: `main` makes buffered writers for standard output (64 KiB, written at the file's
-//!   current offset) and standard error, takes the scratch parent from `TMPDIR` (`/var/tmp` when
-//!   it is unset or empty), runs the command the first argument names, prints the
-//!   failure a job stopped on, and exits: 0 success, 1 failure, 2 usage error, 3 when `check`
-//!   logs a problem, 141 when the reader closes standard output early. The library's catalog
-//!   (`zpx.failure`) gives each error its text and its status.
-//! - Arguments: the argument cursor, the exit statuses, and one parser. A command states its
-//!   grammar as a table: each option's name, how its value parses (a flag, text, a number, one
-//!   of an enum's names, daltons, a range), and the field it fills, and its positional; `parse`
-//!   walks the arguments once against it and names the argument of any syntax error.
-//! - Shared options: what every command shares: the scratch place on disk or in memory, the
-//!   rule, role, and set option tables, and reading rule and definition files, whose place and
-//!   position a failure names.
+//! - Main: the executable's root. It makes buffered writers for standard output (64 KiB, written
+//!   at the file's current offset) and standard error, calls `cli.run` with the arguments and
+//!   `TMPDIR`, flushes, and exits with the status `run` gives: 0 success, 1 failure, 2 usage
+//!   error, 3 when `check` logs a problem, 141 when the reader closes standard output early.
+//! - Command line (`cli`): `run` takes the scratch parent from `TMPDIR` (`/var/tmp` when it is
+//!   unset or empty), runs the command the first argument names, and prints the failure a job
+//!   stopped on as its line; the library's catalog (`zpx.failure`) gives each error its text and
+//!   its status. One parser: a command states its grammar as a table, each option's name, how
+//!   its value parses (a flag, text, a number, one of an enum's names, daltons, a range), and the
+//!   field it fills, and its positional; `parse` walks the arguments once against it and names
+//!   the argument of any syntax error. The rule, role, and set option tables every command shares,
+//!   the scratch place on disk or in memory, and reading rule and definition files, whose place
+//!   and position a failure names. A help states each number a library constant holds from that
+//!   constant (`number`, `daltons`).
 //! - One part per command, `zpx digest`, `rules`, `decoy`, `check`, `mods`, and `space`: each
 //!   parses its arguments into its job's library call and writes what the job returns. `check`
-//!   reads its inputs leniently; `space` writes the table, its counts, or its plan.
+//!   reads its inputs leniently; `space` writes the table, its counts, or its plan; `decoy`
+//!   creates its report file before the job, so an unwritable path fails before any output.
 
 const std = @import("std");
 
 const zpx = @import("zpx");
 const Failure = zpx.failure.Failure;
 
-// --- Dispatch ---
+// --- Main ---
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var cursor = cli.Args.init(args);
-    _ = cursor.next() orelse return error.MissingExecutableArgument;
+    if (args.len == 0) return error.MissingExecutableArgument;
 
     var stdout_buffer: [64 * 1024]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
@@ -36,14 +37,7 @@ pub fn main(init: std.process.Init) !void {
     var stderr_buffer: [4096]u8 = undefined;
     var stderr_writer = std.Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
 
-    var exit_code = try dispatch(
-        init.gpa,
-        init.io,
-        &cursor,
-        scratchParent(init.environ_map.get("TMPDIR")),
-        &stdout_writer.interface,
-        &stderr_writer.interface,
-    );
+    var exit_code = cli.run(init.gpa, init.io, args[1..], init.environ_map.get("TMPDIR"), &stdout_writer.interface, &stderr_writer.interface);
     const flushed = if (stdout_writer.interface.flush()) true else |_| false;
     if (stdout_writer.err) |err| if (err == error.BrokenPipe) std.process.exit(@intFromEnum(cli.Status.closed));
     if (!flushed) {
@@ -59,91 +53,16 @@ pub fn main(init: std.process.Init) !void {
     if (exit_code != .success) std.process.exit(@intFromEnum(exit_code));
 }
 
-const USAGE_TEXT =
-    "Usage: zpx COMMAND [OPTIONS]\n" ++
-    "       zpx --help | --version\n" ++
-    "\n" ++
-    "Turns protein FASTA into exactly defined peptide sets.\n" ++
-    "\n" ++
-    "Commands:\n" ++
-    "  digest   digest proteins into peptides or peptidoforms under one rule and its limits\n" ++
-    "  rules    list the cleavage rules, explain one, or compare two on a database\n" ++
-    "  decoy    write a target-decoy protein database, with entrapment proteins and a report\n" ++
-    "  check    report a database's records, residues, malformed records, duplicates, and decoy tags\n" ++
-    "  mods     look up Unimod modifications by name, accession, or mass\n" ++
-    "  space    build the target-decoy search space of one set definition\n" ++
-    "\n" ++
-    "Run zpx COMMAND --help for its options.\n" ++
-    "Exit status: 0 success, 1 failure, 2 usage error, 3 when check finds malformed records, 141 when the reader closes the output early.\n";
-
-fn scratchParent(tmpdir: ?[]const u8) []const u8 {
-    const directory = tmpdir orelse return "/var/tmp";
-    return if (directory.len > 0) directory else "/var/tmp";
-}
-
-fn dispatch(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    args: *cli.Args,
-    scratch_parent: []const u8,
-    stdout: *std.Io.Writer,
-    stderr: *std.Io.Writer,
-) !cli.Status {
-    const first = args.next() orelse {
-        try stdout.writeAll(USAGE_TEXT);
-        return .success;
-    };
-
-    const help = std.mem.eql(u8, first, "--help");
-    if (help or std.mem.eql(u8, first, "--version")) {
-        if (args.next()) |extra| {
-            try (Failure{ .value = extra }).write(error.UnexpectedArgument, stderr);
-            try stderr.writeAll(USAGE_TEXT);
-            return .usage;
-        }
-        if (help) try stdout.writeAll(USAGE_TEXT) else try stdout.print("{f}\n", .{zpx.version});
-        return .success;
-    }
-
-    inline for (COMMANDS) |entry| {
-        if (std.mem.eql(u8, first, entry[0])) {
-            var failure: Failure = .{};
-            const spills = @typeInfo(@TypeOf(entry[1])).@"fn".params.len == 6;
-            const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &failure) else entry[1](allocator, io, args, stdout, &failure)) catch |err| {
-                if (failure.value == null and cli.namesArgument(err)) failure.value = args.last;
-                try failure.write(err, stderr);
-                return exitStatus(err);
-            };
-            return if (@TypeOf(outcome) == bool and !outcome) .findings else .success;
-        }
-    }
-
-    try (Failure{ .value = first }).write(if (first.len > 0 and first[0] == '-') error.UnknownOption else error.UnknownCommand, stderr);
-    try stderr.writeAll(USAGE_TEXT);
-    return .usage;
-}
-
-const COMMANDS = .{
-    .{ "digest", digest_command.run },
-    .{ "rules", rules_command.run },
-    .{ "decoy", decoy_command.run },
-    .{ "check", check_command.run },
-    .{ "mods", mods_command.run },
-    .{ "space", space_command.run },
-};
-
-fn exitStatus(err: anyerror) cli.Status {
-    const described = zpx.failure.describe(err) orelse return .failure;
-    return if (zpx.failure.exitStatus(described.code.fault()) == 2) .usage else .failure;
-}
-
-// --- Arguments ---
+// --- Command line ---
 
 pub const cli = struct {
     const definition = zpx.definition;
+    const digest = zpx.digest;
     const fasta = zpx.fasta;
     const mass = zpx.mass;
     const mods = zpx.mods;
+    const rules = zpx.rules;
+    const spill = zpx.spill;
 
     pub const Status = enum(u8) {
         success = 0,
@@ -152,6 +71,96 @@ pub const cli = struct {
         findings = 3,
         closed = 141,
     };
+
+    pub const USAGE_TEXT =
+        "Usage: zpx COMMAND [OPTIONS]\n" ++
+        "       zpx --help | --version\n" ++
+        "\n" ++
+        "Turns protein FASTA into exactly defined peptide sets.\n" ++
+        "\n" ++
+        "Commands:\n" ++
+        "  digest   digest proteins into peptides or peptidoforms under one rule and its limits\n" ++
+        "  rules    list the cleavage rules, explain one, or compare two on a database\n" ++
+        "  decoy    write a target-decoy protein database, with entrapment proteins and a report\n" ++
+        "  check    report a database's records, residues, malformed records, duplicates, and decoy tags\n" ++
+        "  mods     look up Unimod modifications by name, accession, or mass\n" ++
+        "  space    build the target-decoy search space of one set definition\n" ++
+        "\n" ++
+        "Run zpx COMMAND --help for its options.\n" ++
+        std.fmt.comptimePrint("Exit status: {d} success, {d} failure, {d} usage error, {d} when check finds malformed records, {d} when the reader closes the output early.\n", .{ @intFromEnum(Status.success), @intFromEnum(Status.failure), @intFromEnum(Status.usage), @intFromEnum(Status.findings), @intFromEnum(Status.closed) });
+
+    fn scratchParent(tmpdir: ?[]const u8) []const u8 {
+        const directory = tmpdir orelse return "/var/tmp";
+        return if (directory.len > 0) directory else "/var/tmp";
+    }
+
+    pub fn run(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        args: []const []const u8,
+        tmpdir: ?[]const u8,
+        stdout: *std.Io.Writer,
+        stderr: *std.Io.Writer,
+    ) Status {
+        var cursor = Args.init(args);
+        return dispatch(allocator, io, &cursor, scratchParent(tmpdir), stdout, stderr) catch .failure;
+    }
+
+    fn dispatch(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        args: *Args,
+        scratch_parent: []const u8,
+        stdout: *std.Io.Writer,
+        stderr: *std.Io.Writer,
+    ) !Status {
+        const first = args.next() orelse {
+            try stdout.writeAll(USAGE_TEXT);
+            return .success;
+        };
+
+        const help = std.mem.eql(u8, first, "--help");
+        if (help or std.mem.eql(u8, first, "--version")) {
+            if (args.next()) |extra| {
+                try (Failure{ .value = extra }).write(error.UnexpectedArgument, stderr);
+                try stderr.writeAll(USAGE_TEXT);
+                return .usage;
+            }
+            if (help) try stdout.writeAll(USAGE_TEXT) else try stdout.print("{f}\n", .{zpx.version});
+            return .success;
+        }
+
+        inline for (COMMANDS) |entry| {
+            if (std.mem.eql(u8, first, entry[0])) {
+                var failure: Failure = .{};
+                const spills = @typeInfo(@TypeOf(entry[1])).@"fn".params.len == 6;
+                const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &failure) else entry[1](allocator, io, args, stdout, &failure)) catch |err| {
+                    if (failure.value == null and namesArgument(err)) failure.value = args.last;
+                    try failure.write(err, stderr);
+                    return exitStatus(err);
+                };
+                return if (@TypeOf(outcome) == bool and !outcome) .findings else .success;
+            }
+        }
+
+        try (Failure{ .value = first }).write(if (first.len > 0 and first[0] == '-') error.UnknownOption else error.UnknownCommand, stderr);
+        try stderr.writeAll(USAGE_TEXT);
+        return .usage;
+    }
+
+    const COMMANDS = .{
+        .{ "digest", digest_command.run },
+        .{ "rules", rules_command.run },
+        .{ "decoy", decoy_command.run },
+        .{ "check", check_command.run },
+        .{ "mods", mods_command.run },
+        .{ "space", space_command.run },
+    };
+
+    fn exitStatus(err: anyerror) Status {
+        const described = zpx.failure.describe(err) orelse return .failure;
+        return if (zpx.failure.exitStatus(described.code.fault()) == 2) .usage else .failure;
+    }
 
     pub const Error = error{
         MissingOptionValue,
@@ -337,8 +346,20 @@ pub const cli = struct {
         return text;
     }
 
-    fn saturate(comptime T: type, number: u64) T {
-        return std.math.cast(T, number) orelse std.math.maxInt(T);
+    pub fn number(comptime value: u64) []const u8 {
+        const digits = std.fmt.comptimePrint("{d}", .{value});
+        var text: []const u8 = "";
+        for (digits, 0..) |digit, index| text = text ++ (if (index > 0 and (digits.len - index) % 3 == 0) "," else "") ++ .{digit};
+        return text;
+    }
+
+    pub fn daltons(comptime nanodaltons: u64) []const u8 {
+        const fraction = std.mem.trimEnd(u8, std.fmt.comptimePrint("{d:0>9}", .{nanodaltons % mass.PER_DALTON}), "0");
+        return std.fmt.comptimePrint("{d}", .{nanodaltons / mass.PER_DALTON}) ++ (if (fraction.len > 0) "." ++ fraction else "");
+    }
+
+    fn saturate(comptime T: type, parsed: u64) T {
+        return std.math.cast(T, parsed) orelse std.math.maxInt(T);
     }
 
     fn FieldOf(comptime T: type, comptime path: []const u8) type {
@@ -372,17 +393,6 @@ pub const cli = struct {
         const max = if (colon + 1 == text.len) null else parseDecimal(usize, text[colon + 1 ..]) catch return error.InvalidLength;
         return .{ .min = min, .max = max };
     }
-};
-
-// --- Shared options ---
-
-pub const command = struct {
-    const digest = zpx.digest;
-    const definition = zpx.definition;
-    const mass = zpx.mass;
-    const mods = zpx.mods;
-    const rules = zpx.rules;
-    const spill = zpx.spill;
 
     pub fn scratchPlace(parent: []const u8, in_memory: bool) spill.Place {
         return if (in_memory) .memory else .{ .disk = parent };
@@ -424,30 +434,44 @@ pub const command = struct {
             return self.cut_after != null or self.cut_before != null or self.restrict != null;
         }
 
-        pub fn resolve(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, owned: *?rules.OwnedRule, failure: *Failure) !?rules.Profile {
+        pub fn load(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, owned: *?rules.OwnedRule, failure: *Failure) !?rules.Profile {
+            var bytes: ?[]u8 = null;
+            defer if (bytes) |held| allocator.free(held);
+            const chosen = try self.source(allocator, io, &bytes, failure) orelse return null;
+            var document: definition.Diagnostic = .{};
+            return rules.load(allocator, chosen, owned, &document) catch |err| {
+                switch (chosen) {
+                    .file => {
+                        noteDocument(&document, failure);
+                        failure.path = self.rule_file;
+                    },
+                    .residues => self.describeResidues(err, failure),
+                    .profile => |name| failure.* = .{ .option = "--digest", .value = name, .suggestion = rules.suggest(name) },
+                    .value => {},
+                }
+                return err;
+            };
+        }
+
+        fn source(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, bytes: *?[]u8, failure: *Failure) !?rules.Source {
             var sources: [3][]const u8 = undefined;
             var count: usize = 0;
-            for ([_]struct { []const u8, bool }{ .{ "--digest", self.profile_name != null }, .{ "--rule-file", self.rule_file != null }, .{ self.customName(), self.custom() } }) |source| {
-                if (!source[1]) continue;
-                sources[count] = source[0];
+            for ([_]struct { []const u8, bool }{ .{ "--digest", self.profile_name != null }, .{ "--rule-file", self.rule_file != null }, .{ self.customName(), self.custom() } }) |candidate| {
+                if (!candidate[1]) continue;
+                sources[count] = candidate[0];
                 count += 1;
             }
             if (count > 1) {
                 failure.* = .{ .option = sources[0], .value = sources[1] };
                 return error.ConflictingProfileRule;
             }
-            if (self.rule_file) |path| return try loadRuleFile(allocator, io, path, owned, failure);
-            if (self.custom()) {
-                return rules.load(allocator, .{ .residues = .{ .after = self.cut_after orelse "", .before = self.cut_before orelse "", .restrict = self.restrict orelse "" } }, owned, null) catch |err| {
-                    self.describeResidues(err, failure);
-                    return err;
-                };
+            if (self.rule_file) |path| {
+                errdefer failure.path = path;
+                bytes.* = try readDocument(allocator, io, path, .rule_file, failure);
+                return .{ .file = bytes.*.? };
             }
-            const name = self.profile_name orelse return null;
-            return rules.load(allocator, .{ .profile = name }, owned, null) catch |err| {
-                failure.* = .{ .option = "--digest", .value = name, .suggestion = rules.suggest(name) };
-                return err;
-            };
+            if (self.custom()) return .{ .residues = .{ .after = self.cut_after orelse "", .before = self.cut_before orelse "", .restrict = self.restrict orelse "" } };
+            return .{ .profile = self.profile_name orelse return null };
         }
 
         pub fn givenName(self: RuleOptions) ?[]const u8 {
@@ -481,14 +505,7 @@ pub const command = struct {
         owned: *?rules.OwnedRule,
         failure: *Failure,
     ) !rules.Profile {
-        errdefer failure.path = path;
-        const bytes = try readDocument(allocator, io, path, .rule_file, failure);
-        defer allocator.free(bytes);
-        var document: definition.Diagnostic = .{};
-        return rules.load(allocator, .{ .file = bytes }, owned, &document) catch |err| {
-            noteDocument(&document, failure);
-            return err;
-        };
+        return (try (RuleOptions{ .rule_file = path }).load(allocator, io, owned, failure)).?;
     }
 
     pub fn loadDefinition(
@@ -564,7 +581,7 @@ pub const command = struct {
             }
             var owned_rule: ?rules.OwnedRule = null;
             errdefer if (owned_rule) |*rule| rule.deinit();
-            const profile = try self.rule.resolve(allocator, io, &owned_rule, failure) orelse return error.MissingDigest;
+            const profile = try self.rule.load(allocator, io, &owned_rule, failure) orelse return error.MissingDigest;
             var fault: definition.Fault = .{};
             owned.* = definition.init(.{
                 .rule = profile,
@@ -699,12 +716,12 @@ pub const digest_command = struct {
 
     const Arguments = struct {
         input: ?[]const u8 = null,
-        set: command.SetOptions = .{},
+        set: cli.SetOptions = .{},
         format: ?digest.Format = null,
     };
 
     const GRAMMAR = cli.Grammar{
-        .options = &(cli.within("set", &command.SetOptions.OPTIONS) ++ [_]cli.Option{.{ .name = "--format", .value = .{ .choice = digest.Format }, .field = "format" }}),
+        .options = &(cli.within("set", &cli.SetOptions.OPTIONS) ++ [_]cli.Option{.{ .name = "--format", .value = .{ .choice = digest.Format }, .field = "format" }}),
         .positional = .{ .name = "INPUT", .value = .text, .field = "input" },
         .required = true,
     };
@@ -733,10 +750,10 @@ pub const digest_command = struct {
         "POSITIONS lists residues and termini: M, S,T,Y, N-term, C-term, N-term:Q (a Q at the peptide's start), Protein-N-term, Protein-C-term, Protein-N-term:M.\n" ++
         "--fixed MOD places the modification on every position it matches; --variable MOD makes it optional there. Each repeats.\n" ++
         "A position takes at most one modification; a variable one placed on a fixed one's position replaces it.\n" ++
-        "--max-variable N (0 to 5) is the most variable modifications one peptidoform carries; it is required with --variable.\n" ++
-        "A variable MOD ending in ^N (1 to 5), as [Phospho]@S,T,Y^2, carries at most N of that modification in one peptidoform.\n" ++
+        "--max-variable N (0 to " ++ cli.number(zpx.mods.MAX_VARIABLE_LIMIT) ++ ") is the most variable modifications one peptidoform carries; it is required with --variable.\n" ++
+        "A variable MOD ending in ^N (1 to " ++ cli.number(zpx.mods.MAX_VARIABLE_LIMIT) ++ "), as [Phospho]@S,T,Y^2, carries at most N of that modification in one peptidoform.\n" ++
         "--strict-sites refuses a Unimod modification on a position none of its Unimod specificities covers.\n" ++
-        "Unimod is the snapshot of 2026-02-17; modification masses sum AME2020 element masses over each composition.\n" ++
+        "Unimod is the snapshot of " ++ zpx.mods.SNAPSHOT ++ "; modification masses sum AME2020 element masses over each composition.\n" ++
         "\n" ++
         "--format tsv writes one row per peptide occurrence: record, identifier, start, end, missed, peptide.\n" ++
         "The tsv and forms tables start with one line above the column header: # and the whole set definition as a zpx.definition.v3 document, every default written out. Saved as a file, without the #, it is a definition that gives the same peptides. A reader of the table skips lines that start with #. An output without rows has neither line.\n" ++
@@ -807,9 +824,9 @@ pub const rules_command = struct {
 
         const next = args.peek() orelse return error.MissingOptionValue;
         if (std.mem.startsWith(u8, next, "--")) {
-            var set: command.SetOptions = .{};
+            var set: cli.SetOptions = .{};
             defer set.deinit(allocator);
-            try cli.parse(.{ .options = &command.SetOptions.OPTIONS }, allocator, args, &set, failure);
+            try cli.parse(.{ .options = &cli.SetOptions.OPTIONS }, allocator, args, &set, failure);
             if (set.settingsGiven()) return error.SettingsWithExplain;
             const made = try set.finish(allocator, io, args, &owned_definition, failure);
             return rules.writeExplanation(writer, made.definition.rule, if (made.from_file) made.definition else null);
@@ -828,7 +845,7 @@ pub const rules_command = struct {
         for (&profiles, &owned) |*profile, *slot| {
             const text = args.next() orelse return error.MissingComparedRules;
             profile.* = if (std.mem.endsWith(u8, text, ".json"))
-                try command.loadRuleFile(allocator, io, text, slot, failure)
+                try cli.loadRuleFile(allocator, io, text, slot, failure)
             else
                 try resolve("--compare", text, failure);
         }
@@ -880,14 +897,22 @@ pub const decoy_command = struct {
         defer if (owned_rule) |*rule| rule.deinit();
         const request = try parse(allocator, io, args, &owned_rule, failure);
 
-        var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, request.in_memory));
+        var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, request.in_memory));
         defer scratch.deinit();
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
-        const set = if (request.overlap) |path| try command.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
+        const set = if (request.overlap) |path| try cli.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
-        var report: std.Io.Writer.Allocating = .init(allocator);
-        defer report.deinit();
+        var report_buffer: [16 << 10]u8 = undefined;
+        var report: ?std.Io.File.Writer = null;
+        if (request.report) |path| {
+            const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
+                failure.* = .{ .path = path, .cause = err };
+                return error.ReportWriteFailed;
+            };
+            report = file.writerStreaming(io, &report_buffer);
+        }
+        defer if (report) |*opened| opened.file.close(io);
         const job = decoy.Request{
             .inputs = &request.inputs,
             .settings = request.options,
@@ -896,18 +921,25 @@ pub const decoy_command = struct {
             .overlap_path = request.overlap,
             .scratch = &scratch,
         };
-        _ = decoy.run(allocator, io, job, .{ .data = writer, .report = if (request.report != null) &report.writer else null }, failure) catch |err| {
+        _ = decoy.run(allocator, io, job, .{ .data = writer, .report = if (report) |*opened| &opened.interface else null }, failure) catch |err| {
+            if (report) |*opened| if (opened.err) |cause| {
+                failure.* = .{ .path = request.report, .cause = cause };
+                return error.ReportWriteFailed;
+            };
             switch (err) {
                 error.InvalidTag => failure.option = if (failure.value != null and failure.value.?.ptr == request.options.tag.ptr) "--tag" else "--entrapment-tag",
                 error.InvalidEntrapmentCopies => failure.* = .{ .option = "--entrapment-copies", .value = args.valueAfter("--entrapment-copies") },
-                error.RuleWithoutCleavageSide => if (command.ruleArgument(args)) |rule_given| {
+                error.RuleWithoutCleavageSide => if (cli.ruleArgument(args)) |rule_given| {
                     failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
                 },
                 else => {},
             }
             return err;
         };
-        if (request.report) |path| try writeReportFile(io, path, report.written(), failure);
+        if (report) |*opened| opened.interface.flush() catch {
+            failure.* = .{ .path = request.report, .cause = opened.err };
+            return error.ReportWriteFailed;
+        };
     }
 
     const HELP_TEXT =
@@ -933,14 +965,14 @@ pub const decoy_command = struct {
         "--order interleaved writes each target-side record, then its decoy; targets-first writes every target-side record, then every decoy; decoys-only writes the decoys alone. Decoy-input records come last in every order.\n" ++
         "Records are written as >IDENTIFIER, a space and the description when there is one, then the uppercase sequence on one line.\n" ++
         "\n" ++
-        "--entrapment-copies N (1 to 16) writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 draws in all, else left as the target's.\n" ++
+        "--entrapment-copies N (1 to " ++ cli.number(zpx.decoy.MAX_ENTRAPMENT_COPIES) ++ ") writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 draws in all, else left as the target's.\n" ++
         "--order targets-first and --entrapment-copies read the target-side inputs more than once: standard input is first copied to scratch disk, as many bytes as it holds (in memory with --in-memory), and each pass reads the copy.\n" ++
-        "Entrapment generation sorts the target side's pieces, and the shuffles that may equal one, on scratch disk in about 55 MiB of memory on a typical proteome, less for a small target side (its filter of the target side's pieces takes two bits per input byte, up to 16 MiB), and more with one very long protein: about 1 byte per target-side residue, and 1 to 1.6 bytes per target residue for each copy, in a directory under $TMPDIR, else /var/tmp, removed at exit (a killed job leaves it behind); --in-memory keeps them in memory instead.\n" ++
+        "Entrapment generation sorts the target side's pieces, and the shuffles that may equal one, on scratch disk in about 55 MiB of memory on a typical proteome, less for a small target side (its filter of the target side's pieces takes two bits per input byte, up to " ++ cli.number(zpx.decoy.ENTRAPMENT_FILTER_BYTES >> 20) ++ " MiB), and more with one very long protein: about 1 byte per target-side residue, and 1 to 1.6 bytes per target residue for each copy, in a directory under $TMPDIR, else /var/tmp, removed at exit (a killed job leaves it behind); --in-memory keeps them in memory instead.\n" ++
         "\n" ++
         "--report PATH writes a zpx.decoy-report.v4 JSON document: the set definition of --overlap, written out whole, or null; the settings; per role, the records and residues read and the decoys written; the tagged records passed; the entrapment pieces shuffled; and with --overlap, the peptide and duplicates sections.\n" ++
         "--overlap DEFINITION adds the peptide section to the report (it needs --report). DEFINITION is a zpx.definition.v3 file (v2 is also read), as --definition elsewhere; every record read and every decoy written is digested under it.\n" ++
         "The section gives per role the occurrences, distinct peptides, peptides shared by two or more records, and unique ones; distinct peptides per side; target-side peptides also among the decoys, exactly and under I = L; distinct decoy peptides over distinct target-side peptides; the total variation distance between their length distributions; and with entrapment, its peptides also among the targets and contaminants and the entrapment ratio. The duplicates section counts duplicate identifiers and sequences.\n" ++
-        "Equal peptides are grouped exactly in a 16 MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 15 bytes per input residue full tryptic and 470 semi-specific, since decoys double what is written. Duplicates are counted the same way, every identifier and sequence in tables of 2 MiB, past which they go there too, about 2.4 bytes per input residue. The job holds about 40 MiB of memory on a typical proteome, and one very long protein raises it; it writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
+        "Equal peptides are grouped exactly in a " ++ cli.number(zpx.overlap.Analysis.PEPTIDE_TABLE_BYTES >> 20) ++ " MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 15 bytes per input residue full tryptic and 470 semi-specific, since decoys double what is written. Duplicates are counted the same way, every identifier and sequence in tables of " ++ cli.number(zpx.overlap.Repeats.TABLE_BYTES >> 20) ++ " MiB, past which they go there too, about 2.4 bytes per input residue. The job holds about 40 MiB of memory on a typical proteome, and one very long protein raises it; it writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
         "--in-memory keeps that scratch data in memory instead, as much memory as the disk it saves; use it only where the scratch disk is slow or small.\n" ++
         "Output from a failed command may be partial and must be discarded.\n";
 
@@ -953,18 +985,11 @@ pub const decoy_command = struct {
         in_memory: bool = false,
     };
 
-    fn writeReportFile(io: std.Io, path: []const u8, report: []const u8, failure: *Failure) !void {
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = report }) catch |err| {
-            failure.* = .{ .path = path, .cause = err };
-            return error.ReportWriteFailed;
-        };
-    }
-
     const Answer = enum { yes, no };
 
     const Arguments = struct {
         inputs: fasta.Inputs = .{},
-        rule: command.RuleOptions = .{},
+        rule: cli.RuleOptions = .{},
         method: ?std.meta.Tag(decoy.Method) = null,
         order: ?decoy.Order = null,
         tagged: ?decoy.Tagged = null,
@@ -980,7 +1005,7 @@ pub const decoy_command = struct {
     };
 
     const GRAMMAR = cli.Grammar{
-        .options = &(cli.within("rule", &command.RuleOptions.OPTIONS) ++ command.ROLE_OPTIONS ++ [_]cli.Option{
+        .options = &(cli.within("rule", &cli.RuleOptions.OPTIONS) ++ cli.ROLE_OPTIONS ++ [_]cli.Option{
             .{ .name = "--method", .value = .{ .choice = std.meta.Tag(decoy.Method) }, .field = "method" },
             .{ .name = "--order", .value = .{ .choice = decoy.Order }, .field = "order" },
             .{ .name = "--tagged", .value = .{ .choice = decoy.Tagged }, .field = "tagged" },
@@ -1028,7 +1053,7 @@ pub const decoy_command = struct {
         }
         if (arguments.overlap != null and arguments.report == null) return error.OverlapWithoutReport;
 
-        const profile = try arguments.rule.resolve(allocator, io, owned_rule, failure);
+        const profile = try arguments.rule.load(allocator, io, owned_rule, failure);
         const seed = arguments.seed orelse 0;
         const keep_initiator = arguments.keep_initiator;
         var options: decoy.Options = .{ .method = switch (chosen) {
@@ -1081,11 +1106,11 @@ pub const check_command = struct {
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
         if (arguments.decoy_tag != null and arguments.definition_path == null) return error.DecoyTagWithoutDefinition;
 
-        var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, arguments.in_memory));
+        var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
-        const set = if (arguments.definition_path) |path| try command.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
+        const set = if (arguments.definition_path) |path| try cli.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
         const request = check.Request{ .inputs = &arguments.inputs, .extra_tags = arguments.tags.items, .decoy_tag = arguments.decoy_tag, .definition = set, .scratch = &scratch };
         const summary = check.run(allocator, io, request, writer, failure) catch |err| {
@@ -1108,7 +1133,7 @@ pub const check_command = struct {
     };
 
     const GRAMMAR = cli.Grammar{
-        .options = &(command.ROLE_OPTIONS ++ [_]cli.Option{
+        .options = &(cli.ROLE_OPTIONS ++ [_]cli.Option{
             .{ .name = "--tag", .value = .texts, .field = "tags" },
             .{ .name = "--decoy-tag", .value = .text, .field = "decoy_tag" },
             .{ .name = "--in-memory", .value = .flag, .field = "in_memory" },
@@ -1123,12 +1148,12 @@ pub const check_command = struct {
         "\n" ++
         "Reads every input to the end and writes a zpx.check-report.v4 JSON report: the set definition of --definition, written out whole, or null; the declared decoy tag; per input, whether it starts with a byte-order mark, its records, residues, empty records, and shortest and longest sequence; records and residues per role; the residue census and the records holding B, J, O, U, X, or Z; malformed records with their locations; duplicate identifiers and sequences; records carrying decoy tags; and valid, whether no problem is logged.\n" ++
         "Each INPUT is a target input, read in the order given; --contaminants, --entrapment, and --decoy-input add inputs with those roles. Each may repeat. One input may be - for standard input.\n" ++
-        "Malformed records are logged, not fatal: a non-blank line before the first header is skipped, a blank or control-byte identifier and a description with a control byte other than tab are kept as read, and a byte that is not a letter in a sequence is dropped. All are counted; the first 100 are listed with input, line, column, and byte. A UTF-8 byte-order mark at the start of an input is skipped.\n" ++
-        "Common decoy tags are the prefixes rev_, REV_, DECOY_, decoy_, XXX_, ##, shuffled_, and random_ and the suffixes _REVERSED, -REVERSED, _reversed, _DECOY, _decoy, _shuffled, and _random; --tag adds a prefix to look for, up to 16 of them. A tag found is counted; it moves no record unless --decoy-tag declares it.\n" ++
-        "--definition PATH digests every record under a zpx.definition.v3 file (v2 is also read) and adds the peptide section of zpx decoy --overlap: counts per role (occurrences, distinct, shared by two or more records, unique), distinct peptides per side, collisions between them exactly and under I = L, the distinct ratio, the length distance, and with entrapment, its known peptides and ratio. The decoy side there is the decoy inputs and, with --decoy-tag TEXT, the records whose identifier starts with TEXT; tags found otherwise are reported, never acted on. Equal peptides are grouped exactly in a 16 MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 6.4 bytes per residue full tryptic, 118 semi-specific.\n" ++
+        "Malformed records are logged, not fatal: a non-blank line before the first header is skipped, a blank or control-byte identifier and a description with a control byte other than tab are kept as read, and a byte that is not a letter in a sequence is dropped. All are counted; the first " ++ cli.number(zpx.fasta.IssueLog.capacity) ++ " are listed with input, line, column, and byte. A UTF-8 byte-order mark at the start of an input is skipped.\n" ++
+        "Common decoy tags are the prefixes rev_, REV_, DECOY_, decoy_, XXX_, ##, shuffled_, and random_ and the suffixes _REVERSED, -REVERSED, _reversed, _DECOY, _decoy, _shuffled, and _random; --tag adds a prefix to look for, up to " ++ cli.number(zpx.check.MAX_EXTRA_TAGS) ++ " of them. A tag found is counted; it moves no record unless --decoy-tag declares it.\n" ++
+        "--definition PATH digests every record under a zpx.definition.v3 file (v2 is also read) and adds the peptide section of zpx decoy --overlap: counts per role (occurrences, distinct, shared by two or more records, unique), distinct peptides per side, collisions between them exactly and under I = L, the distinct ratio, the length distance, and with entrapment, its known peptides and ratio. The decoy side there is the decoy inputs and, with --decoy-tag TEXT, the records whose identifier starts with TEXT; tags found otherwise are reported, never acted on. Equal peptides are grouped exactly in a " ++ cli.number(zpx.overlap.Analysis.PEPTIDE_TABLE_BYTES >> 20) ++ " MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 6.4 bytes per residue full tryptic, 118 semi-specific.\n" ++
         "Duplicates are counted in two reads. The first sorts a 16-byte pair for each identifier and each sequence, its hash and its record's place, on scratch disk; the second reads again only the records whose hash another record shares, and counts their bytes, so the counts are exact and a hash collision costs time, never a count. An input that changes between the reads fails the check. Standard input is first copied to the scratch, as many bytes as it holds, and then read twice like a path. Without --definition the check holds under 6 MiB of memory on a proteome of typical protein lengths; with it, about 24 MiB. Memory also grows with the longest record, so one very long protein raises the peak. It writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed check leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
         "--in-memory keeps that scratch data in memory instead, as much memory as the disk it saves; use it only where the scratch disk is slow or small.\n" ++
-        "Exit status: 0 when no problem is logged, 3 when the report is complete but a problem is logged, 1 when the check fails, 2 for usage errors, 141 when the reader closes the output early.\n" ++
+        std.fmt.comptimePrint("Exit status: {d} when no problem is logged, {d} when the report is complete but a problem is logged, {d} when the check fails, {d} for usage errors, {d} when the reader closes the output early.\n", .{ @intFromEnum(cli.Status.success), @intFromEnum(cli.Status.findings), @intFromEnum(cli.Status.failure), @intFromEnum(cli.Status.usage), @intFromEnum(cli.Status.closed) }) ++
         "Output from a failed command may be partial and must be discarded.\n";
 };
 
@@ -1209,7 +1234,7 @@ pub const mods_command = struct {
         "The Unimod snapshot of " ++ mods.SNAPSHOT ++ ", every record compiled in; deltas sum AME2020 element masses over each composition.\n" ++
         "--list writes TSV: accession, name, delta, unimod_delta (as Unimod tabulates it), formula (usable as Formula:), and unimod_sites (Unimod's specificities as ProForma positions, joined by commas so they read as a declaration's POSITIONS).\n" ++
         "--explain MOD explains a declaration ([Oxidation]@M^2) or a bare term (Oxidation, UNIMOD:35, Formula:C2H3NO, +15.994915), one key per line, in --list's formats: term, accession, name, delta, unimod_delta, formula, and unimod_sites, then for a declaration positions, cap, and within_unimod_sites (whether Unimod's sites cover every position).\n" ++
-        "--mass DELTA writes TSV of every record whose delta is within --tolerance daltons of DELTA (default 0.01); --combinations 2 (default 1) adds every unordered pair of records whose summed delta is.\n" ++
+        "--mass DELTA writes TSV of every record whose delta is within --tolerance daltons of DELTA (default " ++ cli.daltons(zpx.mods.DEFAULT_TOLERANCE) ++ "); --combinations 2 (default 1) adds every unordered pair of records whose summed delta is.\n" ++
         "Its columns are error (delta minus DELTA), delta, accessions, and names, a pair's joined by +; the closest come first.\n" ++
         "Masses are read and written as exact decimals with at most nine places.\n";
 };
@@ -1243,7 +1268,7 @@ pub const space_command = struct {
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
         const made = try arguments.set.finish(allocator, io, args, &owned_definition, failure);
 
-        var scratch = spill.Scratch.init(allocator, io, command.scratchPlace(scratch_parent, arguments.in_memory));
+        var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
         const job = space.Request{
             .inputs = &arguments.inputs,
@@ -1255,7 +1280,7 @@ pub const space_command = struct {
         };
         _ = space.run(allocator, io, job, writer, failure) catch |err| {
             if (err == error.StatedInDefinition) failure.option = if (arguments.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
-            if (err == error.RuleWithoutCleavageSide) if (command.ruleArgument(args)) |rule_given| {
+            if (err == error.RuleWithoutCleavageSide) if (cli.ruleArgument(args)) |rule_given| {
                 failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
             };
             return err;
@@ -1264,7 +1289,7 @@ pub const space_command = struct {
 
     const Arguments = struct {
         inputs: fasta.Inputs = .{},
-        set: command.SetOptions = .{},
+        set: cli.SetOptions = .{},
         decoys: ?definition.Decoys.Method = null,
         identity: ?overlap.Policy = null,
         format: ?space.Format = null,
@@ -1272,7 +1297,7 @@ pub const space_command = struct {
     };
 
     const GRAMMAR = cli.Grammar{
-        .options = &(cli.within("set", &command.SetOptions.OPTIONS) ++ command.ROLE_OPTIONS ++ [_]cli.Option{
+        .options = &(cli.within("set", &cli.SetOptions.OPTIONS) ++ cli.ROLE_OPTIONS ++ [_]cli.Option{
             .{ .name = "--decoys", .value = .{ .choice = definition.Decoys.Method }, .field = "decoys" },
             .{ .name = "--identity", .value = .{ .choice = overlap.Policy }, .field = "identity" },
             .{ .name = "--format", .value = .{ .choice = space.Format }, .field = "format" },
@@ -1299,8 +1324,8 @@ pub const space_command = struct {
         "\n" ++
         "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side. --decoys none makes no decoys.\n" ++
         "A decoy whose residues equal a target's is kept and flagged as a collision; modifications are not compared. --identity il reads I as L in that comparison, exact compares the residues as written; entries stay distinct by their residues as written either way.\n" ++
-        "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped; under --ambiguity reject, the records holding them are left out whole and counted as rejected. A peptide longer than 65,534 residues fails the build; bound --length to avoid one.\n" ++
-        "The proteins and their identifiers are spooled to scratch disk, about 1 byte per residue, and the space is built in slices of peptide mass in about 40 MB of memory on a typical proteome, more for a peptide mass that occurs more often than a slice's 16 MiB hold, which takes a slice of its own: Swiss-Prot's single residue K at default lengths, 1.5 million times, about 90 MB. One very long protein also raises the peak. A peptide mass occurring more than 1,572,864 times is sorted on scratch in a pass of its own, and one with more than 131,072 modified forms is built again on scratch one peptide at a time; either takes about 25 MB more while its entries are written. One pass over the proteins serves up to 128 slices: it keeps the first in memory and writes each span occurrence of the others to scratch, 20 bytes and its residues, and each slice is read back in turn; with trypsin, 2 missed cleavages, and lengths 7 to 50, about 9 bytes per residue in all full tryptic and 160 semi-specific, at most 2 GiB per pass. Scratch goes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. The output is the same whatever the slices and passes.\n" ++
+        "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped; under --ambiguity reject, the records holding them are left out whole and counted as rejected. A peptide longer than " ++ cli.number(zpx.mods.MAX_PEPTIDE_LEN) ++ " residues fails the build; bound --length to avoid one.\n" ++
+        "The proteins and their identifiers are spooled to scratch disk, about 1 byte per residue, and the space is built in slices of peptide mass in about 40 MB of memory on a typical proteome, more for a peptide mass that occurs more often than a slice's " ++ cli.number(zpx.space.SLICE_BYTES >> 20) ++ " MiB hold, which takes a slice of its own: Swiss-Prot's single residue K at default lengths, 1.5 million times, about 90 MB. One very long protein also raises the peak. A peptide mass occurring more than " ++ cli.number(zpx.space.SLICE_CAPACITY) ++ " times is sorted on scratch in a pass of its own, and one with more than " ++ cli.number(zpx.space.GROUP_FORMS) ++ " modified forms is built again on scratch one peptide at a time; either takes about 25 MB more while its entries are written. One pass over the proteins serves up to " ++ cli.number(zpx.space.PASS_SLICES) ++ " slices: it keeps the first in memory and writes each span occurrence of the others to scratch, " ++ cli.number(zpx.space.HEADER_BYTES) ++ " bytes and its residues, and each slice is read back in turn; with trypsin, 2 missed cleavages, and lengths 7 to 50, about 9 bytes per residue in all full tryptic and 160 semi-specific, at most 2 GiB per pass. Scratch goes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. The output is the same whatever the slices and passes.\n" ++
         "--in-memory holds the proteins in memory instead (one byte per residue, their identifiers, and 16 bytes per record) and reads them again for each slice, writing nothing to disk; use it only where the scratch disk is slow or small.\n" ++
         "\n" ++
         "Entries are ordered by peptide mass without variable modifications and terminal ones (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++
@@ -1336,7 +1361,7 @@ test "[unit] - [failures]: the limits a failure's text states are the library's 
 
 test "[unit] - [failures]: every error a command can return has a row of the catalog" {
     var missing: usize = 0;
-    inline for (COMMANDS) |entry| {
+    inline for (cli.COMMANDS) |entry| {
         const Return = @typeInfo(@TypeOf(entry[1])).@"fn".return_type.?;
         const errors = @typeInfo(@typeInfo(Return).error_union.error_set).error_set orelse @compileError("an open error set: " ++ entry[0]);
         inline for (errors) |each| {
@@ -1356,18 +1381,10 @@ const TestRun = struct {
 };
 
 fn runForTest(args: []const []const u8, stdout_buffer: []u8, stderr_buffer: []u8) !TestRun {
-    var test_args = cli.Args.init(args);
     var stdout = std.Io.Writer.fixed(stdout_buffer);
     var stderr = std.Io.Writer.fixed(stderr_buffer);
 
-    const exit_code = try dispatch(
-        std.testing.allocator,
-        std.testing.io,
-        &test_args,
-        "/nonexistent/zpx-scratch-parent",
-        &stdout,
-        &stderr,
-    );
+    const exit_code = cli.run(std.testing.allocator, std.testing.io, args, "/nonexistent/zpx-scratch-parent", &stdout, &stderr);
     try stdout.flush();
     try stderr.flush();
 
@@ -1525,11 +1542,43 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
     }
 }
 
+test "[cli] - [help]: every option a command's grammar takes is named in its help" {
+    const rules_options = cli.RuleOptions.OPTIONS ++ [_]cli.Option{.{ .name = "--definition", .value = .text, .field = "definition_path" }};
+    const Entry = struct { []const cli.Option, []const u8 };
+    const entries = .{
+        Entry{ digest_command.GRAMMAR.options, digest_command.HELP_TEXT },
+        Entry{ decoy_command.GRAMMAR.options, decoy_command.HELP_TEXT },
+        Entry{ check_command.GRAMMAR.options, check_command.HELP_TEXT },
+        Entry{ space_command.GRAMMAR.options, space_command.HELP_TEXT },
+        Entry{ mods_command.GRAMMAR.options, mods_command.HELP_TEXT },
+        Entry{ rules_command.COMPARE_GRAMMAR.options, rules_command.HELP_TEXT },
+        Entry{ &rules_options, rules_command.HELP_TEXT },
+    };
+    inline for (entries) |entry| {
+        inline for (entry[0]) |option| {
+            if (std.mem.indexOf(u8, entry[1], option.name) == null) {
+                std.debug.print("{s} is not named in its help\n", .{option.name});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    for ([_][]const u8{ "--list", "--explain", "--compare" }) |mode| try std.testing.expect(std.mem.indexOf(u8, rules_command.HELP_TEXT, mode) != null);
+}
+
+test "[cli] - [decoy]: an unwritable report path fails before any output, naming the path" {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stderr_buffer: [512]u8 = undefined;
+    const result = try runForTest(&.{ "decoy", "tests/data/decoy.fa", "--report", "/nonexistent/zpx-report-dir/report.json" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+    try std.testing.expectEqualStrings("", result.stdout);
+    try std.testing.expectEqualStrings("zpx: /nonexistent/zpx-report-dir/report.json: system error: cannot write the report: no such file [system.write]\n", result.stderr);
+}
+
 test "[unit] - [zpx]: the scratch parent is TMPDIR when set and nonempty, else /var/tmp" {
-    try std.testing.expectEqualStrings("/scratch/fast", scratchParent("/scratch/fast"));
-    try std.testing.expectEqualStrings("/tmp", scratchParent("/tmp"));
-    try std.testing.expectEqualStrings("/var/tmp", scratchParent(""));
-    try std.testing.expectEqualStrings("/var/tmp", scratchParent(null));
+    try std.testing.expectEqualStrings("/scratch/fast", cli.scratchParent("/scratch/fast"));
+    try std.testing.expectEqualStrings("/tmp", cli.scratchParent("/tmp"));
+    try std.testing.expectEqualStrings("/var/tmp", cli.scratchParent(""));
+    try std.testing.expectEqualStrings("/var/tmp", cli.scratchParent(null));
 }
 
 test "[unit] - [zpx]: writes help to stdout for empty and explicit help arguments" {
@@ -1539,13 +1588,13 @@ test "[unit] - [zpx]: writes help to stdout for empty and explicit help argument
     const empty_args = [_][]const u8{};
     const empty_result = try runForTest(empty_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, empty_result.exit_code);
-    try std.testing.expectEqualStrings(USAGE_TEXT, empty_result.stdout);
+    try std.testing.expectEqualStrings(cli.USAGE_TEXT, empty_result.stdout);
     try std.testing.expectEqualStrings("", empty_result.stderr);
 
     const help_args = [_][]const u8{"--help"};
     const help_result = try runForTest(help_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, help_result.exit_code);
-    try std.testing.expectEqualStrings(USAGE_TEXT, help_result.stdout);
+    try std.testing.expectEqualStrings(cli.USAGE_TEXT, help_result.stdout);
     try std.testing.expectEqualStrings("", help_result.stderr);
 }
 
@@ -1577,14 +1626,14 @@ test "[unit] - [zpx]: rejects unknown arguments on stderr with usage status" {
     try std.testing.expectEqual(cli.Status.usage, result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout);
     try std.testing.expectEqualStrings(
-        "zpx: usage error: unknown option --unknown [usage.unknown-option]\n" ++ USAGE_TEXT,
+        "zpx: usage error: unknown option --unknown [usage.unknown-option]\n" ++ cli.USAGE_TEXT,
         result.stderr,
     );
 
     const command_args = [_][]const u8{"search"};
     const unknown_command = try runForTest(command_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.usage, unknown_command.exit_code);
-    try std.testing.expectEqualStrings("zpx: usage error: unknown command search [usage.unknown-command]\n" ++ USAGE_TEXT, unknown_command.stderr);
+    try std.testing.expectEqualStrings("zpx: usage error: unknown command search [usage.unknown-command]\n" ++ cli.USAGE_TEXT, unknown_command.stderr);
 }
 
 test "[unit] - [zpx]: rejects extra arguments without partial output" {
@@ -1597,7 +1646,7 @@ test "[unit] - [zpx]: rejects extra arguments without partial output" {
     try std.testing.expectEqual(cli.Status.usage, result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout);
     try std.testing.expectEqualStrings(
-        "zpx: usage error: unexpected argument extra [usage.unexpected-argument]\n" ++ USAGE_TEXT,
+        "zpx: usage error: unexpected argument extra [usage.unexpected-argument]\n" ++ cli.USAGE_TEXT,
         result.stderr,
     );
 }

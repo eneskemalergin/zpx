@@ -4,7 +4,6 @@ const std = @import("std");
 
 const cli = @import("main").cli;
 const digest = @import("zpx").digest;
-const command = @import("main").command;
 const decoy = @import("zpx").decoy;
 const decoy_command = @import("main").decoy_command;
 const definition = @import("zpx").definition;

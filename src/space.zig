@@ -25,16 +25,16 @@ const decoy = @import("decoy.zig");
 
 const Definition = definition.Definition;
 
-const SLICE_CAPACITY: usize = 3 << 19;
+pub const SLICE_CAPACITY: usize = 3 << 19;
 
-const SLICE_BYTES: u64 = 16 << 20;
+pub const SLICE_BYTES: u64 = 16 << 20;
 
-const PASS_SLICES = 128;
+pub const PASS_SLICES = 128;
 const SLICE_SPOOL_BUFFER = 64 << 10;
 
 const SPOOL_BUFFER = 128 << 10;
 
-const GROUP_FORMS = 1 << 17;
+pub const GROUP_FORMS = 1 << 17;
 
 pub const DEFAULT_DECOYS: definition.Decoys = .{};
 pub const DEFAULT_IDENTITY: overlap.Policy = .il;
@@ -220,7 +220,7 @@ const Tuning = struct {
     layout: ?Layout = null,
 };
 
-const HEADER_BYTES = 20;
+pub const HEADER_BYTES = 20;
 
 fn writeHeader(out: *[HEADER_BYTES]u8, peptide_mass: u64, record_index: u32, start: u32, len: u16, ends: u8, role: fasta.Role) void {
     std.mem.writeInt(u64, out[0..8], peptide_mass, .little);

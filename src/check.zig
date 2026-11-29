@@ -22,7 +22,8 @@ const Failure = @import("failure.zig").Failure;
 
 const Tag = decoy.Tag;
 
-const MAX_TAGS = COMMON_TAGS.len + 16;
+pub const MAX_EXTRA_TAGS = 16;
+const MAX_TAGS = COMMON_TAGS.len + MAX_EXTRA_TAGS;
 
 comptime {
     std.debug.assert(MAX_TAGS <= 64);

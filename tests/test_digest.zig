@@ -11,7 +11,6 @@ const fuzz = @import("fuzz");
 const DocumentDiagnostic = @import("zpx").definition.Diagnostic;
 const digest = @import("zpx").digest;
 const digest_command = @import("main").digest_command;
-const command = @import("main").command;
 const rules = @import("zpx").rules;
 const definition = @import("zpx").definition;
 const mods = @import("zpx").mods;
@@ -907,9 +906,9 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         errdefer std.debug.print("definition: {s}\n", .{json.written()});
 
         var cursor = cli.Args.init(args.items);
-        var options = command.SetOptions{};
+        var options = cli.SetOptions{};
         var failure: Failure = .{};
-        try cli.parse(.{ .options = &command.SetOptions.OPTIONS }, allocator, &cursor, &options, &failure);
+        try cli.parse(.{ .options = &cli.SetOptions.OPTIONS }, allocator, &cursor, &options, &failure);
         var from_options: ?definition.Definition = null;
         const request = options.finish(allocator, std.testing.io, &cursor, &from_options, &failure);
 

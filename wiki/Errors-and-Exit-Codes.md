@@ -692,7 +692,7 @@ Status 1. A FASTA input, a rule file, or a definition file opened but could not 
 
 ### `system.write`
 
-Status 1. Writing the output or the decoy report failed. `cannot write the output` is a failed write to standard output, for example on a full disk, so the output is partial. A reader that closed the pipe is different: that gives status 141 with no message ([Exit status](#exit-status)). `cannot write the report` is `decoy --report PATH` failing to create the report. The FASTA output is written before the report, so standard output already holds the decoy records when this message appears. Give a path in a writable directory.
+Status 1. Writing the output or the decoy report failed. `cannot write the output` is a failed write to standard output, for example on a full disk, so the output is partial. A reader that closed the pipe is different: that gives status 141 with no message ([Exit status](#exit-status)). `cannot write the report` is `decoy --report PATH` failing to create or write the report. The report file is created before any record is read, so a path that cannot be created fails with no output. Give a path in a writable directory.
 
 ### `system.scratch`
 

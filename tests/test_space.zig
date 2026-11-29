@@ -11,7 +11,6 @@ const std = @import("std");
 const digest = @import("zpx").digest;
 const definition = @import("zpx").definition;
 const cli = @import("main").cli;
-const command = @import("main").command;
 const Failure = @import("zpx").failure.Failure;
 const fasta = @import("zpx").fasta;
 const overlap = @import("zpx").overlap;

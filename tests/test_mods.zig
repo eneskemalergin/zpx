@@ -6,7 +6,6 @@ const std = @import("std");
 
 const mods = @import("zpx").mods;
 const cli = @import("main").cli;
-const command = @import("main").command;
 const definition = @import("zpx").definition;
 const digest = @import("zpx").digest;
 const digest_command = @import("main").digest_command;
