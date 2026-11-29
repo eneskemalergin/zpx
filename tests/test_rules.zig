@@ -1,0 +1,1326 @@
+//! Tests the rules job end to end: the rule catalog and each profile's sites against scalar and
+//! independent oracles, custom rules and rule files, `zpx rules` profile inspection through
+//! `rules.writeExplanation`, the rule comparison through `rules.compare` and `compareReader`, and
+//! the rule-file fuzz target.
+
+const std = @import("std");
+
+const DocumentDiagnostic = @import("zpx").definition.Diagnostic;
+const Failure = @import("zpx").failure.Failure;
+const digest = @import("zpx").digest;
+const definition = @import("zpx").definition;
+const fasta = @import("zpx").fasta;
+const fuzz = @import("fuzz");
+const oracle = @import("oracle");
+const rules = @import("zpx").rules;
+const cli = @import("main").cli;
+const ResidueSet = @import("zpx").fasta.Set;
+const rules_command = @import("main").rules_command;
+
+const VALID_FIXTURE = @embedFile("data/digest.fa");
+const PROFILE_FIXTURE = @embedFile("data/digest-profiles.fa");
+
+fn scalarSites(resolved: rules.Profile, sequence: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    for (sequence, 0..) |residue, index| {
+        const next = if (index + 1 < sequence.len) sequence[index + 1] else null;
+        const previous = if (index > 0) sequence[index - 1] else null;
+        const cuts = scalarCut(resolved.canonical_id, residue, previous, next);
+        if (!cuts or index + 1 == sequence.len) continue;
+        out[count] = index + 1;
+        count += 1;
+    }
+    return count;
+}
+
+fn scalarCut(
+    canonical_id: []const u8,
+    residue: u8,
+    previous: ?u8,
+    next: ?u8,
+) bool {
+    if (std.mem.eql(u8, canonical_id, "lys-c")) return residue == 'K';
+    if (std.mem.eql(u8, canonical_id, "trypsin-no-proline")) {
+        return residue == 'K' or residue == 'R';
+    }
+    if (std.mem.eql(u8, canonical_id, "trypsin") or
+        std.mem.eql(u8, canonical_id, "trypsin-with-exceptions"))
+    {
+        if ((residue == 'K' or residue == 'R') and next != null and next.? != 'P') {
+            return std.mem.eql(u8, canonical_id, "trypsin") or
+                !isTrypsinException(previous, residue, next);
+        }
+        const positive_exception = previous != null and next != null and
+            ((residue == 'K' and previous.? == 'W' and next.? == 'P') or
+                (residue == 'R' and previous.? == 'M' and next.? == 'P'));
+        if (positive_exception) return true;
+        return false;
+    }
+
+    const cut_after = if (std.mem.eql(u8, canonical_id, "trypsin-with-x") or
+        std.mem.eql(u8, canonical_id, "trypsin-with-x-no-proline"))
+        "KRX"
+    else if (std.mem.eql(u8, canonical_id, "lys-c-with-x") or
+        std.mem.eql(u8, canonical_id, "lys-c-with-x-no-proline"))
+        "KX"
+    else
+        return false;
+    const restrict_next = if (std.mem.eql(u8, canonical_id, "trypsin-with-x-no-proline") or
+        std.mem.eql(u8, canonical_id, "lys-c-with-x-no-proline"))
+        ""
+    else
+        "P";
+    return std.mem.indexOfScalar(u8, cut_after, residue) != null and
+        next != null and std.mem.indexOfScalar(u8, restrict_next, next.?) == null;
+}
+
+fn isTrypsinException(previous: ?u8, residue: u8, next: ?u8) bool {
+    if (previous == null or next == null) return false;
+    return (residue == 'K' and next.? == 'D' and
+        (previous.? == 'C' or previous.? == 'D')) or
+        (residue == 'K' and previous.? == 'C' and
+            (next.? == 'H' or next.? == 'Y')) or
+        (residue == 'R' and previous.? == 'C' and next.? == 'K') or
+        (residue == 'R' and previous.? == 'R' and
+            (next.? == 'H' or next.? == 'R'));
+}
+
+fn expectSitePrefixes(resolved: rules.Profile, sequence: []const u8) !void {
+    var optimized: [128]usize = undefined;
+    var expected: [128]usize = undefined;
+    for (0..sequence.len + 1) |length| {
+        errdefer std.debug.print("profile={s}, length={d}, sequence={s}\n", .{
+            resolved.canonical_id, length, sequence[0..length],
+        });
+        const optimized_count = findSites(resolved.rule, sequence[0..length], &optimized);
+        const expected_count = scalarSites(resolved, sequence[0..length], &expected);
+        try std.testing.expectEqualSlices(usize, expected[0..expected_count], optimized[0..optimized_count]);
+    }
+}
+
+fn scalarResidueSites(
+    direction: rules.Direction,
+    cut: []const u8,
+    restrict: []const u8,
+    sequence: []const u8,
+    out: []usize,
+) usize {
+    var count: usize = 0;
+    switch (direction) {
+        .after => {
+            for (sequence, 0..) |residue, index| {
+                const site = index + 1;
+                if (std.mem.indexOfScalar(u8, cut, residue) == null or site >= sequence.len) continue;
+                if (std.mem.indexOfScalar(u8, restrict, sequence[site]) != null) continue;
+                out[count] = site;
+                count += 1;
+            }
+        },
+        .before => {
+            if (sequence.len < 2) return count;
+            for (1..sequence.len) |site| {
+                if (std.mem.indexOfScalar(u8, cut, sequence[site]) == null) continue;
+                if (std.mem.indexOfScalar(u8, restrict, sequence[site]) != null) continue;
+                out[count] = site;
+                count += 1;
+            }
+        },
+    }
+    return count;
+}
+
+fn expectResiduePrefixes(
+    resolved: rules.Profile,
+    direction: rules.Direction,
+    cut: []const u8,
+    restrict: []const u8,
+    sequence: []const u8,
+) !void {
+    var optimized: [128]usize = undefined;
+    var expected: [128]usize = undefined;
+    for (0..sequence.len + 1) |length| {
+        const prefix = sequence[0..length];
+        const optimized_count = findSites(resolved.rule, prefix, &optimized);
+        const expected_count = scalarResidueSites(direction, cut, restrict, prefix, &expected);
+        try std.testing.expectEqualSlices(
+            usize,
+            expected[0..expected_count],
+            optimized[0..optimized_count],
+        );
+    }
+}
+
+fn scalarFormicSites(sequence: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    if (sequence.len < 2) return 0;
+    for (0..sequence.len - 1) |index| {
+        if (std.mem.indexOfScalar(u8, "DBX", sequence[index]) == null or
+            std.mem.indexOfScalar(u8, "DBX", sequence[index + 1]) == null) continue;
+        out[count] = index + 1;
+        count += 1;
+    }
+    return count;
+}
+
+fn scalarProlineEndopeptidaseSites(sequence: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    if (sequence.len < 3) return 0;
+    for (1..sequence.len - 1) |index| {
+        if (std.mem.indexOfScalar(u8, "PX", sequence[index]) == null or
+            std.mem.indexOfScalar(u8, "HKRX", sequence[index - 1]) == null or
+            sequence[index + 1] == 'P') continue;
+        out[count] = index + 1;
+        count += 1;
+    }
+    return count;
+}
+
+fn expectContextPrefixes(
+    resolved: rules.Profile,
+    sequence: []const u8,
+    scalar: *const fn ([]const u8, []usize) usize,
+) !void {
+    var optimized: [128]usize = undefined;
+    var expected: [128]usize = undefined;
+    for (0..sequence.len + 1) |length| {
+        const prefix = sequence[0..length];
+        const optimized_count = findSites(resolved.rule, prefix, &optimized);
+        const expected_count = scalar(prefix, &expected);
+        try std.testing.expectEqualSlices(
+            usize,
+            expected[0..expected_count],
+            optimized[0..optimized_count],
+        );
+    }
+}
+
+fn findSites(rule: rules.Rule, sequence: []const u8, out: []usize) usize {
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(std.testing.allocator);
+    const boundaries = rules.SiteFinder.init(rule).boundaries(std.testing.allocator, &found, sequence) catch @panic("out of memory");
+    const sites = boundaries[1 .. boundaries.len - 1];
+    @memcpy(out[0..sites.len], sites);
+    return sites.len;
+}
+
+fn runCustomFileWithAllocator(
+    allocator: std.mem.Allocator,
+    input_path: []const u8,
+    document: []const u8,
+    format: ?digest.Format,
+    sites: usize,
+) !void {
+    var output_buffer: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&output_buffer);
+    var owned = try rules.compile(allocator, document, null);
+    defer owned.deinit();
+    const profile = owned.profile();
+    if (format) |chosen| {
+        const set = try definition.init(.{ .rule = profile }, null);
+        var failure: Failure = .{};
+        const counts = try digest.run(allocator, std.testing.io, .{ .input = input_path, .definition = &set, .format = chosen }, &writer, &failure);
+        try std.testing.expectEqual(digest.Summary{
+            .records = 3,
+            .residues = 11,
+            .sites = sites,
+            .occurrences = sites + 2,
+        }, counts);
+    } else {
+        try rules.writeExplanation(&writer, profile, null);
+    }
+    try std.testing.expect(writer.buffered().len != 0);
+}
+
+test "[integration] - [custom rule file]: preserves allocation errors and frees rule and digest state" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{
+        .sub_path = "input.fa",
+        .data = ">protein\nAKPAKAA\n>empty\n>second\nMRKP\n",
+    });
+    const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
+    defer std.testing.allocator.free(input_path);
+
+    const cases = [_]struct { document: []const u8, sites: usize }{
+        .{ .document =
+        \\{"schema":"zpx.rule.v1","name":"allocation","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"KR","restrict":"P"}
+        , .sites = 2 },
+        .{ .document =
+        \\{"schema":"zpx.rule.v1","name":"allocation","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]}],"reject":[{"before":["K","D"]}]}
+        , .sites = 1 },
+        .{ .document =
+        \\{"schema":"zpx.rule.v1","name":"allocation","kind":"no_cleavage","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal"}
+        , .sites = 0 },
+    };
+    for (cases) |case| {
+        for ([_]?digest.Format{ .count, .tsv, .fasta, null }) |format| {
+            try std.testing.checkAllAllocationFailures(
+                std.testing.allocator,
+                runCustomFileWithAllocator,
+                .{ input_path, case.document, format, case.sites },
+            );
+        }
+    }
+}
+
+test "[integration] - [digest profiles]: preserves semantic rule differences" {
+    const cases = [_]struct { name: []const u8, sequence: []const u8, sites: []const usize }{
+        .{ .name = "trypsin-with-x", .sequence = "AAKPAKRXPAA", .sites = &.{ 6, 7 } },
+        .{ .name = "trypsin-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 7, 8 } },
+        .{ .name = "lys-c-with-x", .sequence = "AAKPAKRXPAA", .sites = &.{6} },
+        .{ .name = "lys-c-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 8 } },
+        .{ .name = "lys-c-proline-blocked", .sequence = "AKPAKARPARA", .sites = &.{5} },
+        .{ .name = "trypsin-lys-c", .sequence = "AKPAKARPARA", .sites = &.{ 2, 5, 10 } },
+        .{ .name = "trypsin-low", .sequence = "AKPAKARPARA", .sites = &.{ 5, 10 } },
+        .{ .name = "trypsin", .sequence = "WKPA", .sites = &.{2} },
+        .{ .name = "trypsin", .sequence = "MRPA", .sites = &.{2} },
+        .{ .name = "trypsin-with-x", .sequence = "WKPA", .sites = &.{} },
+        .{ .name = "trypsin-with-x", .sequence = "MRPA", .sites = &.{} },
+        .{ .name = "trypsin-no-proline", .sequence = "AAAK", .sites = &.{} },
+    };
+    for (cases) |case| {
+        var sites: [32]usize = undefined;
+        const profile = try rules.resolve(case.name);
+        const count = findSites(profile.rule, case.sequence, &sites);
+        try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
+    }
+}
+
+test "[property] - [digest profiles]: sites match a scalar oracle across dense cuts and boundaries" {
+    const profile_names = [_][]const u8{
+        "trypsin",
+        "trypsin-with-exceptions",
+        "trypsin-no-proline",
+        "lys-c",
+        "trypsin-with-x",
+        "trypsin-with-x-no-proline",
+        "lys-c-with-x",
+        "lys-c-with-x-no-proline",
+    };
+    const sequences = [_][]const u8{
+        "WAKRPAKXRMKRPWKRPAK" ** 4,
+        "WAKRPAKXRMKRPWKRPAK" ** 3,
+        "A" ** 96,
+        "K" ** 96,
+        "R" ** 96,
+        "KR" ** 48,
+        "X" ** 96,
+        "WKP",
+        "MRP",
+        "CKD",
+        "DKD",
+        "CKH",
+        "CKY",
+        "CRK",
+        "RRH",
+        "RRR",
+    };
+
+    for (profile_names) |name| {
+        const resolved = try rules.resolve(name);
+        for (sequences) |sequence| try expectSitePrefixes(resolved, sequence);
+
+        for ([_]usize{ 30, 31, 32, 62, 63, 64 }) |cut_index| {
+            for ([_][]const u8{ "AKA", "ARA", "AXA", "AKP", "ARP", "AXP", "WKP", "MRP" }) |context| {
+                var sequence: [96]u8 = @splat('A');
+                @memcpy(sequence[cut_index - 1 ..][0..context.len], context);
+                try expectSitePrefixes(resolved, &sequence);
+            }
+        }
+    }
+}
+
+test "[integration] - [digest profiles]: preserves canonical profile differences end to end" {
+    const cases = [_]struct {
+        name: []const u8,
+        sites: usize,
+        peptides: usize,
+    }{
+        .{ .name = "trypsin", .sites = 4, .peptides = 7 },
+        .{ .name = "trypsin-no-proline", .sites = 5, .peptides = 8 },
+        .{ .name = "lys-c", .sites = 3, .peptides = 6 },
+        .{ .name = "trypsin-with-x", .sites = 3, .peptides = 6 },
+        .{ .name = "trypsin-with-x-no-proline", .sites = 7, .peptides = 10 },
+        .{ .name = "lys-c-with-x", .sites = 2, .peptides = 5 },
+        .{ .name = "lys-c-with-x-no-proline", .sites = 5, .peptides = 8 },
+    };
+
+    for (cases) |case| {
+        var reader = std.Io.Reader.fixed(PROFILE_FIXTURE);
+        var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
+        defer fasta_reader.deinit();
+
+        var output_buffer: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&output_buffer);
+        const stats = try digest.runReader(std.testing.allocator, &fasta_reader, &(try definition.init(.{ .rule = try rules.resolve(case.name) }, null)), .count, &writer);
+
+        try std.testing.expectEqual(
+            digest.Summary{ .records = 3, .residues = 23, .sites = case.sites, .occurrences = case.peptides },
+            stats,
+        );
+    }
+}
+
+test "[integration] - [digest profiles]: executes promoted source rules" {
+    const cases = [_]struct {
+        name: []const u8,
+        sequence: []const u8,
+        sites: []const usize,
+    }{
+        .{ .name = "arg-c-after-r", .sequence = "ARAA", .sites = &.{2} },
+        .{ .name = "asp-n-before-d", .sequence = "ABD", .sites = &.{2} },
+        .{ .name = "trypsin-simple", .sequence = "AKRA", .sites = &.{ 2, 3 } },
+        .{ .name = "lys-c-followed-by-residue", .sequence = "AKA", .sites = &.{2} },
+        .{ .name = "iodosobenzoate-followed-by-residue", .sequence = "AWA", .sites = &.{2} },
+        .{ .name = "chymotrypsin-high", .sequence = "AFWAG", .sites = &.{ 2, 3 } },
+        .{ .name = "chymotrypsin-low", .sequence = "ALMAHA", .sites = &.{ 2, 3, 5 } },
+        .{ .name = "chymotrypsin-low", .sequence = "AFYAWA", .sites = &.{ 2, 3, 5 } },
+        .{ .name = "enterokinase", .sequence = "DEDEKAA", .sites = &.{5} },
+        .{ .name = "factor-xa", .sequence = "AADGRA", .sites = &.{5} },
+        .{ .name = "glutamyl-after-e", .sequence = "AEDEA", .sites = &.{ 2, 4 } },
+        .{ .name = "granzyme-b", .sequence = "IEPDA", .sites = &.{4} },
+        .{ .name = "caspase-1", .sequence = "FAHDAA", .sites = &.{4} },
+        .{ .name = "caspase-2", .sequence = "DVADAA", .sites = &.{4} },
+        .{ .name = "caspase-3", .sequence = "DMQDAA", .sites = &.{4} },
+        .{ .name = "caspase-4", .sequence = "LEVDAA", .sites = &.{4} },
+        .{ .name = "caspase-5", .sequence = "LEHDA", .sites = &.{4} },
+        .{ .name = "caspase-6", .sequence = "VEHDAA", .sites = &.{4} },
+        .{ .name = "caspase-7", .sequence = "DEVDAA", .sites = &.{4} },
+        .{ .name = "caspase-8", .sequence = "IETDA", .sites = &.{4} },
+        .{ .name = "caspase-9", .sequence = "LEHDA", .sites = &.{4} },
+        .{ .name = "caspase-10", .sequence = "IEADA", .sites = &.{4} },
+        .{ .name = "hydroxylamine", .sequence = "ANGAA", .sites = &.{2} },
+        .{ .name = "lysarginase", .sequence = "AKAA", .sites = &.{1} },
+        .{ .name = "lys-n-before-k", .sequence = "AKA", .sites = &.{1} },
+        .{ .name = "neutrophil-elastase-after-av", .sequence = "AVAA", .sites = &.{ 1, 2, 3 } },
+        .{ .name = "ntcb-before-c", .sequence = "AACA", .sites = &.{2} },
+        .{ .name = "pepsin-ph2-start-anchored", .sequence = "AALQ", .sites = &.{2} },
+        .{ .name = "pepsin-1-3", .sequence = "AAAFLA", .sites = &.{ 3, 4 } },
+        .{ .name = "proline-endopeptidase-classic", .sequence = "AKPA", .sites = &.{3} },
+        .{ .name = "proline-endopeptidase", .sequence = "APAA", .sites = &.{} },
+        .{ .name = "proline-endopeptidase-with-hkr", .sequence = "APAA", .sites = &.{2} },
+        .{ .name = "proline-endopeptidase", .sequence = "KPPA", .sites = &.{} },
+        .{ .name = "proline-endopeptidase-with-hkr", .sequence = "KPPA", .sites = &.{ 2, 3 } },
+        .{ .name = "proteinase-k-after-aefiltvwy", .sequence = "AKFQ", .sites = &.{ 1, 3 } },
+        .{ .name = "staphylococcal-peptidase-after-non-e", .sequence = "AEEA", .sites = &.{2} },
+        .{ .name = "thermolysin", .sequence = "AAFA", .sites = &.{ 1, 2, 3 } },
+        .{ .name = "thrombin", .sequence = "GRG", .sites = &.{2} },
+        .{ .name = "trypsin-low", .sequence = "AKRA", .sites = &.{ 2, 3 } },
+        .{ .name = "trypsin-low", .sequence = "WKP", .sites = &.{} },
+        .{ .name = "unspecific-cleavage", .sequence = "ABCD", .sites = &.{ 1, 2, 3 } },
+        .{ .name = "no-cleavage", .sequence = "AKRPA", .sites = &.{} },
+    };
+
+    for (cases) |case| {
+        const profile = try rules.resolve(case.name);
+        var sites: [32]usize = undefined;
+        const count = findSites(profile.rule, case.sequence, &sites);
+        try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
+    }
+}
+
+test "[edge] - [digest profiles]: rejects excluded residues and incomplete contexts" {
+    const cases = [_]struct {
+        name: []const u8,
+        positive: []const u8,
+        site: usize,
+        negative: []const []const u8,
+    }{
+        .{ .name = "chymotrypsin-high", .positive = "FA", .site = 1, .negative = &.{ "FP", "YP" } },
+        .{ .name = "chymotrypsin-high", .positive = "WA", .site = 1, .negative = &.{ "WM", "WP" } },
+        .{ .name = "chymotrypsin-low", .positive = "LA", .site = 1, .negative = &.{ "FP", "LP", "YP" } },
+        .{ .name = "chymotrypsin-low", .positive = "WA", .site = 1, .negative = &.{ "WM", "WP" } },
+        .{ .name = "chymotrypsin-low", .positive = "MA", .site = 1, .negative = &.{ "MP", "MY" } },
+        .{ .name = "chymotrypsin-low", .positive = "HA", .site = 1, .negative = &.{ "HD", "HM", "HP", "HW" } },
+        .{ .name = "enterokinase", .positive = "DDEKA", .site = 4, .negative = &.{"DAEKA"} },
+        .{ .name = "factor-xa", .positive = "ADGRA", .site = 4, .negative = &.{"APGRA"} },
+        .{ .name = "granzyme-b", .positive = "IEPDA", .site = 4, .negative = &.{"IEADA"} },
+        .{ .name = "caspase-1", .positive = "FAHDA", .site = 4, .negative = &.{ "FAQDA", "FAHDP" } },
+        .{ .name = "caspase-2", .positive = "DVADA", .site = 4, .negative = &.{"DVADP"} },
+        .{ .name = "caspase-3", .positive = "DMQDA", .site = 4, .negative = &.{"DMQDP"} },
+        .{ .name = "caspase-4", .positive = "LEVDA", .site = 4, .negative = &.{"LEVDP"} },
+        .{ .name = "caspase-5", .positive = "LEHDA", .site = 4, .negative = &.{"LEADA"} },
+        .{ .name = "caspase-6", .positive = "VEHDA", .site = 4, .negative = &.{"VEHDP"} },
+        .{ .name = "caspase-7", .positive = "DEVDA", .site = 4, .negative = &.{"DEVDP"} },
+        .{ .name = "caspase-8", .positive = "IETDA", .site = 4, .negative = &.{"IETEA"} },
+        .{ .name = "caspase-9", .positive = "LEHDA", .site = 4, .negative = &.{"PEHDA"} },
+        .{ .name = "caspase-10", .positive = "IEADA", .site = 4, .negative = &.{"AEADA"} },
+        .{ .name = "hydroxylamine", .positive = "NG", .site = 1, .negative = &.{"NA"} },
+        .{ .name = "lysarginase", .positive = "AK", .site = 1, .negative = &.{"AA"} },
+        .{ .name = "ntcb-before-c", .positive = "AC", .site = 1, .negative = &.{"AA"} },
+        .{ .name = "pepsin-ph2", .positive = "AAAFQ", .site = 3, .negative = &.{"HAAFQ"} },
+        .{ .name = "pepsin-ph2", .positive = "AAFQQ", .site = 3, .negative = &.{"HAFQQ"} },
+        .{ .name = "pepsin-ph2-start-anchored", .positive = "AAFQ", .site = 2, .negative = &.{ "PAFQ", "HAAFQ" } },
+        .{ .name = "pepsin-ph2-start-anchored", .positive = "AFQQ", .site = 2, .negative = &.{"PFQQ"} },
+        .{ .name = "pepsin-1-3", .positive = "AAFQ", .site = 2, .negative = &.{ "AAWQ", "HAAFQ" } },
+        .{ .name = "pepsin-1-3", .positive = "AFQQ", .site = 2, .negative = &.{"PFQQ"} },
+        .{ .name = "proline-endopeptidase-classic", .positive = "KPA", .site = 2, .negative = &.{ "APA", "KPP", "XPA" } },
+        .{ .name = "proline-endopeptidase", .positive = "KPA", .site = 2, .negative = &.{ "APA", "KPP" } },
+        .{ .name = "staphylococcal-peptidase-after-non-e", .positive = "AEA", .site = 2, .negative = &.{"EEA"} },
+        .{ .name = "thermolysin", .positive = "QA", .site = 1, .negative = &.{ "DA", "EA", "QP" } },
+        .{ .name = "thrombin", .positive = "GRG", .site = 2, .negative = &.{ "ARG", "GRA" } },
+        .{ .name = "thrombin", .positive = "AFPRQA", .site = 4, .negative = &.{ "AFPRDA", "AFPRQD", "APPRQA" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("profile={s}, positive={s}\n", .{ case.name, case.positive });
+        const profile = try rules.resolve(case.name);
+        var sites: [8]usize = undefined;
+        const count = findSites(profile.rule, case.positive, &sites);
+        try std.testing.expectEqualSlices(usize, &.{case.site}, sites[0..count]);
+        for (case.negative) |sequence| {
+            try std.testing.expectEqual(@as(usize, 0), findSites(profile.rule, sequence, &sites));
+        }
+        for (0..case.positive.len) |length| {
+            try std.testing.expectEqual(@as(usize, 0), findSites(profile.rule, case.positive[0..length], &sites));
+        }
+        for (1..case.positive.len) |start| {
+            try std.testing.expectEqual(@as(usize, 0), findSites(profile.rule, case.positive[start..], &sites));
+        }
+    }
+}
+
+test "[integration] - [caspase-8]: blocks the source rule excluded following residues" {
+    const profile = try rules.resolve("caspase-8");
+    for ("IL") |first| {
+        var sequence = "IETDA".*;
+        sequence[0] = first;
+        for ('A'..'Z' + 1) |residue| {
+            sequence[4] = @intCast(residue);
+            var sites: [5]usize = undefined;
+            const found = findSites(profile.rule, &sequence, &sites);
+            const expected: []const usize = if (std.mem.indexOfScalar(u8, "PEDQKR", sequence[4]) == null) &.{4} else &.{};
+            try std.testing.expectEqualSlices(usize, expected, sites[0..found]);
+        }
+    }
+}
+
+const ContextSet = struct {
+    include: []const u8,
+    exclude: []const u8,
+
+    fn contains(self: ContextSet, residue: u8) bool {
+        return std.mem.indexOfScalar(u8, self.include, residue) != null and
+            std.mem.indexOfScalar(u8, self.exclude, residue) == null;
+    }
+};
+
+const ContextPattern = struct {
+    before: []const ContextSet,
+    after: []const ContextSet,
+    anchor: []const u8,
+    reject: ?[]const ContextPattern = null,
+
+    fn matches(self: ContextPattern, sequence: []const u8, bond: usize) bool {
+        if (bond < self.before.len or sequence.len - bond < self.after.len) return false;
+        const start = bond - self.before.len;
+        if (std.mem.eql(u8, self.anchor, "start") and start != 0) return false;
+        for (sequence[start..bond], 0..) |residue, index| {
+            if (!self.before[self.before.len - 1 - index].contains(residue)) return false;
+        }
+        for (sequence[bond..][0..self.after.len], self.after) |residue, set| {
+            if (!set.contains(residue)) return false;
+        }
+        return true;
+    }
+};
+
+fn generateContextPattern(random: std.Random, sets: *[16]ContextSet) ContextPattern {
+    const includes = [_][]const u8{ "A", "KR", "DP", "WY", "AKRPDWY", "ABCDEFGHIJKLMNOPQRSTUVWXYZ" };
+    const excludes = [_][]const u8{ "", "P", "K", "AD", "W", "AKRPDWY" };
+    for (sets) |*set| {
+        set.* = .{
+            .include = includes[random.uintLessThan(usize, includes.len)],
+            .exclude = excludes[random.uintLessThan(usize, excludes.len)],
+        };
+    }
+    const before = sets[0..random.intRangeAtMost(usize, 0, 8)];
+    return .{
+        .before = before,
+        .after = sets[8..][0..random.intRangeAtMost(usize, 0, 8)],
+        .anchor = if (before.len > 0 and random.boolean()) "start" else "none",
+    };
+}
+
+fn expectGeneratedContext(
+    compiled: rules.Rule,
+    alternatives: []const ContextPattern,
+    rejected: []const ContextPattern,
+    sequence: []const u8,
+) !void {
+    errdefer std.debug.print("sequence={s}\n", .{sequence});
+    var expected: [64]usize = undefined;
+    var count: usize = 0;
+    for (1..@max(1, sequence.len)) |bond| {
+        var accepts: usize = 0;
+        for (alternatives) |alternative| {
+            var matches = alternative.matches(sequence, bond);
+            for (alternative.reject orelse &.{}) |reject| {
+                matches = matches and !reject.matches(sequence, bond);
+            }
+            accepts += @intFromBool(matches);
+        }
+        for (rejected) |reject| {
+            if (reject.matches(sequence, bond)) accepts = 0;
+        }
+        if (accepts == 0) continue;
+        expected[count] = bond;
+        count += 1;
+    }
+    var actual: [64]usize = undefined;
+    const found = findSites(compiled, sequence, &actual);
+    try std.testing.expectEqualSlices(usize, expected[0..count], actual[0..found]);
+}
+
+test "[integration] - [custom rule file]: generated contexts match independent predicates" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    for (0..128) |iteration| {
+        var sets: [14][16]ContextSet = undefined;
+        var patterns: [14]ContextPattern = undefined;
+        for (&patterns, &sets) |*pattern, *storage| {
+            pattern.* = generateContextPattern(random, storage);
+        }
+        const specialized = iteration % 2 == 0;
+        const alternative_count: usize = if (specialized) 3 else 4;
+        for (patterns[0..alternative_count], 0..) |*alternative, index| {
+            if (specialized) {
+                alternative.before = sets[index][0..if (index == 0) @as(usize, 1) else 2];
+                alternative.after = sets[index][8..][0..if (index == 0) @as(usize, 0) else 1];
+                alternative.anchor = "none";
+            }
+            if (!specialized or index == 0) {
+                alternative.reject = patterns[4 + index * 2 ..][0..random.intRangeAtMost(usize, 0, 2)];
+            }
+        }
+        const alternatives = patterns[0..alternative_count];
+        const rejected = patterns[12..][0..random.intRangeAtMost(usize, 0, 2)];
+        const document = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+            .schema = "zpx.rule.v1",
+            .name = "generated",
+            .kind = "context",
+            .alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            .boundary = "internal",
+            .accept = alternatives,
+            .reject = rejected,
+        }, .{ .emit_null_optional_fields = false });
+        defer std.testing.allocator.free(document);
+        errdefer std.debug.print("seed={d}, iteration={d}, rule={s}\n", .{ std.testing.random_seed, iteration, document });
+        var owned = try rules.compile(std.testing.allocator, document, null);
+        defer owned.deinit();
+
+        var sequence: [64]u8 = undefined;
+        for (0..24) |_| {
+            for (&sequence) |*residue| residue.* = 'A' + random.uintLessThan(u8, 26);
+            try expectGeneratedContext(owned.rule, alternatives, rejected, sequence[0..random.intRangeAtMost(usize, 0, sequence.len)]);
+        }
+        for (patterns) |pattern| {
+            const bond = @max(1, pattern.before.len);
+            const length = bond + @max(1, pattern.after.len);
+            @memset(&sequence, 'A');
+            for (pattern.before, 0..) |set, index| {
+                for (set.include) |residue| {
+                    if (set.contains(residue)) {
+                        sequence[bond - 1 - index] = residue;
+                        break;
+                    }
+                }
+            }
+            for (pattern.after, 0..) |set, index| {
+                for (set.include) |residue| {
+                    if (set.contains(residue)) {
+                        sequence[bond + index] = residue;
+                        break;
+                    }
+                }
+            }
+            for (0..length + 1) |end| {
+                try expectGeneratedContext(owned.rule, alternatives, rejected, sequence[0..end]);
+            }
+            for (0..length) |start| {
+                try expectGeneratedContext(owned.rule, alternatives, rejected, sequence[start..length]);
+            }
+        }
+    }
+}
+
+test "[integration] - [custom rule file]: documented examples produce the stated cuts" {
+    const cases = [_]struct { document: []const u8, sequence: []const u8, sites: []const usize }{
+        .{ .document = @embedFile("data/digest-rule-pockets.json"), .sequence = "AKPAKAR", .sites = &.{5} },
+        .{ .document = @embedFile("data/digest-rule-context.json"), .sequence = "CKDAKPAWKP", .sites = &.{9} },
+        .{ .document = @embedFile("data/digest-rule-no-cleavage.json"), .sequence = "CKDAKPAWKP", .sites = &.{} },
+    };
+    for (cases) |case| {
+        var owned = try rules.compile(std.testing.allocator, case.document, null);
+        defer owned.deinit();
+        var sites: [16]usize = undefined;
+        const count = findSites(owned.rule, case.sequence, &sites);
+        try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
+    }
+}
+
+test "[integration] - [custom rule file]: fixed contexts execute through the digest kernel" {
+    const document =
+        \\{
+        \\  "schema": "zpx.rule.v1",
+        \\  "name": "context-fixture",
+        \\  "kind": "context",
+        \\  "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        \\  "boundary": "internal",
+        \\  "accept": [
+        \\    {
+        \\      "before": ["D", "Q", "M"],
+        \\      "after": [
+        \\        {
+        \\          "include": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        \\          "exclude": "PEDQKR"
+        \\        }
+        \\      ]
+        \\    }
+        \\  ]
+        \\}
+    ;
+    var owned = try rules.compile(std.testing.allocator, document, null);
+    defer owned.deinit();
+
+    const profile = owned.profile();
+    var sites: [16]usize = undefined;
+    const count = findSites(profile.rule, "DMQDA", &sites);
+    try std.testing.expectEqualSlices(usize, &.{4}, sites[0..count]);
+}
+
+test "[integration] - [custom rule file]: distinguishes local and global rejection" {
+    const prefix =
+        \\{"schema":"zpx.rule.v1","name":"rejection","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]},{"before":["K","W"],"after":["P"]}]
+    ;
+    const cases = [_]struct { suffix: []const u8, wkp_sites: []const usize }{
+        .{ .suffix = "}", .wkp_sites = &.{2} },
+        .{ .suffix = ",\"reject\":[{\"before\":[\"K\"],\"after\":[\"P\"]}]}", .wkp_sites = &.{} },
+    };
+    for (cases) |case| {
+        const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.suffix });
+        defer std.testing.allocator.free(document);
+        var owned = try rules.compile(std.testing.allocator, document, null);
+        defer owned.deinit();
+        var sites: [3]usize = undefined;
+        const count = findSites(owned.rule, "WKP", &sites);
+        try std.testing.expectEqualSlices(usize, case.wkp_sites, sites[0..count]);
+        try std.testing.expectEqual(@as(usize, 0), findSites(owned.rule, "AKP", &sites));
+        const ordinary_count = findSites(owned.rule, "AKA", &sites);
+        try std.testing.expectEqualSlices(usize, &.{2}, sites[0..ordinary_count]);
+    }
+}
+
+test "[integration] - [profile inspection]: emits only rule source fields" {
+    var catalog_buffer: [32768]u8 = undefined;
+    var catalog = std.Io.Writer.fixed(&catalog_buffer);
+    try rules.writeCatalog(&catalog);
+    var profiles = std.mem.splitScalar(u8, catalog.buffered(), '\n');
+    _ = profiles.next();
+
+    while (profiles.next()) |row| {
+        if (row.len == 0) continue;
+        const name = row[0 .. std.mem.indexOfScalar(u8, row, '\t') orelse return error.TestUnexpectedResult];
+        var buffer: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try rules.writeExplanation(&writer, try rules.resolve(name), null);
+        const text = writer.buffered();
+        const start = std.mem.indexOf(u8, text, "evidence:\n") orelse return error.TestUnexpectedResult;
+        var lines = std.mem.splitScalar(u8, text[start + "evidence:\n".len ..], '\n');
+        var field_count: usize = 0;
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            if (std.mem.startsWith(u8, line, "  [")) {
+                try std.testing.expectEqual(@as(usize, 0), field_count % 7);
+                continue;
+            }
+            try std.testing.expect(std.mem.startsWith(u8, line, "    "));
+            const end = std.mem.indexOf(u8, line, ": ") orelse return error.TestUnexpectedResult;
+            const key = line[4..end];
+            var allowed = false;
+            for ([_][]const u8{ "class", "relation", "source", "selector", "revision", "expression", "note" }) |field| {
+                if (std.mem.eql(u8, key, field)) allowed = true;
+            }
+            try std.testing.expect(allowed);
+            field_count += 1;
+        }
+        try std.testing.expect(field_count >= 7);
+        try std.testing.expectEqual(@as(usize, 0), field_count % 7);
+    }
+}
+
+test "[integration] - [custom rule file]: owns its label and contexts after input is overwritten" {
+    var document =
+        \\{"schema":"zpx.rule.v1","name":"owned","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]}],"reject":[{"before":["K","D"]}]}
+    .*;
+    var owned = try rules.compile(std.testing.allocator, &document, null);
+    defer owned.deinit();
+    @memset(&document, 0xdd);
+
+    var sites: [8]usize = undefined;
+    const count = findSites(owned.rule, "AKADKA", &sites);
+    try std.testing.expectEqualSlices(usize, &.{2}, sites[0..count]);
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try rules.writeExplanation(&writer, owned.profile(), null);
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "profile: owned\nrule:\n  kind: context\n"));
+}
+
+test "[unit] - [definition file]: an explanation writes every setting once, modifications and strict sites included" {
+    var args = cli.Args.init(&.{ "--explain", "--definition", "tests/data/digest-definition-strict.json" });
+    var command_buffer: [4096]u8 = undefined;
+    var command_writer = std.Io.Writer.fixed(&command_buffer);
+    try rules_command.run(std.testing.allocator, std.testing.io, &args, &command_writer, null);
+
+    var set = try definition.parse(std.testing.allocator, @embedFile("data/digest-definition-strict.json"), null);
+    defer set.deinit();
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try rules.writeExplanation(&writer, set.rule, &set);
+    try std.testing.expectEqualStrings(writer.buffered(), command_writer.buffered());
+    try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "  variable: [Oxidation]@M\n  max_variable: 1\n  strict_sites: true\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.buffered(), "specificity:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.buffered(), "missed:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.buffered(), "length:"));
+}
+
+test "[failure] - [custom rule file]: refuses a catalog profile's name, and a comparison of two rules with one name" {
+    for ([_][]const u8{ "trypsin", "custom" }) |name| {
+        const document = try std.fmt.allocPrint(std.testing.allocator,
+            \\{{"schema":"zpx.rule.v1","name":"{s}","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}}
+        , .{name});
+        defer std.testing.allocator.free(document);
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, &diagnostic));
+        try std.testing.expectEqualStrings("name", diagnostic.field.?.slice());
+        try oracle.expectFieldPosition(document, &diagnostic);
+    }
+    var source = std.Io.Reader.fixed(">p\nAAKAARAAKPAA\n");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
+    defer reader.deinit();
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const trypsin = try rules.resolve("trypsin");
+    try std.testing.expectError(error.SameRuleNames, rules.compareReader(std.testing.allocator, &reader, trypsin, trypsin, .tsv, &writer));
+}
+
+test "[integration] - [rule comparison]: the call reads its input as the reader call does, and refuses two rules with one name" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const trypsin = try rules.resolve("trypsin");
+    const lys_c = try rules.resolve("lys-c");
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var failure: Failure = .{};
+    const counts = try rules.compare(allocator, io, .{ .input = "tests/data/digest.fa", .first = trypsin, .second = lys_c }, &writer, &failure);
+    var source = std.Io.Reader.fixed(VALID_FIXTURE);
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    var expected_buffer: [4096]u8 = undefined;
+    var expected = std.Io.Writer.fixed(&expected_buffer);
+    try std.testing.expectEqual(try rules.compareReader(allocator, &reader, trypsin, lys_c, .tsv, &expected), counts);
+    try std.testing.expectEqualStrings(expected.buffered(), writer.buffered());
+    try std.testing.expectError(error.SameRuleNames, rules.compare(allocator, io, .{ .input = "tests/data/digest.fa", .first = trypsin, .second = trypsin }, &writer, &failure));
+}
+
+test "[failure] - [custom rule file]: rejects nested exclusion fields" {
+    const prefix =
+        \\{"schema":"zpx.rule.v1","name":"nested","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
+    ;
+    const bodies = [_][]const u8{
+        \\"accept":[{"before":["K"]}],"reject":[{"before":["K"],"reject":123}]}
+        ,
+        \\"accept":[{"before":["K"]}],"reject":[{"before":["K"],"reject":[]}]}
+        ,
+        \\"accept":[{"before":["K"]}],"reject":[{"before":["K"],"reject":[{"after":["P"]}]}]}
+        ,
+        \\"accept":[{"before":["K"],"reject":[{"after":["P"],"reject":123}]}]}
+        ,
+        \\"accept":[{"before":["K"],"reject":[{"after":["P"],"reject":[]}]}]}
+        ,
+        \\"accept":[{"before":["K"],"reject":[{"after":["P"],"reject":[{"before":["W"]}]}]}]}
+        ,
+    };
+    for (bodies) |body| {
+        const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, body });
+        defer std.testing.allocator.free(document);
+        var owned = rules.compile(std.testing.allocator, document, null) catch |err| {
+            try std.testing.expectEqual(error.InvalidRuleFile, err);
+            continue;
+        };
+        owned.deinit();
+        return error.TestExpectedError;
+    }
+}
+
+test "[failure] - [custom rule file]: identifies nested fields and array elements" {
+    const prefix =
+        \\{"schema":"zpx.rule.v1","name":"paths","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
+    ;
+    const cases = [_]struct { body: []const u8, field: []const u8, message: []const u8, truncated: bool = false }{
+        .{
+            .body = "\"accept\":[{},null]}",
+            .field = "accept[1]",
+            .message = "expected an object",
+        },
+        .{
+            .body = "\"accept\":[{},{\"before\":[\"A\",{\"include\":\"k\"}]}]}",
+            .field = "accept[1].before[1].include",
+            .message = "expected at most 26 uppercase A-Z bytes",
+        },
+        .{
+            .body = "\"accept\":[{\"before\":[{\"exclude\":\"K\"}]}]}",
+            .field = "accept[0].before[0].include",
+            .message = "required field",
+        },
+        .{
+            .body = "\"accept\":[{\"before\":[null]}]}",
+            .field = "accept[0].before[0]",
+            .message = "expected a residue string or an include/exclude object",
+        },
+        .{
+            .body = "\"accept\":[{\"after\":[\"\"]}]}",
+            .field = "accept[0].after[0]",
+            .message = "expected a nonempty residue set",
+        },
+        .{
+            .body = "\"accept\":[{\"reject\":null}]}",
+            .field = "accept[0].reject",
+            .message = "expected an array",
+        },
+        .{
+            .body = "\"accept\":[{\"reject\":[{},false]}]}",
+            .field = "accept[0].reject[1]",
+            .message = "expected an object",
+        },
+        .{
+            .body = "\"accept\":[{\"reject\":[{},{\"after\":[{\"include\":\"A\",\"exclude\":true}]}]}]}",
+            .field = "accept[0].reject[1].after[0].exclude",
+            .message = "expected a string",
+        },
+        .{
+            .body = "\"accept\":[{}],\"reject\":[{},{\"after\":[\"A\",{\"include\":\"\"}]}]}",
+            .field = "reject[1].after[1].include",
+            .message = "expected a nonempty residue set",
+        },
+        .{
+            .body = "\"accept\":[{\"reject\":[{\"before\":null}]}]}",
+            .field = "accept[0].reject[0].before",
+            .message = "expected an array",
+        },
+        .{
+            .body = "\"accept\":[{\"\":true}]}",
+            .field = "accept[0][\"\"]",
+            .message = "unknown field",
+        },
+        .{
+            .body = "\"accept\":[{\"bad.key[0]\\n\":true}]}",
+            .field = "accept[0][\"bad.key[0]\\n\"]",
+            .message = "unknown field",
+        },
+        .{
+            .body = "\"accept\":[{\"" ++ "x" ** 118 ++ "\":true}]}",
+            .field = "accept[0]." ++ "x" ** 118,
+            .message = "unknown field",
+        },
+        .{
+            .body = "\"accept\":[{\"" ++ "x" ** 129 ++ "\":true}]}",
+            .field = "accept[0]." ++ "x" ** 118,
+            .message = "unknown field",
+            .truncated = true,
+        },
+    };
+    for (cases) |case| {
+        const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body });
+        defer std.testing.allocator.free(document);
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, &diagnostic));
+        try std.testing.expectEqualStrings(case.field, diagnostic.field.?.slice());
+        try std.testing.expectEqualStrings(case.message, diagnostic.message.?);
+        try std.testing.expectEqual(case.truncated, diagnostic.field.?.truncated);
+        try oracle.expectFieldPosition(document, &diagnostic);
+        try std.testing.expect(diagnostic.cause == null);
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, null));
+    }
+}
+
+test "[edge] - [custom rule file]: enforces alternative, pattern, width, and name limits" {
+    const cases = [_]struct {
+        alternatives: usize = 1,
+        local_reject: usize = 0,
+        global_reject: usize = 0,
+        before: usize = 1,
+        after: usize = 0,
+        name_bytes: usize = 1,
+        valid: bool = true,
+    }{
+        .{},
+        .{ .alternatives = 0, .valid = false },
+        .{ .alternatives = 64 },
+        .{ .alternatives = 65, .valid = false },
+        .{ .alternatives = 64, .global_reject = 64 },
+        .{ .alternatives = 64, .global_reject = 65, .valid = false },
+        .{ .local_reject = 127 },
+        .{ .local_reject = 128, .valid = false },
+        .{ .alternatives = 2, .local_reject = 63 },
+        .{ .alternatives = 2, .local_reject = 64, .valid = false },
+        .{ .before = 8 },
+        .{ .before = 9, .valid = false },
+        .{ .before = 0, .after = 8 },
+        .{ .before = 0, .after = 9, .valid = false },
+        .{ .name_bytes = 0, .valid = false },
+        .{ .name_bytes = 128 },
+        .{ .name_bytes = 129, .valid = false },
+    };
+    const name = "n" ** 129;
+    for (cases) |case| {
+        var buffer: [16384]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try writer.print(
+            "{{\"schema\":\"zpx.rule.v1\",\"name\":\"{s}\",\"kind\":\"context\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"accept\":[",
+            .{name[0..case.name_bytes]},
+        );
+        for (0..case.alternatives) |index| {
+            if (index != 0) try writer.writeByte(',');
+            try writer.writeAll("{\"before\":[");
+            for (0..case.before) |position| {
+                if (position != 0) try writer.writeByte(',');
+                try writer.writeAll("\"K\"");
+            }
+            try writer.writeAll("],\"after\":[");
+            for (0..case.after) |position| {
+                if (position != 0) try writer.writeByte(',');
+                try writer.writeAll("\"A\"");
+            }
+            try writer.writeAll("],\"reject\":[");
+            for (0..case.local_reject) |reject| {
+                if (reject != 0) try writer.writeByte(',');
+                try writer.writeAll("{\"after\":[\"P\"]}");
+            }
+            try writer.writeAll("]}");
+        }
+        try writer.writeAll("],\"reject\":[");
+        for (0..case.global_reject) |reject| {
+            if (reject != 0) try writer.writeByte(',');
+            try writer.writeAll("{\"after\":[\"P\"]}");
+        }
+        try writer.writeAll("]}");
+
+        var diagnostic: DocumentDiagnostic = .{};
+        var owned = rules.compile(std.testing.allocator, writer.buffered(), &diagnostic) catch |err| {
+            if (case.valid) return err;
+            try std.testing.expectEqual(error.InvalidRuleFile, err);
+            try std.testing.expect(diagnostic.field != null);
+            try std.testing.expect(diagnostic.message != null);
+            try oracle.expectFieldPosition(writer.buffered(), &diagnostic);
+            continue;
+        };
+        defer owned.deinit();
+        try std.testing.expect(case.valid);
+        try std.testing.expectEqual(case.alternatives, owned.rule.context.alternatives.len);
+        try std.testing.expectEqualStrings(name[0..case.name_bytes], owned.label);
+    }
+}
+
+test "[property] - [rule catalog]: source variants share internal cuts on literal residues" {
+    const pairs = [_][2][]const u8{
+        .{ "trypsin-no-proline", "trypsin-simple" },
+        .{ "lys-c", "lys-c-followed-by-residue" },
+        .{ "iodosobenzoate", "iodosobenzoate-followed-by-residue" },
+    };
+    for (pairs) |pair| {
+        const left = try rules.resolve(pair[0]);
+        const right = try rules.resolve(pair[1]);
+        var sequence: [3]u8 = undefined;
+        var left_sites: [3]usize = undefined;
+        var right_sites: [3]usize = undefined;
+        for (0..sequence.len + 1) |length| {
+            var combinations: usize = 1;
+            for (0..length) |_| combinations *= 26;
+            for (0..combinations) |combination| {
+                var value = combination;
+                for (sequence[0..length]) |*residue| {
+                    residue.* = 'A' + @as(u8, @intCast(value % 26));
+                    value /= 26;
+                }
+                const left_count = findSites(left.rule, sequence[0..length], &left_sites);
+                const right_count = findSites(right.rule, sequence[0..length], &right_sites);
+                try std.testing.expectEqualSlices(usize, left_sites[0..left_count], right_sites[0..right_count]);
+            }
+        }
+    }
+}
+
+test "[property] - [rule catalog]: canonical residue shapes match an independent oracle" {
+    const cases = [_]struct {
+        name: []const u8,
+        direction: rules.Direction,
+        cut: []const u8,
+        restrict: []const u8,
+    }{
+        .{ .name = "iodosobenzoate-with-x", .direction = .after, .cut = "WX", .restrict = "" },
+        .{ .name = "alpha-lytic-protease", .direction = .after, .cut = "TASVX", .restrict = "" },
+        .{ .name = "arg-c-with-x", .direction = .after, .cut = "RX", .restrict = "P" },
+        .{ .name = "arg-c-with-x-no-proline", .direction = .after, .cut = "RX", .restrict = "" },
+        .{ .name = "asp-n", .direction = .before, .cut = "DBX", .restrict = "" },
+        .{ .name = "asp-n-without-b", .direction = .before, .cut = "DX", .restrict = "" },
+        .{ .name = "asp-n-with-e-z-x", .direction = .before, .cut = "DBEZX", .restrict = "" },
+        .{ .name = "formic-acid-after-d", .direction = .after, .cut = "D", .restrict = "" },
+        .{ .name = "cnbr-after-m", .direction = .after, .cut = "M", .restrict = "" },
+        .{ .name = "chymotrypsin-with-x", .direction = .after, .cut = "FYWLJX", .restrict = "P" },
+        .{ .name = "chymotrypsin-with-x-no-proline", .direction = .after, .cut = "FYWLJX", .restrict = "" },
+        .{ .name = "acidic-cleavage-with-proline-block", .direction = .after, .cut = "DBEZX", .restrict = "P" },
+        .{ .name = "lys-n-with-x", .direction = .before, .cut = "KX", .restrict = "" },
+        .{ .name = "pepsin-a-with-x", .direction = .after, .cut = "FLJX", .restrict = "" },
+        .{ .name = "pepsin-a-with-x-proline-blocked", .direction = .after, .cut = "FLJX", .restrict = "P" },
+        .{ .name = "trypsin-chymotrypsin-with-x", .direction = .after, .cut = "FYWLJKRX", .restrict = "P" },
+        .{ .name = "v8-e-with-proline-block", .direction = .after, .cut = "EZX", .restrict = "P" },
+        .{ .name = "cnbr-with-x", .direction = .after, .cut = "MX", .restrict = "" },
+        .{
+            .name = "elastase-trypsin-chymotrypsin",
+            .direction = .after,
+            .cut = "ALIVKRWFYX",
+            .restrict = "P",
+        },
+        .{ .name = "glutamyl-with-x", .direction = .after, .cut = "DBEZX", .restrict = "" },
+        .{ .name = "iodosobenzoate", .direction = .after, .cut = "W", .restrict = "" },
+        .{ .name = "leukocyte-elastase-with-x", .direction = .after, .cut = "ALIJVX", .restrict = "P" },
+        .{ .name = "proline-endopeptidase-with-hkr", .direction = .after, .cut = "PX", .restrict = "" },
+        .{ .name = "staphylococcal-protease-with-x", .direction = .after, .cut = "EZX", .restrict = "" },
+    };
+    const sequences = [_][]const u8{
+        "WPAKRMXDBEZXFYWLJALIVKRWFYXPTASV",
+        "A" ** 96,
+        "PXPXHKRX",
+        "DBDBEXZX",
+    };
+
+    for (cases) |case| {
+        const resolved = try rules.resolve(case.name);
+        for (sequences) |sequence| {
+            try expectResiduePrefixes(resolved, case.direction, case.cut, case.restrict, sequence);
+        }
+    }
+}
+
+test "[integration] - [rule catalog]: fixed context and no-cleavage rules preserve boundaries" {
+    const formic = try rules.resolve("formic-acid");
+    const proline = try rules.resolve("proline-endopeptidase");
+    const no_cleavage = try rules.resolve("no-cleavage");
+    try expectContextPrefixes(formic, "ADBXXDPA", scalarFormicSites);
+    try expectContextPrefixes(proline, "AKPAPHRXAP", scalarProlineEndopeptidaseSites);
+
+    var sites: [64]usize = undefined;
+    for (0..6) |length| {
+        const sequence = "AKRPA"[0..@min(length, 5)];
+        const count = findSites(no_cleavage.rule, sequence, &sites);
+        try std.testing.expectEqual(@as(usize, 0), count);
+    }
+
+    var count = findSites(formic.rule, "ADBXXDPA", &sites);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5 }, sites[0..count]);
+
+    count = findSites(proline.rule, "AKPAPHRXAP", &sites);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 8 }, sites[0..count]);
+
+    count = findSites(no_cleavage.rule, "AKRPA", &sites);
+    try std.testing.expectEqual(@as(usize, 0), count);
+}
+
+test "[unit] - [trypsin rules]: positive branches and exception precedence are distinct" {
+    const plain = try rules.resolve("trypsin");
+    const exceptions = try rules.resolve("trypsin-with-exceptions");
+    const cases = [_]struct {
+        sequence: []const u8,
+        plain_sites: []const usize,
+        exception_sites: []const usize,
+    }{
+        .{ .sequence = "WKP", .plain_sites = &.{2}, .exception_sites = &.{2} },
+        .{ .sequence = "MRP", .plain_sites = &.{2}, .exception_sites = &.{2} },
+        .{ .sequence = "CKD", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "DKD", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "CKH", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "CKY", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "CRK", .plain_sites = &.{2}, .exception_sites = &.{} },
+        .{ .sequence = "RRH", .plain_sites = &.{ 1, 2 }, .exception_sites = &.{1} },
+        .{ .sequence = "RRR", .plain_sites = &.{ 1, 2 }, .exception_sites = &.{1} },
+        .{ .sequence = "AAKR", .plain_sites = &.{3}, .exception_sites = &.{3} },
+    };
+    for (cases) |case| {
+        var plain_sites: [8]usize = undefined;
+        var exception_sites: [8]usize = undefined;
+        const plain_count = findSites(plain.rule, case.sequence, &plain_sites);
+        const exception_count = findSites(exceptions.rule, case.sequence, &exception_sites);
+        try std.testing.expectEqualSlices(usize, case.plain_sites, plain_sites[0..plain_count]);
+        try std.testing.expectEqualSlices(usize, case.exception_sites, exception_sites[0..exception_count]);
+    }
+}
+
+test "[integration] - [custom rule]: compiles after and before residue programs" {
+    const after = try rules.compileCustom("KR", "", "P");
+    var after_sites: [16]usize = undefined;
+    const after_count = findSites(after.rule, "AKPRAKR", &after_sites);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 6 }, after_sites[0..after_count]);
+
+    const before = try rules.compileCustom("", "DP", "P");
+    var before_sites: [16]usize = undefined;
+    const before_count = findSites(before.rule, "ADPA", &before_sites);
+    try std.testing.expectEqualSlices(usize, &.{1}, before_sites[0..before_count]);
+    try std.testing.expectEqualStrings("custom", before.canonical_id);
+}
+
+fn ruleLetters(rule: rules.Rule, letters: *[26]u8) []const u8 {
+    var seen = ResidueSet{};
+    rule.forEachSet(&seen, struct {
+        fn add(into: *ResidueSet, from: ResidueSet) void {
+            into.bits |= from.bits;
+        }
+    }.add);
+    var len: usize = 0;
+    for ('A'..'Z' + 1) |letter| {
+        if (oracle.setHas(seen, @intCast(letter))) {
+            letters[len] = @intCast(letter);
+            len += 1;
+        }
+    }
+    return letters[0..len];
+}
+
+test "[property] - [every profile]: sites match the definition on random sequences" {
+    var prng = std.Random.DefaultPrng.init(0xe2e2);
+    const random = prng.random();
+    var checked: usize = 0;
+    for (rules.catalogIds()) |name| {
+        const profile = try rules.resolve(name);
+        var letter_buffer: [26]u8 = undefined;
+        const mentioned = ruleLetters(profile.rule, &letter_buffer);
+        var sequence: [140]u8 = undefined;
+        var expected: [sequence.len]usize = undefined;
+        var actual: [sequence.len]usize = undefined;
+        for (0..300) |round| {
+            const len = random.uintLessThan(usize, sequence.len + 1);
+            for (sequence[0..len]) |*byte| {
+                byte.* = if (round % 3 != 0 and mentioned.len > 0 and random.uintLessThan(usize, 8) != 0)
+                    mentioned[random.uintLessThan(usize, mentioned.len)]
+                else
+                    'A' + random.uintLessThan(u8, 26);
+            }
+            const want = oracle.sites(profile.rule, sequence[0..len], &expected);
+            const got = findSites(profile.rule, sequence[0..len], &actual);
+            std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]) catch |err| {
+                std.debug.print("profile {s}, sequence {s}\n", .{ name, sequence[0..len] });
+                return err;
+            };
+        }
+        checked += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 73), checked);
+}
+
+test "[property] - [rule comparison]: rows are the bonds where exactly one rule's oracle cuts" {
+    var prng = std.Random.DefaultPrng.init(0xc0a9);
+    const random = prng.random();
+    const ids = rules.catalogIds();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    var sequences: [6][120]u8 = undefined;
+    var lengths: [6]usize = undefined;
+    var first_sites: [120]usize = undefined;
+    var second_sites: [120]usize = undefined;
+    var compared: usize = 0;
+    for (0..400) |round| {
+        const first_index = random.uintLessThan(usize, ids.len);
+        const offset = if (round % 2 == 0) 1 else random.uintLessThan(usize, ids.len);
+        const first = rules.resolve(ids[first_index]) catch continue;
+        const second = rules.resolve(ids[(first_index + offset) % ids.len]) catch continue;
+        if (std.mem.eql(u8, first.canonical_id, second.canonical_id)) continue;
+        var letters: [52]u8 = undefined;
+        const first_letters = ruleLetters(first.rule, letters[0..26]);
+        const second_letters = ruleLetters(second.rule, letters[26..52]);
+        text.clearRetainingCapacity();
+        for (&sequences, &lengths, 0..) |*sequence, *length, record| {
+            length.* = random.uintLessThan(usize, sequence.len + 1);
+            for (sequence[0..length.*]) |*byte| {
+                const pick = random.uintLessThan(u8, 8);
+                byte.* = if (pick < 3 and first_letters.len > 0)
+                    first_letters[random.uintLessThan(usize, first_letters.len)]
+                else if (pick < 6 and second_letters.len > 0)
+                    second_letters[random.uintLessThan(usize, second_letters.len)]
+                else
+                    'A' + random.uintLessThan(u8, 26);
+            }
+            try text.print(std.testing.allocator, ">p{d}\n{s}\n", .{ record, sequence[0..length.*] });
+        }
+
+        var expected_buffer: [65536]u8 = undefined;
+        var expected = std.Io.Writer.fixed(&expected_buffer);
+        var first_only: usize = 0;
+        var second_only: usize = 0;
+        for (sequences, lengths, 0..) |sequence, length, record| {
+            const a = oracle.sites(first.rule, sequence[0..length], &first_sites);
+            const b = oracle.sites(second.rule, sequence[0..length], &second_sites);
+            for (1..@max(length, 1)) |bond| {
+                const in_first = std.mem.indexOfScalar(usize, first_sites[0..a], bond) != null;
+                const in_second = std.mem.indexOfScalar(usize, second_sites[0..b], bond) != null;
+                if (in_first == in_second) continue;
+                if (in_first) first_only += 1 else second_only += 1;
+                if (first_only + second_only == 1) try expected.writeAll("record\tidentifier\tbond\tcut_by\tcontext\n");
+                const left = sequence[bond -| 4..bond];
+                const right = sequence[bond..@min(length, bond + 4)];
+                try expected.print("{d}\tp{d}\t{d}\t{s}\t{s}|{s}\n", .{ record, record, bond, if (in_first) first.canonical_id else second.canonical_id, left, right });
+            }
+        }
+
+        var rows_buffer: [65536]u8 = undefined;
+        var rows = std.Io.Writer.fixed(&rows_buffer);
+        var input = std.Io.Reader.fixed(text.items);
+        var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
+        defer reader.deinit();
+        const counts = try rules.compareReader(std.testing.allocator, &reader, first, second, .tsv, &rows);
+        std.testing.expectEqualStrings(expected.buffered(), rows.buffered()) catch |err| {
+            std.debug.print("{s} against {s}\n", .{ first.canonical_id, second.canonical_id });
+            return err;
+        };
+        try std.testing.expectEqual(first_only, counts.first_only);
+        try std.testing.expectEqual(second_only, counts.second_only);
+        compared += @intFromBool(first_only + second_only > 0);
+    }
+    try std.testing.expect(compared > 200);
+}
+
+test "[fuzz] - [custom rule file]: any document compiles to a rule that cuts as defined, or is refused with a reason" {
+    try fuzz.run(fuzzRuleFile, &.{
+        &.{ @embedFile("data/digest-rule-pockets.json"), "AKRPKDDPEK" },
+        &.{ @embedFile("data/digest-rule-context.json"), "KPRDPKAKKR" },
+        &.{ @embedFile("data/digest-rule-no-cleavage.json"), "ACDK" },
+    });
+}
+
+const MAX_FUZZ_SEQUENCE = 160;
+
+fn fuzzSequence(smith: *std.testing.Smith, out: *[MAX_FUZZ_SEQUENCE]u8) []const u8 {
+    const sequence = out[0..smith.slice(out)];
+    for (sequence) |*byte| byte.* = 'A' + byte.* % 26;
+    return sequence;
+}
+
+fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
+    var document: [fuzz.MAX_PART]u8 = undefined;
+    const bytes = document[0..smith.slice(&document)];
+    var diagnostic: DocumentDiagnostic = .{};
+    var owned = rules.compile(std.testing.allocator, bytes, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            try std.testing.expect(diagnostic.cause != null or diagnostic.message != null);
+            try oracle.expectFieldPosition(bytes, &diagnostic);
+            return;
+        },
+    };
+    defer owned.deinit();
+    var letters: [MAX_FUZZ_SEQUENCE]u8 = undefined;
+    const sequence = fuzzSequence(smith, &letters);
+    var expected: [MAX_FUZZ_SEQUENCE]usize = undefined;
+    var actual: [MAX_FUZZ_SEQUENCE]usize = undefined;
+    const rule = owned.profile().rule;
+    const want = oracle.sites(rule, sequence, &expected);
+    try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..findSites(rule, sequence, &actual)]);
+}

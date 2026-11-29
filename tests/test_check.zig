@@ -1,4 +1,5 @@
-//! Tests the check job against naive recounts, and the command against reviewed goldens.
+//! Tests the check job against naive recounts and reviewed goldens, and one run of `zpx check` against
+//! the job's report.
 
 const std = @import("std");
 
@@ -230,13 +231,33 @@ fn runCheck(args: []const []const u8, buffer: []u8) !struct { valid: bool, outpu
     return .{ .valid = valid, .output = writer.buffered() };
 }
 
+fn checkJob(inputs: []const fasta.Input, extra_tags: []const []const u8, decoy_tag: ?[]const u8, set: ?*const definition.Definition, buffer: []u8) !struct { valid: bool, output: []const u8 } {
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    const job_inputs = try fasta.Inputs.init(inputs);
+    var writer = std.Io.Writer.fixed(buffer);
+    var failure: Failure = .{};
+    const summary = try check.run(std.testing.allocator, std.testing.io, .{ .inputs = &job_inputs, .extra_tags = extra_tags, .decoy_tag = decoy_tag, .definition = set, .scratch = &scratch }, &writer, &failure);
+    return .{ .valid = summary.valid(), .output = writer.buffered() };
+}
+
 test "[integration] - [check command]: clean and malformed databases match their reviewed goldens" {
     var buffer: [16384]u8 = undefined;
     const clean = try runCheck(&.{ "tests/data/decoy.fa", "--contaminants", "tests/data/decoy-contaminants.fa", "--decoy-input", "tests/data/decoy-decoys.fa", "--definition", "tests/data/decoy-overlap.json" }, &buffer);
     try std.testing.expect(clean.valid);
     try std.testing.expectEqualStrings(@embedFile("golden/check/clean.json"), clean.output);
 
-    const malformed = try runCheck(&.{ "tests/data/check-malformed.fa", "--tag", "good" }, &buffer);
+    var set = try definition.parse(std.testing.allocator, @embedFile("data/decoy-overlap.json"), null);
+    defer set.deinit();
+    var library_buffer: [16384]u8 = undefined;
+    const library = try checkJob(&.{
+        .{ .path = "tests/data/decoy.fa", .role = .target },
+        .{ .path = "tests/data/decoy-contaminants.fa", .role = .contaminant },
+        .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy },
+    }, &.{}, null, &set, &library_buffer);
+    try std.testing.expectEqualStrings(clean.output, library.output);
+
+    const malformed = try checkJob(&.{.{ .path = "tests/data/check-malformed.fa", .role = .target }}, &.{"good"}, null, null, &buffer);
     try std.testing.expect(!malformed.valid);
     try std.testing.expectEqualStrings(@embedFile("golden/check/malformed.json"), malformed.output);
 }
@@ -274,14 +295,16 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
     try std.testing.expectEqualStrings(peptideSection(decoy_report.written()), peptideSection(check_report.written()));
 }
 
-test "[integration] - [check command]: the report names the declared tag, each input's byte-order mark, and bad description bytes" {
+test "[integration] - [check job]: the report names the declared tag, each input's byte-order mark, and bad description bytes" {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "marked.fa", .data = "\xEF\xBB\xBF>a one\x01two\nACDKAAK\n>rev_b\nKAADKCA\n" });
     const path = try directory.dir.realPathFileAlloc(std.testing.io, "marked.fa", std.testing.allocator);
     defer std.testing.allocator.free(path);
     var buffer: [16384]u8 = undefined;
-    const found = try runCheck(&.{ path, "tests/data/decoy.fa", "--definition", "tests/data/decoy-overlap.json", "--decoy-tag", "rev_" }, &buffer);
+    var set = try definition.parse(std.testing.allocator, @embedFile("data/decoy-overlap.json"), null);
+    defer set.deinit();
+    const found = try checkJob(&.{ .{ .path = path, .role = .target }, .{ .path = "tests/data/decoy.fa", .role = .target } }, &.{}, "rev_", &set, &buffer);
     try std.testing.expect(!found.valid);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
     defer parsed.deinit();
@@ -302,9 +325,11 @@ test "[integration] - [check command]: the report names the declared tag, each i
     try std.testing.expect(report.get("peptides").?.object.get("distinct").?.object.get("decoy").?.integer > 0);
 }
 
-test "[integration] - [check command]: a definition's fixed modifications move peptides into its mass window" {
+test "[integration] - [check job]: a definition's fixed modifications move peptides into its mass window" {
     var buffer: [16384]u8 = undefined;
-    const found = try runCheck(&.{ "tests/data/check-fixed.fa", "--definition", "tests/data/check-fixed.json" }, &buffer);
+    var set = try definition.parse(std.testing.allocator, @embedFile("data/check-fixed.json"), null);
+    defer set.deinit();
+    const found = try checkJob(&.{.{ .path = "tests/data/check-fixed.fa", .role = .target }}, &.{}, null, &set, &buffer);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
     defer parsed.deinit();
     const occurrences = parsed.value.object.get("peptides").?.object.get("occurrences").?;
@@ -395,23 +420,6 @@ test "[edge] - [check]: a repeated extra tag is accepted at the cap, and a 17th 
     try std.testing.expectError(error.TooManyTags, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &tags, .scratch = &spill_area }, &discard.writer, &failure));
 }
 
-test "[failure] - [check command]: rejects incomplete and repeated requests" {
-    const cases = [_]struct { args: []const []const u8, err: anyerror }{
-        .{ .args = &.{}, .err = error.MissingInput },
-        .{ .args = &.{ "-", "--contaminants", "-" }, .err = error.RepeatedStandardInput },
-        .{ .args = &.{ "a.fa", "--definition", "x", "--definition", "y" }, .err = error.RepeatedOption },
-        .{ .args = &.{ "a.fa", "--tag", "a b" }, .err = error.InvalidTag },
-        .{ .args = &.{ "a.fa", "--decoy-tag", "rev_" }, .err = error.DecoyTagWithoutDefinition },
-        .{ .args = &.{ "a.fa", "--definition", "tests/data/decoy-overlap.json", "--decoy-tag", "a\tb" }, .err = error.InvalidTag },
-        .{ .args = &.{ "a.fa", "--definition", "x", "--decoy-tag", "rev_", "--decoy-tag", "rev_" }, .err = error.RepeatedOption },
-        .{ .args = &.{ "a.fa", "--mass", "1:2" }, .err = error.UnknownOption },
-    };
-    for (cases) |case| {
-        var buffer: [256]u8 = undefined;
-        try std.testing.expectError(case.err, runCheck(case.args, &buffer));
-    }
-}
-
 fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
     const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
     const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
@@ -423,7 +431,7 @@ fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:
     return paths;
 }
 
-test "[integration] - [check command]: two target inputs give what their concatenation gives, each listed in the report" {
+test "[integration] - [check job]: two target inputs give what their concatenation gives, each listed in the report" {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
@@ -431,8 +439,10 @@ test "[integration] - [check command]: two target inputs give what their concate
     defer for (paths) |path| allocator.free(path);
     var split_buffer: [16384]u8 = undefined;
     var whole_buffer: [16384]u8 = undefined;
-    const split = try runCheck(&.{ paths[0], paths[1], "--definition", "tests/data/decoy-overlap.json" }, &split_buffer);
-    const whole = try runCheck(&.{ paths[2], "--definition", "tests/data/decoy-overlap.json" }, &whole_buffer);
+    var set = try definition.parse(allocator, @embedFile("data/decoy-overlap.json"), null);
+    defer set.deinit();
+    const split = try checkJob(&.{ .{ .path = paths[0], .role = .target }, .{ .path = paths[1], .role = .target } }, &.{}, null, &set, &split_buffer);
+    const whole = try checkJob(&.{.{ .path = paths[2], .role = .target }}, &.{}, null, &set, &whole_buffer);
     try std.testing.expect(split.valid and whole.valid);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, split.output, "\"role\": \"target\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, whole.output, "\"role\": \"target\""));
@@ -460,7 +470,7 @@ test "[property] - [check]: two reads of path inputs count the duplicates a naiv
         const files: usize = @intCast(1 + generator.below(3));
         var names: std.ArrayList([]const u8) = .empty;
         var sequences: std.ArrayList([]const u8) = .empty;
-        var args: std.ArrayList([]const u8) = .empty;
+        var inputs: std.ArrayList(fasta.Input) = .empty;
         var padding: usize = 0;
         for (0..files) |file| {
             var text: std.ArrayList(u8) = .empty;
@@ -484,10 +494,10 @@ test "[property] - [check]: two reads of path inputs count the duplicates a naiv
             }
             const file_name = try std.fmt.allocPrint(scratch, "part{d}.fa", .{file});
             try directory.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = text.items });
-            try args.append(scratch, try directory.dir.realPathFileAlloc(std.testing.io, file_name, scratch));
+            try inputs.append(scratch, .{ .path = try directory.dir.realPathFileAlloc(std.testing.io, file_name, scratch), .role = .target });
         }
         const buffer = try scratch.alloc(u8, 1 << 16);
-        const result = try runCheck(args.items, buffer);
+        const result = try checkJob(inputs.items, &.{}, null, null, buffer);
         const counts = try duplicateCounts(result.output);
         try std.testing.expectEqual(@as(u64, naiveDuplicates(names.items)), counts.identifiers);
         try std.testing.expectEqual(@as(u64, naiveDuplicates(sequences.items)), counts.sequences);

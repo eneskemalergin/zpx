@@ -6,7 +6,7 @@
 
 const std = @import("std");
 
-const SUITES = [_][]const u8{ "test_fasta", "test_digest", "test_decoy", "test_check", "test_mods", "test_space" };
+const SUITES = [_][]const u8{ "test_cli", "test_fasta", "test_digest", "test_rules", "test_decoy", "test_check", "test_mods", "test_space" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});

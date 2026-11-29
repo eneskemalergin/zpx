@@ -1,10 +1,11 @@
 //! Tests the search space against a plain construction from the definitions, spooled proteins
-//! against proteins in memory, and `zpx space` end to end. `space.zig` tests the slicing.
+//! against proteins in memory, and the space job (`space.run`) end to end. `space.zig` tests the
+//! slicing.
 //!
 //! The plain construction reads only the definition's values: its sites and peptidoforms come
 //! from the shared oracles (`oracle.zig`), its decoys from reversing each form's text. A fuzz
 //! target builds small databases and declarations against it. The goldens under
-//! `tests/golden/space/` pin the command's text for spaces the plain construction also checks.
+//! `tests/golden/space/` pin the job's text for spaces the plain construction also checks.
 
 const std = @import("std");
 
@@ -695,9 +696,22 @@ fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u
     return output.toOwnedSlice();
 }
 
-test "[integration] - [space command]: writes the reviewed rows, counts, and plan of a small database" {
+fn spaceOutput(allocator: std.mem.Allocator, inputs: []const fasta.Input, set: *const Definition, decoys: ?definition.Decoys.Method, identity: ?overlap.Policy, format: space.Format, failure: *Failure) ![]u8 {
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    const job_inputs = try fasta.Inputs.init(inputs);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    _ = try space.run(allocator, std.testing.io, .{ .inputs = &job_inputs, .definition = set, .decoys = decoys, .identity = identity, .format = format, .scratch = &scratch }, &output.writer, failure);
+    return output.toOwnedSlice();
+}
+
+test "[integration] - [space job]: writes the reviewed rows, counts, and plan of a small database" {
     const allocator = std.testing.allocator;
-    const rows = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin" });
+    const input = [_]fasta.Input{.{ .path = "tests/data/digest.fa", .role = .target }};
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    var failure: Failure = .{};
+    const rows = try spaceOutput(allocator, &input, &set, null, null, .tsv, &failure);
     defer allocator.free(rows);
     try std.testing.expectEqualStrings(
         "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n" ++
@@ -715,102 +729,81 @@ test "[integration] - [space command]: writes the reviewed rows, counts, and pla
     );
     try std.testing.expect(std.mem.startsWith(u8, rows, "#{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"specificity\":\"full\",\"missed\":0,\"length\":{\"min\":1,\"max\":null},\"initiator_met\":false,\"ambiguity\":\"skip\",\"mass\":null,\"fixed\":[],\"variable\":[],\"max_variable\":null,\"strict_sites\":false," ++
         "\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"},\"identity\":\"il\"}\nentry\t"));
-    const counts = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "count" });
+    const counts = try spaceOutput(allocator, &input, &set, null, null, .count, &failure);
     defer allocator.free(counts);
     try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\ttargets=5\tdecoys=5\tcollisions=4\n", counts);
-    const planned = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "plan" });
+    const planned = try spaceOutput(allocator, &input, &set, null, null, .plan, &failure);
     defer allocator.free(planned);
     try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\n", planned);
-    const from_file = try runCommand(allocator, &.{ "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--format", "count" });
+    var from_file_set = try definition.parse(allocator, @embedFile("data/digest-definition.json"), null);
+    defer from_file_set.deinit();
+    const from_file = try spaceOutput(allocator, &input, &from_file_set, null, null, .count, &failure);
     defer allocator.free(from_file);
-    const from_options = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "semi", "--missed", "2", "--length", "7:50", "--initiator-met", "--format", "count" });
+    const semi_set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .specificity = .semi, .missed = 2, .length = .{ .min = 7, .max = 50 }, .initiator_met = true }, null);
+    const from_options = try spaceOutput(allocator, &input, &semi_set, null, null, .count, &failure);
     defer allocator.free(from_options);
     try std.testing.expectEqualStrings(from_options, from_file);
 }
 
-test "[integration] - [space command]: a definition file's decoys and identity are those of the same options" {
+test "[integration] - [space job]: a definition file's decoys and identity are those of the same options" {
     const allocator = std.testing.allocator;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const cases = [_]struct { fields: []const u8, options: []const []const u8, stated: []const []const u8 }{
-        .{ .fields = "\"decoys\":{\"method\":\"none\"},\"identity\":\"exact\"", .options = &.{ "--decoys", "none", "--identity", "exact" }, .stated = &.{ "--decoys", "--identity" } },
-        .{ .fields = "\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"}", .options = &.{ "--identity", "exact" }, .stated = &.{"--decoys"} },
-        .{ .fields = "\"identity\":\"il\",\"decoys\":null", .options = &.{ "--decoys", "none" }, .stated = &.{"--identity"} },
-        .{ .fields = "\"initiator_met\":false", .options = &.{}, .stated = &.{} },
+    const input = [_]fasta.Input{.{ .path = "tests/data/space.fa", .role = .target }};
+    const cases = [_]struct { fields: []const u8, decoys: ?definition.Decoys.Method = null, identity: ?overlap.Policy = null, decoys_stated: bool = false, identity_stated: bool = false }{
+        .{ .fields = "\"decoys\":{\"method\":\"none\"},\"identity\":\"exact\"", .decoys = .none, .identity = .exact, .decoys_stated = true, .identity_stated = true },
+        .{ .fields = "\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"}", .identity = .exact, .decoys_stated = true },
+        .{ .fields = "\"identity\":\"il\",\"decoys\":null", .decoys = .none, .identity_stated = true },
+        .{ .fields = "\"initiator_met\":false" },
     };
+    const option_set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1, .modifications = &OXIDATION, .max_variable = 1 }, null);
+    var failure: Failure = .{};
     for (cases) |case| {
         const document = try std.fmt.allocPrint(allocator, "{{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"missed\":1,\"variable\":[\"[Oxidation]@M\"],\"max_variable\":1,{s}}}", .{case.fields});
         defer allocator.free(document);
-        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "space.json", .data = document });
-        const path = try directory.dir.realPathFileAlloc(std.testing.io, "space.json", allocator);
-        defer allocator.free(path);
+        var file_set = try definition.parse(allocator, document, null);
+        defer file_set.deinit();
 
-        var file_args: std.ArrayList([]const u8) = .empty;
-        defer file_args.deinit(allocator);
-        try file_args.appendSlice(allocator, &.{ "tests/data/space.fa", "--definition", path });
-        for (case.options, 0..) |option, index| {
-            if (index % 2 != 0) continue;
-            const states = for (case.stated) |name| {
-                if (std.mem.eql(u8, name, option)) break true;
-            } else false;
-            if (!states) try file_args.appendSlice(allocator, case.options[index .. index + 2]);
-        }
-        const from_file = try runCommand(allocator, file_args.items);
+        const from_file = try spaceOutput(allocator, &input, &file_set, if (case.decoys_stated) null else case.decoys, if (case.identity_stated) null else case.identity, .tsv, &failure);
         defer allocator.free(from_file);
-
-        var option_args: std.ArrayList([]const u8) = .empty;
-        defer option_args.deinit(allocator);
-        try option_args.appendSlice(allocator, &.{ "tests/data/space.fa", "--digest", "trypsin", "--missed", "1", "--variable", "[Oxidation]@M", "--max-variable", "1" });
-        try option_args.appendSlice(allocator, case.options);
-        const from_options = try runCommand(allocator, option_args.items);
+        const from_options = try spaceOutput(allocator, &input, &option_set, case.decoys, case.identity, .tsv, &failure);
         defer allocator.free(from_options);
         try std.testing.expectEqualStrings(from_options, from_file);
         try std.testing.expect(std.mem.count(u8, from_file, "\n") > 10);
 
-        for (case.stated) |option| {
-            const value = if (std.mem.eql(u8, option, "--decoys")) "none" else "exact";
-            try std.testing.expectError(error.StatedInDefinition, runCommand(allocator, &.{ "tests/data/space.fa", "--definition", path, option, value }));
-        }
+        if (case.decoys_stated) try std.testing.expectError(error.StatedInDefinition, spaceOutput(allocator, &input, &file_set, .none, null, .tsv, &failure));
+        if (case.identity_stated) try std.testing.expectError(error.StatedInDefinition, spaceOutput(allocator, &input, &file_set, null, .exact, .tsv, &failure));
     }
 }
 
-test "[integration] - [space command]: the golden fixture's rows match their reviewed goldens" {
+test "[integration] - [space job]: the golden fixture's rows match their reviewed goldens" {
     const allocator = std.testing.allocator;
-    const cases = [_]struct { args: []const []const u8, golden: []const u8, settings: []const u8 }{
+    var failure: Failure = .{};
+    const oxidation_set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" } }, .max_variable = 2 }, null);
+    const roles = [_]fasta.Input{ .{ .path = "tests/data/space.fa", .role = .target }, .{ .path = "tests/data/digest.fa", .role = .contaminant }, .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy } };
+    const roles_set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    const cases = [_]struct { inputs: []const fasta.Input, set: *const Definition, decoys: ?definition.Decoys.Method = null, identity: ?overlap.Policy = null, golden: []const u8, settings: []const u8 }{
         .{
-            .args = &.{ "tests/data/space.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "2", "--fixed", "[Carbamidomethyl]@C" },
+            .inputs = &.{.{ .path = "tests/data/space.fa", .role = .target }},
+            .set = &oxidation_set,
             .golden = @embedFile("golden/space/oxidation.tsv"),
             .settings = "\"fixed\":[\"[Carbamidomethyl]@C\"],\"variable\":[\"[Oxidation]@M\"],\"max_variable\":2,\"strict_sites\":false,\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"},\"identity\":\"il\"}\nentry\t",
         },
         .{
-            .args = &.{ "tests/data/space.fa", "--digest", "trypsin", "--contaminants", "tests/data/digest.fa", "--decoy-input", "tests/data/decoy-decoys.fa", "--decoys", "none", "--identity", "exact" },
+            .inputs = &roles,
+            .set = &roles_set,
+            .decoys = .none,
+            .identity = .exact,
             .golden = @embedFile("golden/space/roles.tsv"),
             .settings = "\"fixed\":[],\"variable\":[],\"max_variable\":null,\"strict_sites\":false,\"decoys\":{\"method\":\"none\",\"collisions\":\"flag\"},\"identity\":\"exact\"}\nentry\t",
         },
     };
     for (cases) |case| {
-        const output = try runCommand(allocator, case.args);
+        const output = try spaceOutput(allocator, case.inputs, case.set, case.decoys, case.identity, .tsv, &failure);
         defer allocator.free(output);
         try std.testing.expectEqualStrings(case.golden, rowsOf(output));
         const line = output[0 .. output.len - rowsOf(output).len + "entry\t".len];
         try std.testing.expect(std.mem.startsWith(u8, line, "#{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\","));
         try std.testing.expect(std.mem.endsWith(u8, line, case.settings));
     }
-}
-
-test "[failure] - [space command]: rejects requests that do not fit the job" {
-    const allocator = std.testing.allocator;
-    const cases = [_]struct { args: []const []const u8, err: anyerror }{
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--decoys", "shuffle" }, .err = error.InvalidChoice },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--identity", "loose" }, .err = error.InvalidChoice },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "fasta" }, .err = error.InvalidChoice },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "tsv", "--format", "count" }, .err = error.RepeatedOption },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy.fa" }, .err = error.DecoyInputWithDecoys },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "formic-acid" }, .err = error.RuleWithoutCleavageSide },
-        .{ .args = &.{ "-", "--digest", "trypsin", "--contaminants", "-" }, .err = error.RepeatedStandardInput },
-        .{ .args = &.{ "--digest", "trypsin" }, .err = error.MissingInput },
-    };
-    for (cases) |case| try std.testing.expectError(case.err, runCommand(allocator, case.args));
 }
 
 fn runJob(allocator: std.mem.Allocator, request: space.Request, failure: *Failure) !struct { output: []u8, summary: space.Summary } {
@@ -894,16 +887,15 @@ test "[failure] - [search space job]: a scratch parent that cannot be opened is 
     try std.testing.expectEqual(error.FileNotFound, failure.cause.?);
 }
 
-test "[failure] - [space command]: a protein whose mass sum overflows names its record" {
-    var args = cli.Args.init(&.{ "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+1000000000]@W" });
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer output.deinit();
+test "[failure] - [space job]: a protein whose mass sum overflows names its record" {
+    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+1000000000]@W" }};
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &heavy }, null);
+    const input = [_]fasta.Input{.{ .path = "tests/data/mass-overflow.fa", .role = .target }};
     var failure: Failure = .{};
-    try std.testing.expectError(error.ProteinTooHeavy, runSpace(std.testing.allocator, &args, &output.writer, &failure));
+    try std.testing.expectError(error.ProteinTooHeavy, spaceOutput(std.testing.allocator, &input, &set, null, null, .tsv, &failure));
     try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", failure.path.?);
     try std.testing.expectEqual(@as(?u64, 1), failure.record);
 }
-
 test "[property] - [search space]: under reject, records holding ambiguity codes leave the entries they would add" {
     var prng = std.Random.DefaultPrng.init(0xa3b1);
     const random = prng.random();
@@ -951,15 +943,19 @@ fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:
     return paths;
 }
 
-test "[integration] - [space command]: two target inputs give the entries of their concatenation, each occurrence naming its input" {
+test "[integration] - [space job]: two target inputs give the entries of their concatenation, each occurrence naming its input" {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const paths = try writeSplitTargets(allocator, directory.dir);
     defer for (paths) |path| allocator.free(path);
-    const split = try runCommand(allocator, &.{ paths[0], paths[1], "--digest", "trypsin", "--missed", "1" });
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1 }, null);
+    const split_inputs = [_]fasta.Input{ .{ .path = paths[0], .role = .target }, .{ .path = paths[1], .role = .target } };
+    const whole_inputs = [_]fasta.Input{.{ .path = paths[2], .role = .target }};
+    var failure: Failure = .{};
+    const split = try spaceOutput(allocator, &split_inputs, &set, null, null, .tsv, &failure);
     defer allocator.free(split);
-    const whole = try runCommand(allocator, &.{ paths[2], "--digest", "trypsin", "--missed", "1" });
+    const whole = try spaceOutput(allocator, &whole_inputs, &set, null, null, .tsv, &failure);
     defer allocator.free(whole);
 
     try std.testing.expectEqualStrings(whole[0 .. whole.len - rowsOf(whole).len], split[0 .. split.len - rowsOf(split).len]);

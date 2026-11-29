@@ -1,4 +1,5 @@
-//! Tests the decoy transforms against plain oracles, and the decoy job and command end to end.
+//! Tests the decoy transforms against plain oracles, and the decoy job (`decoy.run`) end to end; one
+//! run of `zpx decoy` checks the reviewed goldens of the job.
 
 const std = @import("std");
 
@@ -741,55 +742,32 @@ test "[integration] - [decoy command]: every method and order matches its review
         const output = try runCommand(case.args, &buffer, &failure);
         try std.testing.expectEqualStrings(case.golden, output);
     }
+
+    var library_buffer: [4096]u8 = undefined;
+    const library = try runJob(@embedFile("data/decoy.fa"), .{}, .interleaved, &library_buffer);
+    try std.testing.expectEqualStrings(@embedFile("golden/decoy/reverse.fa"), library.output);
 }
 
-test "[failure] - [decoy command]: rejects requests that do not fit the method" {
-    const cases = [_]struct { args: []const []const u8, err: anyerror }{
-        .{ .args = &.{}, .err = error.MissingInput },
-        .{ .args = &.{ FIXTURE_PATH, "--method", "decoy" }, .err = error.InvalidChoice },
-        .{ .args = &.{ FIXTURE_PATH, "--order", "random" }, .err = error.InvalidChoice },
-        .{ .args = &.{ FIXTURE_PATH, "--tagged", "skip" }, .err = error.InvalidChoice },
-        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin" }, .err = error.UnexpectedDecoyRule },
-        .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse" }, .err = error.MissingDecoyRule },
-        .{ .args = &.{ FIXTURE_PATH, "--seed", "1" }, .err = error.SeedWithoutShuffle },
-        .{ .args = &.{ FIXTURE_PATH, "--method", "shuffle", "--seed", "-1" }, .err = error.InvalidValue },
-        .{ .args = &.{ FIXTURE_PATH, "--method", "shuffle", "--seed", "1_000" }, .err = error.InvalidValue },
-        .{ .args = &.{ FIXTURE_PATH, "--method", "shuffle", "--seed", "+7" }, .err = error.InvalidValue },
-        .{ .args = &.{ FIXTURE_PATH, "--method", "pseudo-reverse", "--digest", "trypsin", "--keep-initiator" }, .err = error.InitiatorNotKept },
-        .{ .args = &.{ FIXTURE_PATH, "--tag", "" }, .err = error.InvalidTag },
-        .{ .args = &.{ FIXTURE_PATH, "--tag", "a", "--tag", "b" }, .err = error.RepeatedOption },
-        .{ .args = &.{ FIXTURE_PATH, "--method", "reverse-switch", "--digest", "trypsin", "--cut-after", "K" }, .err = error.ConflictingProfileRule },
-        .{ .args = &.{ FIXTURE_PATH, "--mass", "1:2" }, .err = error.UnknownOption },
-        .{ .args = &.{ FIXTURE_PATH, "--contaminants", "-", "--decoy-input", "-" }, .err = error.RepeatedStandardInput },
-        .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "maybe" }, .err = error.InvalidChoice },
-        .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "no", "--contaminant-decoys", "yes" }, .err = error.RepeatedOption },
-        .{ .args = &.{ FIXTURE_PATH, "--contaminants" }, .err = error.MissingOptionValue },
-        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "0" }, .err = error.InvalidEntrapmentCopies },
-        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "17" }, .err = error.InvalidEntrapmentCopies },
-        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "0_2" }, .err = error.InvalidValue },
-        .{ .args = &.{ FIXTURE_PATH, "--entrapment-copies", "1" }, .err = error.MissingDecoyRule },
-        .{ .args = &.{ FIXTURE_PATH, "--entrapment-tag", "e_" }, .err = error.EntrapmentTagWithoutCopies },
-        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "1", "--entrapment-tag", "e e" }, .err = error.InvalidTag },
-        .{ .args = &.{ FIXTURE_PATH, "--overlap", "tests/data/decoy-overlap.json" }, .err = error.OverlapWithoutReport },
-    };
-    for (cases) |case| {
-        var buffer: [256]u8 = undefined;
-        var failure: Failure = .{};
-        try std.testing.expectError(case.err, runCommand(case.args, &buffer, &failure));
-    }
-}
-
-test "[integration] - [decoy command]: the peptide section counts every role's peptides" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "report.json", .data = "" });
-    const report_path = try directory.dir.realPathFileAlloc(std.testing.io, "report.json", std.testing.allocator);
-    defer std.testing.allocator.free(report_path);
-    var buffer: [8192]u8 = undefined;
+fn runFiles(inputs: []const fasta.Input, settings: decoy.Options, peptides_of: ?*const definition.Definition, overlap_path: ?[]const u8, report: ?*std.Io.Writer, data: *std.Io.Writer) !decoy.Summary {
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    const job_inputs = try fasta.Inputs.init(inputs);
     var failure: Failure = .{};
-    _ = try runCommand(&.{ FIXTURE_PATH, "--contaminants", "tests/data/decoy-contaminants.fa", "--digest", "trypsin-low", "--entrapment-copies", "1", "--overlap", "tests/data/decoy-overlap.json", "--report", report_path }, &buffer, &failure);
-    var report_buffer: [8192]u8 = undefined;
-    const report = try directory.dir.readFile(std.testing.io, "report.json", &report_buffer);
+    return decoy.run(std.testing.allocator, std.testing.io, .{ .inputs = &job_inputs, .settings = settings, .overlap = peptides_of, .overlap_path = overlap_path, .scratch = &scratch }, .{ .data = data, .report = report }, &failure);
+}
+
+test "[integration] - [decoy job]: the peptide section counts every role's peptides" {
+    var set = try definition.parse(std.testing.allocator, @embedFile("data/decoy-overlap.json"), null);
+    defer set.deinit();
+    var data: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer data.deinit();
+    var report_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer report_out.deinit();
+    _ = try runFiles(&.{
+        .{ .path = FIXTURE_PATH, .role = .target },
+        .{ .path = "tests/data/decoy-contaminants.fa", .role = .contaminant },
+    }, .{ .entrapment = .{ .copies = 1, .rule = try rules.resolve("trypsin-low") } }, &set, "tests/data/decoy-overlap.json", &report_out.writer, &data.writer);
+    const report = report_out.written();
     const expected =
         \\  "peptides": {
         \\    "occurrences": {
@@ -837,18 +815,13 @@ test "[integration] - [decoy command]: the peptide section counts every role's p
     try std.testing.expect(std.mem.startsWith(u8, report, "{\n  \"schema\": \"zpx.decoy-report.v4\",\n  \"definition\": {\n    \"schema\": \"zpx.definition.v3\",\n    \"rule\": \"trypsin-low\",\n    \"specificity\": \"full\",\n    \"missed\": 1,\n    \"length\": {\n      \"min\": 3,\n      \"max\": 30\n    },\n"));
 }
 
-test "[integration] - [decoy command]: writes the report next to the records" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "report.json", .data = "" });
-    const report_path = try directory.dir.realPathFileAlloc(std.testing.io, "report.json", std.testing.allocator);
-    defer std.testing.allocator.free(report_path);
-
-    var buffer: [4096]u8 = undefined;
-    var failure: Failure = .{};
-    _ = try runCommand(&.{ FIXTURE_PATH, "--method", "shuffle", "--report", report_path }, &buffer, &failure);
-    var report_buffer: [1024]u8 = undefined;
-    const report = try directory.dir.readFile(std.testing.io, "report.json", &report_buffer);
+test "[integration] - [decoy job]: writes the report next to the records" {
+    var data: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer data.deinit();
+    var report_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer report_out.deinit();
+    _ = try runFiles(&.{.{ .path = FIXTURE_PATH, .role = .target }}, .{ .method = .{ .shuffle = .{} } }, null, null, &report_out.writer, &data.writer);
+    const report = report_out.written();
     try std.testing.expect(std.mem.indexOf(u8, report, "\"method\": \"shuffle\",\n    \"rule\": null,\n    \"seed\": 0,") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"target\": {\n      \"records\": 5,\n      \"residues\": 115,\n      \"decoys\": 5\n    },") != null);
 }
@@ -864,30 +837,29 @@ fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:
     return paths;
 }
 
-test "[integration] - [decoy command]: two target inputs give what their concatenation gives, each listed in the report" {
+test "[integration] - [decoy job]: two target inputs give what their concatenation gives, each listed in the report" {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const paths = try writeSplitTargets(allocator, directory.dir);
     defer for (paths) |path| allocator.free(path);
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "split.json", .data = "" });
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "whole.json", .data = "" });
-    const split_report = try directory.dir.realPathFileAlloc(std.testing.io, "split.json", allocator);
-    defer allocator.free(split_report);
-    const whole_report = try directory.dir.realPathFileAlloc(std.testing.io, "whole.json", allocator);
-    defer allocator.free(whole_report);
+    var set = try definition.parse(allocator, @embedFile("data/decoy-overlap.json"), null);
+    defer set.deinit();
 
-    var split_buffer: [4096]u8 = undefined;
-    var whole_buffer: [4096]u8 = undefined;
-    var failure: Failure = .{};
-    const split = try runCommand(&.{ paths[0], paths[1], "--overlap", "tests/data/decoy-overlap.json", "--report", split_report }, &split_buffer, &failure);
-    const whole = try runCommand(&.{ paths[2], "--overlap", "tests/data/decoy-overlap.json", "--report", whole_report }, &whole_buffer, &failure);
-    try std.testing.expectEqualStrings(whole, split);
+    var split_data: std.Io.Writer.Allocating = .init(allocator);
+    defer split_data.deinit();
+    var split_report: std.Io.Writer.Allocating = .init(allocator);
+    defer split_report.deinit();
+    _ = try runFiles(&.{ .{ .path = paths[0], .role = .target }, .{ .path = paths[1], .role = .target } }, .{}, &set, "tests/data/decoy-overlap.json", &split_report.writer, &split_data.writer);
+    var whole_data: std.Io.Writer.Allocating = .init(allocator);
+    defer whole_data.deinit();
+    var whole_report: std.Io.Writer.Allocating = .init(allocator);
+    defer whole_report.deinit();
+    _ = try runFiles(&.{.{ .path = paths[2], .role = .target }}, .{}, &set, "tests/data/decoy-overlap.json", &whole_report.writer, &whole_data.writer);
+    try std.testing.expectEqualStrings(whole_data.written(), split_data.written());
 
-    var split_text: [8192]u8 = undefined;
-    var whole_text: [8192]u8 = undefined;
-    const split_json = try directory.dir.readFile(std.testing.io, "split.json", &split_text);
-    const whole_json = try directory.dir.readFile(std.testing.io, "whole.json", &whole_text);
+    const split_json = split_report.written();
+    const whole_json = whole_report.written();
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, split_json, "\"role\": \"target\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, whole_json, "\"role\": \"target\""));
     const split_roles = std.mem.indexOf(u8, split_json, "\"roles\"").?;
