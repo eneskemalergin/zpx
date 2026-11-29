@@ -1,8 +1,11 @@
 //! Builds `zpx`: one package module, `zpx`, rooted at `src/root.zig`; the executable, `src/main.zig`
-//! on that module; the tests of both and of every suite under `tests/`, with the fuzz driver and
-//! the plain oracles the suites share; the examples, run on a fixture and checked by their
-//! output; and `zig build unimod`, which regenerates `src/unimod.zig` with `tools/unimod.zig`.
-//! ReleaseSmall is refused.
+//! on that module; and `zig build test`, the tests of both and of every suite under `tests/`, with
+//! the fuzz driver and the plain oracles the suites share. The repository's own steps: `zig build
+//! examples` runs the example programs on a fixture and checks their output, `zig build tools`
+//! builds the Unimod generator, and `zig build unimod` regenerates `src/unimod.zig` with it.
+//! ReleaseSmall is refused. The package (`build.zig.zon`) ships the library and its tests: `src`,
+//! `tests`, the build files, and the notices; the examples and tools stay in the repository, so
+//! `zig build test` runs in a fetched copy.
 
 const std = @import("std");
 
@@ -16,7 +19,7 @@ pub fn build(b: *std.Build) void {
         @panic("ReleaseSmall is not supported; use Debug or ReleaseFast");
     }
 
-    const test_step = b.step("test", "Run every module's tests, the suites under tests/, and the examples");
+    const test_step = b.step("test", "Run every module's tests and the suites under tests/");
 
     const package_module = b.addModule("zpx", .{
         .root_source_file = b.path("src/root.zig"),
@@ -64,7 +67,10 @@ pub fn build(b: *std.Build) void {
     run_unimod_generator.addArg(b.pathFromRoot("src/unimod.zig"));
     const unimod_step = b.step("unimod", "Regenerate src/unimod.zig from a Unimod snapshot: -- UNIMOD_XML DATE");
     unimod_step.dependOn(&run_unimod_generator.step);
-    test_step.dependOn(&unimod_generator.step);
+    const tools_step = b.step("tools", "Build the Unimod generator");
+    tools_step.dependOn(&unimod_generator.step);
+
+    const examples_step = b.step("examples", "Build the example programs and check their output on a fixture");
 
     const examples = [_]struct { []const u8, []const u8 }{
         .{ "digest_count", "records=4\tresidues=19\tsites=4\toccurrences=7\n" },
@@ -78,7 +84,7 @@ pub fn build(b: *std.Build) void {
         run_example.addFileArg(b.path("tests/data/digest.fa"));
         run_example.addArg("trypsin");
         run_example.expectStdOutEqual(example[1]);
-        test_step.dependOn(&run_example.step);
+        examples_step.dependOn(&run_example.step);
     }
 }
 
