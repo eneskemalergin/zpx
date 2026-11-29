@@ -196,6 +196,7 @@ pub const Reader = struct {
     failed: ?Error = null,
     failed_header: ?Stopped = null,
     byte_order_mark: bool = false,
+    line_returns: bool = false,
     at: Location = .{},
     consumed: u64 = 0,
     line_offset: u64 = 0,
@@ -456,6 +457,11 @@ pub const Reader = struct {
     }
 
     fn letterLines(self: *Reader) Error!void {
+        if (self.line_returns) return self.letterLinesEnding(true);
+        return self.letterLinesEnding(false);
+    }
+
+    inline fn letterLinesEnding(self: *Reader, comptime crlf: bool) Error!void {
         if (self.reader.buffer.len == 0) return;
         const window = self.reader.buffer[self.reader.seek..self.reader.end];
         if (window.len < 2 * SIMD_CHUNK) return;
@@ -474,7 +480,14 @@ pub const Reader = struct {
             const lower = (chunk >= @as(SimdBytes, @splat('a'))) & (chunk <= @as(SimdBytes, @splat('z')));
             const letters: u32 = @bitCast(@as(@Vector(SIMD_CHUNK, u1), @bitCast(upper | lower)));
             const newlines: u32 = @bitCast(@as(@Vector(SIMD_CHUNK, u1), @bitCast(chunk == @as(SimdBytes, @splat('\n')))));
-            const other = ~(letters | newlines);
+            var other = ~(letters | newlines);
+            var line_returns: u32 = 0;
+            if (crlf and other != 0) {
+                const returns: u32 = @bitCast(@as(@Vector(SIMD_CHUNK, u1), @bitCast(chunk == @as(SimdBytes, @splat('\r')))));
+                const next_newline: u32 = @intFromBool(window[in + SIMD_CHUNK] == '\n');
+                line_returns = returns & ((newlines >> 1) | (next_newline << (SIMD_CHUNK - 1)));
+                other &= ~line_returns;
+            }
             const usable: u32 = if (other == 0) 0xffff_ffff else (@as(u32, 1) << @intCast(@ctz(other))) - 1;
             const ends = newlines & usable;
             var keep: u64 = letters & usable;
@@ -493,7 +506,7 @@ pub const Reader = struct {
             } else if (keep == 0xffff_ffff) {
                 out_bytes[at..][0..SIMD_CHUNK].* = chunk;
                 at += SIMD_CHUNK;
-            } else if (other == 0 and @popCount(newlines) == 1) {
+            } else if (other == 0 and (!crlf or line_returns == 0) and @popCount(newlines) == 1) {
                 const p = @ctz(newlines);
                 out_bytes[at..][0..SIMD_CHUNK].* = chunk;
                 at += p;
@@ -511,11 +524,15 @@ pub const Reader = struct {
             if (ends != 0) {
                 const last = 31 - @clz(ends);
                 taken = in + last + 1;
-                taken_out = out + last - @popCount(newlines & ((@as(u32, 1) << @intCast(last)) - 1));
+                taken_out = out + last - @popCount((newlines | line_returns) & ((@as(u32, 1) << @intCast(last)) - 1));
                 lines += @popCount(ends);
             }
             out = at;
-            if (other != 0) break;
+            if (other != 0) {
+                const stop = in + @ctz(other);
+                if (!crlf and window[stop] == '\r' and window[stop + 1] == '\n') self.line_returns = true;
+                break;
+            }
         }
         self.sequence.items.len = taken_out;
         self.reader.seek += taken;
