@@ -952,6 +952,7 @@ pub const Iterator = struct {
     next_id: u64 = 0,
     pair_base: u64 = 0,
     form_limit: usize = 0,
+    counted: usize = 0,
     large: ?LargeGroup = null,
     large_runs: std.ArrayList(LargeRun) = .empty,
     crowded: ?CrowdedMass = null,
@@ -1289,6 +1290,7 @@ pub const Iterator = struct {
         self.group_base = base;
         self.pair_base = self.next_id;
         self.form_limit = space.tuning.group_forms;
+        self.counted = 0;
 
         if (self.runs.capacity < 2 * (end - start)) try self.runs.ensureTotalCapacity(allocator, 2 * (end - start));
         var index = start;
@@ -1333,12 +1335,14 @@ pub const Iterator = struct {
         };
         if (space.decoys == .@"enzyme-reverse") {
             for (self.order.items) |peptide_run| self.place(peptide_run, &position);
-            for (self.order.items) |peptide_run| {
-                const decoy_run = &self.runs.items[peptide_run];
-                if (decoy_run.single) continue;
-                const source = self.runs.items[decoy_run.partner];
-                decoy_run.forms_start = @intCast(self.forms.items.len);
-                try self.mirrorForms(source, source.first, decoy_run.first);
+            if (self.named) {
+                for (self.order.items) |peptide_run| {
+                    const decoy_run = &self.runs.items[peptide_run];
+                    if (decoy_run.single) continue;
+                    const source = self.runs.items[decoy_run.partner];
+                    decoy_run.forms_start = @intCast(self.forms.items.len);
+                    try self.mirrorForms(source, source.first, decoy_run.first);
+                }
             }
         }
 
@@ -1427,18 +1431,13 @@ pub const Iterator = struct {
                 counts.peptidoforms += peptide_run.len;
                 continue;
             }
-            const forms = self.forms.items[peptide_run.forms_start..][0..peptide_run.forms_len];
-            var everywhere = self.space.ends_used == 0;
-            if (!everywhere) {
-                everywhere = true;
-                for (forms) |form| everywhere = everywhere and form.mask == peptide_run.ends_present;
-            }
-            if (everywhere) {
+            if (self.space.ends_used == 0 or self.space.anywhere_only or self.heldEverywhere(peptide_run)) {
                 counts.occurrences += peptide_run.len;
                 const held = std.math.mul(u64, peptide_run.len, peptide_run.forms_len) catch return error.CounterOverflow;
                 counts.peptidoforms = std.math.add(u64, counts.peptidoforms, held) catch return error.CounterOverflow;
                 continue;
             }
+            const forms = self.forms.items[peptide_run.forms_start..][0..peptide_run.forms_len];
             for (self.items.items[peptide_run.start..][0..peptide_run.len]) |item| {
                 var held: u64 = 0;
                 for (forms) |form| held += (form.mask >> @intCast(item.ends)) & 1;
@@ -1447,6 +1446,13 @@ pub const Iterator = struct {
                 counts.peptidoforms = std.math.add(u64, counts.peptidoforms, held) catch return error.CounterOverflow;
             }
         }
+    }
+
+    fn heldEverywhere(self: *const Iterator, peptide_run: *const Run) bool {
+        for (self.forms.items[peptide_run.forms_start..][0..peptide_run.forms_len]) |form| {
+            if (form.mask != peptide_run.ends_present) return false;
+        }
+        return true;
     }
 
     fn place(self: *Iterator, run_index: u32, position: *u32) void {
@@ -1464,6 +1470,13 @@ pub const Iterator = struct {
         if (!space.single_form and space.anywhere_only) {
             try self.expander.selectPeptide(residues, false, false);
             if (self.expander.modifiable()) {
+                if (!self.named and self.large == null) {
+                    const forms = try self.expander.countWithin(base, space.entry_min, space.entry_max);
+                    if (self.counted + forms > self.form_limit) return error.GroupPastMemory;
+                    self.counted += @intCast(forms);
+                    peptide_run.forms_len = @intCast(forms);
+                    return;
+                }
                 const first = self.forms.items.len;
                 peptide_run.forms_start = @intCast(first);
                 var expansion = Expansion{ .iterator = self, .base = base, .min = space.entry_min, .max = space.entry_max, .mask = peptide_run.ends_present };
