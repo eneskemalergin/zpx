@@ -22,7 +22,7 @@ const FIXTURE_PATH = "tests/data/decoy.fa";
 test "[unit] - [failures]: the limits a failure's text states are the library's constants" {
     const Limit = struct { err: anyerror, stated: []const u8 };
     const limits = [_]Limit{
-        .{ .err = error.TooManyInputs, .stated = std.fmt.comptimePrint("more than {d} inputs", .{zpx.fasta.MAX_INPUTS}) },
+        .{ .err = error.TooManyInputs, .stated = std.fmt.comptimePrint("more than {d} inputs", .{zpx.streams.MAX_INPUTS}) },
         .{ .err = error.TooManyModifications, .stated = std.fmt.comptimePrint("{d} fixed or {d} variable", .{ zpx.mods.MAX_DECLARATIONS, zpx.mods.MAX_DECLARATIONS }) },
         .{ .err = error.InvalidVariableLimit, .stated = std.fmt.comptimePrint("0 to {d}", .{zpx.mods.MAX_VARIABLE_LIMIT}) },
         .{ .err = error.InvalidEntrapmentCopies, .stated = std.fmt.comptimePrint("1 to {d}", .{zpx.decoy.MAX_ENTRAPMENT_COPIES}) },
@@ -349,7 +349,7 @@ test "[cli] - [decoy]: --report and --overlap write the library's records and re
     defer allocator.free(document);
     var set = try zpx.definition.parse(allocator, document, null);
     defer set.deinit();
-    const inputs = try zpx.fasta.Inputs.init(&.{.{ .path = FIXTURE_PATH, .role = .target }});
+    const inputs = try zpx.streams.Inputs.init(&.{.{ .path = FIXTURE_PATH, .role = .target }});
     var scratch = zpx.spill.Scratch.init(allocator, io, .memory);
     defer scratch.deinit();
     var expected_records: std.Io.Writer.Allocating = .init(allocator);
@@ -400,7 +400,7 @@ test "[cli] - [options]: each digest, space, and mods option reaches the library
     var space_args = cli.Args.init(&.{ "tests/data/digest.fa", "--digest", "trypsin", "--contaminants", "tests/data/decoy.fa", "--decoys", "none", "--identity", "exact", "--format", "count" });
     try space_command.run(allocator, io, &space_args, parent, &spaced.writer, null);
     const plain = try zpx.definition.init(.{ .rule = trypsin }, null);
-    const inputs = try zpx.fasta.Inputs.init(&.{ .{ .path = "tests/data/digest.fa", .role = .target }, .{ .path = "tests/data/decoy.fa", .role = .contaminant } });
+    const inputs = try zpx.streams.Inputs.init(&.{ .{ .path = "tests/data/digest.fa", .role = .target }, .{ .path = "tests/data/decoy.fa", .role = .contaminant } });
     var scratch = zpx.spill.Scratch.init(allocator, io, .memory);
     defer scratch.deinit();
     var expected_space: std.Io.Writer.Allocating = .init(allocator);
@@ -674,7 +674,7 @@ test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
 }
 
 test "[cli] - [limits]: too many inputs, tags, and modifications exit 1, as limits" {
-    var inputs: [2 + zpx.fasta.MAX_INPUTS][]const u8 = undefined;
+    var inputs: [2 + zpx.streams.MAX_INPUTS][]const u8 = undefined;
     inputs[0] = "check";
     for (inputs[1..]) |*input| input.* = "tests/data/decoy.fa";
     var tag_names: [17][4]u8 = undefined;

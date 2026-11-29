@@ -904,6 +904,7 @@ pub const decoy_command = struct {
     const decoy = zpx.decoy;
     const definition = zpx.definition;
     const fasta = zpx.fasta;
+    const streams = zpx.streams;
     const spill = zpx.spill;
     const rules = zpx.rules;
 
@@ -1004,7 +1005,7 @@ pub const decoy_command = struct {
         "Output from a failed command may be partial and must be discarded.\n";
 
     const Request = struct {
-        inputs: fasta.Inputs = .{},
+        inputs: streams.Inputs = .{},
         options: decoy.Options,
         order: decoy.Order,
         report: ?[]const u8,
@@ -1015,7 +1016,7 @@ pub const decoy_command = struct {
     const Answer = enum { yes, no };
 
     pub const Arguments = struct {
-        inputs: fasta.Inputs = .{},
+        inputs: streams.Inputs = .{},
         rule: cli.RuleOptions = .{},
         method: ?std.meta.Tag(decoy.Method) = null,
         order: ?decoy.Order = null,
@@ -1113,6 +1114,7 @@ pub const check_command = struct {
     const check = zpx.check;
     const definition = zpx.definition;
     const fasta = zpx.fasta;
+    const streams = zpx.streams;
     const spill = zpx.spill;
 
     pub fn run(
@@ -1155,7 +1157,7 @@ pub const check_command = struct {
     }
 
     pub const Arguments = struct {
-        inputs: fasta.Inputs = .{},
+        inputs: streams.Inputs = .{},
         tags: std.ArrayList([]const u8) = .empty,
         decoy_tag: ?[]const u8 = null,
         definition_path: ?[]const u8 = null,
@@ -1274,6 +1276,7 @@ pub const space_command = struct {
     const definition = zpx.definition;
     const overlap = zpx.overlap;
     const fasta = zpx.fasta;
+    const streams = zpx.streams;
     const space = zpx.space;
     const spill = zpx.spill;
 
@@ -1317,7 +1320,7 @@ pub const space_command = struct {
     }
 
     pub const Arguments = struct {
-        inputs: fasta.Inputs = .{},
+        inputs: streams.Inputs = .{},
         set: cli.SetOptions = .{},
         decoys: ?definition.Decoys.Method = null,
         identity: ?overlap.Policy = null,

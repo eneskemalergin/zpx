@@ -14,6 +14,7 @@ const std = @import("std");
 
 const decoy = @import("decoy.zig");
 const fasta = @import("fasta.zig");
+const streams = @import("streams.zig");
 const overlap = @import("overlap.zig");
 const spill = @import("spill.zig");
 
@@ -32,7 +33,7 @@ comptime {
 pub const RARE_LETTERS = "BJOUXZ";
 
 pub const Request = struct {
-    inputs: *const fasta.Inputs,
+    inputs: *const streams.Inputs,
     extra_tags: []const []const u8 = &.{},
     decoy_tag: ?[]const u8 = null,
     definition: ?*const Definition = null,
@@ -228,7 +229,7 @@ const Source = struct {
     file_reader: std.Io.File.Reader = undefined,
     copy: ?spill.LogReader = null,
 
-    fn open(self: *Source, io: std.Io, job_inputs: *const fasta.Inputs, index: u16, copy: ?*const spill.Log, buffer: []u8, failure: *Failure) !void {
+    fn open(self: *Source, io: std.Io, job_inputs: *const streams.Inputs, index: u16, copy: ?*const spill.Log, buffer: []u8, failure: *Failure) !void {
         if (std.mem.eql(u8, job_inputs.items()[index].path, "-")) {
             self.* = .{ .copy = try copy.?.reader(buffer) };
             return;
@@ -269,7 +270,7 @@ const Source = struct {
 fn confirmCandidates(
     allocator: std.mem.Allocator,
     io: std.Io,
-    job_inputs: *const fasta.Inputs,
+    job_inputs: *const streams.Inputs,
     checker: *Checker,
     candidates: *spill.PairSorter,
     copy: ?*const spill.Log,
@@ -328,7 +329,7 @@ fn confirmCandidates(
     }
 }
 
-fn changed(job_inputs: *const fasta.Inputs, input: u16, failure: *Failure) error{InputChangedDuringCheck} {
+fn changed(job_inputs: *const streams.Inputs, input: u16, failure: *Failure) error{InputChangedDuringCheck} {
     failure.* = .{ .path = job_inputs.items()[input].path };
     return error.InputChangedDuringCheck;
 }
@@ -342,7 +343,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *
     };
 }
 
-pub fn validate(job_inputs: *const fasta.Inputs, extra_tags: []const []const u8, decoy_tag: ?[]const u8, failure: *Failure) !void {
+pub fn validate(job_inputs: *const streams.Inputs, extra_tags: []const []const u8, decoy_tag: ?[]const u8, failure: *Failure) !void {
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
     if (decoy_tag) |tag| decoy.checkTag(tag) catch |err| {
         failure.value = tag;
@@ -365,12 +366,12 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     checker.hashed = Hashed.init(allocator, scratch);
     checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;
     checker.duplicates.sequences.capacity = Hashed.EXACT_BUFFER_BYTES;
-    var copy = try fasta.spoolStandardInput(allocator, io, job_inputs, scratch, failure);
+    var copy = try streams.spoolStandardInput(allocator, io, job_inputs, scratch, failure);
     defer if (copy) |*log| log.deinit();
     const copied: ?*const spill.Log = if (copy) |*log| log else null;
     const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
     defer allocator.free(buffer);
-    var counts: [fasta.MAX_INPUTS]InputCounts = undefined;
+    var counts: [streams.MAX_INPUTS]InputCounts = undefined;
     for (job_inputs.items(), 0..) |input, index| {
         counts[index] = .{ .path = input.path, .role = input.role };
         var source: Source = .{};
@@ -409,7 +410,7 @@ fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Erro
     const checker = report.checker;
     const summary = &checker.summary;
     const ReportInput = struct { path: []const u8, role: []const u8, byte_order_mark: bool, records: u64, residues: u64, empty_records: u64, shortest: ?usize, longest: usize };
-    var listed: [fasta.MAX_INPUTS]ReportInput = undefined;
+    var listed: [streams.MAX_INPUTS]ReportInput = undefined;
     for (report.inputs, 0..) |input, index| listed[index] = .{
         .path = input.path,
         .role = @tagName(input.role),
@@ -515,7 +516,7 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "db.fa", .data = ">a\nMKRA\n>b\nMKRA\n>c\nGGGG\n" });
     const path = try directory.dir.realPathFileAlloc(std.testing.io, "db.fa", allocator);
     defer allocator.free(path);
-    var job_inputs: fasta.Inputs = .{};
+    var job_inputs: streams.Inputs = .{};
     try job_inputs.add(.{ .path = path, .role = .target });
 
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
@@ -525,7 +526,7 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     checker.hashed = Hashed.init(allocator, &spill_area);
     var failure: Failure = .{};
     {
-        var opened = try fasta.open(allocator, std.testing.io, &job_inputs, 0, .{ .lenient = &checker.issues }, null, &failure);
+        var opened = try streams.open(allocator, std.testing.io, &job_inputs, 0, .{ .lenient = &checker.issues }, null, &failure);
         defer opened.deinit();
         var counts: InputCounts = .{ .path = path, .role = .target };
         try checker.readInput(&opened.reader, &counts);
@@ -563,7 +564,7 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
             try names.append(scratch_memory, name);
             try sequences.append(scratch_memory, sequence);
         }
-        var job_inputs: fasta.Inputs = .{};
+        var job_inputs: streams.Inputs = .{};
         try job_inputs.add(.{ .path = "-", .role = .target });
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();

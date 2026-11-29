@@ -11,6 +11,7 @@ const definition = @import("zpx").definition;
 const mass = @import("zpx").mass;
 const Failure = @import("zpx").failure.Failure;
 const fasta = @import("zpx").fasta;
+const streams = @import("zpx").streams;
 const overlap = @import("zpx").overlap;
 const rules = @import("zpx").rules;
 const spill = @import("zpx").spill;
@@ -517,7 +518,7 @@ fn runFailing(input: []const u8, role: fasta.Role, settings: decoy.Options, orde
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     try directory.dir.writeFile(io, .{ .sub_path = "input.fa", .data = input });
-    const job_inputs = try fasta.Inputs.init(&.{.{ .path = path[0..try directory.dir.realPathFile(io, "input.fa", path)], .role = role }});
+    const job_inputs = try streams.Inputs.init(&.{.{ .path = path[0..try directory.dir.realPathFile(io, "input.fa", path)], .role = role }});
     var scratch = spill.Scratch.init(std.testing.allocator, io, .memory);
     defer scratch.deinit();
     var writer = std.Io.Writer.fixed(buffer);
@@ -619,12 +620,12 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     var failure: Failure = .{};
-    const input = fasta.Input{ .path = "tests/data/decoy.fa", .role = .target };
-    const many = [_]fasta.Input{input} ** (fasta.MAX_INPUTS + 1);
-    try std.testing.expectError(error.TooManyInputs, fasta.Inputs.init(&many));
+    const input = streams.Input{ .path = "tests/data/decoy.fa", .role = .target };
+    const many = [_]streams.Input{input} ** (streams.MAX_INPUTS + 1);
+    try std.testing.expectError(error.TooManyInputs, streams.Inputs.init(&many));
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    const one = try fasta.Inputs.init(&.{input});
+    const one = try streams.Inputs.init(&.{input});
     const trypsin = try rules.resolve("trypsin");
     for ([_]u8{ 0, decoy.MAX_ENTRAPMENT_COPIES + 1 }) |copies| {
         const options: decoy.Options = .{ .entrapment = .{ .copies = copies, .rule = trypsin } };
@@ -645,8 +646,8 @@ test "[failure] - [decoy job]: refuses more inputs or copies than the report hol
         var discard: std.Io.Writer.Discarding = .init(&.{});
         _ = try decoy.run(allocator, std.testing.io, .{ .inputs = &one, .settings = options, .scratch = &spill_area }, .{ .data = &discard.writer }, &failure);
     }
-    const stdin = fasta.Input{ .path = "-", .role = .target };
-    try std.testing.expectError(error.RepeatedStandardInput, decoy.run(allocator, std.testing.io, .{ .inputs = &(try fasta.Inputs.init(&.{ stdin, stdin })), .settings = .{}, .scratch = &spill_area }, .{ .data = &writer }, &failure));
+    const stdin = streams.Input{ .path = "-", .role = .target };
+    try std.testing.expectError(error.RepeatedStandardInput, decoy.run(allocator, std.testing.io, .{ .inputs = &(try streams.Inputs.init(&.{ stdin, stdin })), .settings = .{}, .scratch = &spill_area }, .{ .data = &writer }, &failure));
 }
 
 test "[failure] - [decoy job]: a scratch parent that cannot be opened is named with the system's cause" {
@@ -660,7 +661,7 @@ test "[failure] - [decoy job]: a scratch parent that cannot be opened is named w
     try directory.dir.writeFile(io, .{ .sub_path = "large.fa", .data = text.written() });
     const path = try directory.dir.realPathFileAlloc(io, "large.fa", allocator);
     defer allocator.free(path);
-    const job_inputs = try fasta.Inputs.init(&.{.{ .path = path, .role = .target }});
+    const job_inputs = try streams.Inputs.init(&.{.{ .path = path, .role = .target }});
     var scratch = spill.Scratch.init(allocator, io, .{ .disk = "/nonexistent/zpx-scratch-parent" });
     defer scratch.deinit();
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -682,7 +683,7 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
     var failure: Failure = .{};
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    _ = try decoy.run(allocator, std.testing.io, .{ .inputs = &(try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }})), .settings = options, .scratch = &scratch }, .{ .data = &output.writer }, &failure);
+    _ = try decoy.run(allocator, std.testing.io, .{ .inputs = &(try streams.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }})), .settings = options, .scratch = &scratch }, .{ .data = &output.writer }, &failure);
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(allocator);
     var lines = std.mem.splitScalar(u8, output.written(), '\n');
@@ -751,10 +752,10 @@ test "[integration] - [decoy command]: every method and order matches its review
     try std.testing.expectEqualStrings(@embedFile("golden/decoy/reverse.fa"), library.output);
 }
 
-fn runFiles(inputs: []const fasta.Input, settings: decoy.Options, peptides_of: ?*const definition.Definition, overlap_path: ?[]const u8, report: ?*std.Io.Writer, data: *std.Io.Writer) !decoy.Summary {
+fn runFiles(inputs: []const streams.Input, settings: decoy.Options, peptides_of: ?*const definition.Definition, overlap_path: ?[]const u8, report: ?*std.Io.Writer, data: *std.Io.Writer) !decoy.Summary {
     var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    const job_inputs = try fasta.Inputs.init(inputs);
+    const job_inputs = try streams.Inputs.init(inputs);
     var failure: Failure = .{};
     return decoy.run(std.testing.allocator, std.testing.io, .{ .inputs = &job_inputs, .settings = settings, .overlap = peptides_of, .overlap_path = overlap_path, .scratch = &scratch }, .{ .data = data, .report = report }, &failure);
 }

@@ -14,6 +14,7 @@ const definition = @import("zpx").definition;
 const cli = @import("main").cli;
 const Failure = @import("zpx").failure.Failure;
 const fasta = @import("zpx").fasta;
+const streams = @import("zpx").streams;
 const overlap = @import("zpx").overlap;
 const InputRole = @import("zpx").fasta.Role;
 const Side = @import("zpx").fasta.Side;
@@ -696,10 +697,10 @@ fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u
     return output.toOwnedSlice();
 }
 
-fn spaceOutput(allocator: std.mem.Allocator, inputs: []const fasta.Input, set: *const Definition, decoys: ?definition.Decoys.Method, identity: ?overlap.Policy, format: space.Format, failure: *Failure) ![]u8 {
+fn spaceOutput(allocator: std.mem.Allocator, inputs: []const streams.Input, set: *const Definition, decoys: ?definition.Decoys.Method, identity: ?overlap.Policy, format: space.Format, failure: *Failure) ![]u8 {
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    const job_inputs = try fasta.Inputs.init(inputs);
+    const job_inputs = try streams.Inputs.init(inputs);
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
     _ = try space.run(allocator, std.testing.io, .{ .inputs = &job_inputs, .definition = set, .decoys = decoys, .identity = identity, .format = format, .scratch = &scratch }, &output.writer, failure);
@@ -708,7 +709,7 @@ fn spaceOutput(allocator: std.mem.Allocator, inputs: []const fasta.Input, set: *
 
 test "[integration] - [space job]: writes the reviewed rows, counts, and plan of a small database" {
     const allocator = std.testing.allocator;
-    const input = [_]fasta.Input{.{ .path = "tests/data/digest.fa", .role = .target }};
+    const input = [_]streams.Input{.{ .path = "tests/data/digest.fa", .role = .target }};
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
     var failure: Failure = .{};
     const rows = try spaceOutput(allocator, &input, &set, null, null, .tsv, &failure);
@@ -747,7 +748,7 @@ test "[integration] - [space job]: writes the reviewed rows, counts, and plan of
 
 test "[integration] - [space job]: a definition file's decoys and identity are those of the same options" {
     const allocator = std.testing.allocator;
-    const input = [_]fasta.Input{.{ .path = "tests/data/space.fa", .role = .target }};
+    const input = [_]streams.Input{.{ .path = "tests/data/space.fa", .role = .target }};
     const cases = [_]struct { fields: []const u8, decoys: ?definition.Decoys.Method = null, identity: ?overlap.Policy = null, decoys_stated: bool = false, identity_stated: bool = false }{
         .{ .fields = "\"decoys\":{\"method\":\"none\"},\"identity\":\"exact\"", .decoys = .none, .identity = .exact, .decoys_stated = true, .identity_stated = true },
         .{ .fields = "\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"}", .identity = .exact, .decoys_stated = true },
@@ -778,9 +779,9 @@ test "[integration] - [space job]: the golden fixture's rows match their reviewe
     const allocator = std.testing.allocator;
     var failure: Failure = .{};
     const oxidation_set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" } }, .max_variable = 2 }, null);
-    const roles = [_]fasta.Input{ .{ .path = "tests/data/space.fa", .role = .target }, .{ .path = "tests/data/digest.fa", .role = .contaminant }, .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy } };
+    const roles = [_]streams.Input{ .{ .path = "tests/data/space.fa", .role = .target }, .{ .path = "tests/data/digest.fa", .role = .contaminant }, .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy } };
     const roles_set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
-    const cases = [_]struct { inputs: []const fasta.Input, set: *const Definition, decoys: ?definition.Decoys.Method = null, identity: ?overlap.Policy = null, golden: []const u8, settings: []const u8 }{
+    const cases = [_]struct { inputs: []const streams.Input, set: *const Definition, decoys: ?definition.Decoys.Method = null, identity: ?overlap.Policy = null, golden: []const u8, settings: []const u8 }{
         .{
             .inputs = &.{.{ .path = "tests/data/space.fa", .role = .target }},
             .set = &oxidation_set,
@@ -816,7 +817,7 @@ fn runJob(allocator: std.mem.Allocator, request: space.Request, failure: *Failur
 test "[integration] - [search space job]: each format through the call writes the command's output and returns its counts" {
     const allocator = std.testing.allocator;
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
-    const job_inputs = try fasta.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
+    const job_inputs = try streams.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
     for ([_]space.Format{ .tsv, .count, .plan }) |format| {
         var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer scratch.deinit();
@@ -848,17 +849,17 @@ test "[failure] - [search space job]: refuses stated settings, standard input tw
     var failure: Failure = .{};
     const plain = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
     const stated = try definition.init(.{ .rule = try rules.resolve("trypsin"), .decoys = .{ .method = .none }, .identity = .exact }, null);
-    const one = try fasta.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
+    const one = try streams.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
     try std.testing.expectError(error.StatedInDefinition, space.run(allocator, io, .{ .inputs = &one, .definition = &stated, .decoys = .none, .scratch = &scratch }, &discard.writer, &failure));
     try std.testing.expectError(error.StatedInDefinition, space.run(allocator, io, .{ .inputs = &one, .definition = &stated, .identity = .il, .scratch = &scratch }, &discard.writer, &failure));
-    const stdin = fasta.Input{ .path = "-", .role = .target };
-    const twice = try fasta.Inputs.init(&.{ stdin, stdin });
+    const stdin = streams.Input{ .path = "-", .role = .target };
+    const twice = try streams.Inputs.init(&.{ stdin, stdin });
     try std.testing.expectError(error.RepeatedStandardInput, space.run(allocator, io, .{ .inputs = &twice, .definition = &plain, .scratch = &scratch }, &discard.writer, &failure));
-    const unread = try fasta.Inputs.init(&.{ .{ .path = "tests/data/no-such-input.fa", .role = .target }, .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy } });
+    const unread = try streams.Inputs.init(&.{ .{ .path = "tests/data/no-such-input.fa", .role = .target }, .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy } });
     try std.testing.expectError(error.DecoyInputWithDecoys, space.run(allocator, io, .{ .inputs = &unread, .definition = &plain, .scratch = &scratch }, &discard.writer, &failure));
 
     const heavy = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &.{.{ .kind = .fixed, .text = "[+1000000000]@W" }} }, null);
-    const overflow = try fasta.Inputs.init(&.{.{ .path = "tests/data/mass-overflow.fa", .role = .target }});
+    const overflow = try streams.Inputs.init(&.{.{ .path = "tests/data/mass-overflow.fa", .role = .target }});
     failure = .{};
     try std.testing.expectError(error.ProteinTooHeavy, space.run(allocator, io, .{ .inputs = &overflow, .definition = &heavy, .scratch = &scratch }, &discard.writer, &failure));
     try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", failure.path.?);
@@ -876,7 +877,7 @@ test "[failure] - [search space job]: a scratch parent that cannot be opened is 
     try directory.dir.writeFile(io, .{ .sub_path = "large.fa", .data = text.written() });
     const path = try directory.dir.realPathFileAlloc(io, "large.fa", allocator);
     defer allocator.free(path);
-    const job_inputs = try fasta.Inputs.init(&.{.{ .path = path, .role = .target }});
+    const job_inputs = try streams.Inputs.init(&.{.{ .path = path, .role = .target }});
     var scratch = spill.Scratch.init(allocator, io, .{ .disk = "/nonexistent/zpx-scratch-parent" });
     defer scratch.deinit();
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -890,7 +891,7 @@ test "[failure] - [search space job]: a scratch parent that cannot be opened is 
 test "[failure] - [space job]: a protein whose mass sum overflows names its record" {
     const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+1000000000]@W" }};
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &heavy }, null);
-    const input = [_]fasta.Input{.{ .path = "tests/data/mass-overflow.fa", .role = .target }};
+    const input = [_]streams.Input{.{ .path = "tests/data/mass-overflow.fa", .role = .target }};
     var failure: Failure = .{};
     try std.testing.expectError(error.ProteinTooHeavy, spaceOutput(std.testing.allocator, &input, &set, null, null, .tsv, &failure));
     try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", failure.path.?);
@@ -950,8 +951,8 @@ test "[integration] - [space job]: two target inputs give the entries of their c
     const paths = try writeSplitTargets(allocator, directory.dir);
     defer for (paths) |path| allocator.free(path);
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1 }, null);
-    const split_inputs = [_]fasta.Input{ .{ .path = paths[0], .role = .target }, .{ .path = paths[1], .role = .target } };
-    const whole_inputs = [_]fasta.Input{.{ .path = paths[2], .role = .target }};
+    const split_inputs = [_]streams.Input{ .{ .path = paths[0], .role = .target }, .{ .path = paths[1], .role = .target } };
+    const whole_inputs = [_]streams.Input{.{ .path = paths[2], .role = .target }};
     var failure: Failure = .{};
     const split = try spaceOutput(allocator, &split_inputs, &set, null, null, .tsv, &failure);
     defer allocator.free(split);

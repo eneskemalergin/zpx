@@ -4,6 +4,7 @@
 const std = @import("std");
 
 const fasta = @import("zpx").fasta;
+const streams = @import("zpx").streams;
 const fuzz = @import("fuzz");
 
 // --- Tests ---
@@ -453,7 +454,7 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
 }
 
 fn readPathWithAllocator(allocator: std.mem.Allocator, path: []const u8) !void {
-    var opened = try fasta.openPath(allocator, std.testing.io, path, 0, .strict);
+    var opened = try streams.openPath(allocator, std.testing.io, path, 0, .strict);
     defer opened.deinit();
     const record = (try opened.reader.next()).?;
     try std.testing.expectEqualStrings("AAK", record.sequence);

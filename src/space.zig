@@ -16,6 +16,7 @@ const mods = @import("mods.zig");
 const digest = @import("digest.zig");
 const definition = @import("definition.zig");
 const fasta = @import("fasta.zig");
+const streams = @import("streams.zig");
 const Failure = @import("failure.zig").Failure;
 const overlap = @import("overlap.zig");
 const mass = @import("mass.zig");
@@ -3288,7 +3289,7 @@ const WIDE_KEY = std.math.maxInt(u64);
 pub const Format = enum { tsv, count, plan };
 
 pub const Request = struct {
-    inputs: *const fasta.Inputs,
+    inputs: *const streams.Inputs,
     definition: *const Definition,
     decoys: ?definition.Decoys.Method = null,
     identity: ?overlap.Policy = null,
@@ -3320,7 +3321,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     var built = try Space.init(allocator, &set, request.scratch);
     defer built.deinit();
     for (job_inputs.items(), 0..) |input, index| {
-        var opened = try fasta.open(allocator, io, job_inputs, index, .strict, null, failure);
+        var opened = try streams.open(allocator, io, job_inputs, index, .strict, null, failure);
         defer opened.deinit();
         built.add(&opened.reader, input.role) catch |err| {
             failure.* = opened.stopped(err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.SpaceTooLarge or err == error.PeptideTooLong);

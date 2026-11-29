@@ -20,6 +20,7 @@ const std = @import("std");
 
 const definition = @import("definition.zig");
 const fasta = @import("fasta.zig");
+const streams = @import("streams.zig");
 const catalog = @import("rules_catalog.zig");
 const digest = @import("digest.zig");
 const Definition = @import("definition.zig").Definition;
@@ -1219,7 +1220,7 @@ pub fn compare(allocator: std.mem.Allocator, io: std.Io, request: CompareRequest
         failure.identifier = .init(request.first.canonical_id);
         return error.SameRuleNames;
     }
-    var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);
+    var opened = try streams.openInput(allocator, io, request.input, 0, .strict, failure);
     defer opened.deinit();
     return compareReader(allocator, &opened.reader, request.first, request.second, request.format, writer) catch |err| {
         failure.* = opened.stopped(err == error.RecordTooLarge);

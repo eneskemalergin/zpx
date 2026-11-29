@@ -20,6 +20,7 @@ const std = @import("std");
 
 const digest = @import("digest.zig");
 const fasta = @import("fasta.zig");
+const streams = @import("streams.zig");
 const overlap = @import("overlap.zig");
 const rules = @import("rules.zig");
 const spill = @import("spill.zig");
@@ -887,7 +888,7 @@ const Entrapper = struct {
     }
 };
 
-fn targetSideBytes(io: std.Io, list: *const fasta.Inputs, spooled: ?*const spill.Log) u64 {
+fn targetSideBytes(io: std.Io, list: *const streams.Inputs, spooled: ?*const spill.Log) u64 {
     var total: u64 = 0;
     for (list.items()) |input| {
         if (input.role == .decoy) continue;
@@ -1034,7 +1035,7 @@ fn writeDecoyInput(reader: *fasta.Reader, tag: []const u8, output: Output) !void
 }
 
 pub const Request = struct {
-    inputs: *const fasta.Inputs,
+    inputs: *const streams.Inputs,
     settings: Options,
     order: Order = .interleaved,
     overlap: ?*const Definition = null,
@@ -1060,7 +1061,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: 
     };
 }
 
-pub fn validate(settings: Options, job_inputs: *const fasta.Inputs, failure: *Failure) !void {
+pub fn validate(settings: Options, job_inputs: *const streams.Inputs, failure: *Failure) !void {
     if (settings.entrapment) |entrapment| {
         if (entrapment.copies == 0 or entrapment.copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
         checkTag(entrapment.tag) catch |err| {
@@ -1090,7 +1091,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
     var analysis: ?overlap.Analysis = if (request.overlap) |set| overlap.Analysis.init(allocator, set, request.scratch, .{ .duplicates = true }) else null;
     defer if (analysis) |*found| found.deinit();
     const reads_twice = request.order == .@"targets-first" or settings.entrapment != null;
-    var spool = if (reads_twice) try fasta.spoolStandardInput(allocator, io, job_inputs, request.scratch, failure) else null;
+    var spool = if (reads_twice) try streams.spoolStandardInput(allocator, io, job_inputs, request.scratch, failure) else null;
     defer if (spool) |*log| log.deinit();
     const spooled: ?*const spill.Log = if (spool) |*log| log else null;
 
@@ -1102,7 +1103,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
         for ([_]bool{ true, false }) |target_side| {
             for (job_inputs.items(), 0..) |input, index| {
                 if (input.role == .decoy or (!target_side and input.role != .target)) continue;
-                var opened = try fasta.open(allocator, io, job_inputs, index, .strict, spooled, failure);
+                var opened = try streams.open(allocator, io, job_inputs, index, .strict, spooled, failure);
                 defer opened.deinit();
                 while (opened.reader.next() catch |err| {
                     if (opened.failure()) |found| failure.* = found;
@@ -1130,7 +1131,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
         if (entrapper) |*generator| try generator.begin();
         for (job_inputs.items(), 0..) |input, index| {
             if (input.role == .decoy) continue;
-            var opened = try fasta.open(allocator, io, job_inputs, index, .strict, spooled, failure);
+            var opened = try streams.open(allocator, io, job_inputs, index, .strict, spooled, failure);
             defer opened.deinit();
             var failed: TaggedRecord = .{};
             writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed) catch |err| {
@@ -1142,7 +1143,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
     }
     for (job_inputs.items(), 0..) |input, index| {
         if (input.role != .decoy) continue;
-        var opened = try fasta.open(allocator, io, job_inputs, index, .strict, spooled, failure);
+        var opened = try streams.open(allocator, io, job_inputs, index, .strict, spooled, failure);
         defer opened.deinit();
         writeDecoyInput(&opened.reader, settings.tag, output) catch |err| {
             if (opened.failure()) |found| failure.* = found;
@@ -1167,7 +1168,7 @@ fn writeReport(writer: *std.Io.Writer, request: Request, summary: Summary) std.I
     const counts = summary.counts;
     const job_inputs = request.inputs.items();
     const ReportInput = struct { path: []const u8, role: []const u8 };
-    var listed: [fasta.MAX_INPUTS]ReportInput = undefined;
+    var listed: [streams.MAX_INPUTS]ReportInput = undefined;
     for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
         .schema = "zpx.decoy-report.v4",
@@ -1344,7 +1345,7 @@ test "[unit] - [decoy job]: the report names the rule entrapment generation uses
     defer scratch.deinit();
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    const listed = try fasta.Inputs.init(&.{.{ .path = "in.fa", .role = .target }});
+    const listed = try streams.Inputs.init(&.{.{ .path = "in.fa", .role = .target }});
     const settings: Options = .{ .entrapment = .{ .copies = 1, .rule = try rules.resolve("trypsin"), .seed = 9 } };
     try writeReport(&writer, .{ .inputs = &listed, .settings = settings, .scratch = &scratch }, .{});
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"rule\": \"trypsin\"") != null);
@@ -1360,7 +1361,7 @@ test "[unit] - [decoy job]: the report names every setting and count" {
     var counts: Counts = .{ .tagged = 1 };
     counts.read.set(.target, .{ .records = 4, .residues = 9, .decoys = 3 });
     counts.read.set(.contaminant, .{ .records = 1, .residues = 2 });
-    const listed = try fasta.Inputs.init(&.{ .{ .path = "in\"put.fa", .role = .target }, .{ .path = "crap.fa", .role = .contaminant } });
+    const listed = try streams.Inputs.init(&.{ .{ .path = "in\"put.fa", .role = .target }, .{ .path = "crap.fa", .role = .contaminant } });
     try writeReport(&writer, .{ .inputs = &listed, .settings = settings, .order = .@"targets-first", .scratch = &scratch }, .{ .counts = counts });
     try std.testing.expectEqualStrings(
         \\{
@@ -1747,7 +1748,7 @@ test "[property] - [entrapment]: every generated protein and count equals the se
 
         const copies: u8 = @intCast(1 + round % 3);
         const seed = generator.next();
-        const job_inputs = try fasta.Inputs.init(&.{ .{ .path = target_path, .role = .target }, .{ .path = extra_path, .role = .entrapment } });
+        const job_inputs = try streams.Inputs.init(&.{ .{ .path = target_path, .role = .target }, .{ .path = extra_path, .role = .entrapment } });
         var output: std.Io.Writer.Allocating = .init(allocator);
         defer output.deinit();
         var failure: Failure = .{};

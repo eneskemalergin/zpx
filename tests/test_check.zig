@@ -11,6 +11,7 @@ const definition = @import("zpx").definition;
 const digest = @import("zpx").digest;
 const Failure = @import("zpx").failure.Failure;
 const fasta = @import("zpx").fasta;
+const streams = @import("zpx").streams;
 const overlap = @import("zpx").overlap;
 const rules = @import("zpx").rules;
 const spill = @import("zpx").spill;
@@ -56,7 +57,7 @@ const Checked = struct {
 fn checkRecords(allocator: std.mem.Allocator, directory: std.Io.Dir, set: *const definition.Definition, records: []const Record) !Checked {
     const io = std.testing.io;
     var paths: [4][std.fs.max_path_bytes]u8 = undefined;
-    var job_inputs: fasta.Inputs = .{};
+    var job_inputs: streams.Inputs = .{};
     for (std.enums.values(fasta.Role), &paths) |role, *path| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(allocator);
@@ -231,10 +232,10 @@ fn runCheck(args: []const []const u8, buffer: []u8) !struct { valid: bool, outpu
     return .{ .valid = valid, .output = writer.buffered() };
 }
 
-fn checkJob(inputs: []const fasta.Input, extra_tags: []const []const u8, decoy_tag: ?[]const u8, set: ?*const definition.Definition, buffer: []u8) !struct { valid: bool, output: []const u8 } {
+fn checkJob(inputs: []const streams.Input, extra_tags: []const []const u8, decoy_tag: ?[]const u8, set: ?*const definition.Definition, buffer: []u8) !struct { valid: bool, output: []const u8 } {
     var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    const job_inputs = try fasta.Inputs.init(inputs);
+    const job_inputs = try streams.Inputs.init(inputs);
     var writer = std.Io.Writer.fixed(buffer);
     var failure: Failure = .{};
     const summary = try check.run(std.testing.allocator, std.testing.io, .{ .inputs = &job_inputs, .extra_tags = extra_tags, .decoy_tag = decoy_tag, .definition = set, .scratch = &scratch }, &writer, &failure);
@@ -282,7 +283,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
     defer written.deinit();
     var decoy_report: std.Io.Writer.Allocating = .init(allocator);
     defer decoy_report.deinit();
-    const job_inputs = try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
+    const job_inputs = try streams.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
     _ = try decoy.run(allocator, io, .{ .inputs = &job_inputs, .settings = .{}, .overlap = &set, .scratch = &scratch }, .{ .data = &written.writer, .report = &decoy_report.writer }, &failure);
     try directory.dir.writeFile(io, .{ .sub_path = "database.fa", .data = written.written() });
     const path = try directory.dir.realPathFileAlloc(io, "database.fa", allocator);
@@ -290,7 +291,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
 
     var check_report: std.Io.Writer.Allocating = .init(allocator);
     defer check_report.deinit();
-    const checked = try fasta.Inputs.init(&.{.{ .path = path, .role = .target }});
+    const checked = try streams.Inputs.init(&.{.{ .path = path, .role = .target }});
     _ = try check.run(allocator, io, .{ .inputs = &checked, .decoy_tag = "rev_", .definition = &set, .scratch = &scratch }, &check_report.writer, &failure);
     try std.testing.expectEqualStrings(peptideSection(decoy_report.written()), peptideSection(check_report.written()));
 }
@@ -342,7 +343,7 @@ test "[unit] - [check]: notes each input that starts with a byte-order mark, and
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     var paths: [2][std.fs.max_path_bytes]u8 = undefined;
-    var job_inputs: fasta.Inputs = .{};
+    var job_inputs: streams.Inputs = .{};
     for ([_][]const u8{ "\xEF\xBB\xBF>a\nACDK\n", ">b\nRR\n" }, [_][]const u8{ "marked.fa", "plain.fa" }, &paths) |text, name, *path| {
         try directory.dir.writeFile(io, .{ .sub_path = name, .data = text });
         try job_inputs.add(.{ .path = path[0..try directory.dir.realPathFile(io, name, path)], .role = .target });
@@ -371,7 +372,7 @@ test "[failure] - [check]: refuses an invalid tag, naming it, and standard input
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     var failure: Failure = .{};
-    const one = try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
+    const one = try streams.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .decoy_tag = "", .scratch = &spill_area }, &writer, &failure));
     try std.testing.expectEqualStrings("", failure.value.?);
     failure = .{};
@@ -380,8 +381,8 @@ test "[failure] - [check]: refuses an invalid tag, naming it, and standard input
     failure = .{};
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{""}, .scratch = &spill_area }, &writer, &failure));
     try std.testing.expectEqualStrings("", failure.value.?);
-    const stdin = fasta.Input{ .path = "-", .role = .target };
-    const twice = try fasta.Inputs.init(&.{ stdin, stdin });
+    const stdin = streams.Input{ .path = "-", .role = .target };
+    const twice = try streams.Inputs.init(&.{ stdin, stdin });
     try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, .{ .inputs = &twice, .scratch = &spill_area }, &writer, &failure));
 }
 
@@ -396,7 +397,7 @@ test "[failure] - [check]: a scratch parent that cannot be opened is named with 
     try directory.dir.writeFile(io, .{ .sub_path = "repeated.fa", .data = text.written() });
     const path = try directory.dir.realPathFileAlloc(io, "repeated.fa", allocator);
     defer allocator.free(path);
-    const job_inputs = try fasta.Inputs.init(&.{.{ .path = path, .role = .target }});
+    const job_inputs = try streams.Inputs.init(&.{.{ .path = path, .role = .target }});
     var scratch = spill.Scratch.init(allocator, io, .{ .disk = "/nonexistent/zpx-scratch-parent" });
     defer scratch.deinit();
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -413,7 +414,7 @@ test "[edge] - [check]: a repeated extra tag is accepted at the cap, and a 17th 
     var names: [17][4]u8 = undefined;
     var tags: [17][]const u8 = undefined;
     for (&names, &tags, 0..) |*name, *tag, index| tag.* = std.fmt.bufPrint(name, "t{d}_", .{index}) catch unreachable;
-    const one = try fasta.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
+    const one = try streams.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var failure: Failure = .{};
 
@@ -473,7 +474,7 @@ test "[property] - [check]: two reads of path inputs count the duplicates a naiv
         const files: usize = @intCast(1 + generator.below(3));
         var names: std.ArrayList([]const u8) = .empty;
         var sequences: std.ArrayList([]const u8) = .empty;
-        var inputs: std.ArrayList(fasta.Input) = .empty;
+        var inputs: std.ArrayList(streams.Input) = .empty;
         var padding: usize = 0;
         for (0..files) |file| {
             var text: std.ArrayList(u8) = .empty;

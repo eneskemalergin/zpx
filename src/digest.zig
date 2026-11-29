@@ -14,6 +14,7 @@ const std = @import("std");
 
 const definition = @import("definition.zig");
 const fasta = @import("fasta.zig");
+const streams = @import("streams.zig");
 const Failure = @import("failure.zig").Failure;
 const rules = @import("rules.zig");
 const mass = @import("mass.zig");
@@ -1106,7 +1107,7 @@ pub const Request = struct {
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
     try checkFormat(request.definition, request.format);
-    var opened = try fasta.openInput(allocator, io, request.input, 0, .strict, failure);
+    var opened = try streams.openInput(allocator, io, request.input, 0, .strict, failure);
     defer opened.deinit();
     return runReader(allocator, &opened.reader, request.definition, request.format, writer) catch |err| {
         failure.* = opened.stopped(err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.PeptideTooLong);
