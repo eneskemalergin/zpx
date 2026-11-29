@@ -327,6 +327,36 @@ test "[cli] - [decoy]: a refused request leaves the report path as it was" {
     }
 }
 
+test "[cli] - [decoy]: a job that fails leaves the report path as it was, and no other file" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "tagged.fa", .data = ">P1\nMK\n>rev_P2\nKA\n" });
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "report.json", .data = "kept\n" });
+    const dir = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    const input = try std.fs.path.join(allocator, &.{ dir, "tagged.fa" });
+    defer allocator.free(input);
+    for ([_][]const u8{ "report.json", "absent.json" }) |name| {
+        const report = try std.fs.path.join(allocator, &.{ dir, name });
+        defer allocator.free(report);
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [512]u8 = undefined;
+        const result = try runForTest(&.{ "decoy", input, "--report", report }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+    }
+    const text = try directory.dir.readFileAlloc(std.testing.io, "report.json", allocator, .limited(64));
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("kept\n", text);
+    var entries = directory.dir.iterate();
+    var names: usize = 0;
+    while (try entries.next(std.testing.io)) |entry| {
+        try std.testing.expect(std.mem.eql(u8, entry.name, "tagged.fa") or std.mem.eql(u8, entry.name, "report.json"));
+        names += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), names);
+}
+
 test "[cli] - [decoy]: --report and --overlap write the library's records and report" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
