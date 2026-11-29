@@ -1,8 +1,8 @@
 //! The `zpx` command line through `cli.run`: usage and syntax errors and their exit statuses, the
 //! line each library failure prints with its code and hint, the help and version texts, and the
 //! refusals a command makes while it parses its arguments, before any job runs. A fuzz target
-//! feeds mutated argument lists to each command's grammar and finds every parse a request or a
-//! syntax error that names one of the arguments given.
+//! feeds mutated argument lists to each command's grammar and checks that every parse gives a
+//! request, or a syntax error that names one of the arguments given.
 
 const std = @import("std");
 
@@ -252,13 +252,23 @@ test "[cli] - [help]: every option a command's grammar takes is named in its hel
     };
     inline for (entries) |entry| {
         inline for (entry[0]) |option| {
-            if (std.mem.indexOf(u8, entry[1], option.name) == null) {
+            if (!namedIn(entry[1], option.name)) {
                 std.debug.print("{s} is not named in its help\n", .{option.name});
                 return error.TestUnexpectedResult;
             }
         }
     }
-    for ([_][]const u8{ "--list", "--explain", "--compare" }) |mode| try std.testing.expect(std.mem.indexOf(u8, rules_command.HELP_TEXT, mode) != null);
+    for ([_][]const u8{ "--list", "--explain", "--compare" }) |mode| try std.testing.expect(namedIn(rules_command.HELP_TEXT, mode));
+    try std.testing.expect(!namedIn("[--tagged fail|pass]", "--tag"));
+}
+
+fn namedIn(text: []const u8, name: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, name)) |at| : (from = at + 1) {
+        const end = at + name.len;
+        if (end == text.len or !(std.ascii.isAlphanumeric(text[end]) or text[end] == '-')) return true;
+    }
+    return false;
 }
 
 test "[cli] - [decoy]: an unwritable report path fails before any output, naming the path" {
@@ -317,6 +327,106 @@ test "[cli] - [decoy]: a refused request leaves the report path as it was" {
     }
 }
 
+test "[cli] - [decoy]: --report and --overlap write the library's records and report" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const overlap_path = "tests/data/decoy-overlap.json";
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const dir = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const report_path = try std.fs.path.join(allocator, &.{ dir, "report.json" });
+    defer allocator.free(report_path);
+
+    var records: std.Io.Writer.Allocating = .init(allocator);
+    defer records.deinit();
+    var cursor = cli.Args.init(&.{ FIXTURE_PATH, "--method", "shuffle", "--seed", "7", "--report", report_path, "--overlap", overlap_path });
+    try decoy_command.run(allocator, io, &cursor, dir, &records.writer, null);
+    const report = try directory.dir.readFileAlloc(io, "report.json", allocator, .limited(1 << 20));
+    defer allocator.free(report);
+
+    const document = try std.Io.Dir.cwd().readFileAlloc(io, overlap_path, allocator, .limited(1 << 20));
+    defer allocator.free(document);
+    var set = try zpx.definition.parse(allocator, document, null);
+    defer set.deinit();
+    const inputs = try zpx.fasta.Inputs.init(&.{.{ .path = FIXTURE_PATH, .role = .target }});
+    var scratch = zpx.spill.Scratch.init(allocator, io, .memory);
+    defer scratch.deinit();
+    var expected_records: std.Io.Writer.Allocating = .init(allocator);
+    defer expected_records.deinit();
+    var expected_report: std.Io.Writer.Allocating = .init(allocator);
+    defer expected_report.deinit();
+    var failure: Failure = .{};
+    _ = try zpx.decoy.run(allocator, io, .{
+        .inputs = &inputs,
+        .settings = .{ .method = .{ .shuffle = .{ .seed = 7 } } },
+        .overlap = &set,
+        .overlap_path = overlap_path,
+        .scratch = &scratch,
+    }, .{ .data = &expected_records.writer, .report = &expected_report.writer }, &failure);
+    try std.testing.expectEqualStrings(expected_records.written(), records.written());
+    try std.testing.expectEqualStrings(expected_report.written(), report);
+}
+
+test "[cli] - [options]: each digest, space, and mods option reaches the library as the request it names" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const trypsin = try zpx.rules.resolve("trypsin");
+
+    var digested: std.Io.Writer.Allocating = .init(allocator);
+    defer digested.deinit();
+    var digest_args = cli.Args.init(&.{ "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "semi", "--missed", "1", "--length", "2:5", "--initiator-met", "--mass", "100:2000" });
+    _ = try digest_command.run(allocator, io, &digest_args, &digested.writer, null);
+    const set = try zpx.definition.init(.{
+        .rule = trypsin,
+        .specificity = .semi,
+        .missed = 1,
+        .length = .{ .min = 2, .max = 5 },
+        .initiator_met = true,
+        .mass = .{ .min = 100_000_000_000, .max = 2_000_000_000_000 },
+    }, null);
+    var expected_digest: std.Io.Writer.Allocating = .init(allocator);
+    defer expected_digest.deinit();
+    var failure: Failure = .{};
+    _ = try zpx.digest.run(allocator, io, .{ .input = "tests/data/digest.fa", .definition = &set, .format = .tsv }, &expected_digest.writer, &failure);
+    try std.testing.expectEqualStrings(expected_digest.written(), digested.written());
+
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    var spaced: std.Io.Writer.Allocating = .init(allocator);
+    defer spaced.deinit();
+    var space_args = cli.Args.init(&.{ "tests/data/digest.fa", "--digest", "trypsin", "--contaminants", "tests/data/decoy.fa", "--decoys", "none", "--identity", "exact", "--format", "count" });
+    try space_command.run(allocator, io, &space_args, parent, &spaced.writer, null);
+    const plain = try zpx.definition.init(.{ .rule = trypsin }, null);
+    const inputs = try zpx.fasta.Inputs.init(&.{ .{ .path = "tests/data/digest.fa", .role = .target }, .{ .path = "tests/data/decoy.fa", .role = .contaminant } });
+    var scratch = zpx.spill.Scratch.init(allocator, io, .memory);
+    defer scratch.deinit();
+    var expected_space: std.Io.Writer.Allocating = .init(allocator);
+    defer expected_space.deinit();
+    _ = try zpx.space.run(allocator, io, .{ .inputs = &inputs, .definition = &plain, .decoys = .none, .identity = .exact, .format = .count, .scratch = &scratch }, &expected_space.writer, &failure);
+    try std.testing.expectEqualStrings(expected_space.written(), spaced.written());
+
+    var listed: std.Io.Writer.Allocating = .init(allocator);
+    defer listed.deinit();
+    var list_args = cli.Args.init(&.{"--list"});
+    try mods_command.run(allocator, io, &list_args, &listed.writer, null);
+    var expected_list: std.Io.Writer.Allocating = .init(allocator);
+    defer expected_list.deinit();
+    try zpx.mods.writeTable(&expected_list.writer);
+    try std.testing.expectEqualStrings(expected_list.written(), listed.written());
+
+    var matched: std.Io.Writer.Allocating = .init(allocator);
+    defer matched.deinit();
+    var mass_args = cli.Args.init(&.{ "--mass", "15.994915", "--tolerance", "0.01", "--combinations", "2" });
+    try mods_command.run(allocator, io, &mass_args, &matched.writer, null);
+    var expected_matches: std.Io.Writer.Allocating = .init(allocator);
+    defer expected_matches.deinit();
+    try zpx.mods.writeMatches(allocator, &expected_matches.writer, 15_994_915_000, 10_000_000, true);
+    try std.testing.expectEqualStrings(expected_matches.written(), matched.written());
+}
+
 test "[unit] - [arguments]: an option and its value are found by the grammar, in the order given" {
     const options = decoy_command.GRAMMAR.options;
     const args = [_][]const u8{ "in.fa", "--digest", "formic-acid", "--tag", "--digest", "--keep-initiator", "--report" };
@@ -329,6 +439,35 @@ test "[unit] - [arguments]: an option and its value are found by the grammar, in
         try std.testing.expectEqualStrings(name, cli.nextGiven(options, &args, &index).?.name);
     }
     try std.testing.expectEqual(null, cli.nextGiven(options, &args, &index));
+}
+
+fn runRuleFileCommand(allocator: std.mem.Allocator, input_path: []const u8, rule_path: []const u8, format: []const u8) !void {
+    const explain = std.mem.eql(u8, format, "explain");
+    var args = cli.Args.init(if (explain) &.{ "--explain", "--rule-file", rule_path } else &.{ input_path, "--rule-file", rule_path, "--format", format });
+    var output_buffer: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&output_buffer);
+    if (explain) {
+        try rules_command.run(allocator, std.testing.io, &args, &writer, null);
+    } else {
+        _ = try digest_command.run(allocator, std.testing.io, &args, &writer, null);
+    }
+    try std.testing.expect(writer.buffered().len != 0);
+}
+
+test "[integration] - [custom rule file]: a command run through a rule file passes allocation failures on and frees its state" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">protein\nAKPAKAA\n>empty\n>second\nMRKP\n" });
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data =
+        \\{"schema":"zpx.rule.v1","name":"allocation","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"reject":[{"after":["P"]}]}],"reject":[{"before":["K","D"]}]}
+    });
+    const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
+    defer std.testing.allocator.free(input_path);
+    const rule_path = try directory.dir.realPathFileAlloc(std.testing.io, "rule.json", std.testing.allocator);
+    defer std.testing.allocator.free(rule_path);
+    for ([_][]const u8{ "count", "tsv", "fasta", "explain" }) |format| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, runRuleFileCommand, .{ input_path, rule_path, format });
+    }
 }
 
 test "[unit] - [zpx]: the scratch parent is TMPDIR when set and nonempty, else /var/tmp" {
@@ -1210,6 +1349,7 @@ test "[failure] - [decoy command]: rejects requests that do not fit the method" 
         var buffer: [256]u8 = undefined;
         var failure: Failure = .{};
         try std.testing.expectError(case.err, runDecoyCommand(case.args, &buffer, &failure));
+        if (case.err == error.InvalidChoice) try std.testing.expectEqualStrings(case.args[1], failure.option.?);
     }
 }
 fn runDecoyCommand(args: []const []const u8, buffer: []u8, failure: *Failure) ![]const u8 {
@@ -1235,10 +1375,14 @@ test "[failure] - [space command]: rejects requests that do not fit the job" {
         .{ .args = &.{ "-", "--digest", "trypsin", "--contaminants", "-" }, .err = error.RepeatedStandardInput },
         .{ .args = &.{ "--digest", "trypsin" }, .err = error.MissingInput },
     };
-    for (cases) |case| try std.testing.expectError(case.err, runSpaceCommand(allocator, case.args));
+    for (cases) |case| {
+        var failure: Failure = .{};
+        try std.testing.expectError(case.err, runSpaceCommand(allocator, case.args, &failure));
+        if (case.err == error.InvalidChoice) try std.testing.expectEqualStrings(case.args[3], failure.option.?);
+    }
 }
 
-fn runSpaceCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
+fn runSpaceCommand(allocator: std.mem.Allocator, args: []const []const u8, failure: ?*Failure) ![]const u8 {
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
     var cursor = cli.Args.init(args);
@@ -1246,7 +1390,7 @@ fn runSpaceCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]co
     defer directory.cleanup();
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(parent);
-    try space_command.run(allocator, std.testing.io, &cursor, parent, &output.writer, null);
+    try space_command.run(allocator, std.testing.io, &cursor, parent, &output.writer, failure);
     return output.toOwnedSlice();
 }
 

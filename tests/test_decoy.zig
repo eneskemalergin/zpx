@@ -508,16 +508,16 @@ fn runJob(input: []const u8, settings: decoy.Options, order: decoy.Order, buffer
 
 fn runRole(input: []const u8, role: fasta.Role, settings: decoy.Options, order: decoy.Order, buffer: []u8) !JobRun {
     var failure: Failure = .{};
-    return runFailing(input, role, settings, order, buffer, &failure);
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    return runFailing(input, role, settings, order, buffer, &path, &failure);
 }
 
-fn runFailing(input: []const u8, role: fasta.Role, settings: decoy.Options, order: decoy.Order, buffer: []u8, failure: *Failure) !JobRun {
+fn runFailing(input: []const u8, role: fasta.Role, settings: decoy.Options, order: decoy.Order, buffer: []u8, path: []u8, failure: *Failure) !JobRun {
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     try directory.dir.writeFile(io, .{ .sub_path = "input.fa", .data = input });
-    var path: [std.fs.max_path_bytes]u8 = undefined;
-    const job_inputs = try fasta.Inputs.init(&.{.{ .path = path[0..try directory.dir.realPathFile(io, "input.fa", &path)], .role = role }});
+    const job_inputs = try fasta.Inputs.init(&.{.{ .path = path[0..try directory.dir.realPathFile(io, "input.fa", path)], .role = role }});
     var scratch = spill.Scratch.init(std.testing.allocator, io, .memory);
     defer scratch.deinit();
     var writer = std.Io.Writer.fixed(buffer);
@@ -546,8 +546,9 @@ test "[integration] - [decoy job]: stops at tagged records unless told to pass t
     const input = ">P1\nAK\n>rev_P0 kept\nKA\n>P2\nCD\n";
     var buffer: [512]u8 = undefined;
     var failure: Failure = .{};
-    try std.testing.expectError(error.TaggedInput, runFailing(input, .target, .{}, .interleaved, &buffer, &failure));
-    try std.testing.expect(failure.path != null);
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectError(error.TaggedInput, runFailing(input, .target, .{}, .interleaved, &buffer, &path, &failure));
+    try std.testing.expect(std.mem.endsWith(u8, failure.path.?, "/input.fa"));
     try std.testing.expectEqual(@as(?u64, 1), failure.record);
     try std.testing.expectEqualStrings("rev_", failure.value.?);
 
@@ -564,7 +565,8 @@ test "[regression] - [decoy job]: stops at a record carrying a common decoy tag 
     var buffer: [512]u8 = undefined;
     for ([_][2][]const u8{ .{ ">P1\nAK\n>DECOY_P2\nKA\n", "DECOY_" }, .{ ">P1\nAK\n>P2_REVERSED\nKA\n", "_REVERSED" } }) |case| {
         var failure: Failure = .{};
-        try std.testing.expectError(error.TaggedInput, runFailing(case[0], .target, .{}, .interleaved, &buffer, &failure));
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        try std.testing.expectError(error.TaggedInput, runFailing(case[0], .target, .{}, .interleaved, &buffer, &path, &failure));
         try std.testing.expectEqual(@as(?u64, 1), failure.record);
         try std.testing.expectEqualStrings(case[1], failure.value.?);
     }
@@ -702,12 +704,13 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
 test "[unit] - [decoy job]: rejects unusable tags, naming each, and rules without one cleavage side" {
     var buffer: [64]u8 = undefined;
     const trypsin = try rules.resolve("trypsin");
+    var path: [std.fs.max_path_bytes]u8 = undefined;
     for ([_][]const u8{ "", "rev ", "a\tb", "x\x01" }) |tag| {
         var failure: Failure = .{};
-        try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .tag = tag }, .interleaved, &buffer, &failure));
+        try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .tag = tag }, .interleaved, &buffer, &path, &failure));
         try std.testing.expectEqualStrings(tag, failure.value.?);
         failure = .{};
-        try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .entrapment = .{ .copies = 1, .rule = trypsin, .tag = tag } }, .interleaved, &buffer, &failure));
+        try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .entrapment = .{ .copies = 1, .rule = trypsin, .tag = tag } }, .interleaved, &buffer, &path, &failure));
         try std.testing.expectEqualStrings(tag, failure.value.?);
     }
     try std.testing.expectError(error.RuleWithoutCleavageSide, runJob(">P1\nAK\n", .{ .method = .{ .@"pseudo-reverse" = try rules.resolve("formic-acid") } }, .interleaved, &buffer));
