@@ -357,6 +357,31 @@ test "[cli] - [decoy]: a job that fails leaves the report path as it was, and no
     try std.testing.expectEqual(@as(usize, 2), names);
 }
 
+test "[cli] - [decoy]: a report to a device or through a link is written in place" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "target.json", .data = "kept\n" });
+    try directory.dir.symLink(std.testing.io, "target.json", "link.json", .{});
+    const dir = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    const link = try std.fs.path.join(allocator, &.{ dir, "link.json" });
+    defer allocator.free(link);
+    for ([_][]const u8{ "/dev/null", link }) |report| {
+        var stdout_buffer: [4096]u8 = undefined;
+        var stderr_buffer: [512]u8 = undefined;
+        const result = try runForTest(&.{ "decoy", FIXTURE_PATH, "--report", report }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.success, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stderr);
+    }
+    const text = try directory.dir.readFileAlloc(std.testing.io, "target.json", allocator, .limited(1 << 16));
+    defer allocator.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "{\n  \"schema\": \"zpx.decoy-report.v4\""));
+    var buffer: [64]u8 = undefined;
+    const target = buffer[0..try directory.dir.readLink(std.testing.io, "link.json", &buffer)];
+    try std.testing.expectEqualStrings("target.json", target);
+}
+
 test "[cli] - [decoy]: --report and --overlap write the library's records and report" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

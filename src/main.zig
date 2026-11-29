@@ -19,8 +19,8 @@
 //! - One part per command, `zpx digest`, `rules`, `decoy`, `check`, `mods`, and `space`: each
 //!   parses its arguments into its job's library call and writes what the job returns. `check`
 //!   reads its inputs leniently; `space` writes the table, its counts, or its plan; `decoy`
-//!   creates its report under a temporary name before the job, so an unwritable path fails
-//!   before any output, and puts it in place only when the job succeeds.
+//!   creates its report (`streams.Output`) before the job, so an unwritable path fails before
+//!   any output, and a regular file's report replaces it only when the job succeeds.
 
 const std = @import("std");
 
@@ -941,11 +941,11 @@ pub const decoy_command = struct {
         const set = if (request.overlap) |path| try cli.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
         var report_buffer: [16 << 10]u8 = undefined;
-        var report_file: ?std.Io.File.Atomic = null;
-        defer if (report_file) |*whole| whole.deinit(io);
+        var report_file: ?streams.Output = null;
+        defer if (report_file) |*output| output.deinit(io);
         var report: ?std.Io.File.Writer = null;
         if (request.report) |path| {
-            report_file = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch |err| {
+            report_file = streams.Output.create(io, path) catch |err| {
                 failure.* = .{ .path = path, .cause = err };
                 return error.ReportWriteFailed;
             };
@@ -971,7 +971,7 @@ pub const decoy_command = struct {
                 failure.* = .{ .path = request.report, .cause = opened.err };
                 return error.ReportWriteFailed;
             };
-            report_file.?.replace(io) catch |err| {
+            report_file.?.publish(io) catch |err| {
                 failure.* = .{ .path = request.report, .cause = err };
                 return error.ReportWriteFailed;
             };

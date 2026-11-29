@@ -8,6 +8,10 @@
 //!   given that copy, reads it for `-`. An input that fails to open, read, or parse fills the
 //!   job's `Failure` with its path, its position when known, and the record it stopped on with
 //!   its identifier.
+//! - Outputs: a file a job writes besides standard output (`Output`). A path that names a regular
+//!   file, or nothing yet, is written under a temporary name in its directory and replaces the
+//!   path only when `publish` is called, so a failed job leaves the path as it was; a device, a
+//!   pipe, or a symbolic link is written in place, as `/dev/stdout` must be.
 
 const std = @import("std");
 
@@ -176,6 +180,34 @@ pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, ind
 }
 
 const READ_BYTES = 64 << 10;
+
+// --- Outputs ---
+
+pub const Output = struct {
+    file: std.Io.File,
+    whole: ?std.Io.File.Atomic,
+
+    pub fn create(io: std.Io, path: []const u8) (std.Io.Dir.CreateFileAtomicError || std.Io.File.OpenError)!Output {
+        if (regularOrAbsent(io, path)) {
+            const whole = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+            return .{ .file = whole.file, .whole = whole };
+        }
+        return .{ .file = try std.Io.Dir.cwd().createFile(io, path, .{}), .whole = null };
+    }
+
+    pub fn publish(self: *Output, io: std.Io) std.Io.File.Atomic.ReplaceError!void {
+        if (self.whole) |*whole| try whole.replace(io);
+    }
+
+    pub fn deinit(self: *Output, io: std.Io) void {
+        if (self.whole) |*whole| whole.deinit(io) else self.file.close(io);
+    }
+};
+
+fn regularOrAbsent(io: std.Io, path: []const u8) bool {
+    const found = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return err == error.FileNotFound;
+    return found.kind == .file;
+}
 
 // --- Tests ---
 
