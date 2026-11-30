@@ -12,6 +12,7 @@
 const std = @import("std");
 
 const Failure = @import("failure.zig").Failure;
+const tsv = @import("tsv.zig");
 
 // --- Sorting ---
 
@@ -1065,7 +1066,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             if (!try self.reserve(key.len)) return false;
             const index: u32 = @intCast(self.entries.items.len);
             const key_start: u32 = @intCast(self.keys.items.len);
-            self.keys.appendSliceAssumeCapacity(key);
+            tsv.copyShort(self.keys.addManyAsSliceAssumeCapacity(key.len), key);
             self.entries.appendAssumeCapacity(.{ .hash = hash, .key_start = key_start, .key_len = @intCast(key.len), .state = state, .siblings = siblings });
             const mask = self.slots.len - 1;
             var at: usize = @intCast(hash & mask);
@@ -1150,7 +1151,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             head[at] = @intCast(state_len);
             at += 1;
             if (key.len + at + state_len <= TALLY_SHORT_RECORD) {
-                @memcpy(head[at..][0..key.len], key);
+                tsv.copyShort(head[at..][0..key.len], key);
                 state.encode(head[at + key.len ..][0..state_len]);
                 return partitions.append(part, head[0 .. at + key.len + state_len]);
             }
@@ -1376,7 +1377,7 @@ const Shelf = struct {
             }
             const fill = self.fills[part];
             const n = @min(rest.len, TALLY_CHUNK - fill);
-            @memcpy(self.pool[@as(usize, tail) * TALLY_CHUNK + fill ..][0..n], rest[0..n]);
+            tsv.copyShort(self.pool[@as(usize, tail) * TALLY_CHUNK + fill ..][0..n], rest[0..n]);
             self.fills[part] = fill + @as(u32, @intCast(n));
             rest = rest[n..];
         }
