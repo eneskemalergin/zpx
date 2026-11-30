@@ -197,29 +197,22 @@ pub fn formatDelta(value: Delta, writer: *std.Io.Writer) std.Io.Writer.Error!voi
 }
 
 pub fn renderDaltons(value: Mass, out: []u8) usize {
-    var text: [MAX_DALTONS_TEXT]u8 = undefined;
-    var fraction = value % PER_DALTON;
-    var at: usize = text.len;
-    for (0..4) |_| {
-        at -= 2;
-        text[at..][0..2].* = std.fmt.digits2(@intCast(fraction % 100));
-        fraction /= 100;
-    }
-    at -= 1;
-    text[at] = '0' + @as(u8, @intCast(fraction));
-    at -= 1;
-    text[at] = '.';
-    var whole = value / PER_DALTON;
-    while (true) {
-        at -= 1;
-        text[at] = '0' + @as(u8, @intCast(whole % 10));
-        whole /= 10;
-        if (whole == 0) break;
-    }
-    const len = text.len - at;
-    tsv.copyShort(out[0..len], text[at..]);
-    return len;
+    const whole = value / PER_DALTON;
+    const whole_len = tsv.decimalLength(whole);
+    tsv.writeDecimal(out[0..whole_len], whole);
+    const fraction: u32 = @intCast(value % PER_DALTON);
+    const low = fraction % 100_000_000;
+    const text = out[whole_len..][0..FRACTION_TEXT];
+    text[0] = '.';
+    text[1] = '0' + @as(u8, @intCast(fraction / 100_000_000));
+    text[2..4].* = std.fmt.digits2(@intCast(low / 1_000_000));
+    text[4..6].* = std.fmt.digits2(@intCast(low / 10_000 % 100));
+    text[6..8].* = std.fmt.digits2(@intCast(low / 100 % 100));
+    text[8..10].* = std.fmt.digits2(@intCast(low % 100));
+    return whole_len + FRACTION_TEXT;
 }
+
+const FRACTION_TEXT = ".000000000".len;
 
 const ELEMENT_PICODALTONS = std.enums.EnumArray(Element, u64).init(.{
     .H = 1_007_825_031_898,
