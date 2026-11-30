@@ -19,16 +19,18 @@ pub fn checkField(bytes: []const u8) error{InvalidField}!void {
 }
 
 pub inline fn decimalLength(value: usize) usize {
-    if (value < 100000) {
-        @branchHint(.likely);
-        return 1 + @as(usize, @intFromBool(value >= 10)) + @intFromBool(value >= 100) +
-            @intFromBool(value >= 1000) + @intFromBool(value >= 10000);
-    }
-    var len: usize = 1;
-    var rest = value;
-    while (rest >= 100) : (rest /= 100) len += 2;
-    return if (rest >= 10) len + 1 else len;
+    // 1233 / 4096 is just under log10(2): from the bit width it gives a digit count that is right or
+    // one too many, and the power of ten settles which; `| 1` counts zero as one digit.
+    const bits: usize = @bitSizeOf(usize) - @clz(value | 1);
+    const guess = bits * 1233 >> 12;
+    return guess + 1 - @intFromBool((value | 1) < POWERS_OF_TEN[guess]);
 }
+
+const POWERS_OF_TEN = blk: {
+    var powers: [MAX_DECIMAL_DIGITS]usize = undefined;
+    for (&powers, 0..) |*power, exponent| power.* = std.math.pow(usize, 10, exponent);
+    break :blk powers;
+};
 
 pub inline fn writeDecimal(destination: []u8, value: usize) void {
     std.debug.assert(destination.len == decimalLength(value));
