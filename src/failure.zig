@@ -193,6 +193,7 @@ const ROWS = [_]struct { anyerror, Code, []const u8 }{
     .{ error.TooManyRecords, .@"limit.records", "more than 4,294,967,295 records" },
     .{ error.RecordTooLarge, .@"limit.record-size", "{record} is too long to hold" },
     .{ error.SpaceTooLarge, .@"limit.space-size", "the space holds more than 4,294,967,295 proteins" },
+    .{ error.SpaceFileTooLarge, .@"limit.space-size", "the search-space file holds more than 4,294,967,295 peptides or repeated occurrences" },
     .{ error.SortRecordTooLarge, .@"limit.sort-record", "a sort record past 4 GiB" },
     .{ error.OffsetTooLarge, .@"limit.offset", "a record offset or number too large to hold" },
     .{ error.CounterOverflow, .@"limit.count", "a count passed 2^64 - 1" },
