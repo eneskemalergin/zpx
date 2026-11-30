@@ -88,11 +88,19 @@ pub inline fn foldWord(word: u64) u64 {
 }
 
 pub fn foldInto(out: []u8, letters: []const u8) []u8 {
+    if (letters.len < 8) {
+        for (out[0..letters.len], letters) |*into, letter| into.* = foldLetter(letter);
+        return out[0..letters.len];
+    }
     var at: usize = 0;
     while (at + 8 <= letters.len) : (at += 8) {
         std.mem.writeInt(u64, out[at..][0..8], foldWord(std.mem.readInt(u64, letters[at..][0..8], .little)), .little);
     }
-    for (out[at..letters.len], letters[at..]) |*into, letter| into.* = foldLetter(letter);
+    // The last word overlaps the one before it; a letter folded twice is the same letter.
+    if (at < letters.len) {
+        const last = letters.len - 8;
+        std.mem.writeInt(u64, out[last..][0..8], foldWord(std.mem.readInt(u64, letters[last..][0..8], .little)), .little);
+    }
     return out[0..letters.len];
 }
 
