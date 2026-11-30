@@ -223,8 +223,21 @@ pub fn expectFieldPosition(document: []const u8, diagnostic: *const definition.D
 
 fn quotedKey(path: []const u8, buffer: []u8) ![]const u8 {
     if (std.mem.endsWith(u8, path, "\"]")) {
-        const open = std.mem.lastIndexOf(u8, path, "[\"") orelse return error.InvalidPath;
-        return path[open + 1 .. path.len - 1];
+        // A quoted key may itself hold `["`, so the last quoted segment is found by reading the
+        // segments from the start, past each quoted key's escapes.
+        var open: ?usize = null;
+        var at: usize = 0;
+        while (at < path.len) : (at += 1) {
+            if (path[at] != '[' or at + 1 == path.len or path[at + 1] != '"') continue;
+            open = at;
+            at += 2;
+            while (at < path.len and path[at] != '"') : (at += 1) {
+                if (path[at] == '\\') at += 1;
+            }
+            at += 1;
+        }
+        const start = open orelse return error.InvalidPath;
+        return path[start + 1 .. path.len - 1];
     }
     const start = if (std.mem.lastIndexOfAny(u8, path, ".]")) |end| end + 1 else 0;
     return std.fmt.bufPrint(buffer, "\"{s}\"", .{path[start..]});

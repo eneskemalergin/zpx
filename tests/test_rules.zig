@@ -919,6 +919,16 @@ test "[failure] - [custom rule file]: identifies nested fields and array element
             .message = "unknown field",
         },
         .{
+            .body = "\"accept\":[{\"afte[\":true}]}",
+            .field = "accept[0][\"afte[\"]",
+            .message = "unknown field",
+        },
+        .{
+            .body = "\"accept\":[{\"x\\\"[\":true}]}",
+            .field = "accept[0][\"x\\\"[\"]",
+            .message = "unknown field",
+        },
+        .{
             .body = "\"accept\":[{\"" ++ "x" ** 118 ++ "\":true}]}",
             .field = "accept[0]." ++ "x" ** 118,
             .message = "unknown field",
