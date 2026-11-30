@@ -907,6 +907,7 @@ pub const Spans = struct {
     residue_masses: [256]mass.Mass = @splat(0),
     residue_min: mass.Mass = 0,
     residue_max: mass.Mass = 0,
+    heaviest_residue: mass.Mass = 0,
 
     pub const Sites = enum { all, bounding };
 
@@ -918,6 +919,7 @@ pub const Spans = struct {
         var self = Spans{ .allocator = allocator, .definition = set, .window = window, .sites_found = sites_found, .finder = .init(set.rule.rule) };
         if (window) |bounds| {
             for (set.residues().masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
+            self.heaviest_residue = std.mem.max(mass.Mass, &self.residue_masses);
             self.residue_min = bounds.min -| mass.WATER;
             self.residue_max = (bounds.max orelse std.math.maxInt(mass.Mass)) -| mass.WATER;
         }
@@ -955,6 +957,18 @@ pub const Spans = struct {
         self.unknown_buffer.clearRetainingCapacity();
         const running = self.running_buffer.items;
         running[0] = 0;
+        const heaviest = std.math.mul(mass.Mass, sequence.len, self.heaviest_residue) catch std.math.maxInt(mass.Mass);
+        const sum = if (heaviest <= std.math.maxInt(mass.Mass) - mass.WATER)
+            try self.sumMasses(sequence, running, false)
+        else
+            try self.sumMasses(sequence, running, true);
+        if (sum > std.math.maxInt(mass.Mass) - mass.WATER) return error.ProteinTooHeavy;
+        self.options.mass = .{ .running = running, .unknown = self.unknown_buffer.items, .min = self.residue_min, .max = self.residue_max };
+    }
+
+    // The running masses of `sequence`; `checked` adds with overflow checks, which only a sequence
+    // whose length times its heaviest residue could pass the largest mass needs.
+    inline fn sumMasses(self: *Spans, sequence: []const u8, running: []mass.Mass, comptime checked: bool) error{ OutOfMemory, ProteinTooHeavy }!mass.Mass {
         var sum: mass.Mass = 0;
         for (sequence, running[1..], 0..) |residue, *slot, position| {
             const residue_mass = self.residue_masses[residue];
@@ -962,11 +976,10 @@ pub const Spans = struct {
                 @branchHint(.unlikely);
                 try self.unknown_buffer.append(self.allocator, position);
             }
-            sum = std.math.add(mass.Mass, sum, residue_mass) catch return error.ProteinTooHeavy;
+            sum = if (checked) std.math.add(mass.Mass, sum, residue_mass) catch return error.ProteinTooHeavy else sum + residue_mass;
             slot.* = sum;
         }
-        if (sum > std.math.maxInt(mass.Mass) - mass.WATER) return error.ProteinTooHeavy;
-        self.options.mass = .{ .running = running, .unknown = self.unknown_buffer.items, .min = self.residue_min, .max = self.residue_max };
+        return sum;
     }
 
     pub fn peptideMass(self: *const Spans, span: Span) mass.Mass {
