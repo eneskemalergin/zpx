@@ -10,6 +10,9 @@
 //!   its identifier. `openDigested` opens an input the same way and hashes every byte the reader
 //!   takes from it (`Digest`: XXH3-64, seed 0, and the byte count), so a job that records its
 //!   inputs by content reads each once.
+//! - Mapped files: `Mapped` maps a regular file read-only, every page shared with the page cache
+//!   and none read until touched, so processes that map one file hold one copy of it; the bytes
+//!   stay valid and unchanged until `deinit`, since zpx replaces a file it writes by rename.
 //! - Outputs: a file a job writes besides standard output (`Output`). A path that names a regular
 //!   file, or nothing yet, is written under a temporary name in its directory and replaces the
 //!   path only when `publish` is called, so a failed job leaves the path as it was; a device, a
@@ -216,6 +219,33 @@ pub fn openDigested(allocator: std.mem.Allocator, io: std.Io, list: *const Input
     opened.hashed = hashed;
     return opened;
 }
+
+pub const Mapped = struct {
+    file: std.Io.File,
+    map: ?std.Io.File.MemoryMap,
+
+    pub const OpenError = std.Io.File.OpenError || std.Io.File.StatError || std.Io.File.MemoryMap.CreateError || error{ NotRegularFile, FileTooBig };
+
+    pub fn open(io: std.Io, path: []const u8) OpenError!Mapped {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
+        const found = try file.stat(io);
+        if (found.kind != .file) return error.NotRegularFile;
+        const len = std.math.cast(usize, found.size) orelse return error.FileTooBig;
+        if (len == 0) return .{ .file = file, .map = null };
+        const map = try file.createMemoryMap(io, .{ .len = len, .protection = .{ .read = true }, .populate = false });
+        return .{ .file = file, .map = map };
+    }
+
+    pub fn bytes(self: *const Mapped) []align(std.heap.page_size_min) const u8 {
+        return if (self.map) |map| map.memory else &.{};
+    }
+
+    pub fn deinit(self: *Mapped, io: std.Io) void {
+        if (self.map) |*map| map.destroy(io);
+        self.file.close(io);
+    }
+};
 
 pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, index: u16, mode: fasta.Mode, failure: *Failure) error{ OutOfMemory, InputOpenFailed }!Opened {
     return openPath(allocator, io, path, index, mode) catch |err| {

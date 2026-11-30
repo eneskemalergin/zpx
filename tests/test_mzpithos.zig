@@ -164,6 +164,23 @@ test "[unit] - [mzpithos]: sections are placed by the format's rules and read ba
     try std.testing.expectEqual(@as(?u32, null), file.find("absent"));
 }
 
+test "[unit] - [mzpithos]: an offsets section reads as signed values of its width and verifies against its bytes" {
+    const allocator = std.testing.allocator;
+    var bytes: mzpithos.Bytes = .empty;
+    defer bytes.deinit(allocator);
+    var writer = try mzpithos.Writer.init(allocator, .{ .memory = &bytes }, .{ .kind = "zpx.test", .kind_version = 1, .section_count = 2 });
+    defer writer.deinit();
+    try writer.section("name.bytes", .bytes, 1, .none, "alphabeta");
+    const offsets = [_]i64{ 0, 5, 9 };
+    try writer.section("name.offsets", .offsets, 8, .none, std.mem.sliceAsBytes(&offsets));
+    _ = try writer.finish();
+    var diagnostic: mzpithos.Diagnostic = .{};
+    const file = try mzpithos.open(allocator, bytes.items, &diagnostic);
+    try mzpithos.verify(file, &diagnostic);
+    try std.testing.expectEqualSlices(i64, &offsets, try file.column(i64, file.find("name.offsets").?));
+    try std.testing.expectError(error.WrongLayout, file.column(u64, file.find("name.offsets").?));
+}
+
 test "[property] - [mzpithos]: the same sections give the same bytes in pieces of every size, to a file and to memory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

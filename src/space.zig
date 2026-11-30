@@ -23,6 +23,15 @@
 //! and the counts. Decoys and modified forms are not stored; a reader derives them from the
 //! definition the file carries.
 //!
+//! The file reader part opens such a file, mapped (`streams.Mapped`) or in memory, and refuses at
+//! open what the frame refuses and what the kind does: another section list, counts that disagree
+//! with each other or with `meta`, an offsets section that does not run from 0 to its bytes, a
+//! shift or a bucket table out of range or falling, a definition that does not parse; it reads no
+//! row, record, or repeat page to do so. A row, an occurrence, or a record checks every value it
+//! hands out and names a bad one by section and offset (`FileReader.diagnostic`). A window by
+//! peptide mass is a bucket lookup and a binary search inside one bucket. A borrowed value lives
+//! until `deinit`.
+//!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
 //! line; it returns the plan's or the build's counts, and when it stops at a record names it in
@@ -3922,6 +3931,314 @@ fn bucketsFor(rows: u64, least: u64, most: u64) Buckets {
         const count: u128 = @as(u128, most >> shift) - (least >> shift) + 1;
         if (rows <= BUCKET_ROWS * count or shift == 0) return .{ .first = least >> shift, .shift = shift, .count = @intCast(count) };
     }
+}
+
+// --- File reader ---
+
+pub const FileOpenError = mzpithos.OpenError || error{ NotSpaceFile, BadSpaceFile };
+
+pub const FileRow = struct {
+    residues: []const u8,
+    mass: u64,
+    start: u32,
+    ends: u8,
+    collision: bool,
+    repeated: bool,
+    sources: std.EnumSet(fasta.Role),
+};
+
+pub const FileRecord = struct {
+    input: u16,
+    ordinal: u32,
+    identifier: []const u8,
+    role: fasta.Role,
+    residues: []const u8,
+};
+
+pub const FileWindow = struct { start: usize, end: usize };
+
+const FILE_LAYOUT = [FILE_SECTIONS]struct { []const u8, mzpithos.Layout, u32 }{
+    .{ "definition", .bytes, 1 },                  .{ "record.residues.bytes", .bytes, 1 },
+    .{ "record.residues.offsets", .offsets, 8 },   .{ "record.identifier.bytes", .bytes, 1 },
+    .{ "record.identifier.offsets", .offsets, 8 }, .{ "record.role", .unsigned, 1 },
+    .{ "record.input", .unsigned, 2 },             .{ "record.ordinal", .unsigned, 4 },
+    .{ "input.role", .unsigned, 1 },               .{ "input.size", .unsigned, 8 },
+    .{ "input.hash", .unsigned, 8 },               .{ "peptide.mass", .unsigned, 8 },
+    .{ "peptide.start", .unsigned, 4 },            .{ "peptide.length", .unsigned, 2 },
+    .{ "peptide.flags", .unsigned, 1 },            .{ "peptide.sources", .unsigned, 1 },
+    .{ "peptide.bucket", .unsigned, 4 },           .{ "repeat.peptide", .unsigned, 4 },
+    .{ "repeat.start", .unsigned, 4 },             .{ "meta", .records, META_FIELDS * 8 },
+};
+
+const Section = enum(u32) { definition, residues, record_offsets, identifiers, identifier_offsets, record_roles, record_inputs, record_ordinals, input_roles, input_sizes, input_hashes, masses, starts, lengths, flags, sources, buckets, repeat_rows, repeat_starts, meta };
+
+pub const FileReader = struct {
+    allocator: std.mem.Allocator,
+    set: Definition,
+    frame: mzpithos.File,
+    mapped: ?Mapping = null,
+    diagnostic: mzpithos.Diagnostic = .{},
+    residues: []const u8,
+    record_offsets: []const i64,
+    identifiers: []const u8,
+    identifier_offsets: []const i64,
+    record_roles: []const u8,
+    record_inputs: []const u16,
+    record_ordinals: []const u32,
+    input_roles: []const u8,
+    input_sizes: []const u64,
+    input_hashes: []const u64,
+    masses: []const u64,
+    starts: []const u32,
+    lengths: []const u16,
+    flags: []const u8,
+    sources: []const u8,
+    buckets: []const u32,
+    repeat_rows: []const u32,
+    repeat_starts: []const u32,
+    counts: Built,
+    first: u64,
+    shift: u6,
+    decoys: definition.Decoys.Method,
+    side: rules.Direction,
+
+    pub fn openPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, diagnostic: *mzpithos.Diagnostic) (FileOpenError || streams.Mapped.OpenError)!FileReader {
+        var mapped = try streams.Mapped.open(io, path);
+        errdefer mapped.deinit(io);
+        var reader = try open(allocator, mapped.bytes(), diagnostic);
+        reader.mapped = .{ .file = mapped, .io = io };
+        return reader;
+    }
+
+    pub fn open(allocator: std.mem.Allocator, bytes: []align(mzpithos.SMALL_ALIGN) const u8, diagnostic: *mzpithos.Diagnostic) FileOpenError!FileReader {
+        const frame = try mzpithos.open(allocator, bytes, diagnostic);
+        if (!std.mem.eql(u8, mzpithos.nameText(&frame.kind), FILE_KIND) or frame.kind_version != FILE_KIND_VERSION) return error.NotSpaceFile;
+        if (frame.section_count != FILE_SECTIONS or frame.part_count != 1 or frame.parent_count != 0) return refuse(diagnostic, null, 60);
+        for (FILE_LAYOUT, 0..) |want, position| {
+            const index: u32 = @intCast(position);
+            const found = frame.entry(index);
+            if (!std.mem.eql(u8, mzpithos.nameText(&found.name), want[0]) or found.layout != want[1] or found.width != want[2]) {
+                return refuse(diagnostic, index, mzpithos.HEADER_BYTES + @as(u64, index) * mzpithos.ENTRY_BYTES);
+            }
+        }
+        const meta_bytes = frame.sectionBytes(@intFromEnum(Section.meta));
+        if (meta_bytes.len != META_FIELDS * 8) return refuse(diagnostic, @intFromEnum(Section.meta), frame.entry(@intFromEnum(Section.meta)).offset);
+        var meta: [META_FIELDS]u64 = undefined;
+        for (&meta, 0..) |*value, at| value.* = std.mem.readInt(u64, meta_bytes[at * 8 ..][0..8], .little);
+        var reader: FileReader = .{
+            .allocator = allocator,
+            .set = undefined,
+            .frame = frame,
+            .residues = frame.sectionBytes(@intFromEnum(Section.residues)),
+            .record_offsets = try sectionColumn(frame, diagnostic, i64, .record_offsets),
+            .identifiers = frame.sectionBytes(@intFromEnum(Section.identifiers)),
+            .identifier_offsets = try sectionColumn(frame, diagnostic, i64, .identifier_offsets),
+            .record_roles = try sectionColumn(frame, diagnostic, u8, .record_roles),
+            .record_inputs = try sectionColumn(frame, diagnostic, u16, .record_inputs),
+            .record_ordinals = try sectionColumn(frame, diagnostic, u32, .record_ordinals),
+            .input_roles = try sectionColumn(frame, diagnostic, u8, .input_roles),
+            .input_sizes = try sectionColumn(frame, diagnostic, u64, .input_sizes),
+            .input_hashes = try sectionColumn(frame, diagnostic, u64, .input_hashes),
+            .masses = try sectionColumn(frame, diagnostic, u64, .masses),
+            .starts = try sectionColumn(frame, diagnostic, u32, .starts),
+            .lengths = try sectionColumn(frame, diagnostic, u16, .lengths),
+            .flags = try sectionColumn(frame, diagnostic, u8, .flags),
+            .sources = try sectionColumn(frame, diagnostic, u8, .sources),
+            .buckets = try sectionColumn(frame, diagnostic, u32, .buckets),
+            .repeat_rows = try sectionColumn(frame, diagnostic, u32, .repeat_rows),
+            .repeat_starts = try sectionColumn(frame, diagnostic, u32, .repeat_starts),
+            .counts = .{ .records = meta[0], .residues = meta[1], .rejected = meta[2], .skipped = meta[3], .occurrences = meta[4], .peptidoforms = meta[6], .targets = meta[7], .decoys = meta[8], .collisions = meta[9] },
+            .first = meta[10],
+            .shift = 0,
+            .decoys = .none,
+            .side = .after,
+        };
+        const records = reader.record_roles.len;
+        const rows = reader.masses.len;
+        const meta_at = frame.entry(@intFromEnum(Section.meta)).offset;
+        if (reader.record_offsets.len != records + 1 or reader.identifier_offsets.len != records + 1 or reader.record_inputs.len != records or reader.record_ordinals.len != records) return refuse(diagnostic, @intFromEnum(Section.record_roles), frame.entry(@intFromEnum(Section.record_roles)).offset);
+        if (reader.input_sizes.len != reader.input_roles.len or reader.input_hashes.len != reader.input_roles.len) return refuse(diagnostic, @intFromEnum(Section.input_roles), frame.entry(@intFromEnum(Section.input_roles)).offset);
+        if (reader.starts.len != rows or reader.lengths.len != rows or reader.flags.len != rows or reader.sources.len != rows) return refuse(diagnostic, @intFromEnum(Section.masses), frame.entry(@intFromEnum(Section.masses)).offset);
+        if (reader.repeat_starts.len != reader.repeat_rows.len) return refuse(diagnostic, @intFromEnum(Section.repeat_rows), frame.entry(@intFromEnum(Section.repeat_rows)).offset);
+        if (meta[5] != rows or meta[2] > meta[0] or meta[0] - meta[2] != records or meta[1] < reader.residues.len) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at);
+        if (meta[4] < rows or meta[4] > @as(u64, rows) + reader.repeat_rows.len) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 32);
+        try offsetsEnd(frame, diagnostic, .record_offsets, reader.record_offsets, reader.residues.len);
+        try offsetsEnd(frame, diagnostic, .identifier_offsets, reader.identifier_offsets, reader.identifiers.len);
+        if (meta[11] > 63) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 88);
+        reader.shift = @intCast(meta[11]);
+        if (reader.buckets.len == 0) return refuse(diagnostic, @intFromEnum(Section.buckets), frame.entry(@intFromEnum(Section.buckets)).offset);
+        const bucket_count = reader.buckets.len - 1;
+        if ((@as(u128, reader.first) + bucket_count) << reader.shift > @as(u128, 1) << 64) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 80);
+        if (rows == 0 and (reader.first != 0 or reader.shift != 0 or bucket_count != 0)) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 80);
+        const buckets_at = frame.entry(@intFromEnum(Section.buckets)).offset;
+        if (reader.buckets[0] != 0 or reader.buckets[bucket_count] != rows) return refuse(diagnostic, @intFromEnum(Section.buckets), buckets_at);
+        for (reader.buckets[1..], reader.buckets[0..bucket_count], 1..) |later, earlier, at| {
+            if (later < earlier) return refuse(diagnostic, @intFromEnum(Section.buckets), buckets_at + 4 * at);
+        }
+        reader.set = definition.parse(allocator, frame.sectionBytes(@intFromEnum(Section.definition)), null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return refuse(diagnostic, @intFromEnum(Section.definition), frame.entry(@intFromEnum(Section.definition)).offset),
+        };
+        errdefer reader.set.deinit();
+        const decoys = reader.set.decoys orelse DEFAULT_DECOYS;
+        reader.set.admits(decoys, reader.set.identity orelse DEFAULT_IDENTITY) catch return refuse(diagnostic, @intFromEnum(Section.definition), frame.entry(@intFromEnum(Section.definition)).offset);
+        reader.decoys = decoys.method;
+        reader.side = if (decoys.method == .none) .after else decoy.cleavageOf(reader.set.rule.rule).?.side;
+        return reader;
+    }
+
+    pub fn deinit(self: *FileReader) void {
+        self.set.deinit();
+        if (self.mapped) |*mapping| mapping.file.deinit(mapping.io);
+    }
+
+    pub fn rowCount(self: *const FileReader) usize {
+        return self.masses.len;
+    }
+
+    pub fn window(self: *const FileReader, low: u64, high: u64) FileWindow {
+        const start = self.firstAtLeast(low, false);
+        if (high < low) return .{ .start = start, .end = start };
+        return .{ .start = start, .end = @max(start, self.firstAtLeast(high, true)) };
+    }
+
+    fn firstAtLeast(self: *const FileReader, key: u64, past: bool) usize {
+        const rows = self.masses.len;
+        if (rows == 0) return 0;
+        const bucket_raw = key >> self.shift;
+        if (bucket_raw < self.first) return 0;
+        const bucket = bucket_raw - self.first;
+        if (bucket >= self.buckets.len - 1) return rows;
+        var low: usize = self.buckets[bucket];
+        var high: usize = self.buckets[bucket + 1];
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            const below = if (past) self.masses[middle] <= key else self.masses[middle] < key;
+            if (below) low = middle + 1 else high = middle;
+        }
+        return low;
+    }
+
+    pub fn row(self: *FileReader, index: usize) error{BadSpaceFile}!FileRow {
+        const start = self.starts[index];
+        const length = self.lengths[index];
+        const flags = self.flags[index];
+        const sources = self.sources[index];
+        if (length == 0 or @as(u64, start) + length > self.residues.len) return self.failAt(.starts, index * 4);
+        if (flags & 0xc0 != 0 or flags & 0x0f == 0) return self.failAt(.flags, index);
+        if (sources & 0xf0 != 0 or sources == 0) return self.failAt(.sources, index);
+        var roles: std.EnumSet(fasta.Role) = .{};
+        roles.bits.mask = @intCast(sources);
+        return .{
+            .residues = self.residues[start..][0..length],
+            .mass = self.masses[index],
+            .start = start,
+            .ends = flags & 0x0f,
+            .collision = flags & 0x10 != 0,
+            .repeated = flags & 0x20 != 0,
+            .sources = roles,
+        };
+    }
+
+    pub fn occurrences(self: *FileReader, index: usize, found: FileRow) error{BadSpaceFile}!FileOccurrences {
+        var repeat_at = self.repeat_rows.len;
+        if (found.repeated) {
+            var low: usize = 0;
+            var high: usize = self.repeat_rows.len;
+            while (low < high) {
+                const middle = low + (high - low) / 2;
+                if (self.repeat_rows[middle] < index) low = middle + 1 else high = middle;
+            }
+            if (low == self.repeat_rows.len or self.repeat_rows[low] != index) return self.failAt(.flags, index);
+            repeat_at = low;
+        }
+        return .{ .reader = self, .index = index, .length = @intCast(found.residues.len), .first = found.start, .repeat_at = repeat_at };
+    }
+
+    pub fn record(self: *FileReader, index: usize) error{BadSpaceFile}!FileRecord {
+        const start = self.record_offsets[index];
+        const end = self.record_offsets[index + 1];
+        if (start < 0 or start > end or end > self.residues.len) return self.failAt(.record_offsets, index * 8);
+        const name_start = self.identifier_offsets[index];
+        const name_end = self.identifier_offsets[index + 1];
+        if (name_start < 0 or name_start > name_end or name_end > self.identifiers.len) return self.failAt(.identifier_offsets, index * 8);
+        const role = std.enums.fromInt(fasta.Role, self.record_roles[index]) orelse return self.failAt(.record_roles, index);
+        const input_index = self.record_inputs[index];
+        if (input_index >= self.input_roles.len) return self.failAt(.record_inputs, index * 2);
+        return .{
+            .input = input_index,
+            .ordinal = self.record_ordinals[index],
+            .identifier = self.identifiers[@intCast(name_start)..@intCast(name_end)],
+            .role = role,
+            .residues = self.residues[@intCast(start)..@intCast(end)],
+        };
+    }
+
+    pub fn decoyResidues(self: *const FileReader, found: FileRow, out: []u8) ?[]u8 {
+        if (self.decoys == .none) return null;
+        decoy.peptideDecoy(out[0..found.residues.len], found.residues, self.side);
+        return out[0..found.residues.len];
+    }
+
+    fn recordAt(self: *FileReader, start_at: u64, length: u32) error{BadSpaceFile}!Occurrence {
+        const offset: i64 = @intCast(start_at);
+        var low: usize = 0;
+        var high: usize = self.record_offsets.len - 1;
+        while (low < high) {
+            const middle = low + (high - low + 1) / 2;
+            if (self.record_offsets[middle] <= offset) low = middle else high = middle - 1;
+        }
+        while (low + 1 < self.record_offsets.len and self.record_offsets[low + 1] <= offset) low += 1;
+        if (low + 1 >= self.record_offsets.len or self.record_offsets[low] < 0 or offset + length > self.record_offsets[low + 1]) return self.failAt(.record_offsets, low * 8);
+        const start: u64 = @intCast(offset - self.record_offsets[low]);
+        return .{ .record = low, .start = @intCast(start), .end = @intCast(start + length) };
+    }
+
+    fn failAt(self: *FileReader, section: Section, within: u64) error{BadSpaceFile} {
+        const index = @intFromEnum(section);
+        self.diagnostic = .{ .section = index, .offset = self.frame.entry(index).offset + within };
+        return error.BadSpaceFile;
+    }
+};
+
+const Mapping = struct { file: streams.Mapped, io: std.Io };
+
+pub const FileOccurrences = struct {
+    reader: *FileReader,
+    index: usize,
+    length: u32,
+    first: ?u32,
+    repeat_at: usize,
+
+    pub fn next(self: *FileOccurrences) error{BadSpaceFile}!?Occurrence {
+        const reader = self.reader;
+        if (self.first) |start| {
+            self.first = null;
+            return try reader.recordAt(start, self.length);
+        }
+        if (self.repeat_at >= reader.repeat_rows.len or reader.repeat_rows[self.repeat_at] != self.index) return null;
+        const at = self.repeat_at;
+        self.repeat_at += 1;
+        const start = reader.repeat_starts[at];
+        if (@as(u64, start) + self.length > reader.residues.len) return reader.failAt(.repeat_starts, at * 4);
+        return try reader.recordAt(start, self.length);
+    }
+};
+
+fn sectionColumn(frame: mzpithos.File, diagnostic: *mzpithos.Diagnostic, comptime T: type, section: Section) error{BadSpaceFile}![]const T {
+    const index = @intFromEnum(section);
+    return frame.column(T, index) catch refuse(diagnostic, index, mzpithos.HEADER_BYTES + @as(u64, index) * mzpithos.ENTRY_BYTES);
+}
+
+fn offsetsEnd(frame: mzpithos.File, diagnostic: *mzpithos.Diagnostic, section: Section, offsets: []const i64, end: usize) error{BadSpaceFile}!void {
+    const found = frame.entry(@intFromEnum(section));
+    if (offsets[0] != 0) return refuse(diagnostic, @intFromEnum(section), found.offset);
+    if (offsets[offsets.len - 1] != @as(i64, @intCast(end))) return refuse(diagnostic, @intFromEnum(section), found.offset + found.length - 8);
+}
+
+fn refuse(diagnostic: *mzpithos.Diagnostic, section: ?u32, offset: u64) error{BadSpaceFile} {
+    diagnostic.* = .{ .section = section, .offset = offset };
+    return error.BadSpaceFile;
 }
 
 // --- Tests ---

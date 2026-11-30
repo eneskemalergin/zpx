@@ -528,7 +528,8 @@ pub const File = struct {
 
     pub fn column(file: File, comptime T: type, index: u32) error{WrongLayout}![]const T {
         const found = file.entry(index);
-        if (found.width != @sizeOf(T) or found.layout != layoutOf(T)) return error.WrongLayout;
+        const expected = layoutOf(T);
+        if (found.width != @sizeOf(T) or (found.layout != expected and !(found.layout == .offsets and expected == .signed))) return error.WrongLayout;
         if (found.length == 0) return &.{};
         const bytes: []align(SMALL_ALIGN) const u8 = @alignCast(file.bytes[@intCast(found.offset)..][0..@intCast(found.length)]);
         return std.mem.bytesAsSlice(T, bytes);
