@@ -123,16 +123,59 @@ pub const Analysis = struct {
     }
 };
 
+// Wyhash with seed 0, as `std.hash.Wyhash.hash` computes it, of the peptide with I read as L. The
+// hash reads the peptide only in words of 3, 4, or 8 bytes at fixed offsets, and folding works
+// byte by byte, so each word is folded as it is read and no folded copy is made.
 fn peptideHash(peptide: []const u8) u64 {
-    var folded: [FOLD_CHUNK]u8 = undefined;
-    if (peptide.len <= FOLD_CHUNK) return std.hash.Wyhash.hash(0, fasta.foldInto(&folded, peptide));
-    var hasher = std.hash.Wyhash.init(0);
-    var at: usize = 0;
-    while (at < peptide.len) : (at += FOLD_CHUNK) hasher.update(fasta.foldInto(&folded, peptide[at..@min(at + FOLD_CHUNK, peptide.len)]));
-    return hasher.final();
+    const len = peptide.len;
+    var state = WYHASH_SEED_STATE;
+    var a: u64 = 0;
+    var b: u64 = 0;
+    if (len <= 16) {
+        if (len >= 4) {
+            const end = len - 4;
+            const quarter = (len >> 3) << 2;
+            a = (foldedRead4(peptide, 0) << 32) | foldedRead4(peptide, quarter);
+            b = (foldedRead4(peptide, end) << 32) | foldedRead4(peptide, end - quarter);
+        } else if (len > 0) {
+            a = @as(u64, fasta.foldLetter(peptide[0])) << 16 | @as(u64, fasta.foldLetter(peptide[len >> 1])) << 8 | fasta.foldLetter(peptide[len - 1]);
+        }
+    } else {
+        var at: usize = 0;
+        if (len >= 48) {
+            var lanes: [3]u64 = @splat(state);
+            while (at + 48 < len) : (at += 48) {
+                inline for (&lanes, 0..) |*lane, k| {
+                    lane.* = wyMix(foldedRead8(peptide, at + 16 * k) ^ WYHASH_SECRET[k + 1], foldedRead8(peptide, at + 16 * k + 8) ^ lane.*);
+                }
+            }
+            state = lanes[0] ^ lanes[1] ^ lanes[2];
+        }
+        while (at + 16 < len) : (at += 16) state = wyMix(foldedRead8(peptide, at) ^ WYHASH_SECRET[1], foldedRead8(peptide, at + 8) ^ state);
+        a = foldedRead8(peptide, len - 16);
+        b = foldedRead8(peptide, len - 8);
+    }
+    a ^= WYHASH_SECRET[1];
+    b ^= state;
+    const product = @as(u128, a) * b;
+    return wyMix(@as(u64, @truncate(product)) ^ WYHASH_SECRET[0] ^ len, @as(u64, @truncate(product >> 64)) ^ WYHASH_SECRET[1]);
 }
 
-const FOLD_CHUNK = 64;
+const WYHASH_SECRET = [4]u64{ 0xa0761d6478bd642f, 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3 };
+const WYHASH_SEED_STATE = wyMix(WYHASH_SECRET[0], WYHASH_SECRET[1]);
+
+inline fn wyMix(a: u64, b: u64) u64 {
+    const product = @as(u128, a) * b;
+    return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+}
+
+inline fn foldedRead8(bytes: []const u8, at: usize) u64 {
+    return fasta.foldWord(std.mem.readInt(u64, bytes[at..][0..8], .little));
+}
+
+inline fn foldedRead4(bytes: []const u8, at: usize) u64 {
+    return @as(u32, @truncate(fasta.foldWord(std.mem.readInt(u32, bytes[at..][0..4], .little))));
+}
 
 const PeptideState = struct {
     roles: u8 = 0,
@@ -565,6 +608,20 @@ test "[failure] - [overlap]: a count reads back as written, and a run of continu
     }
     @memset(&bytes, 0xff);
     try std.testing.expectEqual(std.math.maxInt(u64), Count.decode(&bytes).records);
+}
+
+test "[property] - [identity]: a peptide's hash is the standard Wyhash of its folded residues, at every length" {
+    var prng = std.Random.DefaultPrng.init(0x11);
+    const random = prng.random();
+    var letters: [300]u8 = undefined;
+    var folded: [300]u8 = undefined;
+    for (0..letters.len + 1) |len| {
+        for (0..8) |_| {
+            for (letters[0..len]) |*letter| letter.* = "ILIKAMXz\x00\xff"[random.uintLessThan(usize, 10)];
+            const expected = std.hash.Wyhash.hash(0, fasta.foldInto(&folded, letters[0..len]));
+            try std.testing.expectEqual(expected, peptideHash(letters[0..len]));
+        }
+    }
 }
 
 test "[property] - [identity]: the folded order is the order of the residues with I read as L" {
