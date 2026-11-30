@@ -1112,13 +1112,27 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
                 self.allocator.free(self.slots);
                 self.slots = &.{};
             } else {
-                @memset(self.slots, 0);
+                self.emptySlots();
             }
             self.entries.clearRetainingCapacity();
             if (self.slots.len * @sizeOf(u64) + self.entries.capacity * @sizeOf(Entry) + self.keys.capacity > self.budget) {
                 self.keys.clearAndFree(self.allocator);
             } else {
                 self.keys.clearRetainingCapacity();
+            }
+        }
+
+        // Between an entry's home slot and its own, every slot holds an entry put before it, so
+        // emptying the slots newest first walks each probe sequence while it is still whole.
+        fn emptySlots(self: *Self) void {
+            if (self.slots.len == 0) return;
+            const mask = self.slots.len - 1;
+            var index = self.entries.items.len;
+            while (index > 0) {
+                index -= 1;
+                var at: usize = @intCast(self.entries.items[index].hash & mask);
+                while (@as(u32, @truncate(self.slots[at])) != index + 1) at = (at + 1) & mask;
+                self.slots[at] = 0;
             }
         }
 
