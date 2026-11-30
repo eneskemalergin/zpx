@@ -3368,6 +3368,8 @@ fn writeTable(entries: *Iterator, writer: *std.Io.Writer) !void {
     var wrote_header = false;
     var spread: Spread = undefined;
     var last: ?Occurrences = null;
+    var tail: [TAIL_CAPACITY]u8 = undefined;
+    var tail_len: ?usize = null;
     while (try entries.next()) |entry| {
         if (!wrote_header) {
             try writeTableHead(built, writer);
@@ -3377,13 +3379,16 @@ fn writeTable(entries: *Iterator, writer: *std.Io.Writer) !void {
         if (last == null or !last.?.same(occurrences)) {
             spread = occurrences.spread();
             last = occurrences;
+            tail_len = if (TAIL_FIELDS_BYTES + spread.holder.identifier.len <= tail.len) renderTail(spread, occurrences.len(), &tail) else null;
         }
-        const bound = ROW_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + spread.holder.identifier.len;
-        if (bound <= writer.buffer.len) {
-            writer.advance(renderRow(built, entry, spread, try writer.writableSliceGreedy(bound)));
-        } else {
-            try writeRow(built, entry, spread, writer);
+        if (tail_len) |len| {
+            const bound = HEAD_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + len;
+            if (bound <= writer.buffer.len) {
+                writer.advance(renderRow(built, entry, tail[0..len], try writer.writableSliceGreedy(bound)));
+                continue;
+            }
         }
+        try writeRow(built, entry, spread, writer);
     }
     if (!wrote_header) try writeTableHead(built, writer);
 }
@@ -3393,9 +3398,13 @@ fn writeTableHead(built: *const Space, writer: *std.Io.Writer) std.Io.Writer.Err
     try writer.writeAll(TABLE_HEADER);
 }
 
-const ROW_FIELDS_BYTES = 9 * tsv.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t1".len + "target,contaminant,entrapment,decoy".len + 16;
+const HEAD_FIELDS_BYTES = 2 * tsv.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t\t".len + "\t1".len;
+const TAIL_FIELDS_BYTES = 6 * tsv.MAX_DECIMAL_DIGITS + "target,contaminant,entrapment,decoy".len + "\t".len * 8 + "\n".len;
+// A row's fields from records to end depend only on its occurrences, which the forms of one peptide
+// share, so the table renders them once per occurrence set into a buffer of this size.
+const TAIL_CAPACITY = 512;
 
-fn renderRow(built: *const Space, entry: Entry, spread: Spread, out: []u8) usize {
+fn renderRow(built: *const Space, entry: Entry, tail: []const u8, out: []u8) usize {
     var at = tsv.putDecimal(out, 0, entry.id);
     at = tsv.put(out, at, if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
     at += mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, out[at..]);
@@ -3406,13 +3415,16 @@ fn renderRow(built: *const Space, entry: Entry, spread: Spread, out: []u8) usize
     at += 1;
     if (entry.pair) |pair| at = tsv.putDecimal(out, at, pair);
     at = tsv.put(out, at, if (entry.role == .target) "\t" else if (entry.collision) "\t1" else "\t0");
+    return tsv.put(out, at, tail);
+}
+
+fn renderTail(spread: Spread, occurrences: usize, out: []u8) usize {
+    out[0] = '\t';
+    var at = tsv.putDecimal(out, 1, spread.records);
     out[at] = '\t';
-    at = tsv.putDecimal(out, at + 1, spread.records);
+    at = tsv.putDecimal(out, at + 1, occurrences);
     out[at] = '\t';
-    at = tsv.putDecimal(out, at + 1, entry.occurrences.len());
-    out[at] = '\t';
-    at += 1;
-    at = tsv.put(out, at, SOURCE_TEXT[spread.sources.bits.mask]);
+    at = tsv.put(out, at + 1, SOURCE_TEXT[spread.sources.bits.mask]);
     const holder = spread.holder;
     out[at] = '\t';
     at = tsv.putDecimal(out, at + 1, holder.input);
@@ -4053,11 +4065,13 @@ test "[property] - [search space job]: a row renders the same into one slice as 
     defer entries.deinit();
     var rendered: std.ArrayList(u8) = .empty;
     defer rendered.deinit(allocator);
+    var tail: [TAIL_CAPACITY]u8 = undefined;
     var rows: usize = 0;
     while (try entries.next()) |entry| {
         const spread = entry.occurrences.spread();
-        try rendered.resize(allocator, ROW_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + spread.holder.identifier.len);
-        const len = renderRow(&built, entry, spread, rendered.items);
+        const tail_len = renderTail(spread, entry.occurrences.len(), &tail);
+        try rendered.resize(allocator, HEAD_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + tail_len);
+        const len = renderRow(&built, entry, tail[0..tail_len], rendered.items);
         var fields: std.Io.Writer.Allocating = .init(allocator);
         defer fields.deinit();
         try writeRow(&built, entry, spread, &fields.writer);
@@ -4065,4 +4079,42 @@ test "[property] - [search space job]: a row renders the same into one slice as 
         rows += 1;
     }
     try std.testing.expect(rows > 20);
+}
+
+test "[property] - [search space job]: the table writes each row as a field at a time would, past the tail cache too" {
+    const allocator = std.testing.allocator;
+    const set = try definition.init(.{
+        .rule = try rules.resolve("trypsin"),
+        .missed = 2,
+        .modifications = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" } },
+        .max_variable = 2,
+    }, null);
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var built = try Space.init(allocator, &set, &scratch);
+    defer built.deinit();
+    const long_name = "long" ** (TAIL_CAPACITY / 4);
+    var source = std.Io.Reader.fixed(">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>" ++ long_name ++ "\nAAMKLLCGRPEPTIDEKMWMR\n");
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    try built.add(&reader, .target);
+
+    const table = try allocator.alloc(u8, 1 << 20);
+    defer allocator.free(table);
+    var writer = std.Io.Writer.fixed(table);
+    {
+        var entries = try built.iterator();
+        defer entries.deinit();
+        try writeTable(&entries, &writer);
+    }
+    var fields: std.Io.Writer.Allocating = .init(allocator);
+    defer fields.deinit();
+    try writeTableHead(&built, &fields.writer);
+    {
+        var entries = try built.iterator();
+        defer entries.deinit();
+        while (try entries.next()) |entry| try writeRow(&built, entry, entry.occurrences.spread(), &fields.writer);
+    }
+    try std.testing.expectEqualStrings(fields.written(), writer.buffered());
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\t" ++ long_name ++ "\t") != null);
 }
