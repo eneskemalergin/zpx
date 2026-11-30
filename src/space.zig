@@ -5,6 +5,13 @@
 //! slice cannot hold goes to scratch. Entries come ordered by peptide mass (residues, fixed
 //! modifications on residues anywhere, and water), then role, residues, and placement.
 //!
+//! One build is read three ways. `iterator` hands out every entry (`next`), or only counts
+//! (`finish`); `peptides` hands out each distinct peptide of the target side and of supplied
+//! decoys that has a form in the mass window (`nextPeptide`), with its peptide mass, the protein
+//! ends its occurrences take, whether it collides (a target's generated decoy, or a supplied decoy
+//! itself), and every occurrence, counting forms as `finish` does and placing none, so it costs a
+//! count. A peptide borrows from the iterator until the next call.
+//!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
 //! line; it returns the plan's or the build's counts, and when it stops at a record names it in
@@ -194,6 +201,16 @@ pub const Spread = struct {
     sources: std.EnumSet(fasta.Role),
     first: Occurrence,
     holder: RecordView,
+};
+
+pub const Peptide = struct {
+    residues: []const u8,
+    mass: u64,
+    side: fasta.Side,
+    ends: u8,
+    collision: bool,
+    occurrences: OccurrenceIterator,
+    count: u64,
 };
 
 pub const Entry = struct {
@@ -876,6 +893,12 @@ pub const Space = struct {
         current.* = null;
     }
 
+    pub fn peptides(self: *Space) !Iterator {
+        var found = try self.iterator();
+        found.mode = .peptides;
+        return found;
+    }
+
     pub fn iterator(self: *Space) !Iterator {
         _ = try self.planWith(false);
         const allocator = self.allocator;
@@ -932,7 +955,10 @@ pub const Iterator = struct {
     pass_end: usize = 0,
     holders: std.ArrayList(Holder) = .empty,
     identifiers: std.ArrayList(u8) = .empty,
-    named: bool = true,
+    mode: Mode = .entries,
+    run_at: usize = 0,
+    run_end: usize = 0,
+    peptide_disk: DiskRun = undefined,
     expander: mods.Placer,
     spans: ?digest.Spans = null,
     runs: std.ArrayList(Run) = .empty,
@@ -999,11 +1025,100 @@ pub const Iterator = struct {
     }
 
     pub fn finish(self: *Iterator) !Built {
-        self.named = false;
+        self.mode = .count;
         while (true) {
             self.emit_at = self.emission.items.len;
             if (!try self.refill()) return self.built;
         }
+    }
+
+    pub fn nextPeptide(self: *Iterator) !?Peptide {
+        std.debug.assert(self.mode == .peptides);
+        while (true) {
+            if (self.crowded != null) {
+                if (try self.nextCrowdedPeptide()) |found| return found;
+                continue;
+            }
+            while (self.run_at < self.run_end) {
+                const peptide_run = &self.runs.items[self.run_at];
+                self.run_at += 1;
+                if (peptide_run.forms_len == 0) continue;
+                return self.groupPeptide(peptide_run);
+            }
+            if (self.position < self.items.items.len) {
+                try self.buildGroup();
+                self.run_at = 0;
+                self.run_end = self.runs.items.len - self.order.items.len;
+            } else if (self.slice < self.space.slices.items.len) {
+                try self.buildSlice(self.slice);
+                self.slice += 1;
+                self.generation += 1;
+            } else return null;
+        }
+    }
+
+    fn groupPeptide(self: *Iterator, peptide_run: *const Run) Peptide {
+        const items = self.items.items[peptide_run.start..][0..peptide_run.len];
+        const collision = if (peptide_run.role == .target)
+            peptide_run.partner != NO_PARTNER and self.runs.items[peptide_run.partner].collision
+        else
+            peptide_run.collision;
+        const occurrences: Occurrences = .{ .items = items, .mask = peptide_run.ends_present, .count = items.len, .slice = self, .generation = self.generation };
+        return .{
+            .residues = self.residuesOf(peptide_run),
+            .mass = self.group_base,
+            .side = peptide_run.role,
+            .ends = peptide_run.ends_present,
+            .collision = collision,
+            .occurrences = occurrences.iterator(),
+            .count = items.len,
+        };
+    }
+
+    fn startCrowdedPeptides(self: *Iterator) !void {
+        const crowded = &self.crowded.?;
+        try crowded.occurrences.finish();
+        try crowded.flags.finish();
+        crowded.disk = .{ .spool = &crowded.occurrences, .buffer = crowded.buffer(3) };
+        crowded.run_reader = try crowded.runs.reader(0, crowded.buffer(0));
+        crowded.flag_reader = try crowded.flags.reader(0, crowded.buffer(2));
+        if (crowded.collisions) |*sorted| crowded.collision_reader = try sorted.reader();
+    }
+
+    fn nextCrowdedPeptide(self: *Iterator) !?Peptide {
+        const crowded = &self.crowded.?;
+        const generate = self.space.decoys == .@"enzyme-reverse";
+        while (try crowded.run_reader.?.next()) |stored| {
+            const record = CrowdRecord.parse(stored.value);
+            const peptide_run = record.run;
+            const side: fasta.Side = @enumFromInt(peptide_run.side);
+            var collision = false;
+            if (!generate and side == .decoy) {
+                const flag = (try crowded.flag_reader.?.next()) orelse return error.PlanMismatch;
+                collision = flag.value[0] != 0;
+            }
+            if (peptide_run.forms == 0) continue;
+            if (generate and side == .target) {
+                const found = (try crowded.collision_reader.?.next()) orelse return error.PlanMismatch;
+                if (std.mem.readInt(u64, found.key[0..8], .big) != peptide_run.first) return error.PlanMismatch;
+                collision = found.value[0] != 0;
+            }
+            self.scratch.clearRetainingCapacity();
+            try self.scratch.appendSlice(self.space.allocator, record.residues);
+            self.peptide_disk = .{ .offset = peptide_run.occurrence_offset, .count = peptide_run.occurrences, .by_ends = peptide_run.by_ends, .spreads = undefined, .reader = &crowded.disk };
+            const occurrences: Occurrences = .{ .items = &.{}, .mask = peptide_run.ends_present, .count = peptide_run.occurrences, .slice = self, .generation = self.generation, .disk = &self.peptide_disk };
+            return .{
+                .residues = self.scratch.items,
+                .mass = self.group_base,
+                .side = side,
+                .ends = peptide_run.ends_present,
+                .collision = collision,
+                .occurrences = occurrences.iterator(),
+                .count = peptide_run.occurrences,
+            };
+        }
+        self.endCrowded();
+        return null;
     }
 
     noinline fn refill(self: *Iterator) !bool {
@@ -1078,7 +1193,7 @@ pub const Iterator = struct {
             .arena => {
                 if (index >= self.pass_end) try self.distribute(index) else try self.readSpool(index);
                 try self.layArena(slice);
-                if (self.named) try self.nameRecords();
+                if (self.mode == .entries) try self.nameRecords();
             },
         }
     }
@@ -1337,7 +1452,7 @@ pub const Iterator = struct {
         };
         if (space.decoys == .@"enzyme-reverse") {
             for (self.order.items) |peptide_run| self.place(peptide_run, &position);
-            if (self.named) {
+            if (self.mode == .entries) {
                 for (self.order.items) |peptide_run| {
                     const decoy_run = &self.runs.items[peptide_run];
                     if (decoy_run.single) continue;
@@ -1472,7 +1587,7 @@ pub const Iterator = struct {
         if (!space.single_form and space.anywhere_only) {
             try self.expander.selectPeptide(residues, false, false);
             if (self.expander.modifiable()) {
-                if (!self.named and self.large == null) {
+                if (self.mode != .entries and self.large == null) {
                     const forms = try self.expander.countWithin(base, space.entry_min, space.entry_max);
                     if (self.counted + forms > self.form_limit) return error.GroupPastMemory;
                     self.counted += @intCast(forms);
@@ -1542,7 +1657,7 @@ pub const Iterator = struct {
         const space = self.space;
         const allocator = space.allocator;
         self.forms.clearRetainingCapacity();
-        self.large = try LargeGroup.init(allocator, space.scratch, space.tuning, self.named);
+        self.large = try LargeGroup.init(allocator, space.scratch, space.tuning, self.mode == .entries);
         const item_runs = self.runs.items.len;
         try self.large_runs.resize(allocator, item_runs);
         @memset(self.large_runs.items, .{});
@@ -1687,13 +1802,18 @@ pub const Iterator = struct {
         self.group_id = self.next_id;
         self.pair_base = self.next_id;
         self.group_base = slice.min;
-        self.crowded = try CrowdedMass.init(space.allocator, space.scratch, space.tuning, self.named);
+        self.crowded = try CrowdedMass.init(space.allocator, space.scratch, space.tuning, self.mode == .entries);
+        self.crowded.?.keep = self.mode == .peptides;
         try self.sortCrowded(slice);
         try self.scanCrowded(slice);
-        if (self.named) try self.nameCrowded();
+        if (self.mode == .entries) try self.nameCrowded();
         try self.expandCrowded(slice.min);
         try self.pairCrowded();
-        if (!self.named) return self.endCrowded();
+        switch (self.mode) {
+            .count => return self.endCrowded(),
+            .peptides => return self.startCrowdedPeptides(),
+            .entries => {},
+        }
         try self.large.?.startHanding();
         const crowded = &self.crowded.?;
         try crowded.occurrences.finish();
@@ -1761,7 +1881,7 @@ pub const Iterator = struct {
             };
             scan.add(occurrence);
             total += 1;
-            if (crowded.emit) {
+            if (crowded.emit or crowded.keep) {
                 var bytes: [12]u8 = undefined;
                 _ = try crowded.occurrences.add(&.{}, &.{occurrence.bytes(&bytes)});
             }
@@ -1925,6 +2045,8 @@ pub const Iterator = struct {
         defer if (inputs_reader) |*reader| reader.deinit();
         var firsts = crowded.newSorter();
         defer firsts.deinit();
+        var by_target = crowded.newSorter();
+        defer by_target.deinit();
         var window = CollisionWindow{ .allocator = allocator, .exact = space.policy == .exact };
         defer window.deinit();
         var decoy_residues: std.ArrayList(u8) = .empty;
@@ -1946,10 +2068,15 @@ pub const Iterator = struct {
             const collision = peptide_run.forms > 0 and try window.collides(&targets, residues);
             if (collision) self.built.collisions += peptide_run.forms;
             if (!generate) {
-                if (crowded.emit) _ = try crowded.flags.add(&.{}, &.{&.{@intFromBool(collision)}});
+                if (crowded.emit or crowded.keep) _ = try crowded.flags.add(&.{}, &.{&.{@intFromBool(collision)}});
                 continue;
             }
             self.built.decoys += peptide_run.forms;
+            if (crowded.keep) {
+                var key: [8]u8 = undefined;
+                std.mem.writeInt(u64, &key, peptide_run.first, .big);
+                try by_target.add(&.{&key}, &.{&.{@intFromBool(collision)}});
+            }
             if (crowded.emit) {
                 peptide_run.target_first = peptide_run.first;
                 peptide_run.first = position;
@@ -1967,6 +2094,7 @@ pub const Iterator = struct {
         }
         self.next_id += position;
         if (generate and crowded.emit) crowded.decoy_firsts = try firsts.finish();
+        if (generate and crowded.keep) crowded.collisions = try by_target.finish();
     }
 
     noinline fn nextCrowdedBatch(self: *Iterator) !void {
@@ -2375,6 +2503,8 @@ const Distributor = struct {
         @memcpy(out[HEADER_BYTES..], residues);
     }
 };
+
+const Mode = enum { entries, count, peptides };
 
 const Run = struct {
     role: fasta.Side,
@@ -2909,6 +3039,7 @@ const CrowdedMass = struct {
     scratch: *spill.Scratch,
     tuning: Tuning,
     emit: bool,
+    keep: bool = false,
     written_before: u64,
     sorter: spill.Sorter,
     occurrences: spill.Spool,
@@ -2919,6 +3050,8 @@ const CrowdedMass = struct {
     names: ?spill.Sorted = null,
     decoy_order: ?spill.Sorted = null,
     decoy_firsts: ?spill.Sorted = null,
+    collisions: ?spill.Sorted = null,
+    collision_reader: ?spill.Reader = null,
     buffers: []u8,
     record: std.ArrayList(u8) = .empty,
     spreads: std.ArrayList(u8) = .empty,
@@ -2973,6 +3106,8 @@ const CrowdedMass = struct {
         if (self.decoy_run_reader) |*reader| reader.deinit();
         if (self.flag_reader) |*reader| reader.deinit();
         if (self.first_reader) |*reader| reader.deinit();
+        if (self.collision_reader) |*reader| reader.deinit();
+        if (self.collisions) |*sorted| sorted.deinit();
         self.disk.deinit();
         if (self.names) |*names| names.deinit();
         if (self.decoy_order) |*order| order.deinit();
@@ -3636,6 +3771,40 @@ fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inp
     return out.toOwnedSlice();
 }
 
+fn testPeptides(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
+    var scratch = spill.Scratch.init(allocator, std.testing.io, if (parent) |path| .{ .disk = path } else .memory);
+    defer scratch.deinit();
+    var built = try Space.initTuned(allocator, settings, &scratch, tuning);
+    defer built.deinit();
+    for (test_inputs) |input| {
+        var source = std.Io.Reader.fixed(input.text);
+        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, input.role);
+    }
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    var peptides = try built.peptides();
+    defer peptides.deinit();
+    while (try peptides.nextPeptide()) |found| {
+        try writer.print("{d} {s} {s} {d} {d} {d}", .{ found.mass, @tagName(found.side), found.residues, found.ends, @intFromBool(found.collision), found.count });
+        var each = found.occurrences;
+        while (try each.next()) |occurrence| try writer.print(" {d}:{d}-{d}", .{ occurrence.record, occurrence.start, occurrence.end });
+        try writer.writeByte('\n');
+    }
+    const counts = peptides.built;
+    try writer.print("{d} {d} {d} {d} {d}\n", .{ counts.occurrences, counts.peptidoforms, counts.targets, counts.decoys, counts.collisions });
+    if (parent != null) try std.testing.expectEqual(built.plan_counts.scratch_bytes + counts.scratch_bytes, scratch.written);
+    return out.toOwnedSlice();
+}
+
+fn expectSameCounts(entries: []const u8, peptides: []const u8) !void {
+    const entries_line = std.mem.trimEnd(u8, entries, "\n");
+    const peptides_line = std.mem.trimEnd(u8, peptides, "\n");
+    try std.testing.expectEqualStrings(entries_line[(std.mem.lastIndexOfScalar(u8, entries_line, '\n') orelse 0)..], peptides_line[(std.mem.lastIndexOfScalar(u8, peptides_line, '\n') orelse 0)..]);
+}
+
 fn expectTuningsAgree(settings: *const Definition, test_inputs: []const TestInput, tunings: []const Tuning) !void {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
@@ -3644,10 +3813,16 @@ fn expectTuningsAgree(settings: *const Definition, test_inputs: []const TestInpu
     defer allocator.free(parent);
     const expected = try testSpace(allocator, settings, test_inputs, null, .{});
     defer allocator.free(expected);
+    const expected_peptides = try testPeptides(allocator, settings, test_inputs, null, .{});
+    defer allocator.free(expected_peptides);
+    try expectSameCounts(expected, expected_peptides);
     for ([_]?[]const u8{ null, parent }) |place| for (tunings) |tuning| {
         const actual = try testSpace(allocator, settings, test_inputs, place, tuning);
         defer allocator.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
+        const actual_peptides = try testPeptides(allocator, settings, test_inputs, place, tuning);
+        defer allocator.free(actual_peptides);
+        try std.testing.expectEqualStrings(expected_peptides, actual_peptides);
     };
 }
 
@@ -3804,6 +3979,9 @@ test "[property] - [search space]: one exact peptide mass past a slice, sorted o
     const inputs_one = [_]TestInput{.{ .role = .target, .text = text }};
     const expected = try testSpace(allocator, &settings, &inputs_one, null, .{});
     defer allocator.free(expected);
+    const expected_peptides = try testPeptides(allocator, &settings, &inputs_one, null, .{});
+    defer allocator.free(expected_peptides);
+    try expectSameCounts(expected, expected_peptides);
     for ([_]Tuning{
         .{ .layout = .arena, .slice_bytes = 40 * 40 },
         .{ .slice_bytes = 40 * 40 },
@@ -3816,6 +3994,9 @@ test "[property] - [search space]: one exact peptide mass past a slice, sorted o
         const actual = try testSpace(allocator, &settings, &inputs_one, place, tuning);
         defer allocator.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
+        const actual_peptides = try testPeptides(allocator, &settings, &inputs_one, place, tuning);
+        defer allocator.free(actual_peptides);
+        try std.testing.expectEqualStrings(expected_peptides, actual_peptides);
     };
 }
 

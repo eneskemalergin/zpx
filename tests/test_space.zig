@@ -130,6 +130,14 @@ fn buildIn(allocator: std.mem.Allocator, settings: *const Definition, inputs: []
 
 const Protein = struct { role: InputRole, sequence: []const u8 };
 
+const PlainPeptide = struct {
+    role: Side,
+    residues: []const u8,
+    occurrences: std.ArrayList([3]usize) = .empty,
+    ends: u8 = 0,
+    forms: bool = false,
+};
+
 const Expected = struct {
     role: Side,
     text: []const u8,
@@ -139,7 +147,7 @@ const Expected = struct {
     target: ?[]const u8 = null,
 };
 
-fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declarations: []const definition.Declaration, proteins: []const Protein) !struct { entries: std.StringArrayHashMapUnmanaged(Expected), forms: u64, collisions: u64 } {
+fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declarations: []const definition.Declaration, proteins: []const Protein) !struct { entries: std.StringArrayHashMapUnmanaged(Expected), peptides: std.StringArrayHashMapUnmanaged(PlainPeptide), forms: u64, collisions: u64 } {
     var fixed: std.ArrayList(mods.Declaration) = .empty;
     var variable: std.ArrayList(mods.Declaration) = .empty;
     for (declarations) |declared| try (if (declared.kind == .fixed) &fixed else &variable).append(allocator, try mods.parseDeclaration(declared.text));
@@ -147,6 +155,8 @@ fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declara
     const standard = mass.Residues.standard();
     const residues = &standard;
     var entries: std.StringArrayHashMapUnmanaged(Expected) = .empty;
+    var peptides: std.StringArrayHashMapUnmanaged(PlainPeptide) = .empty;
+    const read_ends = settings.modifications.usesProteinEnds();
     var forms: u64 = 0;
     const window = settings.mass orelse mass.Window{};
     for (proteins, 0..) |protein, record| {
@@ -179,10 +189,17 @@ fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declara
                 if (!known) continue;
                 const max = window.max orelse std.math.maxInt(mass.Mass);
                 const protein_n = start == 0 or (initiator and start == 1);
+                const side: Side = if (protein.role == .decoy) .decoy else .target;
+                const peptide_key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(side), sequence[start..end] });
+                const peptide = try peptides.getOrPut(allocator, peptide_key);
+                if (!peptide.found_existing) peptide.value_ptr.* = .{ .role = side, .residues = sequence[start..end] };
+                try peptide.value_ptr.occurrences.append(allocator, .{ record, start, end });
+                peptide.value_ptr.ends |= @as(u8, 1) << @intCast(@as(u2, @intFromBool(protein_n and read_ends.n)) | @as(u2, @intFromBool(end == sequence.len and read_ends.c)) << 1);
                 for (try oracle.forms(allocator, residues, fixed.items, variable.items, limit, sequence[start..end], protein_n, end == sequence.len)) |found| {
                     if (found.mass <= 0 or found.mass < window.min or found.mass > max) continue;
                     forms += 1;
-                    const role: Side = if (protein.role == .decoy) .decoy else .target;
+                    peptide.value_ptr.forms = true;
+                    const role = side;
                     const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(role), found.text });
                     const slot = try entries.getOrPut(allocator, key);
                     if (!slot.found_existing) slot.value_ptr.* = .{ .role = role, .text = found.text, .residues = sequence[start..end], .mass = @intCast(found.mass) };
@@ -210,7 +227,7 @@ fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declara
     for (entries.values()) |entry| {
         if (entry.role == .decoy and target_residues.contains(try fold(allocator, entry.residues, policy))) collisions += 1;
     }
-    return .{ .entries = entries, .forms = forms, .collisions = collisions };
+    return .{ .entries = entries, .peptides = peptides, .forms = forms, .collisions = collisions };
 }
 
 fn fold(allocator: std.mem.Allocator, residues: []const u8, policy: overlap.Policy) ![]const u8 {
@@ -429,6 +446,146 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
         }
         const settings = try definition.init(fields, null);
         try expectMatchesOracle(allocator, &settings, declarations.items, inputs.items, try build(allocator, &settings, inputs.items));
+    }
+}
+
+const PeptideRow = struct { side: Side, residues: []const u8, mass: u64, ends: u8, collision: bool, occurrences: []const [3]usize };
+
+fn peptideRows(allocator: std.mem.Allocator, settings: *const Definition, inputs: []const Input, place: Place) !struct { rows: []PeptideRow, counts: space.Built } {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, try scratchPlace(allocator, &directory, place));
+    defer scratch.deinit();
+    var built = try space.Space.init(std.testing.allocator, settings, &scratch);
+    defer built.deinit();
+    for (inputs) |input| {
+        var source = std.Io.Reader.fixed(input.text);
+        var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
+        defer reader.deinit();
+        try built.add(&reader, input.role);
+    }
+    var peptides = try built.peptides();
+    defer peptides.deinit();
+    var rows: std.ArrayList(PeptideRow) = .empty;
+    while (try peptides.nextPeptide()) |found| {
+        const occurrences = try allocator.alloc([3]usize, found.count);
+        var each = found.occurrences;
+        for (occurrences) |*slot| {
+            const occurrence = (try each.next()).?;
+            slot.* = .{ occurrence.record, occurrence.start, occurrence.end };
+        }
+        try std.testing.expectEqual(null, try each.next());
+        try rows.append(allocator, .{ .side = found.side, .residues = try allocator.dupe(u8, found.residues), .mass = found.mass, .ends = found.ends, .collision = found.collision, .occurrences = occurrences });
+    }
+    return .{ .rows = rows.items, .counts = peptides.built };
+}
+
+fn expectPeptidesMatchOracle(allocator: std.mem.Allocator, settings: *const Definition, declarations: []const definition.Declaration, inputs: []const Input, counts: space.Built) !void {
+    const proteins = try proteinsOf(allocator, inputs);
+    const plain = try plainSpace(allocator, settings, declarations, proteins);
+    const policy = settings.identity orelse space.DEFAULT_IDENTITY;
+    const generate = (settings.decoys orelse space.DEFAULT_DECOYS).method == .@"enzyme-reverse";
+    var targets: std.StringHashMapUnmanaged(void) = .empty;
+    var expected: std.ArrayList(PlainPeptide) = .empty;
+    for (plain.peptides.values()) |peptide| {
+        if (!peptide.forms) continue;
+        try expected.append(allocator, peptide);
+        if (peptide.role == .target) try targets.put(allocator, try fold(allocator, peptide.residues, policy), {});
+    }
+    const table = try settings.modifications.residues();
+    for ([_]Place{ .disk, .memory }) |place| {
+        const found = try peptideRows(allocator, settings, inputs, place);
+        try std.testing.expectEqual(expected.items.len, found.rows.len);
+        inline for (.{ "records", "residues", "occurrences", "skipped", "rejected", "peptidoforms", "targets", "decoys", "collisions" }) |name| {
+            try std.testing.expectEqual(@field(counts, name), @field(found.counts, name));
+        }
+        var previous: ?PeptideRow = null;
+        for (found.rows) |row| {
+            const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(row.side), row.residues });
+            const want = plain.peptides.get(key) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(want.forms);
+            var base: u64 = mass.WATER;
+            for (row.residues) |letter| base += table.of(letter);
+            try std.testing.expectEqual(base, row.mass);
+            try std.testing.expectEqual(want.ends, row.ends);
+            try std.testing.expectEqualSlices([3]usize, want.occurrences.items, row.occurrences);
+            const collides = if (row.side == .decoy)
+                targets.contains(try fold(allocator, row.residues, policy))
+            else if (generate) blk: {
+                const reversed = try reverseForm(allocator, row.residues, decoy.cleavageOf(settings.rule.rule).?.side);
+                break :blk targets.contains(try fold(allocator, reversed.residues, policy));
+            } else false;
+            try std.testing.expectEqual(collides, row.collision);
+            if (previous) |before| {
+                try std.testing.expect(before.mass <= row.mass);
+                if (before.mass == row.mass) {
+                    try std.testing.expect(@intFromEnum(before.side) <= @intFromEnum(row.side));
+                    if (before.side == row.side) try std.testing.expect(orderPeptides(before.residues, row.residues) == .lt);
+                }
+            }
+            previous = row;
+        }
+    }
+}
+
+test "[property] - [search space]: peptide rows are the plain construction's distinct peptides, with every occurrence, end, and collision" {
+    var prng = std.Random.DefaultPrng.init(0x9e97);
+    const random = prng.random();
+    const alphabet = "MSTYKRPQNCEDGAIL";
+    for (0..300) |trial| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+
+        var plan = mods.Plan{};
+        var declarations: std.ArrayList(definition.Declaration) = .empty;
+        for (POOL) |entry| {
+            if (random.uintLessThan(u8, 3) != 0) continue;
+            plan.add(entry[0], entry[1]) catch continue;
+            try declarations.append(allocator, .{ .kind = entry[0], .text = entry[1] });
+        }
+        const max_variable: ?usize = if (plan.hasVariable()) random.uintLessThan(usize, 4) else null;
+        const decoy_input = trial % 5 == 0;
+        var inputs: std.ArrayList(Input) = .empty;
+        for (0..1 + random.uintLessThan(usize, 3)) |index| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..1 + random.uintLessThan(usize, 3)) |record| {
+                try text.print(allocator, ">p{d}_{d}\n", .{ index, record });
+                for (0..random.uintLessThan(usize, 13)) |_| {
+                    const letter = if (random.uintLessThan(u8, 40) == 0) 'X' else alphabet[random.uintLessThan(usize, alphabet.len)];
+                    try text.append(allocator, letter);
+                }
+                if (random.boolean()) try text.appendSlice(allocator, "AIKSLR");
+                try text.append(allocator, '\n');
+            }
+            const role: InputRole = if (index == 0) .target else if (decoy_input and index == 1) .decoy else if (random.boolean()) .contaminant else .entrapment;
+            try inputs.append(allocator, .{ .role = role, .text = text.items });
+        }
+        const specificity: digest.Specificity = switch (random.uintLessThan(u8, 3)) {
+            0 => .full,
+            1 => .semi,
+            else => .none,
+        };
+        const min_len = 1 + random.uintLessThan(usize, 3);
+        var fields = definition.Fields{
+            .rule = try rules.resolve(PROFILES[random.uintLessThan(usize, PROFILES.len)]),
+            .specificity = specificity,
+            .missed = random.uintLessThan(usize, 3),
+            .length = .{ .min = min_len, .max = if (random.boolean()) null else min_len + random.uintLessThan(usize, 8) },
+            .initiator_met = random.boolean(),
+            .modifications = declarations.items,
+            .max_variable = max_variable,
+            .decoys = .{ .method = if (decoy_input) .none else .@"enzyme-reverse" },
+            .identity = if (random.boolean()) .il else .exact,
+        };
+        if (specificity == .none) fields.missed = null;
+        if (random.uintLessThan(u8, 3) == 0) {
+            const low = (300 + random.uintLessThan(u64, 900)) * mass.PER_DALTON;
+            fields.mass = .{ .min = low, .max = low + random.uintLessThan(u64, 1500) * mass.PER_DALTON };
+        }
+        const settings = try definition.init(fields, null);
+        const counted = try build(allocator, &settings, inputs.items);
+        try expectPeptidesMatchOracle(allocator, &settings, declarations.items, inputs.items, counted.counts);
     }
 }
 
