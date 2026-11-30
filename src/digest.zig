@@ -1296,34 +1296,32 @@ const FormWriter = struct {
         self.head_len = 0;
     }
 
-    inline fn writeHead(self: *FormWriter) !void {
+    // The record's and the span's fields, rendered once per span; false when they outgrow the buffer.
+    inline fn fillHead(self: *FormWriter) bool {
+        if (self.head_len != 0) return true;
         const numbers = [_]usize{ self.span.start, self.span.end, self.span.missed };
         var needed = self.ordinal.len + self.identifier.len + 1;
         for (numbers) |value| needed += tsv.decimalLength(value) + 1;
-        if (needed > self.head_buffer.len) {
-            @branchHint(.unlikely);
-            try self.writer.writeAll(self.ordinal.slice());
-            try self.writer.writeAll(self.identifier);
-            try self.writer.writeByte('\t');
-            for (numbers) |value| try self.writer.print("{d}\t", .{value});
-            return;
+        if (needed > self.head_buffer.len) return false;
+        var at = tsv.put(&self.head_buffer, 0, self.ordinal.slice());
+        at = tsv.put(&self.head_buffer, at, self.identifier);
+        self.head_buffer[at] = '\t';
+        at += 1;
+        for (numbers) |value| {
+            at = tsv.putDecimal(&self.head_buffer, at, value);
+            self.head_buffer[at] = '\t';
+            at += 1;
         }
-        if (self.head_len == 0) {
-            var at: usize = 0;
-            for ([_][]const u8{ self.ordinal.slice(), self.identifier, "\t" }) |part| {
-                @memcpy(self.head_buffer[at..][0..part.len], part);
-                at += part.len;
-            }
-            for (numbers) |value| {
-                const digits = tsv.decimalLength(value);
-                tsv.writeDecimal(self.head_buffer[at..][0..digits], value);
-                at += digits;
-                self.head_buffer[at] = '\t';
-                at += 1;
-            }
-            self.head_len = at;
-        }
-        try self.writer.writeAll(self.head_buffer[0..self.head_len]);
+        self.head_len = at;
+        return true;
+    }
+
+    inline fn writeHead(self: *FormWriter) !void {
+        if (self.fillHead()) return self.writer.writeAll(self.head_buffer[0..self.head_len]);
+        try self.writer.writeAll(self.ordinal.slice());
+        try self.writer.writeAll(self.identifier);
+        try self.writer.writeByte('\t');
+        for ([_]usize{ self.span.start, self.span.end, self.span.missed }) |value| try self.writer.print("{d}\t", .{value});
     }
 
     pub inline fn form(self: *FormWriter, placer: *mods.Placer, delta: mass.Delta) !void {
@@ -1335,6 +1333,20 @@ const FormWriter = struct {
             @branchHint(.unlikely);
             try writeTableHead(self.writer, self.set, header);
             self.wrote_header = true;
+        }
+        if (self.fillHead()) {
+            const bound = self.head_len + placer.formBound() + "\t".len + mass.MAX_DALTONS_TEXT + "\n".len;
+            if (bound <= self.writer.buffer.len) {
+                const out = try self.writer.writableSliceGreedy(bound);
+                var at = tsv.put(out, 0, self.head_buffer[0..self.head_len]);
+                at += placer.renderForm(out[at..]);
+                out[at] = '\t';
+                at += 1;
+                at += mass.renderDaltons(@intCast(total), out[at..]);
+                out[at] = '\n';
+                self.writer.advance(at + 1);
+                return;
+            }
         }
         try self.writeHead();
         try placer.writeForm(self.writer);

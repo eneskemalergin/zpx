@@ -1296,12 +1296,27 @@ pub const Placer = struct {
     }
 
     pub inline fn writeForm(self: *const Placer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.renderTo(writer);
+    }
+
+    pub fn formBound(self: *const Placer) usize {
+        return peptidoformBound(self.plan, self.span.end - self.span.start);
+    }
+
+    pub inline fn renderForm(self: *const Placer, out: []u8) usize {
+        std.debug.assert(out.len >= self.formBound());
+        var sink = SliceSink{ .out = out };
+        self.renderTo(&sink) catch unreachable;
+        return sink.at;
+    }
+
+    inline fn renderTo(self: *const Placer, sink: anytype) !void {
         const marks = &self.current;
         const span = self.span;
         const peptide = self.sequence[span.start..span.end];
-        if (self.alone) return render(writer, self.plan, peptide, marks, FixedScan{ .plan = self.plan, .residues = peptide });
+        if (self.alone) return render(sink, self.plan, peptide, marks, FixedScan{ .plan = self.plan, .residues = peptide });
         const fixed = if (self.plan.fixed_letter_count == 0) &.{} else self.fixed_marks.items[self.fixed_prefix.items[span.start]..self.fixed_prefix.items[span.end]];
-        return render(writer, self.plan, peptide, marks, FixedList{ .marks = fixed, .start = span.start });
+        return render(sink, self.plan, peptide, marks, FixedList{ .marks = fixed, .start = span.start });
     }
 };
 
