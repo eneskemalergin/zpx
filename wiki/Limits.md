@@ -10,6 +10,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Inputs read from standard input (`-`)  | 1                           |
 | Records in one input                   | 2^32 - 1                    |
 | Records kept by one `space` job        | 2^32 - 1                    |
+| Peptides or repeats in a `space` file  | 2^32 - 1 each               |
 | Records in one peptide section         | 2^40                        |
 | Residues held by `space --in-memory`   | 2^32 - 1                    |
 | Bytes in one input to `check`          | 2^48                        |
@@ -22,6 +23,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 - A record past the 2^32 - 1 of one input stops the job with `limit.records`.
 - `space` refuses a peptide longer than 65,534 residues only among the peptides `--length` and `--mass` admit, so a bound such as `--length 7:50` or `--mass 0:1000` avoids it.
 - A `space` job counts the records it keeps: those `--ambiguity reject` leaves out do not count.
+- A `space --format mzpithos` file holds one row per distinct peptide and one repeat per occurrence after a peptide's first; passing any of these limits stops the job with `limit.space-size` before the file replaces `--output`.
 - A peptide section is what `decoy --overlap` and `check --definition` count; its records include the decoys and entrapment proteins `decoy` writes.
 - The mass of one protein, its residues and one water, summed when a job needs masses, ends near 1.8 × 10^10 Da: one record of 90 million W passes `digest --mass`, and one of 100 million fails with `input.protein-mass`. `space` always sums masses.
 - Spaces and tabs at either end of a sequence line, and a carriage return before its line feed, are dropped. Any other byte in a sequence line that is not a letter fails the job, except in `check`, which logs it, drops it, and reads on ([Checking a database](Checking-a-Database#malformed-records)).
@@ -91,4 +93,4 @@ records=1	residues=31	sites=4	occurrences=5
 
 zpx ends at the neutral peptide and its mass. It does not read spectra, compute charge states, m/z, or fragment ions, build a fragment index, score matches, estimate false discovery rates, infer proteins, or quantify. Those belong to the search engine.
 
-It does not yet map a list of peptides back to their proteins: the search space gives how many proteins hold each peptide, and the first of them, not the whole list. It is tested on x86-64 Linux only.
+It does not yet map a list of peptides back to their proteins: the search space table gives how many proteins hold each peptide, and the first of them; only its file holds the whole list. It is tested on x86-64 Linux only.

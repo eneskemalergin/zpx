@@ -1503,15 +1503,68 @@ test "[integration] - [search space job]: each format through the call writes th
         try std.testing.expectEqualStrings(command_output, job.output);
         switch (job.summary) {
             .plan => |planned| {
-                try std.testing.expectEqual(space.Format.plan, format);
+                try std.testing.expect(format == .plan);
                 try std.testing.expectEqual([2]u64{ 4, 7 }, .{ planned.records, planned.peptidoforms });
             },
             .built => |totals| {
                 try std.testing.expect(format != .plan);
                 try std.testing.expectEqual([4]u64{ 4, 5, 5, 4 }, .{ totals.records, totals.targets, totals.decoys, totals.collisions });
             },
+            .file => return error.TestUnexpectedResult,
         }
     }
+}
+
+test "[integration] - [search space job]: the space file through the call is the command's file, with its identity, counts, and inputs by content" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    const job_inputs = try streams.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
+    var scratch = spill.Scratch.init(allocator, io, .memory);
+    defer scratch.deinit();
+    var bytes: zpx_mzpithos.Bytes = .empty;
+    defer bytes.deinit(allocator);
+    var failure: Failure = .{};
+    const job = try runJob(allocator, .{ .inputs = &job_inputs, .definition = &set, .format = .{ .mzpithos = .{ .memory = &bytes } }, .scratch = &scratch }, &failure);
+    defer allocator.free(job.output);
+    try std.testing.expectEqualStrings("", job.output);
+
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const dir = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const path = try std.fs.path.join(allocator, &.{ dir, "space.mzpithos" });
+    defer allocator.free(path);
+    const command_output = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", path });
+    defer allocator.free(command_output);
+    try std.testing.expectEqualStrings("", command_output);
+
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    var reader = try space.FileReader.openPath(allocator, io, path, &diagnostic);
+    defer reader.deinit();
+    try std.testing.expectEqualSlices(u8, bytes.items, reader.frame.bytes);
+    try std.testing.expectEqual(job.summary.file.identity, reader.frame.identity);
+    try std.testing.expectEqual(job.summary.file.built, reader.counts);
+    try std.testing.expectEqual([4]u64{ 4, 5, 5, 4 }, .{ reader.counts.records, reader.counts.targets, reader.counts.decoys, reader.counts.collisions });
+    const input_text = try std.Io.Dir.cwd().readFileAlloc(io, "tests/data/digest.fa", allocator, .unlimited);
+    defer allocator.free(input_text);
+    try std.testing.expectEqualSlices(u64, &.{input_text.len}, reader.input_sizes);
+    try std.testing.expectEqualSlices(u64, &.{std.hash.XxHash3.hash(0, input_text)}, reader.input_hashes);
+}
+
+test "[failure] - [search space job]: a space file write that fails gives the system's cause" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = spill.Scratch.init(allocator, io, .memory);
+    defer scratch.deinit();
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    const job_inputs = try streams.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
+    const read_only = try std.Io.Dir.cwd().openFile(io, "tests/data/digest.fa", .{});
+    defer read_only.close(io);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var failure: Failure = .{};
+    try std.testing.expectError(error.WriteFailed, space.run(allocator, io, .{ .inputs = &job_inputs, .definition = &set, .format = .{ .mzpithos = .{ .file = .{ .file = read_only, .io = io } } }, .scratch = &scratch }, &discard.writer, &failure));
+    try std.testing.expectEqual(@as(?anyerror, error.NotOpenForWriting), failure.cause);
 }
 
 test "[failure] - [search space job]: refuses stated settings, standard input twice, and a decoy input with decoys before reading, and names the record a mass overflow stops at" {

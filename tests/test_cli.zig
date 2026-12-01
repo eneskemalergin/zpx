@@ -160,6 +160,10 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "digest", "%seq.fa", "--digets", "trypsin" }, .status = .usage, .stderr = "zpx: usage error: unknown option --digets; did you mean --digest? [usage.unknown-option]\n" },
         .{ .args = &.{ "decoy", "%seq.fa", "--method", "shuffle", "--digest", "trypsin" }, .status = .usage, .stderr = "zpx: usage error: --method shuffle takes no rule; got --digest [usage.not-applicable]\n" },
         .{ .args = &.{ "space", "%seq.fa", "--definition", "tests/data/space-definition-decoys.json", "--decoys", "none" }, .status = .usage, .stderr = "zpx: usage error: --decoys given, and the definition file states it [usage.conflict]\n" },
+        .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--format", "mzpithos" }, .status = .usage, .stderr = "zpx: usage error: --format mzpithos needs --output [usage.needs]\n" },
+        .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--output", "%space.mzpithos" }, .status = .usage, .stderr = "zpx: usage error: --output applies only to --format mzpithos [usage.not-applicable]\n" },
+        .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", "-" }, .status = .usage, .stderr = "zpx: usage error: --output needs a regular file or a path that names nothing yet; got - [usage.output]\n" },
+        .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", "tests/data" }, .status = .usage, .stderr = "zpx: usage error: --output needs a regular file or a path that names nothing yet; got tests/data [usage.output]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--format", "bogus" }, .status = .usage, .stderr = "zpx: --format bogus: settings error: expected tsv, fasta, count, or forms [settings.choice]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--missed", "two" }, .status = .usage, .stderr = "zpx: --missed two: settings error: expected a non-negative integer [settings.number]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "9", "--format", "count" }, .status = .usage, .stderr = "zpx: --max-variable 9: settings error: expected 0 to 5 [settings.range]\n" },
@@ -212,6 +216,8 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "digest", "%missing.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %missing.fa: system error: cannot open: no such file [system.open]\n" },
         .{ .args = &.{ "digest", "tests/data", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: tests/data: system error: read failed: is a directory [system.read]\n" },
         .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--report", "%missing/report.json" }, .status = .failure, .stderr = "zpx: %missing/report.json: system error: cannot write the report: no such file [system.write]\n" },
+        .{ .args = &.{ "space", "tests/data/digest.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", "%missing/space.mzpithos" }, .status = .failure, .stderr = "zpx: %missing/space.mzpithos: system error: cannot write the output: no such file [system.write]\n" },
+        .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", "%space.mzpithos" }, .status = .failure, .stderr = "zpx: %seq.fa:5:3: input error: byte '1' is not a residue, in record 2 (P2) [input.sequence-byte]\n" },
     };
     for (cases) |case| {
         var args: [16][]const u8 = undefined;
@@ -380,6 +386,83 @@ test "[cli] - [decoy]: a report to a device or through a link is written in plac
     var buffer: [64]u8 = undefined;
     const target = buffer[0..try directory.dir.readLink(std.testing.io, "link.json", &buffer)];
     try std.testing.expectEqualStrings("target.json", target);
+}
+
+test "[cli] - [space]: a space file replaces its path only when the build succeeds, and leaves no other file" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "bad.fa", .data = ">P1\nMK\n>P2\nMS1GK\n" });
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "space.mzpithos", .data = "kept\n" });
+    const dir = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    const bad = try std.fs.path.join(allocator, &.{ dir, "bad.fa" });
+    defer allocator.free(bad);
+    const kept = try std.fs.path.join(allocator, &.{ dir, "space.mzpithos" });
+    defer allocator.free(kept);
+    const absent = try std.fs.path.join(allocator, &.{ dir, "absent.mzpithos" });
+    defer allocator.free(absent);
+    for ([_][]const u8{ kept, absent }) |path| {
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [512]u8 = undefined;
+        const failed = try runForTest(&.{ "space", bad, "--digest", "trypsin", "--format", "mzpithos", "--output", path }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, failed.exit_code);
+        try std.testing.expectEqualStrings("", failed.stdout);
+    }
+    const text = try directory.dir.readFileAlloc(std.testing.io, "space.mzpithos", allocator, .limited(64));
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("kept\n", text);
+    try expectNames(&directory.dir, &.{ "bad.fa", "space.mzpithos" });
+
+    var stdout_buffer: [256]u8 = undefined;
+    var stderr_buffer: [512]u8 = undefined;
+    const built = try runForTest(&.{ "space", "tests/data/digest.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", kept }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, built.exit_code);
+    try std.testing.expectEqualStrings("", built.stdout);
+    try std.testing.expectEqualStrings("", built.stderr);
+    var diagnostic: zpx.mzpithos.Diagnostic = .{};
+    var reader = try zpx.space.FileReader.openPath(allocator, std.testing.io, kept, &diagnostic);
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(u64, 4), reader.counts.records);
+    try expectNames(&directory.dir, &.{ "bad.fa", "space.mzpithos" });
+}
+
+test "[cli] - [space]: a space file to a device or through a link is refused before the build, leaving both as they were" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "target.mzpithos", .data = "kept\n" });
+    try directory.dir.symLink(std.testing.io, "target.mzpithos", "link.mzpithos", .{});
+    const dir = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    const link = try std.fs.path.join(allocator, &.{ dir, "link.mzpithos" });
+    defer allocator.free(link);
+    for ([_][]const u8{ "/dev/null", link }) |path| {
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [512]u8 = undefined;
+        const result = try runForTest(&.{ "space", "tests/data/digest.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", path }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+        try std.testing.expect(std.mem.endsWith(u8, result.stderr, "[usage.output]\n"));
+    }
+    const text = try directory.dir.readFileAlloc(std.testing.io, "target.mzpithos", allocator, .limited(64));
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("kept\n", text);
+    var buffer: [64]u8 = undefined;
+    const target = buffer[0..try directory.dir.readLink(std.testing.io, "link.mzpithos", &buffer)];
+    try std.testing.expectEqualStrings("target.mzpithos", target);
+}
+
+fn expectNames(dir: *const std.Io.Dir, expected: []const []const u8) !void {
+    var entries = dir.iterate();
+    var names: usize = 0;
+    while (try entries.next(std.testing.io)) |entry| {
+        var found = false;
+        for (expected) |name| found = found or std.mem.eql(u8, entry.name, name);
+        if (!found) std.debug.print("unexpected file {s}\n", .{entry.name});
+        try std.testing.expect(found);
+        names += 1;
+    }
+    try std.testing.expectEqual(expected.len, names);
 }
 
 test "[cli] - [decoy]: --report and --overlap write the library's records and report" {

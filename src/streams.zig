@@ -16,7 +16,8 @@
 //! - Outputs: a file a job writes besides standard output (`Output`). A path that names a regular
 //!   file, or nothing yet, is written under a temporary name in its directory and replaces the
 //!   path only when `publish` is called, so a failed job leaves the path as it was; a device, a
-//!   pipe, or a symbolic link is written in place, as `/dev/stdout` must be.
+//!   pipe, or a symbolic link is written in place, as `/dev/stdout` must be. `createWhole` refuses
+//!   any path but a regular file or nothing yet, for a file written out of order.
 
 const std = @import("std");
 
@@ -269,6 +270,14 @@ pub const Output = struct {
             return .{ .file = whole.file, .whole = whole };
         }
         return .{ .file = try std.Io.Dir.cwd().createFile(io, path, .{}), .whole = null };
+    }
+
+    pub fn createWhole(io: std.Io, path: []const u8) (std.Io.Dir.CreateFileAtomicError || std.Io.Dir.StatFileError || error{NotRegularFile})!Output {
+        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |found| {
+            if (found.kind != .file) return error.NotRegularFile;
+        } else |err| if (err != error.FileNotFound) return err;
+        const whole = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+        return .{ .file = whole.file, .whole = whole };
     }
 
     pub fn publish(self: *Output, io: std.Io) std.Io.File.Atomic.ReplaceError!void {

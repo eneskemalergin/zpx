@@ -34,8 +34,9 @@
 //!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
-//! line; it returns the plan's or the build's counts, and when it stops at a record names it in
-//! its `Failure`.
+//! line, or the space file to the sink its format holds, each input hashed as it is read; it
+//! returns the plan's or the build's counts, or the file's with its identity. When it stops at a
+//! record it names it in its `Failure`, and when a file write fails, the system's cause.
 
 const std = @import("std");
 
@@ -3452,7 +3453,14 @@ const WIDE_KEY = std.math.maxInt(u64);
 
 // --- The space job ---
 
-pub const Format = enum { tsv, count, plan };
+pub const Format = union(enum) {
+    tsv,
+    count,
+    plan,
+    mzpithos: mzpithos.Sink,
+
+    pub const Name = std.meta.Tag(Format);
+};
 
 pub const Request = struct {
     inputs: *const streams.Inputs,
@@ -3463,7 +3471,7 @@ pub const Request = struct {
     scratch: *spill.Scratch,
 };
 
-pub const Summary = union(enum) { plan: Plan, built: Built };
+pub const Summary = union(enum) { plan: Plan, built: Built, file: Written };
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
     return runJob(allocator, io, request, writer, failure) catch |err| {
@@ -3486,13 +3494,21 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     }
     var built = try Space.init(allocator, &set, request.scratch);
     defer built.deinit();
+    var file: ?FileWriter = null;
+    defer if (file) |*started| started.deinit();
+    errdefer if (file) |*started| if (started.cause) |cause| {
+        failure.* = .{ .cause = cause };
+    };
+    if (request.format == .mzpithos) file = try FileWriter.init(allocator, request.format.mzpithos, request.scratch, &set);
+    if (file) |*started| built.file = started;
     for (job_inputs.items(), 0..) |input, index| {
-        var opened = try streams.open(allocator, io, job_inputs, index, .strict, null, failure);
+        var opened = try if (file == null) streams.open(allocator, io, job_inputs, index, .strict, null, failure) else streams.openDigested(allocator, io, job_inputs, index, .strict, failure);
         defer opened.deinit();
         built.add(&opened.reader, input.role) catch |err| {
             failure.* = opened.stopped(err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.SpaceTooLarge or err == error.PeptideTooLong);
             return err;
         };
+        if (built.file) |started| try started.input(input.role, opened.digest() orelse return error.PlanMismatch);
     }
     return writeOutput(&built, request.format, writer) catch |err| {
         if (built.stopped) |index| {
@@ -3504,6 +3520,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
 }
 
 fn writeOutput(built: *Space, format: Format, writer: *std.Io.Writer) !Summary {
+    if (built.file) |file| return .{ .file = try built.writeFile(file) };
     if (format == .plan) {
         const planned = try built.plan();
         try writeCounts(writer, planned, built.definition);

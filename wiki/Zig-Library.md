@@ -201,7 +201,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 
 - **Reading**
   - `fasta`: the protein reader, strict or lenient, and the record writer; the roles inputs are declared with; the alphabet, residue sets, and I read as L.
-  - `streams`: a job's inputs in reading order, and opening one as a reader, standard input included.
+  - `streams`: a job's inputs in reading order, and opening one as a reader, standard input included; mapping a file read-only; an output written under a temporary name that replaces a regular file or a new path when the job succeeds.
 - **Rules and digestion**
   - `rules`: the profile catalog, custom rules, rule files, and a protein's cleavage sites; the bonds that exactly one of two rules cuts; and the `rules` job: the catalog listing and the explanation of one rule.
   - `digest`: the spans of a protein under a digest's limits, and the digest job.
@@ -215,7 +215,8 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - **Whole-database jobs**
   - `overlap`: when two peptides are one, and their canonical order; what the decoy and check reports compare across a whole job.
   - `check`: the check job.
-  - `space`: the search space.
+  - `space`: the search space, and its file: `FileWriter` writes it during the build, and `FileReader` maps it and answers mass windows, peptides, occurrences, proteins, and decoys.
+  - `mzpithos`: the mzPithos file frame, version 0: a file written section by section, and opened with every check the format sets.
   - `spill`: sorting, spooling, and grouping, with runs in a scratch directory or in memory.
 - **Failures**
   - `failure`: every failure a job can end with, as a code, a fault, and a text; and the `Failure` a job fills where it stops, which `write` prints as the command line does.
