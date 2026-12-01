@@ -11,6 +11,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Records in one input                   | 2^32 - 1                    |
 | Records kept by one `space` job        | 2^32 - 1                    |
 | Peptides or repeats in a `space` file  | 2^32 - 1 each               |
+| Forms of one peptide in a `space` file | 2^32 - 1                    |
 | Records in one peptide section         | 2^40                        |
 | Residues held by `space --in-memory`   | 2^32 - 1                    |
 | Bytes in one input to `check`          | 2^48                        |

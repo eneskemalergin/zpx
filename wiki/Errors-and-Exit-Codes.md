@@ -633,7 +633,7 @@ Status 1. A record is too long for the field that holds it. The checks are the l
 
 ### `limit.space-size`
 
-Status 1. A total in `space` passed 2^32 - 1: the stored proteins, or the residues and identifier bytes it holds, or in `--format mzpithos` the file's peptides or repeated occurrences (`src/space.zig`). Split the input.
+Status 1. A total in `space` passed 2^32 - 1: the stored proteins, or the residues and identifier bytes it holds, or in `--format mzpithos` the file's peptides, repeated occurrences, or forms of one peptide (`src/space.zig`). Split the input.
 
 ### `limit.sort-record`
 

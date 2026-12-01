@@ -274,10 +274,10 @@ A search that runs many times on one space should not build it each time. `--for
 $ zpx space two.fasta --digest trypsin --length 3: --format mzpithos --output two.mzpithos; echo $?
 0
 $ wc -c < two.mzpithos
-3168
+3808
 ```
 
-The file holds peptides, not peptidoforms: each distinct peptide with its mass, the protein ends its occurrences take, whether its decoy collides, the roles that hold it, and every occurrence; the proteins and their identifiers; each input's role, size, and XXH3-64 hash; the counts of `--format count`; and the set definition. Decoys and modified forms are worked out from the definition when the file is read, so modifications do not make it larger: with `--variable '[Phospho]@S,T' --max-variable 2`, the same two proteins give 8 targets instead of 5, and the same 3,168 bytes. The zpx library maps the file read-only, so processes that read one file share one copy of it. [Output reference](Output-Reference#space) lists its sections.
+The file holds peptides, not peptidoforms: each distinct peptide with its mass, the protein ends its occurrences take, whether its decoy collides, the roles that hold it, its missed cleavages, how many of its residues each variable modification may take, and every occurrence; the proteins with their identifiers and descriptions; each input's role, size, and XXH3-64 hash; the counts of `--format count`; and the set definition. Decoys and modified forms are worked out from the definition when the file is read, so the forms add nothing to it: with `--variable '[Phospho]@S,T' --max-variable 2`, the same two proteins give 8 targets instead of 5, and 3,872 bytes, 64 more than without it: the one byte a peptide that counts its S and T, padded to 64. The zpx library maps the file read-only, so processes that read one file share one copy of it. [Output reference](Output-Reference#space) lists its sections.
 
 Inputs are named by their bytes, not their paths, so the same proteins and settings give the same file from a path or from standard input:
 
