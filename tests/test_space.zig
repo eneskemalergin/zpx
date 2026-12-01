@@ -996,6 +996,27 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
         while (end < built.rows.len and built.rows[end].mass <= high) end += 1;
         try std.testing.expectEqual(start, window.start);
         try std.testing.expectEqual(end, window.end);
+        var candidates = space.FileCandidates.init(&reader, low, high);
+        for (start..end) |index| {
+            const want = try reader.row(index);
+            const target = (try candidates.next()) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(index, target.row);
+            try std.testing.expect(!target.decoy);
+            try std.testing.expectEqualStrings(want.residues, target.residues);
+            try std.testing.expectEqual(want.mass, target.mass);
+            try std.testing.expectEqual(want.missed, target.missed);
+            try std.testing.expectEqualSlices(u8, want.sites, target.sites);
+            try std.testing.expectEqual(want.ends, target.ends);
+            try std.testing.expectEqual(want.collision, target.collision);
+            if (!generate or want.sources.contains(.decoy)) continue;
+            const decoy_side = (try candidates.next()) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(index, decoy_side.row);
+            try std.testing.expect(decoy_side.decoy);
+            const reversed = try reverseForm(allocator, want.residues, decoy.cleavageOf(settings.rule.rule).?.side);
+            try std.testing.expectEqualStrings(reversed.residues, decoy_side.residues);
+            try std.testing.expectEqual(want.collision, decoy_side.collision);
+        }
+        try std.testing.expectEqual(null, try candidates.next());
     }
 }
 
@@ -1126,6 +1147,27 @@ test "[property] - [space file]: the table and the count line rendered from the 
             try table_entries.append(allocator, kept);
         }
         try expectPeptidoformsInMassOrder(allocator, &reader, table_entries.items);
+        var single = try space.FileEntries.init(allocator, io, &reader, .{ .start = 0, .end = 0 });
+        defer single.deinit();
+        for (0..reader.rowCount()) |row| {
+            single.seek(.{ .start = row, .end = row + 1 });
+            var at: usize = 0;
+            while (try single.next()) |entry| {
+                while (at < table_entries.items.len and table_entries.items[at].row != row) at += 1;
+                const want = if (at < table_entries.items.len) table_entries.items[at] else return error.TestUnexpectedResult;
+                at += 1;
+                try std.testing.expectEqual(want.role, entry.role);
+                try std.testing.expectEqualStrings(want.residues, entry.residues);
+                try std.testing.expectEqual(std.math.Order.eq, mods.Placement.order(&want.placement, &entry.placement));
+                try std.testing.expectEqual(want.mass, entry.mass);
+                try std.testing.expectEqual(want.rank, entry.rank);
+                try std.testing.expectEqual(want.collision, entry.collision);
+                if (row % 2 == 1) break;
+            }
+            if (row % 2 == 1) continue;
+            while (at < table_entries.items.len and table_entries.items[at].row != row) at += 1;
+            try std.testing.expectEqual(table_entries.items.len, at);
+        }
     }
 }
 
@@ -1198,6 +1240,7 @@ test "[integration] - [space file]: a form held only at protein ends counts only
         const acetylated = std.mem.indexOf(u8, table, "\t[Acetyl]-AIK\t").?;
         const fields = table[acetylated..][0..std.mem.indexOfScalar(u8, table[acetylated..], '\n').?];
         try std.testing.expect(std.mem.indexOf(u8, fields, if (initiator_met) "\t2\t2\ttarget\t" else "\t1\t1\ttarget\t") != null);
+        try std.testing.expectEqual(@as(?u16, 1), reader.accession(.variable(0)));
     }
 }
 
@@ -1374,6 +1417,37 @@ test "[failure] - [space file]: open and use refuse a damaged file, naming its s
     var writer = try zpx_mzpithos.Writer.init(allocator, .{ .memory = &other }, .{ .kind = "zpx.other", .kind_version = 1, .section_count = 0 });
     _ = try writer.finish();
     try std.testing.expectError(error.NotSpaceFile, space.FileReader.open(allocator, other.items, &diagnostic));
+}
+
+test "[failure] - [space file]: a row longer than a peptide may be is refused, never read past" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    var filled = settings;
+    try filled.fill(space.DEFAULT_DECOYS, space.DEFAULT_IDENTITY);
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(allocator, ">long\n");
+    for (0..8750) |_| try text.appendSlice(allocator, "AAAAAAAK");
+    try text.append(allocator, '\n');
+    const inputs = [_]Input{.{ .role = .target, .text = text.items }};
+    const good = try spaceFile(allocator, &filled, &inputs, null);
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    var opened = try space.FileReader.open(allocator, good, &diagnostic);
+    const lengths = opened.frame.find("peptide.length").?;
+    const lengths_at = opened.frame.entry(lengths).offset;
+    const row_mass = opened.masses[0];
+    try std.testing.expectEqual(@as(u32, 0), opened.starts[0]);
+    opened.deinit();
+    const copy = try allocator.alignedAlloc(u8, .fromByteUnits(zpx_mzpithos.SMALL_ALIGN), good.len);
+    @memcpy(copy, good);
+    std.mem.writeInt(u16, copy[@intCast(lengths_at)..][0..2], std.math.maxInt(u16), .little);
+    var reader = try space.FileReader.open(allocator, copy, &diagnostic);
+    defer reader.deinit();
+    try std.testing.expectError(error.BadSpaceFile, reader.row(0));
+    try std.testing.expectEqual(@as(?u32, lengths), reader.diagnostic.section);
+    var candidates = space.FileCandidates.init(&reader, row_mass, row_mass);
+    try std.testing.expectError(error.BadSpaceFile, candidates.next());
 }
 
 test "[property] - [space file]: a file written to disk holds the bytes written to memory" {

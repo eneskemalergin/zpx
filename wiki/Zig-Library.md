@@ -215,7 +215,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - **Whole-database jobs**
   - `overlap`: when two peptides are one, and their canonical order; what the decoy and check reports compare across a whole job.
   - `check`: the check job.
-  - `space`: the search space, and its file. `FileWriter` writes it during the build; `FileReader` maps it and answers mass windows, peptides, occurrences, proteins, and decoys; `FileEntries` reads it back as the table's entries, each form with its rank; `FilePeptidoforms` numbers every peptidoform in ascending mass.
+  - `space`: the search space, and its file. `FileWriter` writes it during the build; `FileReader` maps it and answers mass windows, peptides, occurrences, proteins, and decoys; `FileCandidates` gives an engine's window of peptides, each with its decoy; `FileEntries` reads it back as the table's entries, each form with its rank; `FilePeptidoforms` numbers every peptidoform in ascending mass.
   - `mzpithos`: the mzPithos file frame, version 0: a file written section by section, and opened with every check the format sets.
   - `spill`: sorting, spooling, and grouping, with runs in a scratch directory or in memory.
 - **Failures**

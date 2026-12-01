@@ -43,7 +43,13 @@
 //! mass group at a time: the group's rows become the build's runs, and the build's own code
 //! places their forms, generates and orders their decoys, and pairs them, so a form's rank and an
 //! entry's number are the table's. A group's forms are held in memory. `FileReader.writeTable`
-//! renders the table `--format tsv` writes, and `writeCountLine` the count line.
+//! renders the table `--format tsv` writes, and `writeCountLine` the count line. `seek` moves the
+//! entries to another window, one row's forms and decoys for an engine that places a row's forms.
+//!
+//! The file candidates part (`FileCandidates`) gives an engine's mass window: each row in base-mass
+//! order with its residues, mass, missed cleavages, site counts, protein ends, collision, and
+//! sources, each target-side row followed by its generated decoy. `FileReader.accession` gives the
+//! Unimod accession of a placement's mark.
 //!
 //! The file peptidoforms part (`FilePeptidoforms`) gives every peptidoform of a file in ascending
 //! mass, numbered from 0: each form of the target side and of supplied decoys, and each generated
@@ -4340,6 +4346,11 @@ pub const FileReader = struct {
         try entries.writeTable(writer);
     }
 
+    pub fn accession(self: *const FileReader, id: mods.Id) ?u16 {
+        const unimod = self.set.modifications.modification(id).record orelse return null;
+        return unimod.accession();
+    }
+
     pub fn writeCountLine(self: *const FileReader, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writeCounts(writer, self.counts, &self.set);
     }
@@ -4372,7 +4383,8 @@ pub const FileReader = struct {
         const length = self.lengths[index];
         const flags = self.flags[index];
         const sources = self.sources[index];
-        if (length == 0 or @as(u64, start) + length > self.residues.len) return self.failAt(.starts, index * 4);
+        if (length == 0 or length > mods.MAX_PEPTIDE_LEN) return self.failAt(.lengths, index * 2);
+        if (@as(u64, start) + length > self.residues.len) return self.failAt(.starts, index * 4);
         if (flags & 0x0f == 0) return self.failAt(.flags, index);
         if (sources & 0xf0 != 0 or sources == 0) return self.failAt(.sources, index);
         var roles: std.EnumSet(fasta.Role) = .{};
@@ -4564,6 +4576,16 @@ pub const FileEntries = struct {
         allocator.destroy(self.scratch);
     }
 
+    pub fn seek(self: *FileEntries, rows: FileWindow) void {
+        const groups = &self.groups;
+        self.row = rows.start;
+        self.end = @max(rows.start, rows.end);
+        groups.emission.clearRetainingCapacity();
+        groups.emit_at = 0;
+        groups.emit_form = 0;
+        groups.next_id = 0;
+    }
+
     pub fn next(self: *FileEntries) !?FileEntry {
         const place = (try self.nextPlace()) orelse return null;
         return self.entryOf(place.run, place.rank);
@@ -4717,6 +4739,68 @@ pub const FileEntries = struct {
             }
             try writeRow(built, entry, held.spread, held.occurrences, writer);
         }
+    }
+};
+
+// --- File candidates ---
+
+pub const FileCandidate = struct {
+    row: usize,
+    decoy: bool,
+    residues: []const u8,
+    mass: u64,
+    missed: u8,
+    sites: []const u8,
+    ends: u8,
+    starts_protein: bool,
+    ends_protein: bool,
+    collision: bool,
+    sources: std.EnumSet(fasta.Role),
+};
+
+pub const FileCandidates = struct {
+    reader: *FileReader,
+    row: usize,
+    end: usize,
+    pending: ?usize = null,
+    decoy_residues: [mods.MAX_PEPTIDE_LEN]u8 = undefined,
+
+    pub fn init(reader: *FileReader, low: u64, high: u64) FileCandidates {
+        const rows = reader.window(low, high);
+        return .{ .reader = reader, .row = rows.start, .end = rows.end };
+    }
+
+    pub fn next(self: *FileCandidates) error{BadSpaceFile}!?FileCandidate {
+        if (self.pending) |index| {
+            self.pending = null;
+            const found = try self.reader.row(index);
+            var generated = candidateOf(index, found);
+            generated.decoy = true;
+            generated.residues = self.reader.decoyResidues(found, &self.decoy_residues) orelse return error.BadSpaceFile;
+            return generated;
+        }
+        if (self.row >= self.end) return null;
+        const index = self.row;
+        self.row += 1;
+        const found = try self.reader.row(index);
+        if (!found.sources.contains(.decoy) and self.reader.decoys != .none) self.pending = index;
+        return candidateOf(index, found);
+    }
+
+    fn candidateOf(index: usize, found: FileRow) FileCandidate {
+        return .{
+            .row = index,
+            .decoy = false,
+            .residues = found.residues,
+            .mass = found.mass,
+            .missed = found.missed,
+            .sites = found.sites,
+            .ends = found.ends,
+            .starts_protein = found.starts_protein,
+            .ends_protein = found.ends_protein,
+            .collision = found.collision,
+            .sources = found.sources,
+        };
     }
 };
 
