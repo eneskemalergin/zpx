@@ -969,6 +969,10 @@ pub const LogReader = struct {
         self.fixed.seek = @intCast(offset);
     }
 
+    pub fn failed(self: *const LogReader) error{ScratchFailed} {
+        return self.scratch.fail(if (self.file != null) self.file_reader.err orelse error.ReadFailed else error.ReadFailed);
+    }
+
     pub fn logicalPos(self: *const LogReader) u64 {
         return if (self.file != null) self.file_reader.logicalPos() else self.fixed.seek;
     }

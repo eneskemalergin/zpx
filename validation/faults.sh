@@ -24,7 +24,7 @@ scratch_failure() { # path-pattern message cause
 }
 stage_faults() { faults_of "$DEBUG"; }
 faults_of() { # binary
-    local zpx="$1" name status
+    local zpx="$1" name status left
     local -A arguments=()
     input "${TIERS[0]}" || return 0
     for name in "${CASES[@]}"; do arguments[${name%%|*}]="${name##*|}"; done
@@ -39,6 +39,18 @@ faults_of() { # binary
         fault_verdict "$name, scratch disk full" 1 "$(scratch_failure "$(literal "$TMPDIR")/zpx-[0-9a-f]{16}" "scratch failed" "file too large")" "$status"
         case_done
     done
+
+    # The space file's disk fills while the file is written: the same limit on
+    # the output, with the scratch in memory so that the output is what fails.
+    # The file must not appear, and no temporary file may stay beside it.
+    case_begin
+    case_argv "${arguments[space-file]}" "$INPUT"
+    status=0
+    (trap '' XFSZ; ulimit -f 64; exec "$zpx" "${ARGV[@]}" --in-memory) >/dev/null 2>"$CASE_WORK/err" || status=$?
+    fault_verdict "space-file, output disk full" 1 "zpx: $(literal "$CASE_WORK/out.mzpithos"): system error: cannot write the output: file too large \\[system\\.write\\]" "$status"
+    left="$(find "$CASE_WORK" -mindepth 1 -maxdepth 1 -type f ! -name err -print -quit)"
+    [[ -z "$left" ]] || report fail "space-file, output disk full" "left $left"
+    case_done
 
     # The scratch parent is missing, then not writable.
     case_begin

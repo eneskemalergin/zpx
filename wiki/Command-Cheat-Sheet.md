@@ -179,20 +179,22 @@ zpx space INPUT --definition PATH [options]
 
 Takes every digestion and modification option of [`digest`](#digest), and:
 
-| Option                          | Meaning                                                 | Default          |
-| ------------------------------- | ------------------------------------------------------- | ---------------- |
-| `--decoys enzyme-reverse\|none` | the decoy of each target peptide                        | `enzyme-reverse` |
-| `--identity il\|exact`          | whether I and L count as equal in a collision           | `il`             |
-| `--contaminants PATH`           | a contaminant input; repeats                            | none             |
-| `--entrapment PATH`             | an entrapment input; repeats                            | none             |
-| `--decoy-input PATH`            | ready decoys; needs `--decoys none`                     | none             |
-| `--format tsv\|count\|plan`     | one row per entry, or counts                            | `tsv`            |
+| Option                                | Meaning                                       | Default          |
+| ------------------------------------- | --------------------------------------------- | ---------------- |
+| `--decoys enzyme-reverse\|none`       | the decoy of each target peptide              | `enzyme-reverse` |
+| `--identity il\|exact`                | whether I and L count as equal in a collision | `il`             |
+| `--contaminants PATH`                 | a contaminant input; repeats                  | none             |
+| `--entrapment PATH`                   | an entrapment input; repeats                  | none             |
+| `--decoy-input PATH`                  | ready decoys; needs `--decoys none`           | none             |
+| `--format tsv\|count\|plan\|mzpithos` | one row per entry, counts, or a file          | `tsv`            |
+| `--output PATH`                       | the file of `--format mzpithos`; needed by it | none             |
 
 - `enzyme-reverse` reverses a peptide's residues and keeps the cleavage residue in place: the C-terminal one for a rule that cuts after, the N-terminal one for a rule that cuts before. `MSGK` gives `GSMK`.
 - A collision is a decoy whose residues equal a target's. It is kept and flagged. Modifications are not compared. `--identity il` reads I as L in that comparison; `exact` compares the residues as written.
 - `--decoys enzyme-reverse` is refused for a rule with no single cleavage side, such as `formic-acid` or `hydroxylamine`. `--decoys none` accepts that rule.
 - `--identity il`, the default, refuses a fixed modification on I or L alone, such as `[Oxidation]@L`, even with `--decoys none`. `--identity exact` accepts it. See [Definition files](Definition-Files).
 - `--format count` gives exact counts after the build. `--format plan` gives the counts known before the build, from one counting pass.
+- `--format mzpithos` writes the space as one file for other programs to map; `--output` must name a regular file or nothing yet ([Save it as a file](Search-Space#save-it-as-a-file)).
 - The columns of the TSV output are on [The search space](Search-Space).
 
 ## Shared options

@@ -39,7 +39,7 @@ The executable is `zpx`:
 - `zpx decoy`: writes a target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminant, entrapment, and decoy inputs, shuffled-peptide entrapment proteins, and a JSON report of the target-decoy peptide overlap.
 - `zpx mods`: lists the compiled Unimod table, explains one modification (its record, delta, formula, and Unimod's sites), and finds the records, or pairs of records, whose mass matches a shift an open search observed.
 - `zpx check`: reads a database to the end and reports malformed records with their line and column, the residue census, duplicate identifiers and sequences, existing decoy tags, and per-role peptide counts.
-- `zpx space`: builds the target-decoy search space of a definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, its peptide-level decoy, and whether that decoy equals a target. Span and peptidoform counts come before the build, which spools the proteins and works in slices of peptide mass, in the same memory however large the space.
+- `zpx space`: builds the target-decoy search space of a definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, its peptide-level decoy, and whether that decoy equals a target. Span and peptidoform counts come before the build, which spools the proteins and works in slices of peptide mass, in the same memory however large the space. `--format mzpithos` saves it as one file that processes map and share.
 
 ## Quick start
 

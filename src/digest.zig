@@ -176,7 +176,7 @@ const SpanOptions = struct {
     mass: ?MassBounds = null,
 };
 
-fn initiatorStart(enabled: bool, sequence: []const u8) bool {
+pub fn initiatorStart(enabled: bool, sequence: []const u8) bool {
     return enabled and sequence.len >= 2 and sequence[0] == 'M';
 }
 

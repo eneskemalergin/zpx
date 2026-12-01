@@ -109,6 +109,7 @@ The table lists every code in `src/failure.zig`, with the fault it belongs to an
 | `usage.not-applicable` | usage | 2 |
 | `usage.conflict` | usage | 2 |
 | `usage.stdin` | usage | 2 |
+| `usage.output` | usage | 2 |
 | `settings.choice` | settings | 2 |
 | `settings.number` | settings | 2 |
 | `settings.range` | settings | 2 |
@@ -194,6 +195,8 @@ $ zpx digest example.fasta --digest trypsin --cut-after K
 zpx: usage error: --digest and --cut-after given together; choose one rule [usage.conflict]
 $ zpx check - --decoy-input -
 zpx: usage error: standard input (-) given for two inputs [usage.stdin]
+$ zpx space example.fasta --digest trypsin --format mzpithos --output /dev/stdout
+zpx: usage error: --output needs a regular file or a path that names nothing yet; got /dev/stdout [usage.output]
 $ zpx space example.fasta --digest trypsin --decoy-input example.fasta
 zpx: usage error: --decoy-input needs --decoys none [usage.not-applicable]
 $ zpx decoy example.fasta --overlap overlap.tsv
@@ -258,11 +261,11 @@ Status 2. A command with modes was given none of them, or two. `mods` takes `--l
 
 ### `usage.needs`
 
-Status 2. An option that depends on another was given without it. `--overlap` needs `--report`, because `decoy --overlap` writes its peptide section into the report; add `--report PATH`. `--decoy-tag` needs `--definition`, `--entrapment-tag` needs `--entrapment-copies`, and `--tolerance` and `--combinations` need `--mass` in `mods`. `--variable` needs `--max-variable`, the limit on how many variable modifications may sit on one peptidoform, from 0 to 5, and `--max-variable` needs `--variable`.
+Status 2. An option that depends on another was given without it. `--overlap` needs `--report`, because `decoy --overlap` writes its peptide section into the report; add `--report PATH`. `--decoy-tag` needs `--definition`, `--entrapment-tag` needs `--entrapment-copies`, and `--tolerance` and `--combinations` need `--mass` in `mods`. `--variable` needs `--max-variable`, the limit on how many variable modifications may sit on one peptidoform, from 0 to 5, and `--max-variable` needs `--variable`. `space --format mzpithos` needs `--output`, the file it writes.
 
 ### `usage.not-applicable`
 
-Status 2. An option was given with a method or mode that does not take it. `--seed` applies to `--method shuffle` and to `--entrapment-copies`, and without either it is refused: remove it, use `shuffle`, or add `--entrapment-copies` with a rule. `--keep-initiator` applies to `reverse` and `shuffle` only. A rule given with `reverse` or `shuffle` is refused, unless `--entrapment-copies` is given: remove the rule. `--explain` takes a rule alone, a profile, a custom rule, `--rule-file`, or `--definition`, and nothing else. A further setting such as `--missed` gets this code, and a further word gets `usage.unexpected-argument`. `--decoy-input` needs `--decoys none` in `space`, which generates its own decoys unless `--decoys none` is given. The decoys are described on [Decoys](Decoys), and the search space that `space` builds on [Search space](Search-Space).
+Status 2. An option was given with a method or mode that does not take it. `--seed` applies to `--method shuffle` and to `--entrapment-copies`, and without either it is refused: remove it, use `shuffle`, or add `--entrapment-copies` with a rule. `--keep-initiator` applies to `reverse` and `shuffle` only. A rule given with `reverse` or `shuffle` is refused, unless `--entrapment-copies` is given: remove the rule. `--explain` takes a rule alone, a profile, a custom rule, `--rule-file`, or `--definition`, and nothing else. A further setting such as `--missed` gets this code, and a further word gets `usage.unexpected-argument`. `--decoy-input` needs `--decoys none` in `space`, which generates its own decoys unless `--decoys none` is given, and `--output` applies only to `--format mzpithos`. The decoys are described on [Decoys](Decoys), and the search space that `space` builds on [Search space](Search-Space).
 
 ### `usage.conflict`
 
@@ -271,6 +274,10 @@ Status 2. Two settings that cannot be given together. A profile with a custom ru
 ### `usage.stdin`
 
 Status 2. `-` was given for two inputs, and standard input can be read once. Give a path for all but one.
+
+### `usage.output`
+
+Status 2. `space --format mzpithos` writes its file under a temporary name and renames it over `--output`, and it writes the file's header last, so `--output` must name a regular file or nothing yet. Standard output (`-`), a device such as `/dev/stdout`, a pipe, a directory, or a symbolic link is refused before the build. Give a file path; for a link, give the path it points to ([Search space](Search-Space#save-it-as-a-file)).
 
 ## Settings
 
@@ -626,7 +633,7 @@ Status 1. A record is too long for the field that holds it. The checks are the l
 
 ### `limit.space-size`
 
-Status 1. A total in `space` passed 2^32 - 1: the stored proteins, or the residues and identifier bytes it holds (`src/space.zig`). Split the input.
+Status 1. A total in `space` passed 2^32 - 1: the stored proteins, or the residues and identifier bytes it holds, or in `--format mzpithos` the file's peptides, repeated occurrences, or forms of one peptide (`src/space.zig`). Split the input.
 
 ### `limit.sort-record`
 
@@ -693,7 +700,7 @@ Status 1. A FASTA input, a rule file, or a definition file opened but could not 
 
 ### `system.write`
 
-Status 1. Writing the output or the decoy report failed. `cannot write the output` is a failed write to standard output, for example on a full disk, so the output is partial. A reader that closed the pipe is different: that gives status 141 with no message ([Exit status](#exit-status)). `cannot write the report` is `decoy --report PATH` failing to create or write the report. The report is created before any record is read, so a path that cannot be created fails with no output. A report to a file is written under a temporary name and replaces `PATH` only when the run succeeds, so a failed run leaves `PATH` as it was; a device or pipe such as `/dev/stdout` is written as the run goes. Give a path in a writable directory.
+Status 1. Writing the output or the decoy report failed. `cannot write the output` is a failed write to standard output, for example on a full disk, so the output is partial. A reader that closed the pipe is different: that gives status 141 with no message ([Exit status](#exit-status)). `cannot write the report` is `decoy --report PATH` failing to create or write the report. The report is created before any record is read, so a path that cannot be created fails with no output. A report to a file is written under a temporary name and replaces `PATH` only when the run succeeds, so a failed run leaves `PATH` as it was; a device or pipe such as `/dev/stdout` is written as the run goes. `cannot write the output` after a path is `space --format mzpithos --output PATH` failing to create or write its file; it too is created before any record is read and replaces `PATH` only when the build succeeds. Give a path in a writable directory.
 
 ### `system.scratch`
 

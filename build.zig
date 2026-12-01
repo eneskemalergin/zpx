@@ -9,7 +9,7 @@
 
 const std = @import("std");
 
-const SUITES = [_][]const u8{ "test_cli", "test_fasta", "test_digest", "test_rules", "test_decoy", "test_check", "test_mods", "test_space" };
+const SUITES = [_][]const u8{ "test_cli", "test_fasta", "test_digest", "test_rules", "test_decoy", "test_check", "test_mods", "test_space", "test_mzpithos" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -75,6 +75,7 @@ pub fn build(b: *std.Build) void {
     const examples = [_]struct { []const u8, []const u8 }{
         .{ "digest_count", "records=4\tresidues=19\tsites=4\toccurrences=7\n" },
         .{ "space_count", "targets=5\tdecoys=5\tlightest=271.164439549\n" },
+        .{ "space_file", "peptides=5\ncandidate\tRP\ttarget\tmissed=0\ncandidate\tRP\tdecoy\tmissed=0\npeptidoform\t0/0/0\tRP\t271.164439549\npeptidoform\t0/0/1\tRP\t271.164439549\npeptidoform\t1/0/0\tMK\t277.146012778\npeptidoform\t1/0/1\tMK\t277.146012778\n" },
     };
     for (examples) |example| {
         const module = b.createModule(.{ .root_source_file = b.path(b.fmt("examples/{s}.zig", .{example[0]})), .target = target, .optimize = optimize });

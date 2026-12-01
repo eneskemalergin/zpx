@@ -193,7 +193,8 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - Entries come in order of a key: the residue masses, the fixed modifications placed on residues, and water. The `mass` field is the full mass, so the order can differ from it. The key leaves out variable modifications and fixed modifications on a terminus: with `[Oxidation]@M` declared as variable, `M[Oxidation]K` (293.14 Da) comes before the lighter `HK` (283.16 Da). Within equal keys, targets come before decoys, then residues, then modifications by position. [The search space](Search-Space) gives the order in full.
 - Where the set definition leaves `decoys` and `identity` null, the space makes enzyme-reverse decoys and reads I as L when it compares residues for collisions.
 - `zpx.mass.formatDaltons` writes an integer mass in nanodaltons as daltons with nine decimals.
-- The `examples/` directory holds a digest program and a space program, each explained in its opening comment. `zig build examples` builds them and checks their output.
+- The `examples/` directory holds a digest program and two space programs, one that counts a space and one that writes a space file and reads it back as an engine and a prediction stage would, each explained in its opening comment. `zig build examples` builds them and checks their output.
+- A space file the mzPithos package opened, with its kind and lineage checks, is read by passing the bytes it mapped to `space.FileReader.open`; `FileReader.openPath` maps a path itself.
 
 ## The modules
 
@@ -201,7 +202,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 
 - **Reading**
   - `fasta`: the protein reader, strict or lenient, and the record writer; the roles inputs are declared with; the alphabet, residue sets, and I read as L.
-  - `streams`: a job's inputs in reading order, and opening one as a reader, standard input included.
+  - `streams`: a job's inputs in reading order, and opening one as a reader, standard input included; mapping a file read-only; an output written under a temporary name that replaces a regular file or a new path when the job succeeds.
 - **Rules and digestion**
   - `rules`: the profile catalog, custom rules, rule files, and a protein's cleavage sites; the bonds that exactly one of two rules cuts; and the `rules` job: the catalog listing and the explanation of one rule.
   - `digest`: the spans of a protein under a digest's limits, and the digest job.
@@ -215,7 +216,8 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - **Whole-database jobs**
   - `overlap`: when two peptides are one, and their canonical order; what the decoy and check reports compare across a whole job.
   - `check`: the check job.
-  - `space`: the search space.
+  - `space`: the search space, and its file. `FileWriter` writes it during the build; `FileReader` maps it and answers mass windows, peptides, occurrences, proteins, and decoys; `FileCandidates` gives an engine's window of peptides, each with its decoy; `FileEntries` reads it back as the table's entries, each form with its rank; `FilePeptidoforms` gives the peptidoforms of a mass range in ascending mass, each named by its row, rank, and decoy flag, and `FileReader.parts` splits the masses into ranges of equal work; `FileKeys` resolves one key to its peptidoform, and a record gives its description and gene name.
+  - `mzpithos`: the mzPithos file frame, version 0: a file written section by section, opened with its header, table, and placement checks, and `verify` to check every section's bytes.
   - `spill`: sorting, spooling, and grouping, with runs in a scratch directory or in memory.
 - **Failures**
   - `failure`: every failure a job can end with, as a code, a fault, and a text; and the `Failure` a job fills where it stops, which `write` prints as the command line does.

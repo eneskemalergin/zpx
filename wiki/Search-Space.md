@@ -1,6 +1,6 @@
 # The search space
 
-`zpx space` builds the target-decoy search space an engine indexes: the distinct peptides the settings allow, each with its mass, the proteins it could have come from, and, by default, a decoy to measure errors with. It writes that list as a table of its own, built from one set definition; [Definition files](Definition-Files) explains the settings a set definition holds.
+`zpx space` builds the target-decoy search space an engine indexes: the distinct peptides the settings allow, each with its mass, the proteins it could have come from, and, by default, a decoy to measure errors with. It writes that list as a table of its own, or as a file, built from one set definition; [Definition files](Definition-Files) explains the settings a set definition holds.
 
 <p align="center">
   <picture>
@@ -11,7 +11,7 @@
 </p>
 <p align="center"><sub><b>Figure 1.</b> Two proteins and their search space. Across both proteins, six peptide occurrences become five distinct targets, because both hold <code>TLDER</code>. Each target gets one decoy, joined to it by a bracket. Two decoys happen to equal a target: they are kept and flagged, so every target still has its decoy.</sub></p>
 
-[Build one](#build-one) | [What a row holds](#what-a-row-holds) | [Decoys and collisions](#decoys-and-collisions) | [Count before you build](#count-before-you-build) | [More inputs](#more-inputs) | [Memory](#memory)
+[Build one](#build-one) | [What a row holds](#what-a-row-holds) | [Decoys and collisions](#decoys-and-collisions) | [Count before you build](#count-before-you-build) | [More inputs](#more-inputs) | [Save it as a file](#save-it-as-a-file) | [Memory](#memory)
 
 ## Build one
 
@@ -264,6 +264,35 @@ EISK         2        target,contaminant
 ELSK         1        target
 TLDER        3        target,contaminant
 EDLTR        3        target,contaminant
+```
+
+## Save it as a file
+
+A search that runs many times on one space should not build it each time. `--format mzpithos` writes the space into one file of kind `zpx.space`, in the [mzPithos](https://github.com/Zenteomics/mzPithos) format, and `--output` names it. Standard output stays empty:
+
+```console
+$ zpx space two.fasta --digest trypsin --length 3: --format mzpithos --output two.mzpithos; echo $?
+0
+$ wc -c < two.mzpithos
+3808
+```
+
+The file holds peptides, not peptidoforms: each distinct peptide with its mass, the protein ends its occurrences take, whether its decoy collides, the roles that hold it, its missed cleavages, how many of its residues each variable modification may take, and every occurrence; the proteins with their identifiers and descriptions; each input's role, size, and XXH3-64 hash; the counts of `--format count`; and the set definition. Decoys and modified forms are worked out from the definition when the file is read, so the forms add nothing to it: with `--variable '[Phospho]@S,T' --max-variable 2`, the same two proteins give 8 targets instead of 5, and 3,872 bytes, 64 more than without it: the one byte a peptide that counts its S and T, padded to 64. The zpx library maps the file read-only, so processes that read one file share one copy of it. [Output reference](Output-Reference#space) lists its sections.
+
+Inputs are named by their bytes, not their paths, so the same proteins and settings give the same file from a path or from standard input:
+
+```console
+$ zpx space - --digest trypsin --length 3: --format mzpithos --output again.mzpithos < two.fasta
+$ cmp two.mzpithos again.mzpithos; echo $?
+0
+```
+
+The file is written under a temporary name in the directory of `--output` and replaces the path only when the build succeeds, so a failed build leaves the path as it was. Its header is written last, so `--output` must name a regular file or nothing yet; standard output, a device, a pipe, a directory, or a symbolic link is refused before the build ([`usage.output`](Errors-and-Exit-Codes#usageoutput)):
+
+```console
+$ zpx space two.fasta --digest trypsin --length 3: --format mzpithos --output -; echo $?
+zpx: usage error: --output needs a regular file or a path that names nothing yet; got - [usage.output]
+2
 ```
 
 ## Memory

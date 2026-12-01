@@ -7,11 +7,17 @@
 //!   more than once copies standard input to scratch once (`spoolStandardInput`), and `open`,
 //!   given that copy, reads it for `-`. An input that fails to open, read, or parse fills the
 //!   job's `Failure` with its path, its position when known, and the record it stopped on with
-//!   its identifier.
+//!   its identifier. `openDigested` opens an input the same way and hashes every byte the reader
+//!   takes from it (`Digest`: XXH3-64, seed 0, and the byte count), so a job that records its
+//!   inputs by content reads each once.
+//! - Mapped files: `Mapped` maps a regular file read-only, every page shared with the page cache
+//!   and none read until touched, so processes that map one file hold one copy of it; the bytes
+//!   stay valid and unchanged until `deinit`, since zpx replaces a file it writes by rename.
 //! - Outputs: a file a job writes besides standard output (`Output`). A path that names a regular
 //!   file, or nothing yet, is written under a temporary name in its directory and replaces the
 //!   path only when `publish` is called, so a failed job leaves the path as it was; a device, a
-//!   pipe, or a symbolic link is written in place, as `/dev/stdout` must be.
+//!   pipe, or a symbolic link is written in place, as `/dev/stdout` must be. `createWhole` refuses
+//!   any path but a regular file or nothing yet, for a file written out of order.
 
 const std = @import("std");
 
@@ -67,6 +73,7 @@ pub const Opened = struct {
     buffer: []u8,
     source: Source,
     reader: fasta.Reader,
+    hashed: ?*std.Io.Reader.Hashed(Digest) = null,
 
     const Source = union(enum) {
         file: *std.Io.File.Reader,
@@ -75,6 +82,10 @@ pub const Opened = struct {
 
     pub fn deinit(self: *Opened) void {
         self.reader.deinit();
+        if (self.hashed) |hashed| {
+            self.allocator.free(hashed.reader.buffer);
+            self.allocator.destroy(hashed);
+        }
         switch (self.source) {
             .file => |file_reader| self.allocator.destroy(file_reader),
             .spooled => |log_reader| {
@@ -84,6 +95,17 @@ pub const Opened = struct {
         }
         self.allocator.free(self.buffer);
         if (self.file) |file| file.close(self.io);
+    }
+
+    pub fn digest(self: *const Opened) ?Digest {
+        return if (self.hashed) |hashed| hashed.hasher else null;
+    }
+
+    fn sourceReader(self: *const Opened) *std.Io.Reader {
+        return switch (self.source) {
+            .file => |file_reader| &file_reader.interface,
+            .spooled => |log_reader| log_reader.interface(),
+        };
     }
 
     pub fn stopped(self: *const Opened, at_record: bool) Failure {
@@ -171,6 +193,61 @@ fn spool(source: *std.Io.Reader, log: *spill.Log) (spill.Error || error{ReadFail
     try log.finish();
 }
 
+pub const Digest = struct {
+    hasher: std.hash.XxHash3 = .init(0),
+    size: u64 = 0,
+
+    pub fn update(self: *Digest, bytes: []const u8) void {
+        self.hasher.update(bytes);
+        self.size += bytes.len;
+    }
+
+    pub fn hash(self: Digest) u64 {
+        var hasher = self.hasher;
+        return hasher.final();
+    }
+};
+
+pub fn openDigested(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, mode: fasta.Mode, failure: *Failure) (spill.Error || error{InputOpenFailed})!Opened {
+    var opened = try open(allocator, io, list, index, mode, null, failure);
+    errdefer opened.deinit();
+    const buffer = try allocator.alloc(u8, READ_BYTES);
+    errdefer allocator.free(buffer);
+    const hashed = try allocator.create(std.Io.Reader.Hashed(Digest));
+    hashed.* = .init(opened.sourceReader(), .{}, buffer);
+    opened.reader.deinit();
+    opened.reader = fasta.Reader.init(allocator, &hashed.reader, @intCast(index), mode);
+    opened.hashed = hashed;
+    return opened;
+}
+
+pub const Mapped = struct {
+    file: std.Io.File,
+    map: ?std.Io.File.MemoryMap,
+
+    pub const OpenError = std.Io.File.OpenError || std.Io.File.StatError || std.Io.File.MemoryMap.CreateError || error{ NotRegularFile, FileTooBig };
+
+    pub fn open(io: std.Io, path: []const u8) OpenError!Mapped {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
+        const found = try file.stat(io);
+        if (found.kind != .file) return error.NotRegularFile;
+        const len = std.math.cast(usize, found.size) orelse return error.FileTooBig;
+        if (len == 0) return .{ .file = file, .map = null };
+        const map = try file.createMemoryMap(io, .{ .len = len, .protection = .{ .read = true }, .populate = false });
+        return .{ .file = file, .map = map };
+    }
+
+    pub fn bytes(self: *const Mapped) []align(std.heap.page_size_min) const u8 {
+        return if (self.map) |map| map.memory else &.{};
+    }
+
+    pub fn deinit(self: *Mapped, io: std.Io) void {
+        if (self.map) |*map| map.destroy(io);
+        self.file.close(io);
+    }
+};
+
 pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, index: u16, mode: fasta.Mode, failure: *Failure) error{ OutOfMemory, InputOpenFailed }!Opened {
     return openPath(allocator, io, path, index, mode) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -193,6 +270,14 @@ pub const Output = struct {
             return .{ .file = whole.file, .whole = whole };
         }
         return .{ .file = try std.Io.Dir.cwd().createFile(io, path, .{}), .whole = null };
+    }
+
+    pub fn createWhole(io: std.Io, path: []const u8) (std.Io.Dir.CreateFileAtomicError || std.Io.Dir.StatFileError || error{NotRegularFile})!Output {
+        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |found| {
+            if (found.kind != .file) return error.NotRegularFile;
+        } else |err| if (err != error.FileNotFound) return err;
+        const whole = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+        return .{ .file = whole.file, .whole = whole };
     }
 
     pub fn publish(self: *Output, io: std.Io) std.Io.File.Atomic.ReplaceError!void {
@@ -225,6 +310,46 @@ test "[unit] - [inputs]: inputs keep reading order by role, each role in the ord
     try std.testing.expectError(error.TooManyInputs, list.add(.{ .path = "x.fa", .role = .target }));
     const many = [_]Input{.{ .path = "x.fa", .role = .target }} ** (MAX_INPUTS + 1);
     try std.testing.expectError(error.TooManyInputs, Inputs.init(&many));
+}
+
+test "[property] - [inputs]: a digested input reads the records a plain one does and hashes every byte it holds" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    const path = try std.fs.path.join(allocator, &.{ parent, "input.fa" });
+    defer allocator.free(path);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(0xd16e);
+    const random = prng.random();
+    for (0..3_000) |index| {
+        try text.print(allocator, ">p{d} protein {d}\n", .{ index, random.int(u16) });
+        for (0..random.uintLessThan(usize, 90)) |_| try text.append(allocator, "ACDEFGHIKLMNPQRSTVWY"[random.uintLessThan(usize, 20)]);
+        try text.append(allocator, '\n');
+    }
+    const list = try Inputs.init(&.{.{ .path = path, .role = .target }});
+    for ([_]usize{ 0, 1_000, READ_BYTES, text.items.len }) |wanted| {
+        const len = std.mem.indexOfScalarPos(u8, text.items, wanted, '>') orelse text.items.len;
+        try directory.dir.writeFile(io, .{ .sub_path = "input.fa", .data = text.items[0..len] });
+        var direct_source = std.Io.Reader.fixed(text.items[0..len]);
+        var direct = fasta.Reader.init(allocator, &direct_source, 0, .strict);
+        defer direct.deinit();
+        var failure: Failure = .{};
+        var opened = try openDigested(allocator, io, &list, 0, .strict, &failure);
+        defer opened.deinit();
+        while (try direct.next()) |expected| {
+            const record = (try opened.reader.next()).?;
+            try std.testing.expectEqualStrings(expected.identifier, record.identifier);
+            try std.testing.expectEqualStrings(expected.sequence, record.sequence);
+        }
+        try std.testing.expect((try opened.reader.next()) == null);
+        const content = opened.digest().?;
+        try std.testing.expectEqual(@as(u64, len), content.size);
+        try std.testing.expectEqual(std.hash.XxHash3.hash(0, text.items[0..len]), content.hash());
+    }
 }
 
 test "[property] - [inputs]: spooled standard input reads back as its records, written once to scratch past its buffer" {

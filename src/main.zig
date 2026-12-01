@@ -18,7 +18,8 @@
 //!   constant (`number`, `daltons`).
 //! - One part per command, `zpx digest`, `rules`, `decoy`, `check`, `mods`, and `space`: each
 //!   parses its arguments into its job's library call and writes what the job returns. `check`
-//!   reads its inputs leniently; `space` writes the table, its counts, or its plan; `decoy`
+//!   reads its inputs leniently; `space` writes the table, its counts, or its plan, or creates
+//!   its space file (`streams.Output.createWhole`) and publishes it when the job succeeds; `decoy`
 //!   creates its report (`streams.Output`) before the job, so an unwritable path fails before
 //!   any output, and a regular file's report replaces it only when the job succeeds.
 
@@ -1307,24 +1308,53 @@ pub const space_command = struct {
         defer arguments.set.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
         const made = try arguments.set.finish(allocator, io, GRAMMAR.options, args, &owned_definition, failure);
+        const name = arguments.format orelse .tsv;
+        if (arguments.output != null and name != .mzpithos) return error.OutputWithoutMzpithos;
 
         var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
+        var output: ?streams.Output = null;
+        defer if (output) |*file| file.deinit(io);
         const job = space.Request{
             .inputs = &arguments.inputs,
             .definition = made.definition,
             .decoys = arguments.decoys,
             .identity = arguments.identity,
-            .format = arguments.format orelse .tsv,
+            .format = switch (name) {
+                .mzpithos => .{ .mzpithos = try createFile(io, arguments.output orelse return error.MzpithosWithoutOutput, &output, failure) },
+                inline else => |plain| plain,
+            },
             .scratch = &scratch,
         };
         _ = space.run(allocator, io, job, writer, failure) catch |err| {
+            if (err == error.WriteFailed and output != null) failure.path = arguments.output;
             if (err == error.StatedInDefinition) failure.option = if (arguments.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
             if (err == error.RuleWithoutCleavageSide) if (cli.ruleArgument(GRAMMAR.options, args)) |rule_given| {
                 failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
             };
             return err;
         };
+        if (output) |*file| file.publish(io) catch |err| {
+            failure.* = .{ .path = arguments.output, .cause = err };
+            return error.WriteFailed;
+        };
+    }
+
+    fn createFile(io: std.Io, path: []const u8, output: *?streams.Output, failure: *Failure) !zpx.mzpithos.Sink {
+        if (std.mem.eql(u8, path, "-")) {
+            failure.value = path;
+            return error.OutputNotRegularFile;
+        }
+        const created = streams.Output.createWhole(io, path) catch |err| {
+            if (err == error.NotRegularFile) {
+                failure.value = path;
+                return error.OutputNotRegularFile;
+            }
+            failure.* = .{ .path = path, .cause = err };
+            return error.WriteFailed;
+        };
+        output.* = created;
+        return .{ .file = .{ .file = created.file, .io = io } };
     }
 
     pub const Arguments = struct {
@@ -1332,7 +1362,8 @@ pub const space_command = struct {
         set: cli.SetOptions = .{},
         decoys: ?definition.Decoys.Method = null,
         identity: ?overlap.Policy = null,
-        format: ?space.Format = null,
+        format: ?space.Format.Name = null,
+        output: ?[]const u8 = null,
         in_memory: bool = false,
     };
 
@@ -1340,7 +1371,8 @@ pub const space_command = struct {
         .options = &(cli.within("set", &cli.SetOptions.OPTIONS) ++ cli.ROLE_OPTIONS ++ [_]cli.Option{
             .{ .name = "--decoys", .value = .{ .choice = definition.Decoys.Method }, .field = "decoys" },
             .{ .name = "--identity", .value = .{ .choice = overlap.Policy }, .field = "identity" },
-            .{ .name = "--format", .value = .{ .choice = space.Format }, .field = "format" },
+            .{ .name = "--format", .value = .{ .choice = space.Format.Name }, .field = "format" },
+            .{ .name = "--output", .value = .text, .field = "output" },
             .{ .name = "--in-memory", .value = .flag, .field = "in_memory" },
         }),
         .positional = .{ .name = "INPUT", .value = .{ .input = .target }, .field = "inputs" },
@@ -1351,9 +1383,9 @@ pub const space_command = struct {
         "Usage: zpx space INPUT... RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
         "                 [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
         "                 [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
-        "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan] [--in-memory]\n" ++
+        "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan|mzpithos] [--output PATH] [--in-memory]\n" ++
         "       zpx space INPUT --definition PATH [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
-        "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan] [--in-memory]\n" ++
+        "                 [--decoys enzyme-reverse|none] [--identity il|exact] [--format tsv|count|plan|mzpithos] [--output PATH] [--in-memory]\n" ++
         "\n" ++
         "Writes the search space of one set definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, and its decoy.\n" ++
         "RULE is --digest NAME, --rule-file PATH, or --cut-after RESIDUES|--cut-before RESIDUES with optional --restrict RESIDUES; RULE and the digestion and modification options are those of zpx digest (see zpx digest --help).\n" ++
@@ -1372,6 +1404,7 @@ pub const space_command = struct {
         "--format tsv writes one line, # and the whole set definition as a zpx.definition.v3 document with the decoys and the identity policy used, then the column header and one row per entry: entry, role, peptidoform (ProForma 2.1), mass, pair (a target's decoy or a decoy's target), collision (decoys), records and occurrences holding it, sources (the input roles), and the first occurrence: input, record, identifier, start, end. A decoy carries its target's occurrences.\n" ++
         "--format count writes the exact counts after the build: records, residues, occurrences (spans with a form in the mass bounds), skipped, peptidoforms (their forms in the bounds, before deduplication), rejected under --ambiguity reject, targets, decoys, collisions.\n" ++
         "--format plan writes the counts known before the build, from one counting pass that builds nothing: records, residues, occurrences, skipped, peptidoforms, and rejected under --ambiguity reject.\n" ++
+        "--format mzpithos writes the space to --output PATH, which it needs, as one mzPithos file of kind zpx.space, and nothing to standard output: each distinct peptide of the target side and of supplied decoys with a form in the mass bounds, with its peptide mass, the protein ends its occurrences take, whether its decoy (a supplied decoy itself) collides, the input roles holding it, its missed cleavages, how many of its residues each variable modification may take, and every occurrence; each protein read, its identifier, and its description; each input's role, size, and XXH3-64 hash; the counts of --format count; and the whole set definition with the decoys and the identity policy used. Decoys and modified forms are not stored: the zpx library derives them from the definition when it reads the file, so its size does not grow with the modifications. PATH is a regular file or a path that names nothing yet: the file is written under a temporary name in its directory and replaces PATH only when the build succeeds. The file adds about 2.5 MiB of memory to the build's, and up to 8 bytes a protein, and spools its columns to scratch: 21 bytes a peptide and one more for each variable modification that takes residues, 8 a repeated occurrence, and 22 and the identifier and description a protein.\n" ++
         "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
         "Output from a failed command may be partial and must be discarded.\n";
 };

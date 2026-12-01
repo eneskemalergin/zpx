@@ -1,0 +1,341 @@
+//! Tests the mzPithos frame (`mzpithos.zig`) against the format's own test vectors, written by
+//! mzPithos's Python reference and independent of zpx, and against the placement, check, and
+//! refusal rules of mzPithos's `docs/format.md`.
+//!
+//! The vectors pin the reader to bytes another implementation wrote; the flip property pins the
+//! split of the checks between open and verify: a changed byte of the header or the tables is
+//! refused at open, every other changed byte by verify. Writing the same sections to a file and to
+//! memory gives the same bytes, and the writer refuses what a reader would refuse.
+
+const std = @import("std");
+
+const mzpithos = @import("zpx").mzpithos;
+
+const ALL_LAYOUTS = @embedFile("data/mzpithos-all-layouts.mzpithos");
+const BLOCKS = @embedFile("data/mzpithos-blocks.mzpithos");
+
+fn aligned(allocator: std.mem.Allocator, bytes: []const u8) ![]align(mzpithos.SMALL_ALIGN) u8 {
+    const out = try allocator.alignedAlloc(u8, .fromByteUnits(mzpithos.SMALL_ALIGN), bytes.len);
+    @memcpy(out, bytes);
+    return out;
+}
+
+const Sample = struct {
+    small: [100]u8,
+    streamed: []u8,
+    exact: []u8,
+    bits: [2]u8,
+    tail: [3]u16,
+
+    fn init(allocator: std.mem.Allocator) !Sample {
+        var sample: Sample = undefined;
+        for (&sample.small, 0..) |*byte, at| byte.* = @truncate(at * 7 + 3);
+        sample.streamed = try allocator.alloc(u8, 12 * 5000);
+        for (sample.streamed, 0..) |*byte, at| byte.* = @truncate(at *% 2654435761 >> 7);
+        sample.exact = try allocator.alloc(u8, mzpithos.MIN_SECTION_ALIGN);
+        for (sample.exact, 0..) |*byte, at| byte.* = @truncate(at);
+        sample.bits = .{ 0b1011_0101, 0b0001_1010 };
+        sample.tail = .{ 1, 2, 65535 };
+        return sample;
+    }
+
+    fn deinit(sample: *Sample, allocator: std.mem.Allocator) void {
+        allocator.free(sample.streamed);
+        allocator.free(sample.exact);
+    }
+
+    const SECTIONS = 7;
+
+    fn write(sample: *const Sample, writer: *mzpithos.Writer, piece: usize) !void {
+        try writer.section("small", .records, 100, .none, &sample.small);
+        try writer.begin("streamed", .records, 12, .random);
+        var at: usize = 0;
+        while (at < sample.streamed.len) : (at += piece) try writer.write(sample.streamed[at..@min(at + piece, sample.streamed.len)]);
+        try writer.end();
+        try writer.section("exact", .bytes, 1, .none, sample.exact);
+        try writer.section("empty", .unsigned, 4, .none, &.{});
+        try writer.begin("bits", .bitmap, 0, .none);
+        try writer.write(&sample.bits);
+        try writer.endBitmap(13);
+        try writer.section("tail", .unsigned, 2, .sequential, std.mem.sliceAsBytes(&sample.tail));
+        try writer.section("after", .bytes, 1, .none, "end");
+    }
+};
+
+const OPTIONS: mzpithos.Options = .{ .kind = "zpx.test", .kind_version = 3, .section_count = Sample.SECTIONS };
+
+fn writeSample(allocator: std.mem.Allocator, bytes: *mzpithos.Bytes, piece: usize) !u64 {
+    var sample = try Sample.init(allocator);
+    defer sample.deinit(allocator);
+    var writer = try mzpithos.Writer.init(allocator, .{ .memory = bytes }, OPTIONS);
+    defer writer.deinit();
+    try sample.write(&writer, piece);
+    return writer.finish();
+}
+
+fn opens(allocator: std.mem.Allocator, bytes: []align(mzpithos.SMALL_ALIGN) const u8) bool {
+    var diagnostic: mzpithos.Diagnostic = .{};
+    _ = mzpithos.open(allocator, bytes, &diagnostic) catch return false;
+    return true;
+}
+
+fn verifies(allocator: std.mem.Allocator, bytes: []align(mzpithos.SMALL_ALIGN) const u8) bool {
+    var diagnostic: mzpithos.Diagnostic = .{};
+    const file = mzpithos.open(allocator, bytes, &diagnostic) catch return false;
+    mzpithos.verify(file, &diagnostic) catch return false;
+    return true;
+}
+
+fn reseal(bytes: []u8) void {
+    const sections = std.mem.readInt(u32, bytes[60..64], .little);
+    const parents = std.mem.readInt(u32, bytes[72..76], .little);
+    const frame: usize = @intCast(@min(mzpithos.frameBytes(sections, parents).?, bytes.len));
+    std.mem.writeInt(u64, bytes[104..112], std.hash.XxHash3.hash(0, bytes[mzpithos.HEADER_BYTES..frame]), .little);
+    std.mem.writeInt(u64, bytes[120..128], std.hash.XxHash3.hash(0, bytes[0..120]), .little);
+}
+
+test "[property] - [mzpithos]: mzPithos's test vectors open with their documented identities and verify" {
+    const allocator = std.testing.allocator;
+    for ([_]struct { []const u8, u64 }{ .{ ALL_LAYOUTS, 0x0a5fa13cebf859b6 }, .{ BLOCKS, 0xba099095485cc483 } }) |case| {
+        const bytes = try aligned(allocator, case[0]);
+        defer allocator.free(bytes);
+        var diagnostic: mzpithos.Diagnostic = .{};
+        const file = try mzpithos.open(allocator, bytes, &diagnostic);
+        try std.testing.expectEqual(case[1], file.identity);
+        try mzpithos.verify(file, &diagnostic);
+    }
+}
+
+test "[property] - [mzpithos]: open refuses a changed byte of the frame, and verify every other changed byte" {
+    const allocator = std.testing.allocator;
+    var written: mzpithos.Bytes = .empty;
+    defer written.deinit(allocator);
+    _ = try writeSample(allocator, &written, 997);
+    for ([_][]const u8{ ALL_LAYOUTS, BLOCKS, written.items }) |original| {
+        const copy = try aligned(allocator, original);
+        defer allocator.free(copy);
+        const sections = std.mem.readInt(u32, original[60..64], .little);
+        const parents = std.mem.readInt(u32, original[72..76], .little);
+        const frame = mzpithos.frameBytes(sections, parents).?;
+        const stride: usize = if (original.len > 16 << 10) 61 else 1;
+        var at: usize = 0;
+        while (at < original.len) : (at += if (at < frame) 1 else stride) {
+            for ([_]u8{ 0x01, 0x80 }) |flip| {
+                @memcpy(copy, original);
+                copy[at] ^= flip;
+                try std.testing.expectEqual(at >= frame, opens(allocator, copy));
+                try std.testing.expect(!verifies(allocator, copy));
+            }
+        }
+    }
+}
+
+test "[unit] - [mzpithos]: sections are placed by the format's rules and read back" {
+    const allocator = std.testing.allocator;
+    var bytes: mzpithos.Bytes = .empty;
+    defer bytes.deinit(allocator);
+    const identity = try writeSample(allocator, &bytes, 997);
+    var sample = try Sample.init(allocator);
+    defer sample.deinit(allocator);
+
+    var diagnostic: mzpithos.Diagnostic = .{};
+    const file = try mzpithos.open(allocator, bytes.items, &diagnostic);
+    try mzpithos.verify(file, &diagnostic);
+    try std.testing.expectEqual(identity, file.identity);
+    try std.testing.expectEqualStrings("zpx.test", mzpithos.nameText(&file.kind));
+    try std.testing.expectEqual(@as(u32, 3), file.kind_version);
+    try std.testing.expectEqual(@as(u32, 0), file.part_index);
+    try std.testing.expectEqual(@as(u32, 1), file.part_count);
+
+    const frame = mzpithos.frameBytes(Sample.SECTIONS, 0).?;
+    const offsets = [_]u64{ 640, 4096, 65536, 69632, 69632, 69696, 69760 };
+    try std.testing.expectEqual(@as(u64, 128 + 72 * 7), frame);
+    for (offsets, 0..) |offset, index| try std.testing.expectEqual(offset, file.entry(@intCast(index)).offset);
+    try std.testing.expectEqual(@as(u64, 69763), bytes.items.len);
+
+    try std.testing.expectEqualSlices(u8, &sample.small, file.sectionBytes(file.find("small").?));
+    try std.testing.expectEqualSlices(u8, sample.streamed, file.sectionBytes(file.find("streamed").?));
+    try std.testing.expectEqualSlices(u8, sample.exact, file.sectionBytes(file.find("exact").?));
+    try std.testing.expectEqual(@as(usize, 0), file.sectionBytes(file.find("empty").?).len);
+    try std.testing.expectEqual(@as(u64, 13), file.entry(file.find("bits").?).count);
+    try std.testing.expectEqualSlices(u16, &sample.tail, try file.column(u16, file.find("tail").?));
+    try std.testing.expectEqual(mzpithos.Hint.random, file.entry(file.find("streamed").?).hint);
+    try std.testing.expectError(error.WrongLayout, file.column(u32, file.find("tail").?));
+    try std.testing.expectEqual(@as(?u32, null), file.find("absent"));
+}
+
+test "[unit] - [mzpithos]: an offsets section reads as signed values of its width and verifies against its bytes" {
+    const allocator = std.testing.allocator;
+    var bytes: mzpithos.Bytes = .empty;
+    defer bytes.deinit(allocator);
+    var writer = try mzpithos.Writer.init(allocator, .{ .memory = &bytes }, .{ .kind = "zpx.test", .kind_version = 1, .section_count = 2 });
+    defer writer.deinit();
+    try writer.section("name.bytes", .bytes, 1, .none, "alphabeta");
+    const offsets = [_]i64{ 0, 5, 9 };
+    try writer.section("name.offsets", .offsets, 8, .none, std.mem.sliceAsBytes(&offsets));
+    _ = try writer.finish();
+    var diagnostic: mzpithos.Diagnostic = .{};
+    const file = try mzpithos.open(allocator, bytes.items, &diagnostic);
+    try mzpithos.verify(file, &diagnostic);
+    try std.testing.expectEqualSlices(i64, &offsets, try file.column(i64, file.find("name.offsets").?));
+    try std.testing.expectError(error.WrongLayout, file.column(u64, file.find("name.offsets").?));
+}
+
+test "[property] - [mzpithos]: the same sections give the same bytes in pieces of every size, to a file and to memory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var expected: mzpithos.Bytes = .empty;
+    defer expected.deinit(allocator);
+    _ = try writeSample(allocator, &expected, 60_000);
+
+    for ([_]usize{ 1, 12, 997, 4096, 60_000 }) |piece| {
+        var bytes: mzpithos.Bytes = .empty;
+        defer bytes.deinit(allocator);
+        _ = try writeSample(allocator, &bytes, piece);
+        try std.testing.expectEqualSlices(u8, expected.items, bytes.items);
+    }
+
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    for ([_]usize{ 1, 997, 60_000 }) |piece| {
+        const file = try dir.dir.createFile(io, "sample.mzpithos", .{ .read = true, .truncate = true });
+        {
+            defer file.close(io);
+            var sample = try Sample.init(allocator);
+            defer sample.deinit(allocator);
+            var writer = try mzpithos.Writer.init(allocator, .{ .file = .{ .file = file, .io = io } }, OPTIONS);
+            defer writer.deinit();
+            try sample.write(&writer, piece);
+            _ = try writer.finish();
+        }
+        const read = try dir.dir.readFileAlloc(io, "sample.mzpithos", allocator, .limited(1 << 20));
+        defer allocator.free(read);
+        try std.testing.expectEqualSlices(u8, expected.items, read);
+    }
+}
+
+test "[edge] - [mzpithos]: a section past the gather buffer and a file of no sections write and read back" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const large = try allocator.alloc(u8, mzpithos.GATHER_BYTES * 2 + 5);
+    defer allocator.free(large);
+    for (large, 0..) |*byte, at| byte.* = @truncate(at *% 31);
+
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "large.mzpithos", .{ .read = true });
+    {
+        defer file.close(io);
+        var writer = try mzpithos.Writer.init(allocator, .{ .file = .{ .file = file, .io = io } }, .{ .kind = "zpx.test", .kind_version = 1, .section_count = 2 });
+        defer writer.deinit();
+        try writer.section("head", .bytes, 1, .none, "a");
+        try writer.begin("large", .bytes, 1, .none);
+        try writer.write(large[0..10]);
+        try writer.write(large[10..]);
+        try writer.end();
+        _ = try writer.finish();
+    }
+    const read = try dir.dir.readFileAlloc(io, "large.mzpithos", allocator, .limited(4 << 20));
+    defer allocator.free(read);
+    const bytes = try aligned(allocator, read);
+    defer allocator.free(bytes);
+    var diagnostic: mzpithos.Diagnostic = .{};
+    const opened = try mzpithos.open(allocator, bytes, &diagnostic);
+    try mzpithos.verify(opened, &diagnostic);
+    try std.testing.expectEqualSlices(u8, large, opened.sectionBytes(1));
+
+    var empty: mzpithos.Bytes = .empty;
+    defer empty.deinit(allocator);
+    var writer = try mzpithos.Writer.init(allocator, .{ .memory = &empty }, .{ .kind = "zpx.test", .kind_version = 1, .section_count = 0 });
+    defer writer.deinit();
+    _ = try writer.finish();
+    try std.testing.expectEqual(@as(usize, mzpithos.HEADER_BYTES), empty.items.len);
+    const none = try mzpithos.open(allocator, empty.items, &diagnostic);
+    try std.testing.expectEqual(@as(u32, 0), none.section_count);
+}
+
+test "[failure] - [mzpithos]: the writer refuses what a reader would refuse" {
+    const allocator = std.testing.allocator;
+    var bytes: mzpithos.Bytes = .empty;
+    defer bytes.deinit(allocator);
+    try std.testing.expectError(error.InvalidName, mzpithos.Writer.init(allocator, .{ .memory = &bytes }, .{ .kind = "nodot", .kind_version = 0, .section_count = 1 }));
+    try std.testing.expectError(error.InvalidSectionAlign, mzpithos.Writer.init(allocator, .{ .memory = &bytes }, .{ .kind = "zpx.test", .kind_version = 0, .section_count = 1, .section_align = 3000 }));
+
+    {
+        var odd = try mzpithos.Writer.init(allocator, .{ .memory = &bytes }, .{ .kind = "zpx.test", .kind_version = 0, .section_count = 1 });
+        defer odd.deinit();
+        try odd.begin("odd", .unsigned, 4, .none);
+        try odd.write("abcde");
+        try std.testing.expectError(error.PartialElement, odd.end());
+    }
+    var writer = try mzpithos.Writer.init(allocator, .{ .memory = &bytes }, .{ .kind = "zpx.test", .kind_version = 0, .section_count = 2 });
+    defer writer.deinit();
+    try std.testing.expectError(error.SectionOutOfTurn, writer.write("x"));
+    try std.testing.expectError(error.InvalidName, writer.begin("a name too long for thirty-one bytes", .bytes, 1, .none));
+    try std.testing.expectError(error.InvalidName, writer.begin("has space", .bytes, 1, .none));
+    try std.testing.expectError(error.InvalidWidth, writer.begin("w", .unsigned, 3, .none));
+    try writer.begin("bits", .bitmap, 0, .none);
+    try writer.write(&.{0xff});
+    try std.testing.expectError(error.BitmapBits, writer.endBitmap(5));
+    try std.testing.expectError(error.BitmapBits, writer.endBitmap(9));
+    try writer.endBitmap(8);
+    try std.testing.expectError(error.SectionCount, writer.finish());
+    try writer.section("bits", .bytes, 1, .none, "again");
+    try std.testing.expectError(error.RepeatedName, writer.finish());
+    try std.testing.expectError(error.SectionOutOfTurn, writer.begin("more", .bytes, 1, .none));
+}
+
+test "[failure] - [mzpithos]: open names the refusal, the section, and the offset of a frame whose checks still hold" {
+    const allocator = std.testing.allocator;
+    var written: mzpithos.Bytes = .empty;
+    defer written.deinit(allocator);
+    _ = try writeSample(allocator, &written, 997);
+    const copy = try aligned(allocator, written.items);
+    defer allocator.free(copy);
+    var diagnostic: mzpithos.Diagnostic = .{};
+
+    try std.testing.expectError(error.NotMzpithos, mzpithos.open(allocator, copy[0..100], &diagnostic));
+
+    const Case = struct { at: usize, value: u64, width: u8, expected: mzpithos.OpenError, section: ?u32 };
+    const entry = mzpithos.HEADER_BYTES;
+    for ([_]Case{
+        .{ .at = 60, .value = 0xffff_ffff, .width = 4, .expected = error.TableBounds, .section = null },
+        .{ .at = 84, .value = 4097, .width = 4, .expected = error.BadHeader, .section = null },
+        .{ .at = 76, .value = 1, .width = 4, .expected = error.BadHeader, .section = null },
+        .{ .at = entry + 72 + 48, .value = 4160, .width = 8, .expected = error.SectionPlacement, .section = 1 },
+        .{ .at = entry + 72 + 48, .value = 100, .width = 8, .expected = error.SectionPlacement, .section = 1 },
+        .{ .at = entry + 3 * 72 + 48, .value = 69700, .width = 8, .expected = error.SectionPlacement, .section = 3 },
+        .{ .at = entry + 72 + 32, .value = 9, .width = 1, .expected = error.BadEntry, .section = 1 },
+        .{ .at = entry + 72 + 33, .value = 3, .width = 1, .expected = error.BadEntry, .section = 1 },
+        .{ .at = entry + 72 + 36, .value = 13, .width = 4, .expected = error.BadEntry, .section = 1 },
+        .{ .at = entry + 72 + 34, .value = 0xffff, .width = 2, .expected = error.BadEntry, .section = 1 },
+        .{ .at = entry + 5 * 72 + 34, .value = 7, .width = 2, .expected = error.BadEntry, .section = 5 },
+        .{ .at = entry + 72 + 3, .value = ' ', .width = 1, .expected = error.BadEntry, .section = 1 },
+        .{ .at = 96, .value = 1, .width = 8, .expected = error.IdentityCheck, .section = null },
+    }) |case| {
+        @memcpy(copy, written.items);
+        switch (case.width) {
+            1 => copy[case.at] = @intCast(case.value),
+            2 => std.mem.writeInt(u16, copy[case.at..][0..2], @intCast(case.value), .little),
+            4 => std.mem.writeInt(u32, copy[case.at..][0..4], @intCast(case.value), .little),
+            else => std.mem.writeInt(u64, copy[case.at..][0..8], case.value, .little),
+        }
+        reseal(copy);
+        try std.testing.expectError(case.expected, mzpithos.open(allocator, copy, &diagnostic));
+        try std.testing.expectEqual(case.section, diagnostic.section);
+    }
+
+    @memcpy(copy, written.items);
+    @memcpy(copy[entry + 72 ..][0..mzpithos.NAME_BYTES], copy[entry..][0..mzpithos.NAME_BYTES]);
+    reseal(copy);
+    try std.testing.expectError(error.BadEntry, mzpithos.open(allocator, copy, &diagnostic));
+    try std.testing.expectEqual(@as(?u32, 1), diagnostic.section);
+
+    const longer = try allocator.alignedAlloc(u8, .fromByteUnits(mzpithos.SMALL_ALIGN), written.items.len + 1);
+    defer allocator.free(longer);
+    @memcpy(longer[0..written.items.len], written.items);
+    longer[written.items.len] = 0;
+    std.mem.writeInt(u64, longer[16..24], longer.len, .little);
+    reseal(longer);
+    try std.testing.expectError(error.TrailingBytes, mzpithos.open(allocator, longer, &diagnostic));
+}
