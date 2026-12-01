@@ -32,6 +32,12 @@
 //! peptide mass is a bucket lookup and a binary search inside one bucket. A borrowed value lives
 //! until `deinit`.
 //!
+//! The file entries part reads a file's rows back as the table's entries (`FileEntries`), one
+//! mass group at a time: the group's rows become the build's runs, and the build's own code
+//! places their forms, generates and orders their decoys, and pairs them, so a form's rank and an
+//! entry's number are the table's. A group's forms are held in memory. `FileReader.writeTable`
+//! renders the table `--format tsv` writes, and `writeCountLine` the count line.
+//!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
 //! line, or the space file to the sink its format holds, each input hashed as it is read; it
@@ -408,6 +414,10 @@ fn binHigh(bin: usize) u64 {
 fn bucketLow(slice: Slice, bucket: usize) u64 {
     if (slice.whole) return @max(binLow(slice.first + bucket), slice.min);
     return slice.low + (@as(u64, slice.first + bucket) << slice.shift);
+}
+
+inline fn endsOf(protein_n: bool, protein_c: bool, used: u8) u8 {
+    return (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & used;
 }
 
 fn bucketOf(slice: Slice, value: u64) usize {
@@ -1470,17 +1480,27 @@ pub const Iterator = struct {
             else => |other| return other,
         };
         try self.countOccurrences();
-        if (space.decoys == .@"enzyme-reverse") try self.generateDecoyRuns(target_runs);
-
-        var position: u32 = 0;
-        const item_runs = self.runs.items.len - self.order.items.len;
-        if (self.emission.capacity < self.runs.items.len) try self.emission.ensureTotalCapacity(allocator, self.runs.items.len);
-        for (0..item_runs) |peptide_run| self.place(@intCast(peptide_run), &position);
+        const position = try self.placeGroup(target_runs);
         const target_forms = if (target_runs == 0) 0 else blk: {
             var forms: u64 = 0;
             for (self.runs.items[0..target_runs]) |peptide_run| forms += peptide_run.forms_len;
             break :blk forms;
         };
+
+        self.next_id += position;
+        self.built.targets += target_forms;
+        self.built.decoys += position - target_forms;
+        self.collision_target = 0;
+        if (self.runs.items.len > target_runs) self.flagCollisions(target_runs);
+    }
+
+    fn placeGroup(self: *Iterator, target_runs: usize) !u32 {
+        const space = self.space;
+        if (space.decoys == .@"enzyme-reverse") try self.generateDecoyRuns(target_runs);
+        var position: u32 = 0;
+        const item_runs = self.runs.items.len - self.order.items.len;
+        if (self.emission.capacity < self.runs.items.len) try self.emission.ensureTotalCapacity(space.allocator, self.runs.items.len);
+        for (0..item_runs) |peptide_run| self.place(@intCast(peptide_run), &position);
         if (space.decoys == .@"enzyme-reverse") {
             for (self.order.items) |peptide_run| self.place(peptide_run, &position);
             if (self.mode == .entries) {
@@ -1493,12 +1513,7 @@ pub const Iterator = struct {
                 }
             }
         }
-
-        self.next_id += position;
-        self.built.targets += target_forms;
-        self.built.decoys += position - target_forms;
-        self.collision_target = 0;
-        if (self.runs.items.len > target_runs) self.flagCollisions(target_runs);
+        return position;
     }
 
     fn generateDecoyRuns(self: *Iterator, target_runs: usize) !void {
@@ -2488,7 +2503,7 @@ const Collector = struct {
             .key = itemKey(@intCast(base - bucketLow(slice, bucket)), self.role, self.protein[start..end]),
             .offset = self.offset + @as(u32, @intCast(start)),
             .len = @intCast(end - start),
-            .ends = (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & iterator.space.ends_used,
+            .ends = endsOf(protein_n, protein_c, iterator.space.ends_used),
         };
         iterator.cursors[bucket] += 1;
     }
@@ -3570,7 +3585,7 @@ fn writeTable(entries: *Iterator, writer: *std.Io.Writer) !void {
                 continue;
             }
         }
-        try writeRow(built, entry, spread, writer);
+        try writeRow(built, entry, spread, entry.occurrences.len(), writer);
     }
     if (!wrote_header) try writeTableHead(built, writer);
 }
@@ -3586,7 +3601,7 @@ const TAIL_FIELDS_BYTES = 6 * tsv.MAX_DECIMAL_DIGITS + "target,contaminant,entra
 // share, so the table renders them once per occurrence set into a buffer of this size.
 const TAIL_CAPACITY = 512;
 
-fn renderRow(built: *const Space, entry: Entry, tail: []const u8, out: []u8) usize {
+fn renderRow(built: *const Space, entry: anytype, tail: []const u8, out: []u8) usize {
     var at = tsv.putDecimal(out, 0, entry.id);
     at = tsv.put(out, at, if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
     at += mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, out[at..]);
@@ -3638,7 +3653,7 @@ const SOURCE_TEXT = blk: {
     break :blk texts;
 };
 
-fn writeRow(built: *const Space, entry: Entry, spread: Spread, writer: *std.Io.Writer) !void {
+fn writeRow(built: *const Space, entry: anytype, spread: Spread, occurrences: usize, writer: *std.Io.Writer) !void {
     try tsv.writeNumber(writer, entry.id);
     try writer.writeAll(if (entry.role == .target) "\ttarget\t" else "\tdecoy\t");
     try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, writer);
@@ -3650,7 +3665,7 @@ fn writeRow(built: *const Space, entry: Entry, spread: Spread, writer: *std.Io.W
     try writer.writeByte('\t');
     try tsv.writeNumber(writer, spread.records);
     try writer.writeByte('\t');
-    try tsv.writeNumber(writer, entry.occurrences.len());
+    try tsv.writeNumber(writer, occurrences);
     try writer.writeByte('\t');
     try writer.writeAll(SOURCE_TEXT[spread.sources.bits.mask]);
     const holder = spread.holder;
@@ -4113,6 +4128,16 @@ pub const FileReader = struct {
         return self.masses.len;
     }
 
+    pub fn writeTable(self: *FileReader, io: std.Io, writer: *std.Io.Writer) !void {
+        var entries = try FileEntries.init(self.allocator, io, self, .{ .start = 0, .end = self.rowCount() });
+        defer entries.deinit();
+        try entries.writeTable(writer);
+    }
+
+    pub fn writeCountLine(self: *const FileReader, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writeCounts(writer, self.counts, &self.set);
+    }
+
     pub fn window(self: *const FileReader, low: u64, high: u64) FileWindow {
         const start = self.firstAtLeast(low, false);
         if (high < low) return .{ .start = start, .end = start };
@@ -4257,6 +4282,211 @@ fn refuse(diagnostic: *mzpithos.Diagnostic, section: ?u32, offset: u64) error{Ba
     diagnostic.* = .{ .section = section, .offset = offset };
     return error.BadSpaceFile;
 }
+
+// --- File entries ---
+
+pub const FileEntry = struct {
+    id: u64,
+    role: fasta.Side,
+    residues: []const u8,
+    placement: mods.Placement,
+    mass: u64,
+    pair: ?u64,
+    collision: bool,
+    row: usize,
+    rank: u32,
+    mask: u8,
+};
+
+pub const FileSpread = struct { spread: Spread, occurrences: usize };
+
+pub const FileEntries = struct {
+    reader: *FileReader,
+    space: *Space,
+    scratch: *spill.Scratch,
+    groups: Iterator,
+    row: usize,
+    end: usize,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader, rows: FileWindow) !FileEntries {
+        const scratch = try allocator.create(spill.Scratch);
+        errdefer allocator.destroy(scratch);
+        scratch.* = spill.Scratch.init(allocator, io, .memory);
+        errdefer scratch.deinit();
+        const space = try allocator.create(Space);
+        errdefer allocator.destroy(space);
+        space.* = try Space.init(allocator, &reader.set, scratch);
+        errdefer space.deinit();
+        const starts = try allocator.alloc(u32, 0);
+        errdefer allocator.free(starts);
+        const cursors = try allocator.alloc(u32, 0);
+        errdefer allocator.free(cursors);
+        const slice_of = try allocator.alloc(u32, 0);
+        errdefer allocator.free(slice_of);
+        const read_buffer = try allocator.alloc(u8, 0);
+        return .{
+            .reader = reader,
+            .space = space,
+            .scratch = scratch,
+            .groups = .{
+                .space = space,
+                .items = .empty,
+                .starts = starts,
+                .cursors = cursors,
+                .arena = .empty,
+                .slice_of = slice_of,
+                .read_buffer = read_buffer,
+                .expander = mods.Placer.init(allocator, space.modifications),
+                .form_limit = std.math.maxInt(usize),
+            },
+            .row = rows.start,
+            .end = @max(rows.start, rows.end),
+        };
+    }
+
+    pub fn deinit(self: *FileEntries) void {
+        const allocator = self.space.allocator;
+        self.groups.deinit();
+        self.space.deinit();
+        allocator.destroy(self.space);
+        self.scratch.deinit();
+        allocator.destroy(self.scratch);
+    }
+
+    pub fn next(self: *FileEntries) !?FileEntry {
+        const groups = &self.groups;
+        while (groups.emit_at == groups.emission.items.len) {
+            if (self.row >= self.end) return null;
+            try self.loadGroup();
+        }
+        const peptide_run = &groups.runs.items[groups.emission.items[groups.emit_at]];
+        const rank = groups.emit_form;
+        groups.emit_form += 1;
+        if (groups.emit_form == peptide_run.forms_len) {
+            groups.emit_at += 1;
+            groups.emit_form = 0;
+        }
+        const residues = groups.residuesOf(peptide_run);
+        const collision = peptide_run.role == .decoy and peptide_run.collision;
+        if (peptide_run.single) return .{
+            .id = groups.group_id + peptide_run.first,
+            .role = peptide_run.role,
+            .residues = residues,
+            .placement = .{},
+            .mass = groups.group_base,
+            .pair = if (peptide_run.partner == NO_PARTNER) null else groups.group_id + groups.runs.items[peptide_run.partner].first,
+            .collision = collision,
+            .row = peptide_run.start,
+            .rank = 0,
+            .mask = peptide_run.ends_present,
+        };
+        const form = &groups.forms.items[peptide_run.forms_start + rank];
+        return .{
+            .id = groups.group_id + peptide_run.first + rank,
+            .role = peptide_run.role,
+            .residues = residues,
+            .placement = form.placement,
+            .mass = form.mass,
+            .pair = if (form.pair == NO_PAIR) null else groups.pair_base + form.pair,
+            .collision = collision,
+            .row = peptide_run.start,
+            .rank = rank,
+            .mask = form.mask & peptide_run.ends_present,
+        };
+    }
+
+    fn loadGroup(self: *FileEntries) !void {
+        const reader = self.reader;
+        const groups = &self.groups;
+        const allocator = self.space.allocator;
+        const start = self.row;
+        const base = reader.masses[start];
+        var end = start + 1;
+        while (end < self.end and reader.masses[end] == base) end += 1;
+        self.row = end;
+        groups.runs.clearRetainingCapacity();
+        groups.forms.clearRetainingCapacity();
+        groups.emission.clearRetainingCapacity();
+        groups.scratch.clearRetainingCapacity();
+        groups.emit_at = 0;
+        groups.emit_form = 0;
+        groups.group_id = groups.next_id;
+        groups.group_base = base;
+        groups.pair_base = groups.next_id;
+        if (groups.runs.capacity < 2 * (end - start)) try groups.runs.ensureTotalCapacity(allocator, 2 * (end - start));
+        var target_runs: usize = 0;
+        for (start..end) |index| {
+            const found = try reader.row(index);
+            const side: fasta.Side = if (found.sources.contains(.decoy)) .decoy else .target;
+            if (side == .target and target_runs < groups.runs.items.len) return reader.failAt(.sources, index);
+            const offset = groups.scratch.items.len;
+            try groups.scratch.appendSlice(allocator, found.residues);
+            groups.runs.appendAssumeCapacity(.{
+                .role = side,
+                .start = @intCast(index),
+                .len = 0,
+                .offset = @intCast(offset),
+                .residues_len = @intCast(found.residues.len),
+                .prefix = prefixOf(found.residues),
+                .ends_present = found.ends,
+                .collision = found.collision,
+            });
+            target_runs += @intFromBool(side == .target);
+        }
+        for (0..groups.runs.items.len) |peptide_run| try groups.expand(@intCast(peptide_run), base);
+        groups.next_id += try groups.placeGroup(target_runs);
+    }
+
+    pub fn spread(self: *FileEntries, found: FileEntry) error{BadSpaceFile}!FileSpread {
+        const reader = self.reader;
+        const space = self.space;
+        var each = try reader.occurrences(found.row, try reader.row(found.row));
+        var result: FileSpread = .{ .spread = .{ .records = 0, .sources = .{}, .first = undefined, .holder = undefined }, .occurrences = 0 };
+        var last: usize = 0;
+        while (try each.next()) |occurrence| {
+            const holder = try reader.record(occurrence.record);
+            const protein_n = digest.startsProtein(occurrence.start, digest.initiatorStart(space.definition.initiator_met, holder.residues));
+            const ends = endsOf(protein_n, occurrence.end == holder.residues.len, space.ends_used);
+            if ((found.mask >> @intCast(ends)) & 1 == 0) continue;
+            result.occurrences += 1;
+            if (result.spread.records != 0 and occurrence.record == last) continue;
+            if (result.spread.records == 0) {
+                result.spread.first = occurrence;
+                result.spread.holder = .{ .input = holder.input, .ordinal = holder.ordinal, .identifier = holder.identifier, .role = holder.role };
+            }
+            last = occurrence.record;
+            result.spread.records += 1;
+            result.spread.sources.insert(holder.role);
+        }
+        if (result.occurrences == 0) return reader.failAt(.flags, found.row);
+        return result;
+    }
+
+    pub fn writeTable(self: *FileEntries, writer: *std.Io.Writer) !void {
+        const built = self.space;
+        try writeTableHead(built, writer);
+        var held: FileSpread = undefined;
+        var last: ?struct { usize, u8 } = null;
+        var tail: [TAIL_CAPACITY]u8 = undefined;
+        var tail_len: ?usize = null;
+        while (try self.next()) |entry| {
+            const same = if (last) |seen| seen[0] == entry.row and seen[1] == entry.mask else false;
+            if (!same) {
+                held = try self.spread(entry);
+                last = .{ entry.row, entry.mask };
+                tail_len = if (TAIL_FIELDS_BYTES + held.spread.holder.identifier.len <= tail.len) renderTail(held.spread, held.occurrences, &tail) else null;
+            }
+            if (tail_len) |len| {
+                const bound = HEAD_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + len;
+                if (bound <= writer.buffer.len) {
+                    writer.advance(renderRow(built, entry, tail[0..len], try writer.writableSliceGreedy(bound)));
+                    continue;
+                }
+            }
+            try writeRow(built, entry, held.spread, held.occurrences, writer);
+        }
+    }
+};
 
 // --- Tests ---
 
@@ -4930,7 +5160,7 @@ test "[property] - [search space job]: a row renders the same into one slice as 
         const len = renderRow(&built, entry, tail[0..tail_len], rendered.items);
         var fields: std.Io.Writer.Allocating = .init(allocator);
         defer fields.deinit();
-        try writeRow(&built, entry, spread, &fields.writer);
+        try writeRow(&built, entry, spread, entry.occurrences.len(), &fields.writer);
         try std.testing.expectEqualStrings(fields.written(), rendered.items[0..len]);
         rows += 1;
     }
@@ -4969,7 +5199,7 @@ test "[property] - [search space job]: the table writes each row as a field at a
     {
         var entries = try built.iterator();
         defer entries.deinit();
-        while (try entries.next()) |entry| try writeRow(&built, entry, entry.occurrences.spread(), &fields.writer);
+        while (try entries.next()) |entry| try writeRow(&built, entry, entry.occurrences.spread(), entry.occurrences.len(), &fields.writer);
     }
     try std.testing.expectEqualStrings(fields.written(), writer.buffered());
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\t" ++ long_name ++ "\t") != null);

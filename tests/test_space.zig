@@ -965,6 +965,131 @@ test "[property] - [space file]: the reader gives back the build's peptides, occ
     }
 }
 
+test "[property] - [space file]: the table and the count line rendered from the file are the job's, and each entry's rank counts its peptide's forms" {
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var prng = std.Random.DefaultPrng.init(0x7ab1e);
+    const random = prng.random();
+    const alphabet = "MSTYKRPQNCEDGAILX";
+    for (0..200) |trial| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const dir = try directory.dir.realPathFileAlloc(io, ".", allocator);
+        var plan = mods.Plan{};
+        var declarations: std.ArrayList(definition.Declaration) = .empty;
+        for (POOL) |entry| {
+            if (random.uintLessThan(u8, 3) != 0) continue;
+            plan.add(entry[0], entry[1]) catch continue;
+            try declarations.append(allocator, .{ .kind = entry[0], .text = entry[1] });
+        }
+        const decoy_input = trial % 5 == 0;
+        var list: std.ArrayList(streams.Input) = .empty;
+        for (0..1 + random.uintLessThan(usize, 3)) |index| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..1 + random.uintLessThan(usize, 4)) |record| {
+                try text.print(allocator, ">p{d}_{d}\n", .{ index, record });
+                if (random.boolean()) try text.append(allocator, 'M');
+                if (random.uintLessThan(u8, 4) == 0) try text.appendSlice(allocator, "AIKSLR");
+                for (0..random.uintLessThan(usize, 24)) |_| try text.append(allocator, alphabet[random.uintLessThan(usize, alphabet.len)]);
+                if (random.boolean()) try text.appendSlice(allocator, "AIKSLR");
+                try text.append(allocator, '\n');
+            }
+            const name = try std.fmt.allocPrint(allocator, "input-{d}.fa", .{index});
+            try directory.dir.writeFile(io, .{ .sub_path = name, .data = text.items });
+            const role: InputRole = if (index == 0) .target else if (decoy_input and index == 1) .decoy else if (random.boolean()) .contaminant else .entrapment;
+            try list.append(allocator, .{ .path = try std.fs.path.join(allocator, &.{ dir, name }), .role = role });
+        }
+        const low = random.uintLessThan(u64, 1500) * mass.PER_DALTON;
+        const settings = try definition.init(.{
+            .rule = try rules.resolve(PROFILES[random.uintLessThan(usize, PROFILES.len)]),
+            .specificity = if (random.boolean()) .full else .semi,
+            .missed = random.uintLessThan(usize, 3),
+            .length = .{ .min = 1 + random.uintLessThan(usize, 3), .max = null },
+            .initiator_met = random.boolean(),
+            .ambiguity = if (random.uintLessThan(u8, 4) == 0) .reject else .skip,
+            .mass = if (random.boolean()) null else .{ .min = low, .max = low + random.uintLessThan(u64, 2500) * mass.PER_DALTON },
+            .modifications = declarations.items,
+            .max_variable = if (plan.hasVariable()) random.uintLessThan(usize, 3) else null,
+            .decoys = .{ .method = if (decoy_input or random.uintLessThan(u8, 4) == 0) .none else .@"enzyme-reverse" },
+            .identity = if (random.boolean()) .il else .exact,
+        }, null);
+        const inputs = try streams.Inputs.init(list.items);
+        var failure: Failure = .{};
+        const table = try jobOutput(allocator, &inputs, &settings, .tsv, &failure);
+        const count = try jobOutput(allocator, &inputs, &settings, .count, &failure);
+        var bytes: zpx_mzpithos.Bytes = .empty;
+        _ = try jobOutput(allocator, &inputs, &settings, .{ .mzpithos = .{ .memory = &bytes } }, &failure);
+        var diagnostic: zpx_mzpithos.Diagnostic = .{};
+        var reader = try space.FileReader.open(allocator, bytes.items, &diagnostic);
+        defer reader.deinit();
+        var rendered: std.Io.Writer.Allocating = .init(allocator);
+        try reader.writeTable(io, &rendered.writer);
+        try std.testing.expectEqualStrings(table, rendered.written());
+        var line: std.Io.Writer.Allocating = .init(allocator);
+        try reader.writeCountLine(&line.writer);
+        try std.testing.expectEqualStrings(count, line.written());
+
+        var entries = try space.FileEntries.init(allocator, io, &reader, .{ .start = 0, .end = reader.rowCount() });
+        defer entries.deinit();
+        var previous: ?space.FileEntry = null;
+        var id: u64 = 0;
+        while (try entries.next()) |entry| : (id += 1) {
+            try std.testing.expectEqual(id, entry.id);
+            var rank: u32 = 0;
+            if (previous) |seen| {
+                if (seen.row == entry.row and seen.role == entry.role and std.mem.eql(u8, seen.residues, entry.residues)) rank = seen.rank + 1;
+            }
+            try std.testing.expectEqual(rank, entry.rank);
+            previous = entry;
+        }
+    }
+}
+
+test "[integration] - [space file]: a form held only at protein ends counts only those occurrences, read from the file as in the table" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(io, .{ .sub_path = "ends.fa", .data = ">a\nAIKSLR\n>b\nGKAIKSLR\n>c\nMAIKR\n" });
+    const dir = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    const inputs = try streams.Inputs.init(&.{.{ .path = try std.fs.path.join(allocator, &.{ dir, "ends.fa" }), .role = .target }});
+    for ([_]bool{ false, true }) |initiator_met| {
+        const settings = try definition.init(.{
+            .rule = try rules.resolve("trypsin"),
+            .initiator_met = initiator_met,
+            .modifications = &.{.{ .kind = .variable, .text = "[Acetyl]@Protein-N-term,K" }},
+            .max_variable = 1,
+            .decoys = .{ .method = .@"enzyme-reverse" },
+            .identity = .il,
+        }, null);
+        var failure: Failure = .{};
+        const table = try jobOutput(allocator, &inputs, &settings, .tsv, &failure);
+        var bytes: zpx_mzpithos.Bytes = .empty;
+        _ = try jobOutput(allocator, &inputs, &settings, .{ .mzpithos = .{ .memory = &bytes } }, &failure);
+        var diagnostic: zpx_mzpithos.Diagnostic = .{};
+        var reader = try space.FileReader.open(allocator, bytes.items, &diagnostic);
+        defer reader.deinit();
+        var rendered: std.Io.Writer.Allocating = .init(allocator);
+        try reader.writeTable(io, &rendered.writer);
+        try std.testing.expectEqualStrings(table, rendered.written());
+        const acetylated = std.mem.indexOf(u8, table, "\t[Acetyl]-AIK\t").?;
+        const fields = table[acetylated..][0..std.mem.indexOfScalar(u8, table[acetylated..], '\n').?];
+        try std.testing.expect(std.mem.indexOf(u8, fields, if (initiator_met) "\t2\t2\ttarget\t" else "\t1\t1\ttarget\t") != null);
+    }
+}
+
+fn jobOutput(allocator: std.mem.Allocator, inputs: *const streams.Inputs, set: *const Definition, format: space.Format, failure: *Failure) ![]u8 {
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    _ = try space.run(allocator, std.testing.io, .{ .inputs = inputs, .definition = set, .format = format, .scratch = &scratch }, &output.writer, failure);
+    return output.written();
+}
+
 test "[integration] - [space file]: a mapped file reads as the bytes it holds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
