@@ -1392,8 +1392,12 @@ edge_one() { # key-edge-lane fam params work n
         local fault pattern
         fault="$(awk -F'\t' -v e="$edge" '$1 == e { print $4; exit }' <<<"$EDGE_ROWS")"
         if [[ -n "$fault" && "$fault" != clean ]]; then
+            # check's report names the fault (invalid_sequence_byte); a strict job's error line ends
+            # in its code ([input.sequence-byte]).
             pattern="${fault//_/[_ ](FASTA )?}"
-            grep -Eq -- "$pattern" "$dir/edge.out" || cell="reject: another reason"
+            code="${fault#invalid_}"
+            code="${code//_/-}"
+            grep -Eq -- "$pattern|\[input\.$code\]" "$dir/edge.out" || cell="reject: another reason"
         fi
     fi
     rm -f -- "$dir/edge.out"

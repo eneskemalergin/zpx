@@ -418,12 +418,15 @@ test "[cli] - [space]: a space file replaces its path only when the build succee
     var stderr_buffer: [512]u8 = undefined;
     const built = try runForTest(&.{ "space", "tests/data/digest.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", kept }, &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.success, built.exit_code);
-    try std.testing.expectEqualStrings("", built.stdout);
     try std.testing.expectEqualStrings("", built.stderr);
     var diagnostic: zpx.mzpithos.Diagnostic = .{};
     var reader = try zpx.space.FileReader.openPath(allocator, std.testing.io, kept, &diagnostic);
     defer reader.deinit();
     try std.testing.expectEqual(@as(u64, 4), reader.counts.records);
+    // Only a published file gets the line, with that file's identity.
+    var line_buffer: [256]u8 = undefined;
+    const line = try std.fmt.bufPrint(&line_buffer, "records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\ttargets=5\tdecoys=5\tcollisions=4\tidentity={x:0>16}\n", .{reader.identity()});
+    try std.testing.expectEqualStrings(line, built.stdout);
     try expectNames(&directory.dir, &.{ "bad.fa", "space.mzpithos" });
 }
 
