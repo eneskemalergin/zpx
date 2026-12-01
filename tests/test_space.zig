@@ -1146,7 +1146,7 @@ test "[property] - [space file]: the table and the count line rendered from the 
             kept.residues = try allocator.dupe(u8, entry.residues);
             try table_entries.append(allocator, kept);
         }
-        try expectPeptidoformsInMassOrder(allocator, &reader, table_entries.items);
+        try expectPeptidoformsInMassOrder(allocator, &reader, table_entries.items, random);
         var single = try space.FileEntries.init(allocator, io, &reader, .{ .start = 0, .end = 0 });
         defer single.deinit();
         for (0..reader.rowCount()) |row| {
@@ -1171,41 +1171,68 @@ test "[property] - [space file]: the table and the count line rendered from the 
     }
 }
 
-fn expectPeptidoformsInMassOrder(allocator: std.mem.Allocator, reader: *space.FileReader, table_entries: []const space.FileEntry) !void {
+fn expectPeptidoformsInMassOrder(allocator: std.mem.Allocator, reader: *space.FileReader, table_entries: []const space.FileEntry, random: std.Random) !void {
     const Keyed = struct {
         entry: space.FileEntry,
         rank: u32,
+        generated: bool,
 
         fn before(_: void, a: @This(), b: @This()) bool {
             if (a.entry.mass != b.entry.mass) return a.entry.mass < b.entry.mass;
             if (a.entry.row != b.entry.row) return a.entry.row < b.entry.row;
             if (a.rank != b.rank) return a.rank < b.rank;
-            return a.entry.role == .target and b.entry.role == .decoy;
+            return !a.generated and b.generated;
         }
     };
     const generated = reader.decoys == .@"enzyme-reverse";
     const expected = try allocator.alloc(Keyed, table_entries.len);
     for (table_entries, expected) |entry, *keyed| {
-        const target_rank = if (generated and entry.role == .decoy) table_entries[@intCast(entry.pair orelse return error.TestUnexpectedResult)].rank else entry.rank;
-        keyed.* = .{ .entry = entry, .rank = target_rank };
+        const is_generated = generated and entry.role == .decoy;
+        const target_rank = if (is_generated) table_entries[@intCast(entry.pair orelse return error.TestUnexpectedResult)].rank else entry.rank;
+        keyed.* = .{ .entry = entry, .rank = target_rank, .generated = is_generated };
     }
     std.mem.sort(Keyed, expected, {}, Keyed.before);
-    var forms = try space.FilePeptidoforms.init(allocator, std.testing.io, reader);
-    defer forms.deinit();
-    for (expected, 0..) |want, number| {
-        const got = (try forms.next()) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u64, number), got.number);
-        try std.testing.expectEqual(want.entry.role, got.role);
-        try std.testing.expectEqualStrings(want.entry.residues, got.residues);
-        try std.testing.expectEqual(std.math.Order.eq, mods.Placement.order(&want.entry.placement, &got.placement));
-        try std.testing.expectEqual(want.entry.mass, got.mass);
-        try std.testing.expectEqual(want.entry.row, got.row);
-        try std.testing.expectEqual(want.rank, got.rank);
-        try std.testing.expectEqual(want.entry.collision, got.collision);
-        const pair: ?u64 = if (!generated) null else if (got.role == .target) number + 1 else number - 1;
-        try std.testing.expectEqual(pair, got.pair);
+    const Range = struct { low: u64, high: u64 };
+    var ranges: std.ArrayList(Range) = .empty;
+    try ranges.append(allocator, .{ .low = 0, .high = std.math.maxInt(u64) });
+    const parts = try allocator.alloc(u64, 2 + random.uintLessThan(usize, 4));
+    reader.parts(parts);
+    for (parts[0 .. parts.len - 1], parts[1..]) |low, high| try ranges.append(allocator, .{ .low = low, .high = high });
+    const total = reader.bucket_forms[reader.bucket_forms.len - 1];
+    for (parts[1 .. parts.len - 1], 1..) |edge, part| {
+        const want: u64 = @intCast(@as(u128, total) * part / (parts.len - 1));
+        const bucket: usize = @intCast((edge >> reader.shift) - reader.first);
+        try std.testing.expect(reader.bucket_forms[bucket] >= want);
+        if (bucket > 0) try std.testing.expect(reader.bucket_forms[bucket - 1] < want);
     }
-    try std.testing.expectEqual(null, try forms.next());
+    const low = random.uintLessThan(u64, 3000) * mass.PER_DALTON;
+    try ranges.append(allocator, .{ .low = low, .high = low + random.uintLessThan(u64, 1000) * mass.PER_DALTON });
+    if (expected.len > 0) {
+        const exact = expected[random.uintLessThan(usize, expected.len)].entry.mass;
+        try ranges.append(allocator, .{ .low = exact, .high = exact + 1 });
+        try ranges.append(allocator, .{ .low = exact, .high = exact });
+        try ranges.append(allocator, .{ .low = 0, .high = exact });
+    }
+    var at_part: usize = 0;
+    for (ranges.items, 0..) |range, index| {
+        var forms = try space.FilePeptidoforms.init(allocator, std.testing.io, reader, range.low, range.high);
+        defer forms.deinit();
+        for (expected) |want| {
+            if (want.entry.mass < range.low or want.entry.mass >= range.high) continue;
+            if (index > 0 and index < parts.len) at_part += 1;
+            const got = (try forms.next()) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(want.entry.row, got.row);
+            try std.testing.expectEqual(want.rank, got.rank);
+            try std.testing.expectEqual(want.generated, got.decoy);
+            try std.testing.expectEqual(want.entry.role, got.role);
+            try std.testing.expectEqualStrings(want.entry.residues, got.residues);
+            try std.testing.expectEqual(std.math.Order.eq, mods.Placement.order(&want.entry.placement, &got.placement));
+            try std.testing.expectEqual(want.entry.mass, got.mass);
+            try std.testing.expectEqual(want.entry.collision, got.collision);
+        }
+        try std.testing.expectEqual(null, try forms.next());
+    }
+    try std.testing.expectEqual(expected.len, at_part);
 }
 
 test "[integration] - [space file]: a form held only at protein ends counts only those occurrences, read from the file as in the table" {

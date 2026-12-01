@@ -51,15 +51,18 @@
 //! sources, each target-side row followed by its generated decoy. `FileReader.accession` gives the
 //! Unimod accession of a placement's mark.
 //!
-//! The file peptidoforms part (`FilePeptidoforms`) gives every peptidoform of a file in ascending
-//! mass, numbered from 0: each form of the target side and of supplied decoys, and each generated
-//! decoy right after its target, its pair one number away and its rank its target's. The forms
-//! that share a delta (the mass a form's variable and terminal modifications add to its row's)
-//! come in row order, so a lane of entries per distinct delta, merged by mass and then row, gives
-//! the order in the memory of one mass group a lane; a first pass finds the deltas. A row's forms
-//! of one mass share a delta, so its lane gives them in rank order. A lane reads the target side
-//! alone and makes the decoy of each form it gives, so the cost is a pass of the target side's
-//! forms for each delta and one more.
+//! The file peptidoforms part (`FilePeptidoforms`) gives the peptidoforms whose own mass is in a
+//! range [low, high), ascending, each named by its key: its row, its rank among the row's forms,
+//! and whether it is the generated decoy of that form, which comes right after its target with its
+//! target's rank. The forms that share a delta (the mass a form's variable and terminal
+//! modifications add to its row's) come in row order, so a lane of entries per distinct delta,
+//! over the rows whose base mass puts that delta in the range, merged by mass and then row, gives
+//! the order in the memory of one mass group a lane; a first pass over the rows the plan's delta
+//! bounds reach finds the deltas. A row's forms of one mass share a delta, so its lane gives them
+//! in rank order. A lane reads the target side alone and makes the decoy of each form it gives, so
+//! the cost is a pass of the reached rows' forms for each delta and one more.
+//! `FileReader.parts` gives the edges of n ranges of about equal target-side forms, from
+//! `peptide.bucket.forms` without reading a row.
 //!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
@@ -4346,6 +4349,22 @@ pub const FileReader = struct {
         try entries.writeTable(writer);
     }
 
+    pub fn parts(self: *const FileReader, edges: []u64) void {
+        if (edges.len == 0) return;
+        const count = edges.len - 1;
+        const total = self.bucket_forms[self.bucket_forms.len - 1];
+        var bucket: usize = 0;
+        for (edges, 0..) |*edge, part| {
+            if (part == 0 or part == count) {
+                edge.* = if (part == 0) 0 else std.math.maxInt(u64);
+                continue;
+            }
+            const want: u64 = @intCast(@as(u128, total) * part / count);
+            while (bucket + 1 < self.bucket_forms.len and self.bucket_forms[bucket] < want) bucket += 1;
+            edge.* = @intCast(@min((@as(u128, self.first) + bucket) << self.shift, std.math.maxInt(u64)));
+        }
+    }
+
     pub fn accession(self: *const FileReader, id: mods.Id) ?u16 {
         const unimod = self.set.modifications.modification(id).record orelse return null;
         return unimod.accession();
@@ -4807,15 +4826,14 @@ pub const FileCandidates = struct {
 // --- File peptidoforms ---
 
 pub const FilePeptidoform = struct {
-    number: u64,
+    row: usize,
+    rank: u32,
+    decoy: bool,
     role: fasta.Side,
     residues: []const u8,
     placement: mods.Placement,
     mass: u64,
-    pair: ?u64,
     collision: bool,
-    row: usize,
-    rank: u32,
 };
 
 const DeltaLane = struct {
@@ -4851,14 +4869,24 @@ const DeltaLane = struct {
     }
 };
 
-fn targetSide(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader) !FileEntries {
-    var entries = try FileEntries.init(allocator, io, reader, .{ .start = 0, .end = reader.rowCount() });
+fn targetSide(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader, rows: FileWindow) !FileEntries {
+    var entries = try FileEntries.init(allocator, io, reader, rows);
     entries.space.decoys = .none;
     return entries;
 }
 
 fn deltaOf(reader: *const FileReader, entry: FileEntry) i128 {
     return @as(i128, entry.mass) - reader.masses[entry.row];
+}
+
+fn baseRows(reader: *const FileReader, low: i128, high: i128) FileWindow {
+    const from: u64 = @intCast(std.math.clamp(low, 0, std.math.maxInt(u64)));
+    const to: u64 = @intCast(std.math.clamp(high, 0, std.math.maxInt(u64)));
+    if (to <= from) {
+        const at = reader.firstAtLeast(from, false);
+        return .{ .start = at, .end = at };
+    }
+    return reader.window(from, to - 1);
 }
 
 fn peptidoformBefore(a: *const FileEntry, b: *const FileEntry) bool {
@@ -4870,18 +4898,20 @@ pub const FilePeptidoforms = struct {
     allocator: std.mem.Allocator,
     lanes: []DeltaLane,
     generated: bool,
-    number: u64 = 0,
     pending: ?usize = null,
     stale: ?usize = null,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader) !FilePeptidoforms {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader, low: u64, high: u64) !FilePeptidoforms {
         const generated = reader.decoys == .@"enzyme-reverse";
+        const bounds = reader.set.modifications.deltaBounds();
         var deltas: std.AutoArrayHashMapUnmanaged(i128, void) = .empty;
         defer deltas.deinit(allocator);
         {
-            var entries = try targetSide(allocator, io, reader);
+            var entries = try targetSide(allocator, io, reader, baseRows(reader, @as(i128, low) - bounds.up, @as(i128, high) + bounds.down));
             defer entries.deinit();
-            while (try entries.next()) |entry| try deltas.put(allocator, deltaOf(reader, entry), {});
+            while (try entries.next()) |entry| {
+                if (entry.mass >= low and entry.mass < high) try deltas.put(allocator, deltaOf(reader, entry), {});
+            }
         }
         const lanes = try allocator.alloc(DeltaLane, deltas.count());
         var made: usize = 0;
@@ -4890,7 +4920,7 @@ pub const FilePeptidoforms = struct {
             allocator.free(lanes);
         }
         for (deltas.keys(), lanes) |delta, *lane| {
-            lane.* = .{ .entries = try targetSide(allocator, io, reader), .delta = delta };
+            lane.* = .{ .entries = try targetSide(allocator, io, reader, baseRows(reader, @as(i128, low) - delta, @as(i128, high) - delta)), .delta = delta };
             made += 1;
             try lane.advance(generated);
         }
@@ -4910,7 +4940,7 @@ pub const FilePeptidoforms = struct {
         if (self.pending) |index| {
             self.pending = null;
             self.stale = index;
-            if (self.lanes[index].decoy) |*found| return self.give(found, self.number - 1);
+            if (self.lanes[index].decoy) |*found| return give(found, true);
         }
         var least: ?*const FileEntry = null;
         var chosen: usize = 0;
@@ -4923,27 +4953,20 @@ pub const FilePeptidoforms = struct {
             chosen = index;
         }
         const head = least orelse return null;
-        if (self.lanes[chosen].decoy != null) {
-            self.pending = chosen;
-            return self.give(head, self.number + 1);
-        }
-        self.stale = chosen;
-        return self.give(head, null);
+        if (self.lanes[chosen].decoy != null) self.pending = chosen else self.stale = chosen;
+        return give(head, false);
     }
 
-    fn give(self: *FilePeptidoforms, found: *const FileEntry, pair: ?u64) FilePeptidoform {
-        const number = self.number;
-        self.number += 1;
+    fn give(found: *const FileEntry, generated: bool) FilePeptidoform {
         return .{
-            .number = number,
+            .row = found.row,
+            .rank = found.rank,
+            .decoy = generated,
             .role = found.role,
             .residues = found.residues,
             .placement = found.placement,
             .mass = found.mass,
-            .pair = pair,
             .collision = found.collision,
-            .row = found.row,
-            .rank = found.rank,
         };
     }
 };
