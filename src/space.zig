@@ -38,6 +38,16 @@
 //! entry's number are the table's. A group's forms are held in memory. `FileReader.writeTable`
 //! renders the table `--format tsv` writes, and `writeCountLine` the count line.
 //!
+//! The file peptidoforms part (`FilePeptidoforms`) gives every peptidoform of a file in ascending
+//! mass, numbered from 0: each form of the target side and of supplied decoys, and each generated
+//! decoy right after its target, its pair one number away and its rank its target's. The forms
+//! that share a delta (the mass a form's variable and terminal modifications add to its row's)
+//! come in row order, so a lane of entries per distinct delta, merged by mass and then row, gives
+//! the order in the memory of one mass group a lane; a first pass finds the deltas. A row's forms
+//! of one mass share a delta, so its lane gives them in rank order. A lane reads the target side
+//! alone and makes the decoy of each form it gives, so the cost is a pass of the target side's
+//! forms for each delta and one more.
+//!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
 //! line, or the space file to the sink its format holds, each input hashed as it is read; it
@@ -4354,18 +4364,39 @@ pub const FileEntries = struct {
     }
 
     pub fn next(self: *FileEntries) !?FileEntry {
+        const place = (try self.nextPlace()) orelse return null;
+        return self.entryOf(place.run, place.rank);
+    }
+
+    fn nextOfDelta(self: *FileEntries, delta: i128) !?FileEntry {
+        while (try self.nextPlace()) |place| {
+            const groups = &self.groups;
+            const peptide_run = &groups.runs.items[place.run];
+            const form_mass = if (peptide_run.single) groups.group_base else groups.forms.items[peptide_run.forms_start + place.rank].mass;
+            if (@as(i128, form_mass) - groups.group_base == delta) return self.entryOf(place.run, place.rank);
+        }
+        return null;
+    }
+
+    fn nextPlace(self: *FileEntries) !?struct { run: u32, rank: u32 } {
         const groups = &self.groups;
         while (groups.emit_at == groups.emission.items.len) {
             if (self.row >= self.end) return null;
             try self.loadGroup();
         }
-        const peptide_run = &groups.runs.items[groups.emission.items[groups.emit_at]];
+        const run_index = groups.emission.items[groups.emit_at];
         const rank = groups.emit_form;
         groups.emit_form += 1;
-        if (groups.emit_form == peptide_run.forms_len) {
+        if (groups.emit_form == groups.runs.items[run_index].forms_len) {
             groups.emit_at += 1;
             groups.emit_form = 0;
         }
+        return .{ .run = run_index, .rank = rank };
+    }
+
+    fn entryOf(self: *const FileEntries, run_index: u32, rank: u32) FileEntry {
+        const groups = &self.groups;
+        const peptide_run = &groups.runs.items[run_index];
         const residues = groups.residuesOf(peptide_run);
         const collision = peptide_run.role == .decoy and peptide_run.collision;
         if (peptide_run.single) return .{
@@ -4485,6 +4516,150 @@ pub const FileEntries = struct {
             }
             try writeRow(built, entry, held.spread, held.occurrences, writer);
         }
+    }
+};
+
+// --- File peptidoforms ---
+
+pub const FilePeptidoform = struct {
+    number: u64,
+    role: fasta.Side,
+    residues: []const u8,
+    placement: mods.Placement,
+    mass: u64,
+    pair: ?u64,
+    collision: bool,
+    row: usize,
+    rank: u32,
+};
+
+const DeltaLane = struct {
+    entries: FileEntries,
+    delta: i128,
+    head: ?FileEntry = null,
+    decoy: ?FileEntry = null,
+    decoy_residues: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *DeltaLane) void {
+        self.decoy_residues.deinit(self.entries.space.allocator);
+        self.entries.deinit();
+    }
+
+    fn advance(self: *DeltaLane, generated: bool) !void {
+        self.head = null;
+        self.decoy = null;
+        const entry = (try self.entries.nextOfDelta(self.delta)) orelse return;
+        self.head = entry;
+        if (generated and entry.role == .target) self.decoy = try self.decoyOf(entry);
+    }
+
+    fn decoyOf(self: *DeltaLane, target: FileEntry) !FileEntry {
+        const space = self.entries.space;
+        try self.decoy_residues.resize(space.allocator, target.residues.len);
+        decoy.peptideDecoy(self.decoy_residues.items, target.residues, space.side);
+        var result = target;
+        result.role = .decoy;
+        result.residues = self.decoy_residues.items;
+        result.placement = mirror(target.placement, @intCast(target.residues.len), space.side);
+        result.collision = self.entries.reader.flags[target.row] & 0x10 != 0;
+        return result;
+    }
+};
+
+fn targetSide(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader) !FileEntries {
+    var entries = try FileEntries.init(allocator, io, reader, .{ .start = 0, .end = reader.rowCount() });
+    entries.space.decoys = .none;
+    return entries;
+}
+
+fn deltaOf(reader: *const FileReader, entry: FileEntry) i128 {
+    return @as(i128, entry.mass) - reader.masses[entry.row];
+}
+
+fn peptidoformBefore(a: *const FileEntry, b: *const FileEntry) bool {
+    if (a.mass != b.mass) return a.mass < b.mass;
+    return a.row < b.row;
+}
+
+pub const FilePeptidoforms = struct {
+    allocator: std.mem.Allocator,
+    lanes: []DeltaLane,
+    generated: bool,
+    number: u64 = 0,
+    pending: ?usize = null,
+    stale: ?usize = null,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader) !FilePeptidoforms {
+        const generated = reader.decoys == .@"enzyme-reverse";
+        var deltas: std.AutoArrayHashMapUnmanaged(i128, void) = .empty;
+        defer deltas.deinit(allocator);
+        {
+            var entries = try targetSide(allocator, io, reader);
+            defer entries.deinit();
+            while (try entries.next()) |entry| try deltas.put(allocator, deltaOf(reader, entry), {});
+        }
+        const lanes = try allocator.alloc(DeltaLane, deltas.count());
+        var made: usize = 0;
+        errdefer {
+            for (lanes[0..made]) |*lane| lane.deinit();
+            allocator.free(lanes);
+        }
+        for (deltas.keys(), lanes) |delta, *lane| {
+            lane.* = .{ .entries = try targetSide(allocator, io, reader), .delta = delta };
+            made += 1;
+            try lane.advance(generated);
+        }
+        return .{ .allocator = allocator, .lanes = lanes, .generated = generated };
+    }
+
+    pub fn deinit(self: *FilePeptidoforms) void {
+        for (self.lanes) |*lane| lane.deinit();
+        self.allocator.free(self.lanes);
+    }
+
+    pub fn next(self: *FilePeptidoforms) !?FilePeptidoform {
+        if (self.stale) |index| {
+            self.stale = null;
+            try self.lanes[index].advance(self.generated);
+        }
+        if (self.pending) |index| {
+            self.pending = null;
+            self.stale = index;
+            if (self.lanes[index].decoy) |*found| return self.give(found, self.number - 1);
+        }
+        var least: ?*const FileEntry = null;
+        var chosen: usize = 0;
+        for (self.lanes, 0..) |*lane, index| {
+            const head = if (lane.head) |*found| found else continue;
+            if (least) |best| {
+                if (!peptidoformBefore(head, best)) continue;
+            }
+            least = head;
+            chosen = index;
+        }
+        const head = least orelse return null;
+        if (self.lanes[chosen].decoy != null) {
+            self.pending = chosen;
+            return self.give(head, self.number + 1);
+        }
+        self.stale = chosen;
+        return self.give(head, null);
+    }
+
+    fn give(self: *FilePeptidoforms, found: *const FileEntry, pair: ?u64) FilePeptidoform {
+        const number = self.number;
+        self.number += 1;
+        return .{
+            .number = number,
+            .role = found.role,
+            .residues = found.residues,
+            .placement = found.placement,
+            .mass = found.mass,
+            .pair = pair,
+            .collision = found.collision,
+            .row = found.row,
+            .rank = found.rank,
+        };
     }
 };
 
