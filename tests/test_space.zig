@@ -951,6 +951,7 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
         try std.testing.expectEqual(want.ends, found.ends);
         try std.testing.expectEqual(want.collision, found.collision);
         try std.testing.expectEqual(want.occurrences.len > 1, found.repeated);
+        try std.testing.expectEqual(@as(u32, @intCast(std.hash.XxHash3.hash(0, want.residues) % 7)), try reader.fold(index, 7));
         var holding: std.EnumSet(InputRole) = .{};
         var each = try reader.occurrences(index, found);
         for (want.occurrences) |occurrence| {
@@ -973,6 +974,12 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
         try std.testing.expectEqual(want.role, found.role);
         try std.testing.expectEqual(want.input, found.input);
         try std.testing.expectEqual(want.number, found.ordinal);
+        try std.testing.expectEqualStrings(want.description, found.description);
+        const gene_at = std.mem.indexOf(u8, want.description, "GN=");
+        if (gene_at) |at| {
+            const value = want.description[at + 3 ..];
+            try std.testing.expectEqualStrings(value[0 .. std.mem.indexOfScalar(u8, value, ' ') orelse value.len], found.gene() orelse return error.TestUnexpectedResult);
+        } else try std.testing.expectEqual(null, found.gene());
     }
     for (0..20) |_| {
         const pick = struct {
@@ -1040,7 +1047,11 @@ test "[property] - [space file]: the reader gives back the build's peptides, occ
         for (0..1 + random.uintLessThan(usize, 3)) |index| {
             var text: std.ArrayList(u8) = .empty;
             for (0..1 + random.uintLessThan(usize, 4)) |record| {
-                try text.print(allocator, ">p{d}_{d}\n", .{ index, record });
+                switch (record % 3) {
+                    0 => try text.print(allocator, ">p{d}_{d}\n", .{ index, record }),
+                    1 => try text.print(allocator, ">p{d}_{d} Kinase {d} OS=Homo sapiens GN=K{d} PE=1\n", .{ index, record, record, index }),
+                    else => try text.print(allocator, ">p{d}_{d} uncharacterized protein\n", .{ index, record }),
+                }
                 for (0..random.uintLessThan(usize, 20)) |_| try text.append(allocator, alphabet[random.uintLessThan(usize, alphabet.len)]);
                 if (random.boolean()) try text.appendSlice(allocator, "AIKSLR");
                 try text.append(allocator, '\n');
@@ -1213,6 +1224,9 @@ fn expectPeptidoformsInMassOrder(allocator: std.mem.Allocator, reader: *space.Fi
         try ranges.append(allocator, .{ .low = exact, .high = exact });
         try ranges.append(allocator, .{ .low = 0, .high = exact });
     }
+    var keys = try space.FileKeys.init(allocator, std.testing.io, reader);
+    defer keys.deinit();
+    try std.testing.expectEqual(null, try keys.get(.{ .row = @intCast(reader.rowCount()), .rank = 0, .decoy = false }));
     var at_part: usize = 0;
     for (ranges.items, 0..) |range, index| {
         var forms = try space.FilePeptidoforms.init(allocator, std.testing.io, reader, range.low, range.high);
@@ -1229,6 +1243,22 @@ fn expectPeptidoformsInMassOrder(allocator: std.mem.Allocator, reader: *space.Fi
             try std.testing.expectEqual(std.math.Order.eq, mods.Placement.order(&want.entry.placement, &got.placement));
             try std.testing.expectEqual(want.entry.mass, got.mass);
             try std.testing.expectEqual(want.entry.collision, got.collision);
+            if (index > 0) continue;
+            const kept = got;
+            const residues = try allocator.dupe(u8, got.residues);
+            const resolved = (try keys.get(kept.key())) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(residues, resolved.residues);
+            try std.testing.expectEqual(std.math.Order.eq, mods.Placement.order(&kept.placement, &resolved.placement));
+            try std.testing.expectEqual(kept.mass, resolved.mass);
+            try std.testing.expectEqual(kept.role, resolved.role);
+            try std.testing.expectEqual(kept.collision, resolved.collision);
+            try std.testing.expectEqual(kept.key(), resolved.key());
+            const partner = try keys.get(kept.key().pair());
+            if (generated and !(kept.role == .decoy and !kept.decoy)) {
+                const found = partner orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(kept.key().pair(), found.key());
+                try std.testing.expectEqual(kept.mass, found.mass);
+            } else try std.testing.expectEqual(null, partner);
         }
         try std.testing.expectEqual(null, try forms.next());
     }

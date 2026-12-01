@@ -215,8 +215,8 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - **Whole-database jobs**
   - `overlap`: when two peptides are one, and their canonical order; what the decoy and check reports compare across a whole job.
   - `check`: the check job.
-  - `space`: the search space, and its file. `FileWriter` writes it during the build; `FileReader` maps it and answers mass windows, peptides, occurrences, proteins, and decoys; `FileCandidates` gives an engine's window of peptides, each with its decoy; `FileEntries` reads it back as the table's entries, each form with its rank; `FilePeptidoforms` gives the peptidoforms of a mass range in ascending mass, each named by its row, rank, and decoy flag, and `FileReader.parts` splits the masses into ranges of equal work.
-  - `mzpithos`: the mzPithos file frame, version 0: a file written section by section, and opened with every check the format sets.
+  - `space`: the search space, and its file. `FileWriter` writes it during the build; `FileReader` maps it and answers mass windows, peptides, occurrences, proteins, and decoys; `FileCandidates` gives an engine's window of peptides, each with its decoy; `FileEntries` reads it back as the table's entries, each form with its rank; `FilePeptidoforms` gives the peptidoforms of a mass range in ascending mass, each named by its row, rank, and decoy flag, and `FileReader.parts` splits the masses into ranges of equal work; `FileKeys` resolves one key to its peptidoform, and a record gives its description and gene name.
+  - `mzpithos`: the mzPithos file frame, version 0: a file written section by section, opened with its header, table, and placement checks, and `verify` to check every section's bytes.
   - `spill`: sorting, spooling, and grouping, with runs in a scratch directory or in memory.
 - **Failures**
   - `failure`: every failure a job can end with, as a code, a fault, and a text; and the `Failure` a job fills where it stops, which `write` prints as the command line does.

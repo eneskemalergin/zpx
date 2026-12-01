@@ -62,7 +62,10 @@
 //! in rank order. A lane reads the target side alone and makes the decoy of each form it gives, so
 //! the cost is a pass of the reached rows' forms for each delta and one more.
 //! `FileReader.parts` gives the edges of n ranges of about equal target-side forms, from
-//! `peptide.bucket.forms` without reading a row.
+//! `peptide.bucket.forms` without reading a row. `FileKeys` resolves a key alone: it places that
+//! one row's forms and gives the one ranked, or its generated decoy; a key's pair flips the decoy
+//! flag. A record gives its description and its UniProt gene name (`GN=`); `FileReader.fold` puts a
+//! row, and so a target and its generated decoy, in one of k folds by the XXH3-64 of its residues.
 //!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
@@ -4174,8 +4177,17 @@ pub const FileRecord = struct {
     input: u16,
     ordinal: u32,
     identifier: []const u8,
+    description: []const u8,
     role: fasta.Role,
     residues: []const u8,
+
+    pub fn gene(self: FileRecord) ?[]const u8 {
+        var words = std.mem.tokenizeScalar(u8, self.description, ' ');
+        while (words.next()) |word| {
+            if (std.mem.startsWith(u8, word, "GN=") and word.len > 3) return word[3..];
+        }
+        return null;
+    }
 };
 
 pub const FileWindow = struct { start: usize, end: usize };
@@ -4365,6 +4377,11 @@ pub const FileReader = struct {
         }
     }
 
+    pub fn fold(self: *FileReader, index: usize, folds: u32) error{BadSpaceFile}!u32 {
+        const found = try self.row(index);
+        return @intCast(std.hash.XxHash3.hash(0, found.residues) % @max(folds, 1));
+    }
+
     pub fn accession(self: *const FileReader, id: mods.Id) ?u16 {
         const unimod = self.set.modifications.modification(id).record orelse return null;
         return unimod.accession();
@@ -4446,6 +4463,9 @@ pub const FileReader = struct {
         const name_start = self.identifier_offsets[index];
         const name_end = self.identifier_offsets[index + 1];
         if (name_start < 0 or name_start > name_end or name_end > self.identifiers.len) return self.failAt(.identifier_offsets, index * 8);
+        const text_start = self.description_offsets[index];
+        const text_end = self.description_offsets[index + 1];
+        if (text_start < 0 or text_start > text_end or text_end > self.descriptions.len) return self.failAt(.description_offsets, index * 8);
         const role = std.enums.fromInt(fasta.Role, self.record_roles[index]) orelse return self.failAt(.record_roles, index);
         const input_index = self.record_inputs[index];
         if (input_index >= self.input_roles.len) return self.failAt(.record_inputs, index * 2);
@@ -4453,6 +4473,7 @@ pub const FileReader = struct {
             .input = input_index,
             .ordinal = self.record_ordinals[index],
             .identifier = self.identifiers[@intCast(name_start)..@intCast(name_end)],
+            .description = self.descriptions[@intCast(text_start)..@intCast(text_end)],
             .role = role,
             .residues = self.residues[@intCast(start)..@intCast(end)],
         };
@@ -4834,6 +4855,48 @@ pub const FilePeptidoform = struct {
     placement: mods.Placement,
     mass: u64,
     collision: bool,
+
+    pub fn key(self: FilePeptidoform) FileKey {
+        return .{ .row = @intCast(self.row), .rank = self.rank, .decoy = self.decoy };
+    }
+};
+
+pub const FileKey = struct {
+    row: u32,
+    rank: u32,
+    decoy: bool,
+
+    pub fn pair(self: FileKey) FileKey {
+        return .{ .row = self.row, .rank = self.rank, .decoy = !self.decoy };
+    }
+};
+
+pub const FileKeys = struct {
+    entries: FileEntries,
+    decoy_residues: std.ArrayList(u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader) !FileKeys {
+        return .{ .entries = try targetSide(allocator, io, reader, .{ .start = 0, .end = 0 }) };
+    }
+
+    pub fn deinit(self: *FileKeys) void {
+        self.decoy_residues.deinit(self.entries.space.allocator);
+        self.entries.deinit();
+    }
+
+    pub fn get(self: *FileKeys, wanted: FileKey) !?FilePeptidoform {
+        const reader = self.entries.reader;
+        if (wanted.row >= reader.rowCount()) return null;
+        self.entries.seek(.{ .start = wanted.row, .end = @as(usize, wanted.row) + 1 });
+        while (try self.entries.next()) |entry| {
+            if (entry.rank != wanted.rank) continue;
+            if (!wanted.decoy) return FilePeptidoforms.give(&entry, false);
+            if (reader.decoys != .@"enzyme-reverse" or entry.role == .decoy) return null;
+            const found = try generatedDecoy(&self.entries, &self.decoy_residues, entry);
+            return FilePeptidoforms.give(&found, true);
+        }
+        return null;
+    }
 };
 
 const DeltaLane = struct {
@@ -4857,17 +4920,21 @@ const DeltaLane = struct {
     }
 
     fn decoyOf(self: *DeltaLane, target: FileEntry) !FileEntry {
-        const space = self.entries.space;
-        try self.decoy_residues.resize(space.allocator, target.residues.len);
-        decoy.peptideDecoy(self.decoy_residues.items, target.residues, space.side);
-        var result = target;
-        result.role = .decoy;
-        result.residues = self.decoy_residues.items;
-        result.placement = mirror(target.placement, @intCast(target.residues.len), space.side);
-        result.collision = self.entries.reader.flags[target.row] & 0x10 != 0;
-        return result;
+        return generatedDecoy(&self.entries, &self.decoy_residues, target);
     }
 };
+
+fn generatedDecoy(entries: *const FileEntries, buffer: *std.ArrayList(u8), target: FileEntry) !FileEntry {
+    const space = entries.space;
+    try buffer.resize(space.allocator, target.residues.len);
+    decoy.peptideDecoy(buffer.items, target.residues, space.side);
+    var result = target;
+    result.role = .decoy;
+    result.residues = buffer.items;
+    result.placement = mirror(target.placement, @intCast(target.residues.len), space.side);
+    result.collision = entries.reader.flags[target.row] & 0x10 != 0;
+    return result;
+}
 
 fn targetSide(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader, rows: FileWindow) !FileEntries {
     var entries = try FileEntries.init(allocator, io, reader, rows);
