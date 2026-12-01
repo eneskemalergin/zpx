@@ -85,9 +85,11 @@ input() { # tier-or-shape
     fi
 }
 
-# One job per case, as `name|traits|MiB|arguments`. {in} is the input and
-# {def} the definition file. Traits: `spills` for a job that takes --in-memory,
-# `stdin` for one that reads its input once and so takes `-`. MiB is the peak
+# One job per case, as `name|traits|MiB|arguments`. {in} is the input, {def}
+# the definition file, and {out} the file a `file` job writes. Traits: `spills`
+# for a job that takes --in-memory, `stdin` for one that reads its input once
+# and so takes `-`, `file` for one that writes a file instead of standard
+# output, which the stages that compare outputs read back (`run_file`). MiB is the peak
 # memory the job may reach on any input: what its --help states, or for a job
 # that holds one protein at a time and states no figure, 8.
 CASES=(
@@ -108,6 +110,7 @@ CASES=(
     "check-peptides|spills|24|check {in} --definition {def}"
     "space|spills,stdin|40|space {in} --definition {def}"
     "space-semi|spills,stdin|40|space {in} --digest trypsin --specificity semi --missed 1 --length 7:30 --format count"
+    "space-file|spills,stdin,file|40|space {in} --definition {def} --format mzpithos --output {out}"
 )
 
 # Fills ARGV with a case's arguments for one input.
@@ -117,7 +120,23 @@ case_argv() { # arguments input
     for word in "${!ARGV[@]}"; do
         ARGV[word]="${ARGV[word]//\{in\}/$2}"
         ARGV[word]="${ARGV[word]//\{def\}/$DEFINITION}"
+        ARGV[word]="${ARGV[word]//\{out\}/$CASE_WORK/out.mzpithos}"
     done
+}
+
+# Runs a `file` case with an output path of its own, so runs of one case at the
+# same time never share a file, and prints the file to standard output, so the
+# stages that compare outputs compare its bytes.
+run_file() { # binary arg...
+    local word out status=0
+    local -a argv=()
+    out="$(mktemp -u "$CASE_WORK/file.XXXXXX")"
+    for word in "$@"; do
+        if [[ "$word" == "$CASE_WORK/out.mzpithos" ]]; then argv+=("$out"); else argv+=("$word"); fi
+    done
+    "${argv[@]}" || status=$?
+    if ((status == 0)); then cat -- "$out" && rm -f -- "$out"; fi
+    return "$status"
 }
 
 # Builds zpx in one mode into WORK/MODE and prints the binary's path.
