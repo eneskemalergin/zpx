@@ -1333,6 +1333,62 @@ fn jobOutput(allocator: std.mem.Allocator, inputs: *const streams.Inputs, set: *
     return output.written();
 }
 
+test "[integration] - [space file]: the fixture's file holds the sections the contract gives, under a pinned identity" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const dir = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    const path = try std.fs.path.join(allocator, &.{ dir, "digest.mzpithos" });
+    const printed = try runCommand(allocator, &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", path });
+    try std.testing.expectEqualStrings("", printed);
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    var reader = try space.FileReader.openPath(allocator, io, path, &diagnostic);
+    defer reader.deinit();
+    try zpx_mzpithos.verify(reader.frame, &diagnostic);
+    try std.testing.expectEqual(@as(u64, PINNED_IDENTITY), reader.frame.identity);
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zpx.definition.v3","rule":"trypsin","specificity":"full","missed":0,"length":{"min":1,"max":null},"initiator_met":false,"ambiguity":"skip","mass":null,"fixed":[],"variable":[],"max_variable":null,"strict_sites":false,"decoys":{"method":"enzyme-reverse","collisions":"flag"},"identity":"il"}
+    , reader.frame.sectionBytes(reader.frame.find("definition").?));
+
+    try std.testing.expectEqualStrings("MKWKRPAAKAAKRPAAKRP", reader.residues);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 9, 9, 14, 19 }, reader.record_offsets);
+    try std.testing.expectEqualStrings("alphaemptylowercaselowercase", reader.identifiers);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 5, 10, 19, 28 }, reader.identifier_offsets);
+    try std.testing.expectEqualStrings("first proteinrecordduplicateduplicate", reader.descriptions);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 13, 19, 28, 37 }, reader.description_offsets);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, reader.record_roles);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 0, 0, 0 }, reader.record_inputs);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, reader.record_ordinals);
+
+    const fasta_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "tests/data/digest.fa", allocator, .unlimited);
+    try std.testing.expectEqualSlices(u8, &.{0}, reader.input_roles);
+    try std.testing.expectEqualSlices(u64, &.{100}, reader.input_sizes);
+    try std.testing.expectEqualSlices(u64, &.{std.hash.XxHash3.hash(0, fasta_bytes)}, reader.input_hashes);
+
+    try std.testing.expectEqualSlices(u64, &.{ 271_164_439_549, 277_146_012_778, 288_179_755_260, 332_184_840_641, 541_333_630_126 }, reader.masses);
+    try std.testing.expectEqualSlices(u32, &.{ 12, 0, 9, 2, 4 }, reader.starts);
+    try std.testing.expectEqualSlices(u16, &.{ 2, 2, 3, 2, 5 }, reader.lengths);
+    try std.testing.expectEqualSlices(u8, &.{ 0xb1, 0x51, 0x71, 0x11, 0x81 }, reader.flags);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1, 1 }, reader.sources);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0 }, reader.missed);
+    try std.testing.expectEqual(@as(usize, 0), reader.sites.len);
+    try std.testing.expectEqual(@as(u32, 1), reader.frame.entry(reader.frame.find("peptide.sites").?).width);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 5 }, reader.buckets);
+    try std.testing.expectEqualSlices(u64, &.{ 0, 5 }, reader.bucket_forms);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, reader.repeat_rows);
+    try std.testing.expectEqualSlices(u32, &.{ 17, 14 }, reader.repeat_starts);
+
+    const counts = reader.counts;
+    try std.testing.expectEqual([10]u64{ 4, 19, 0, 0, 7, 5, 7, 5, 5, 4 }, [10]u64{ counts.records, counts.residues, counts.rejected, counts.skipped, counts.occurrences, reader.rowCount(), counts.peptidoforms, counts.targets, counts.decoys, counts.collisions });
+    try std.testing.expectEqual(@as(u64, 0), reader.first);
+    try std.testing.expectEqual(@as(u6, 63), reader.shift);
+}
+
+const PINNED_IDENTITY = 0x011802773149478b;
+
 test "[integration] - [space file]: a mapped file reads as the bytes it holds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
