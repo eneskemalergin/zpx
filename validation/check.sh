@@ -361,7 +361,7 @@ cmp -- "$check_dir/poly-a-count.expected" "$check_dir/poly-a-count.out"
 "$binary" "${poly_args[@]}" > "$check_dir/poly-a.tsv"
 "$binary" "${poly_args[@]}" --in-memory | cmp -- "$check_dir/poly-a.tsv" -
 expect_error 2 'zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]' space tests/data/digest.fa --digest formic-acid
-expect_error 2 'zpx: --decoys shuffle: settings error: expected enzyme-reverse or none [settings.choice]' space tests/data/digest.fa --digest trypsin --decoys shuffle
+expect_error 2 'zpx: --decoys shuffle: settings error: expected enzyme-reverse, both-ends-reverse, or none [settings.choice]' space tests/data/digest.fa --digest trypsin --decoys shuffle
 
 # --- Shared output files ---
 

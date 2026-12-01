@@ -486,10 +486,19 @@ fn prefixOf(residues: []const u8) u32 {
     return prefix;
 }
 
-fn decoyPrefix(side: rules.Direction, residues: []const u8) u32 {
+// The residues a definition's generated decoys keep in place; `.last` for none, which makes none.
+fn keptFor(method: definition.Decoys.Method, rule: rules.Rule) decoy.Kept {
+    return switch (method) {
+        .none => .last,
+        .@"enzyme-reverse" => .cleavage(decoy.cleavageOf(rule).?.side),
+        .@"both-ends-reverse" => .both,
+    };
+}
+
+fn decoyPrefix(kept: decoy.Kept, residues: []const u8) u32 {
     var prefix: u32 = 0;
     for (0..4) |index| {
-        const letter: u32 = if (index < residues.len) fasta.foldLetter(residues[decoy.peptideReverse(side, index, residues.len)]) else 0;
+        const letter: u32 = if (index < residues.len) fasta.foldLetter(residues[decoy.peptideReverse(kept, index, residues.len)]) else 0;
         prefix = prefix << 8 | letter;
     }
     return prefix;
@@ -515,7 +524,7 @@ pub const Space = struct {
     decoys: definition.Decoys.Method,
     policy: overlap.Policy,
     modifications: *const mods.Plan,
-    side: rules.Direction,
+    kept: decoy.Kept,
     span_min: u64,
     span_max: u64,
     entry_min: u64,
@@ -557,7 +566,6 @@ pub const Space = struct {
         const policy = set.identity orelse DEFAULT_IDENTITY;
         try set.admits(decoys, policy);
         const modifications = &set.modifications;
-        const side: rules.Direction = if (decoys.method == .none) .after else decoy.cleavageOf(set.rule.rule).?.side;
         const window = set.mass orelse mass.Window{};
         const bounds = modifications.deltaBounds();
         const protein_ends = modifications.usesProteinEnds();
@@ -569,7 +577,7 @@ pub const Space = struct {
             .decoys = decoys.method,
             .policy = policy,
             .modifications = modifications,
-            .side = side,
+            .kept = keptFor(decoys.method, set.rule.rule),
             .span_min = window.min -| bounds.up,
             .span_max = if (window.max) |limit| limit +| bounds.down else unbounded,
             .entry_min = window.min,
@@ -1186,7 +1194,7 @@ pub const Iterator = struct {
 
     fn nextCrowdedPeptide(self: *Iterator) !?Peptide {
         const crowded = &self.crowded.?;
-        const generate = self.space.decoys == .@"enzyme-reverse";
+        const generate = self.space.decoys != .none;
         while (try crowded.run_reader.?.next()) |stored| {
             const record = CrowdRecord.parse(stored.value);
             const peptide_run = record.run;
@@ -1561,12 +1569,12 @@ pub const Iterator = struct {
 
     fn placeGroup(self: *Iterator, target_runs: usize) !u32 {
         const space = self.space;
-        if (space.decoys == .@"enzyme-reverse") try self.generateDecoyRuns(target_runs);
+        if (space.decoys != .none) try self.generateDecoyRuns(target_runs);
         var position: u32 = 0;
         const item_runs = self.runs.items.len - self.order.items.len;
         if (self.emission.capacity < self.runs.items.len) try self.emission.ensureTotalCapacity(space.allocator, self.runs.items.len);
         for (0..item_runs) |peptide_run| self.place(@intCast(peptide_run), &position);
-        if (space.decoys == .@"enzyme-reverse") {
+        if (space.decoys != .none) {
             for (self.order.items) |peptide_run| self.place(peptide_run, &position);
             if (self.mode == .entries) {
                 for (self.order.items) |peptide_run| {
@@ -1592,11 +1600,11 @@ pub const Iterator = struct {
             if (source.forms_len == 0) continue;
             const offset = self.scratch.items.len;
             const out = try self.scratch.addManyAsSlice(allocator, source.residues_len);
-            decoy.peptideDecoy(out, self.scratch.items[source.offset..][0..source.residues_len], space.side);
+            decoy.peptideDecoy(out, self.scratch.items[source.offset..][0..source.residues_len], space.kept);
             var generated = source;
             generated.role = .decoy;
             generated.offset = @intCast(offset);
-            generated.prefix = decoyPrefix(space.side, self.scratch.items[source.offset..][0..source.residues_len]);
+            generated.prefix = decoyPrefix(space.kept, self.scratch.items[source.offset..][0..source.residues_len]);
             generated.partner = @intCast(target);
             self.runs.items[target].partner = @intCast(self.runs.items.len);
             self.order.appendAssumeCapacity(@intCast(self.runs.items.len));
@@ -1614,7 +1622,7 @@ pub const Iterator = struct {
             const pairs = self.pairs.items;
             for (pairs, 0..) |*pair, at| {
                 const target = &self.forms.items[source.forms_start + at];
-                pair.* = .{ .key = mirroredKey(&target.placement, source.residues_len, space.side), .target = @intCast(at) };
+                pair.* = .{ .key = mirroredKey(&target.placement, source.residues_len, space.kept), .target = @intCast(at) };
             }
             if (pairs.len > 1) spill.introsort(KeyPair, pairs, KeyPairOrder{});
             try self.forms.ensureUnusedCapacity(allocator, pairs.len);
@@ -1633,7 +1641,7 @@ pub const Iterator = struct {
         }
         for (0..source.forms_len) |at| {
             const target = self.forms.items[source.forms_start + at];
-            const mirrored = mirror(target.placement, source.residues_len, space.side);
+            const mirrored = mirror(target.placement, source.residues_len, space.kept);
             try self.forms.append(allocator, .{
                 .placement = mirrored,
                 .key = placementKey(&mirrored),
@@ -1773,7 +1781,7 @@ pub const Iterator = struct {
         const item_runs = self.runs.items.len;
         try self.large_runs.resize(allocator, item_runs);
         @memset(self.large_runs.items, .{});
-        const generate = space.decoys == .@"enzyme-reverse";
+        const generate = space.decoys != .none;
         for (0..item_runs) |index| {
             const peptide_run = self.runs.items[index];
             var by_ends: [4]u64 = @splat(0);
@@ -2079,7 +2087,7 @@ pub const Iterator = struct {
         var names: ?spill.Reader = if (crowded.names) |*sorted| try sorted.reader() else null;
         defer if (names) |*reader| reader.deinit();
         self.large = try LargeGroup.init(allocator, space.scratch, space.tuning, crowded.emit);
-        const generate = space.decoys == .@"enzyme-reverse";
+        const generate = space.decoys != .none;
         var decoys = crowded.newSorter();
         defer decoys.deinit();
         var decoy_key: std.ArrayList(u8) = .empty;
@@ -2133,7 +2141,7 @@ pub const Iterator = struct {
             if (!with_decoy or info.forms == 0) continue;
             try decoy_key.resize(allocator, 2 * record.residues.len + 1);
             const raw = decoy_key.items[record.residues.len + 1 ..];
-            decoy.peptideDecoy(raw, record.residues, space.side);
+            decoy.peptideDecoy(raw, record.residues, space.kept);
             for (raw, decoy_key.items[0..record.residues.len]) |letter, *out| out.* = fasta.foldLetter(letter);
             decoy_key.items[record.residues.len] = 0;
             try decoys.add(&.{decoy_key.items}, &.{crowded.record.items});
@@ -2147,7 +2155,7 @@ pub const Iterator = struct {
         const allocator = space.allocator;
         const crowded = &self.crowded.?;
         try crowded.runs.finish();
-        const generate = space.decoys == .@"enzyme-reverse";
+        const generate = space.decoys != .none;
         var targets = try crowded.runs.reader(0, crowded.buffer(0));
         defer targets.deinit();
         var by_decoy = crowded.decoy_order;
@@ -2176,7 +2184,7 @@ pub const Iterator = struct {
             if (!generate and peptide_run.side == @intFromEnum(fasta.Side.target)) continue;
             const residues = if (generate) blk: {
                 try decoy_residues.resize(allocator, record.residues.len);
-                decoy.peptideDecoy(decoy_residues.items, record.residues, space.side);
+                decoy.peptideDecoy(decoy_residues.items, record.residues, space.kept);
                 break :blk decoy_residues.items;
             } else record.residues;
             const collision = peptide_run.forms > 0 and try window.collides(&targets, residues);
@@ -2748,7 +2756,7 @@ const LargeGroup = struct {
         _ = try self.forms.add(&.{}, &.{formBytes(&bytes, &form.placement, form.mass, form.mask)});
         if (!(self.spilled and self.with_decoy)) return;
         const peptide_run = iterator.runs.items[self.run];
-        const decoy_placement = mirror(form.placement, peptide_run.residues_len, iterator.space.side);
+        const decoy_placement = mirror(form.placement, peptide_run.residues_len, iterator.space.kept);
         var key: [PLACEMENT_BYTES]u8 = undefined;
         var value: [17]u8 = undefined;
         std.mem.writeInt(u64, value[0..8], index, .little);
@@ -3278,13 +3286,13 @@ fn decodeKey(key: u64) mods.Placement {
     return result;
 }
 
-fn mirroredKey(marks: *const mods.Placement, len: u32, side: rules.Direction) u64 {
+fn mirroredKey(marks: *const mods.Placement, len: u32, kept: decoy.Kept) u64 {
     if (marks.len > 4) return WIDE_KEY;
     var slots: [4]u32 = undefined;
     var ids: [4]mods.Id = undefined;
     var count: usize = 0;
-    const kept_first = side == .before and marks.len > 0 and marks.slots[0] == 1;
-    const kept_last = side == .after and marks.len > 0 and marks.slots[marks.len - 1] == len;
+    const kept_first = kept != .last and marks.len > 0 and marks.slots[0] == 1;
+    const kept_last = kept != .first and marks.len > @intFromBool(kept_first) and marks.slots[marks.len - 1] == len;
     if (kept_first) {
         slots[0] = 1;
         ids[0] = marks.ids[0];
@@ -3294,7 +3302,7 @@ fn mirroredKey(marks: *const mods.Placement, len: u32, side: rules.Direction) u6
     const low = @intFromBool(kept_first);
     while (index > low) {
         index -= 1;
-        slots[count] = mirroredSlot(side, marks.slots[index], len);
+        slots[count] = mirroredSlot(kept, marks.slots[index], len);
         ids[count] = marks.ids[index];
         count += 1;
     }
@@ -3491,35 +3499,34 @@ const FormOrder = struct {
     }
 };
 
-fn mirroredSlot(side: rules.Direction, slot: u32, len: u32) u32 {
-    return @intCast(decoy.peptideReverse(side, slot - 1, len) + 1);
+fn mirroredSlot(kept: decoy.Kept, slot: u32, len: u32) u32 {
+    return @intCast(decoy.peptideReverse(kept, slot - 1, len) + 1);
 }
 
-fn mirror(source: mods.Placement, len: u32, side: rules.Direction) mods.Placement {
+fn mirror(source: mods.Placement, len: u32, kept: decoy.Kept) mods.Placement {
     var result: mods.Placement = .{};
     const slots = source.slots[0..source.len];
     var low: usize = 0;
     while (low < slots.len and slots[low] == 0) : (low += 1) result.push(0, source.ids[low]);
     var high = slots.len;
     while (high > low and slots[high - 1] == len + 1) high -= 1;
-    var kept: ?usize = null;
-    switch (side) {
-        .after => if (high > low and slots[high - 1] == len) {
-            kept = high - 1;
-            high -= 1;
-        },
-        .before => if (high > low and slots[low] == 1) {
-            result.push(1, source.ids[low]);
-            low += 1;
-        },
+    // The kept residues' marks stay on their slots; the rest reverse between them.
+    if (kept != .last and high > low and slots[low] == 1) {
+        result.push(1, source.ids[low]);
+        low += 1;
+    }
+    var last: ?usize = null;
+    if (kept != .first and high > low and slots[high - 1] == len) {
+        last = high - 1;
+        high -= 1;
     }
     var index = high;
     while (index > low) {
         index -= 1;
-        result.push(mirroredSlot(side, slots[index], len), source.ids[index]);
+        result.push(mirroredSlot(kept, slots[index], len), source.ids[index]);
     }
-    if (kept) |mark| result.push(len, source.ids[mark]);
-    for (slots[high + @intFromBool(kept != null) ..], high + @intFromBool(kept != null)..) |_, mark| result.push(len + 1, source.ids[mark]);
+    if (last) |mark| result.push(len, source.ids[mark]);
+    for (slots[high + @intFromBool(last != null) ..], high + @intFromBool(last != null)..) |_, mark| result.push(len + 1, source.ids[mark]);
     return result;
 }
 
@@ -4362,7 +4369,7 @@ pub const FileReader = struct {
     form_first: u64,
     form_shift: u6,
     decoys: definition.Decoys.Method,
-    side: rules.Direction,
+    kept: decoy.Kept,
 
     /// Maps the file at `path` read-only and shared, with no page read ahead, and opens it.
     pub fn openPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, diagnostic: *mzpithos.Diagnostic) (FileOpenError || streams.Mapped.OpenError)!FileReader {
@@ -4433,7 +4440,7 @@ pub const FileReader = struct {
             .form_first = meta[12],
             .form_shift = 0,
             .decoys = .none,
-            .side = .after,
+            .kept = .last,
         };
         const records = reader.record_roles.len;
         const rows = reader.masses.len;
@@ -4476,7 +4483,7 @@ pub const FileReader = struct {
         const decoys = reader.set.decoys orelse DEFAULT_DECOYS;
         reader.set.admits(decoys, reader.set.identity orelse DEFAULT_IDENTITY) catch return refuse(diagnostic, @intFromEnum(Section.definition), frame.entry(@intFromEnum(Section.definition)).offset);
         reader.decoys = decoys.method;
-        reader.side = if (decoys.method == .none) .after else decoy.cleavageOf(reader.set.rule.rule).?.side;
+        reader.kept = keptFor(decoys.method, reader.set.rule.rule);
         reader.site_columns = .of(&reader.set.modifications);
         const sites = frame.entry(@intFromEnum(Section.sites));
         if (sites.width != reader.site_columns.width() or reader.sites.len != rows * reader.site_columns.count) return refuse(diagnostic, @intFromEnum(Section.sites), sites.offset);
@@ -4721,7 +4728,7 @@ pub const FileReader = struct {
 
     pub fn decoyResidues(self: *const FileReader, found: FileRow, out: []u8) ?[]u8 {
         if (self.decoys == .none) return null;
-        decoy.peptideDecoy(out[0..found.residues.len], found.residues, self.side);
+        decoy.peptideDecoy(out[0..found.residues.len], found.residues, self.kept);
         return out[0..found.residues.len];
     }
 
@@ -5188,7 +5195,7 @@ pub const FileKeys = struct {
         while (try self.entries.next()) |entry| {
             if (entry.rank != wanted.rank) continue;
             if (!wanted.decoy) return FilePeptidoforms.give(&entry, false);
-            if (reader.decoys != .@"enzyme-reverse" or entry.role == .decoy) return null;
+            if (reader.decoys == .none or entry.role == .decoy) return null;
             const found = try generatedDecoy(&self.entries, &self.decoy_residues, entry);
             return FilePeptidoforms.give(&found, true);
         }
@@ -5224,11 +5231,11 @@ const DeltaLane = struct {
 fn generatedDecoy(entries: *const FileEntries, buffer: *std.ArrayList(u8), target: FileEntry) !FileEntry {
     const space = entries.space;
     try buffer.resize(space.allocator, target.residues.len);
-    decoy.peptideDecoy(buffer.items, target.residues, space.side);
+    decoy.peptideDecoy(buffer.items, target.residues, space.kept);
     var result = target;
     result.role = .decoy;
     result.residues = buffer.items;
-    result.placement = mirror(target.placement, @intCast(target.residues.len), space.side);
+    result.placement = mirror(target.placement, @intCast(target.residues.len), space.kept);
     result.collision = entries.reader.flags[target.row] & 0x10 != 0;
     return result;
 }
@@ -5270,7 +5277,7 @@ pub const FilePeptidoforms = struct {
     stale: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader, low: u64, high: u64) !FilePeptidoforms {
-        const generated = reader.decoys == .@"enzyme-reverse";
+        const generated = reader.decoys != .none;
         const bounds = reader.set.modifications.deltaBounds();
         var deltas: std.AutoArrayHashMapUnmanaged(i128, void) = .empty;
         defer deltas.deinit(allocator);
@@ -5385,9 +5392,9 @@ test "[property] - [search space]: a decoy's sort prefix is the prefix of its re
     for (0..2000) |_| {
         const len = 1 + random.uintLessThan(usize, residues.len);
         for (residues[0..len]) |*residue| residue.* = 'A' + random.uintLessThan(u8, 26);
-        for ([_]rules.Direction{ .after, .before }) |side| {
-            decoy.peptideDecoy(out[0..len], residues[0..len], side);
-            try std.testing.expectEqual(prefixOf(out[0..len]), decoyPrefix(side, residues[0..len]));
+        for ([_]decoy.Kept{ .last, .first, .both }) |kept| {
+            decoy.peptideDecoy(out[0..len], residues[0..len], kept);
+            try std.testing.expectEqual(prefixOf(out[0..len]), decoyPrefix(kept, residues[0..len]));
         }
     }
 }
@@ -5413,11 +5420,11 @@ test "[unit] - [search space]: placement keys order as placements, and mirroring
             const ka = placementKey(a);
             const kb = placementKey(b);
             if (ka != WIDE_KEY and kb != WIDE_KEY) try std.testing.expectEqual(want, std.math.order(ka, kb));
-            for ([_]rules.Direction{ .after, .before }) |side| {
+            for ([_]decoy.Kept{ .last, .first, .both }) |kept| {
                 var want_mirror: mods.Placement = .{};
                 var moved: [8]struct { u32, u8 } = undefined;
                 for (a.slots[0..a.len], a.ids[0..a.len], 0..) |slot, id, at| {
-                    const to: u32 = if (slot == 0 or slot == len + 1) slot else @intCast(decoy.peptideReverse(side, slot - 1, len) + 1);
+                    const to: u32 = if (slot == 0 or slot == len + 1) slot else @intCast(decoy.peptideReverse(kept, slot - 1, len) + 1);
                     moved[at] = .{ to, @intFromEnum(id) };
                 }
                 std.mem.sort(struct { u32, u8 }, moved[0..a.len], {}, struct {
@@ -5426,7 +5433,7 @@ test "[unit] - [search space]: placement keys order as placements, and mirroring
                     }
                 }.lessThan);
                 for (moved[0..a.len]) |mark| want_mirror.push(mark[0], @enumFromInt(mark[1]));
-                const got = mirror(a.*, len, side);
+                const got = mirror(a.*, len, kept);
                 try std.testing.expectEqual(mods.Placement.order(&want_mirror, &got), .eq);
             }
         }
@@ -5446,9 +5453,9 @@ test "[unit] - [search space]: packed keys decode to their placements and mirror
         }
         const key = placementKey(&marks);
         try std.testing.expectEqual(.eq, mods.Placement.order(&marks, &decodeKey(key)));
-        for ([_]rules.Direction{ .after, .before }) |side| {
-            const mirrored = mirror(marks, len, side);
-            try std.testing.expectEqual(placementKey(&mirrored), mirroredKey(&marks, len, side));
+        for ([_]decoy.Kept{ .last, .first, .both }) |kept| {
+            const mirrored = mirror(marks, len, kept);
+            try std.testing.expectEqual(placementKey(&mirrored), mirroredKey(&marks, len, kept));
         }
     }
 }
@@ -5681,7 +5688,7 @@ test "[property] - [search space]: groups past the forms memory holds, built aga
             .missed = 2,
             .modifications = if (trial % 4 < 2) &anywhere else &ends,
             .max_variable = if (trial % 4 < 2) anywhere_limit else ends_limit,
-            .decoys = .{ .method = if (decoy_input) .none else .@"enzyme-reverse" },
+            .decoys = .{ .method = if (decoy_input) .none else if (trial % 7 < 3) .@"both-ends-reverse" else .@"enzyme-reverse" },
             .identity = if (trial % 5 < 2) .exact else .il,
         }, null);
         try expectTuningsAgree(&settings, &test_inputs, &tunings);

@@ -212,11 +212,10 @@ fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declara
 
     var collisions: u64 = 0;
     const policy = settings.identity orelse space.DEFAULT_IDENTITY;
-    if ((settings.decoys orelse space.DEFAULT_DECOYS).method == .@"enzyme-reverse") {
-        const side = decoy.cleavageOf(settings.rule.rule).?.side;
+    if ((settings.decoys orelse space.DEFAULT_DECOYS).method != .none) {
         const targets = try allocator.dupe(Expected, entries.values());
         for (targets) |target| {
-            const reversed = try reverseForm(allocator, target.text, side);
+            const reversed = try reverseForm(allocator, target.text, keptOf(settings));
             const key = try std.fmt.allocPrint(allocator, "decoy:{s}", .{reversed.text});
             try entries.put(allocator, key, .{ .role = .decoy, .text = reversed.text, .residues = reversed.residues, .mass = target.mass, .occurrences = target.occurrences, .target = target.text });
         }
@@ -239,7 +238,21 @@ fn fold(allocator: std.mem.Allocator, residues: []const u8, policy: overlap.Poli
     return copy;
 }
 
-fn reverseForm(allocator: std.mem.Allocator, text: []const u8, side: rules.Direction) !struct { text: []const u8, residues: []const u8 } {
+// The residues a definition's generated decoys keep, read from its method and rule.
+fn keptOf(settings: *const Definition) decoy.Kept {
+    return switch ((settings.decoys orelse space.DEFAULT_DECOYS).method) {
+        .@"enzyme-reverse" => if (decoy.cleavageOf(settings.rule.rule).?.side == .after) .last else .first,
+        .@"both-ends-reverse" => .both,
+        .none => unreachable,
+    };
+}
+
+// A generated decoy method, either one.
+fn generatedMethod(random: std.Random) definition.Decoys.Method {
+    return if (random.boolean()) .@"enzyme-reverse" else .@"both-ends-reverse";
+}
+
+fn reverseForm(allocator: std.mem.Allocator, text: []const u8, kept: decoy.Kept) !struct { text: []const u8, residues: []const u8 } {
     var rest = text;
     var n_group: []const u8 = "";
     var c_group: []const u8 = "";
@@ -266,8 +279,8 @@ fn reverseForm(allocator: std.mem.Allocator, text: []const u8, side: rules.Direc
     var order: std.ArrayList([]const u8) = .empty;
     defer order.deinit(scratch);
     try order.ensureTotalCapacityPrecise(scratch, all.len);
-    switch (side) {
-        .after => {
+    switch (kept) {
+        .last => {
             var index = all.len - 1;
             while (index > 0) {
                 index -= 1;
@@ -275,12 +288,23 @@ fn reverseForm(allocator: std.mem.Allocator, text: []const u8, side: rules.Direc
             }
             order.appendAssumeCapacity(all[all.len - 1]);
         },
-        .before => {
+        .first => {
             order.appendAssumeCapacity(all[0]);
             var index = all.len;
             while (index > 1) {
                 index -= 1;
                 order.appendAssumeCapacity(all[index]);
+            }
+        },
+        .both => {
+            order.appendAssumeCapacity(all[0]);
+            if (all.len > 1) {
+                var index = all.len - 1;
+                while (index > 1) {
+                    index -= 1;
+                    order.appendAssumeCapacity(all[index]);
+                }
+                order.appendAssumeCapacity(all[all.len - 1]);
             }
         },
     }
@@ -389,6 +413,26 @@ const PROFILES = [_][]const u8{ "trypsin", "lys-c", "asp-n-before-d", "no-cleava
 
 // --- Tests ---
 
+test "[integration] - [search space]: both-ends decoys need no cleavage side, so a rule without one takes them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const declarations = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
+    const settings = try definition.init(.{
+        .rule = try rules.resolve("pepsin-1-3"),
+        .missed = 2,
+        .length = .{ .min = 4, .max = 12 },
+        .modifications = &declarations,
+        .max_variable = 1,
+        .decoys = .{ .method = .@"both-ends-reverse" },
+    }, null);
+    try std.testing.expectError(error.RuleWithoutCleavageSide, settings.admits(.{ .method = .@"enzyme-reverse" }, .il));
+    const inputs = [_]Input{.{ .role = .target, .text = ">p\nMKWVTFISLLFLFSSAYSRGVFRRDTHKSEIAHRFKDLGEEHFKGLVLIAFSQYLQQ\n" }};
+    const built = try build(allocator, &settings, &inputs);
+    try std.testing.expect(built.counts.decoys > 0);
+    try expectMatchesOracle(allocator, &settings, &declarations, &inputs, built);
+}
+
 test "[property] - [search space]: entries, masses, occurrences, decoys, and collisions equal a plain construction" {
     var prng = std.Random.DefaultPrng.init(0x5ace);
     const random = prng.random();
@@ -439,7 +483,7 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
             .initiator_met = random.boolean(),
             .modifications = declarations.items,
             .max_variable = max_variable,
-            .decoys = .{ .method = if (decoy_input) .none else .@"enzyme-reverse" },
+            .decoys = .{ .method = if (decoy_input) .none else generatedMethod(random) },
             .identity = if (random.boolean()) .il else .exact,
         };
         if (specificity == .none) fields.missed = null;
@@ -487,7 +531,7 @@ fn expectPeptidesMatchOracle(allocator: std.mem.Allocator, settings: *const Defi
     const proteins = try proteinsOf(allocator, inputs);
     const plain = try plainSpace(allocator, settings, declarations, proteins);
     const policy = settings.identity orelse space.DEFAULT_IDENTITY;
-    const generate = (settings.decoys orelse space.DEFAULT_DECOYS).method == .@"enzyme-reverse";
+    const generate = (settings.decoys orelse space.DEFAULT_DECOYS).method != .none;
     var targets: std.StringHashMapUnmanaged(void) = .empty;
     var expected: std.ArrayList(PlainPeptide) = .empty;
     for (plain.peptides.values()) |peptide| {
@@ -515,7 +559,7 @@ fn expectPeptidesMatchOracle(allocator: std.mem.Allocator, settings: *const Defi
             const collides = if (row.side == .decoy)
                 targets.contains(try fold(allocator, row.residues, policy))
             else if (generate) blk: {
-                const reversed = try reverseForm(allocator, row.residues, decoy.cleavageOf(settings.rule.rule).?.side);
+                const reversed = try reverseForm(allocator, row.residues, keptOf(settings));
                 break :blk targets.contains(try fold(allocator, reversed.residues, policy));
             } else false;
             try std.testing.expectEqual(collides, row.collision);
@@ -578,7 +622,7 @@ test "[property] - [search space]: peptide rows are the plain construction's dis
             .initiator_met = random.boolean(),
             .modifications = declarations.items,
             .max_variable = max_variable,
-            .decoys = .{ .method = if (decoy_input) .none else .@"enzyme-reverse" },
+            .decoys = .{ .method = if (decoy_input) .none else generatedMethod(random) },
             .identity = if (random.boolean()) .il else .exact,
         };
         if (specificity == .none) fields.missed = null;
@@ -767,7 +811,7 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
     const proteins = try proteinsOf(allocator, inputs);
     const plain = try plainSpace(allocator, settings, declarations, proteins);
     const policy = settings.identity orelse space.DEFAULT_IDENTITY;
-    const generate = (settings.decoys orelse space.DEFAULT_DECOYS).method == .@"enzyme-reverse";
+    const generate = (settings.decoys orelse space.DEFAULT_DECOYS).method != .none;
     const table = try settings.modifications.residues();
     var targets: std.StringHashMapUnmanaged(void) = .empty;
     var rows: std.ArrayList(PlainPeptide) = .empty;
@@ -867,7 +911,7 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
         const collides = if (row.role == .decoy)
             targets.contains(try fold(allocator, row.residues, policy))
         else if (generate) blk: {
-            const reversed = try reverseForm(allocator, row.residues, decoy.cleavageOf(settings.rule.rule).?.side);
+            const reversed = try reverseForm(allocator, row.residues, keptOf(settings));
             break :blk targets.contains(try fold(allocator, reversed.residues, policy));
         } else false;
         const repeated = row.occurrences.items.len > 1;
@@ -958,7 +1002,7 @@ test "[property] - [space file]: sections hold the plain construction's records,
             .initiator_met = random.boolean(),
             .modifications = declarations.items,
             .max_variable = max_variable,
-            .decoys = .{ .method = if (decoy_input) .none else .@"enzyme-reverse" },
+            .decoys = .{ .method = if (decoy_input) .none else generatedMethod(random) },
             .identity = if (random.boolean()) .il else .exact,
         };
         if (specificity == .none) fields.missed = null;
@@ -984,7 +1028,7 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
     try std.testing.expectEqual(built.rows.len, reader.rowCount());
     try std.testing.expectEqual(built.counts.peptidoforms, reader.counts.peptidoforms);
     try std.testing.expectEqual(built.counts.collisions, reader.counts.collisions);
-    const generate = (settings.decoys orelse space.DEFAULT_DECOYS).method == .@"enzyme-reverse";
+    const generate = (settings.decoys orelse space.DEFAULT_DECOYS).method != .none;
     var decoy_buffer: [256]u8 = undefined;
     for (built.rows, 0..) |want, index| {
         const found = try reader.row(index);
@@ -1006,7 +1050,7 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
         try std.testing.expectEqual(holding.bits.mask, found.sources.bits.mask);
         if (reader.decoyResidues(found, &decoy_buffer)) |residues| {
             try std.testing.expect(generate);
-            const reversed = try reverseForm(allocator, found.residues, decoy.cleavageOf(settings.rule.rule).?.side);
+            const reversed = try reverseForm(allocator, found.residues, keptOf(settings));
             try std.testing.expectEqualStrings(reversed.residues, residues);
         } else try std.testing.expect(!generate);
     }
@@ -1062,7 +1106,7 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
             const decoy_side = (try candidates.next()) orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(index, decoy_side.row);
             try std.testing.expect(decoy_side.decoy);
-            const reversed = try reverseForm(allocator, want.residues, decoy.cleavageOf(settings.rule.rule).?.side);
+            const reversed = try reverseForm(allocator, want.residues, keptOf(settings));
             try std.testing.expectEqualStrings(reversed.residues, decoy_side.residues);
             try std.testing.expectEqual(want.collision, decoy_side.collision);
         }
@@ -1109,7 +1153,7 @@ test "[property] - [space file]: the reader gives back the build's peptides, occ
             .length = .{ .min = 1 + random.uintLessThan(usize, 3), .max = null },
             .modifications = declarations.items,
             .max_variable = if (plan.hasVariable()) random.uintLessThan(usize, 3) else null,
-            .decoys = .{ .method = if (decoy_input) .none else .@"enzyme-reverse" },
+            .decoys = .{ .method = if (decoy_input) .none else generatedMethod(random) },
             .identity = if (random.boolean()) .il else .exact,
         }, null);
         try settings.fill(settings.decoys.?, settings.identity.?);
@@ -1164,7 +1208,7 @@ test "[property] - [space file]: the table and the count line rendered from the 
             .mass = if (random.boolean()) null else .{ .min = low, .max = low + random.uintLessThan(u64, 2500) * mass.PER_DALTON },
             .modifications = declarations.items,
             .max_variable = if (plan.hasVariable()) random.uintLessThan(usize, 3) else null,
-            .decoys = .{ .method = if (decoy_input or random.uintLessThan(u8, 4) == 0) .none else .@"enzyme-reverse" },
+            .decoys = .{ .method = if (decoy_input or random.uintLessThan(u8, 4) == 0) .none else generatedMethod(random) },
             .identity = if (random.boolean()) .il else .exact,
         }, null);
         const inputs = try streams.Inputs.init(list.items);
@@ -1279,7 +1323,7 @@ fn expectPeptidoformsInMassOrder(allocator: std.mem.Allocator, reader: *space.Fi
             return !a.generated and b.generated;
         }
     };
-    const generated = reader.decoys == .@"enzyme-reverse";
+    const generated = reader.decoys != .none;
     const expected = try allocator.alloc(Keyed, table_entries.len);
     for (table_entries, expected) |entry, *keyed| {
         const is_generated = generated and entry.role == .decoy;
@@ -1880,7 +1924,7 @@ fn fuzzSpace(_: void, smith: *std.testing.Smith) !void {
         .missed = if (specificity == .none) null else choice(choices, 2, 3),
         .modifications = declarations.items,
         .max_variable = if (plan.hasVariable()) 1 + choice(choices, 2, 2) else null,
-        .decoys = .{ .method = if (decoy.cleavageOf(profile.rule) == null) .none else .@"enzyme-reverse" },
+        .decoys = .{ .method = if (decoy.cleavageOf(profile.rule) == null or choice(choices, 1, 2) == 1) .@"both-ends-reverse" else .@"enzyme-reverse" },
         .identity = if (choice(choices, 1, 2) == 0) .il else .exact,
     };
     const settings = definition.init(fields, null) catch blk: {

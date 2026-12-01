@@ -333,23 +333,46 @@ fn reverseInto(out: []u8, source: []const u8) void {
     while (i < n) : (i += 1) out[i] = source[n - 1 - i];
 }
 
-pub fn peptideReverse(side: rules.Direction, index: usize, len: usize) usize {
-    return switch (side) {
-        .after => if (index + 1 == len) index else len - 2 - index,
-        .before => if (index == 0) 0 else len - index,
+/// The residues a generated peptide decoy keeps in place, the others reversed: the cleavage-side
+/// one under `enzyme-reverse` (the last for a rule that cuts after a residue, the first for one
+/// that cuts before), or the first and the last under `both-ends-reverse`.
+pub const Kept = enum {
+    first,
+    last,
+    both,
+
+    /// The residue `enzyme-reverse` keeps for a rule that cuts on `side`.
+    pub fn cleavage(side: rules.Direction) Kept {
+        return if (side == .after) .last else .first;
+    }
+};
+
+/// The position the residue at `index` of a peptide of `len` residues takes in its decoy.
+pub fn peptideReverse(kept: Kept, index: usize, len: usize) usize {
+    return switch (kept) {
+        .last => if (index + 1 == len) index else len - 2 - index,
+        .first => if (index == 0) 0 else len - index,
+        .both => if (index == 0 or index + 1 == len) index else len - 1 - index,
     };
 }
 
-pub fn peptideDecoy(out: []u8, peptide: []const u8, side: rules.Direction) void {
+/// Writes the decoy of `peptide` into `out`, `peptideReverse` position by position.
+pub fn peptideDecoy(out: []u8, peptide: []const u8, kept: Kept) void {
     const len = peptide.len;
-    switch (side) {
-        .after => {
+    switch (kept) {
+        .last => {
             reverseInto(out[0 .. len - 1], peptide[0 .. len - 1]);
             out[len - 1] = peptide[len - 1];
         },
-        .before => {
+        .first => {
             out[0] = peptide[0];
             reverseInto(out[1..len], peptide[1..]);
+        },
+        .both => {
+            out[0] = peptide[0];
+            if (len == 1) return;
+            out[len - 1] = peptide[len - 1];
+            reverseInto(out[1 .. len - 1], peptide[1 .. len - 1]);
         },
     }
 }
@@ -1234,21 +1257,23 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Recor
 // --- Tests ---
 
 test "[property] - [peptide decoys]: a decoy peptide's residues follow its position map at every length" {
-    const after = [_]usize{ 3, 2, 1, 0, 4 };
-    for (after, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.after, index, 5));
-    const before = [_]usize{ 0, 4, 3, 2, 1 };
-    for (before, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.before, index, 5));
+    const last = [_]usize{ 3, 2, 1, 0, 4 };
+    for (last, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.last, index, 5));
+    const first = [_]usize{ 0, 4, 3, 2, 1 };
+    for (first, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.first, index, 5));
+    const both = [_]usize{ 0, 3, 2, 1, 4 };
+    for (both, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.both, index, 5));
     var prng = std.Random.DefaultPrng.init(0x7e9e);
     const random = prng.random();
     var peptide: [80]u8 = undefined;
     var out: [80]u8 = undefined;
     for (1..peptide.len + 1) |len| {
         for (peptide[0..len]) |*residue| residue.* = 'A' + random.uintLessThan(u8, 26);
-        for ([_]rules.Direction{ .after, .before }) |side| {
-            peptideDecoy(out[0..len], peptide[0..len], side);
+        for ([_]Kept{ .last, .first, .both }) |kept| {
+            peptideDecoy(out[0..len], peptide[0..len], kept);
             var seen: [80]bool = @splat(false);
             for (peptide[0..len], 0..) |residue, index| {
-                const to = peptideReverse(side, index, len);
+                const to = peptideReverse(kept, index, len);
                 try std.testing.expect(to < len and !seen[to]);
                 seen[to] = true;
                 try std.testing.expectEqual(residue, out[to]);

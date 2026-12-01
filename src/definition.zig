@@ -43,7 +43,7 @@ pub const Decoys = struct {
     method: Method = .@"enzyme-reverse",
     collisions: Collisions = .flag,
 
-    pub const Method = enum { @"enzyme-reverse", none };
+    pub const Method = enum { @"enzyme-reverse", @"both-ends-reverse", none };
     pub const Collisions = enum { flag };
 };
 
@@ -70,7 +70,7 @@ pub const Definition = struct {
     }
 
     pub fn admits(self: *const Definition, decoys: Decoys, policy: overlap.Policy) error{ RuleWithoutCleavageSide, IlMassMismatch }!void {
-        if (decoys.method != .none and decoy.cleavageOf(self.rule.rule) == null) return error.RuleWithoutCleavageSide;
+        if (decoys.method == .@"enzyme-reverse" and decoy.cleavageOf(self.rule.rule) == null) return error.RuleWithoutCleavageSide;
         if (policy == .il and self.residue_masses.of('I') != self.residue_masses.of('L')) return error.IlMassMismatch;
     }
 
@@ -358,9 +358,9 @@ fn fromValue(
             try rejectUnknownKeys(&decoys, DECOYS_KEYS[0..], "decoys", diagnostic);
             var given_decoys: Decoys = .{};
             if (decoys.get("method")) |method| {
-                if (method != .string) return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse or none");
+                if (method != .string) return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse, both-ends-reverse, or none");
                 given_decoys.method = std.meta.stringToEnum(Decoys.Method, method.string) orelse
-                    return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse or none");
+                    return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse, both-ends-reverse, or none");
             }
             if (decoys.get("collisions")) |collisions| {
                 if (collisions != .string) return invalidIn(diagnostic, "decoys", "collisions", "expected flag");
