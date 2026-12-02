@@ -76,13 +76,13 @@ const Checker = struct {
     ending: [256]u64 = @splat(0),
     summary: Summary = .{},
     duplicates: overlap.Duplicates,
-    hashed: ?Hashed = null,
+    hashed: Hashed,
     analysis: ?*overlap.Analysis,
     decoy_tag: ?[]const u8,
 
     fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag }!Checker {
         if (decoy_tag) |tag| try decoy.checkTag(tag);
-        var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .analysis = analysis, .decoy_tag = decoy_tag };
+        var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .hashed = .init(allocator, scratch), .analysis = analysis, .decoy_tag = decoy_tag };
         for (COMMON_TAGS) |tag| checker.addTag(tag);
         for (extra_tags) |tag| {
             try decoy.checkTag(tag);
@@ -112,7 +112,7 @@ const Checker = struct {
 
     fn deinit(self: *Checker) void {
         self.duplicates.deinit();
-        if (self.hashed) |*hashed| hashed.deinit();
+        self.hashed.deinit();
     }
 
     fn readInput(self: *Checker, reader: *fasta.Reader, counts: *InputCounts) !void {
@@ -141,7 +141,7 @@ const Checker = struct {
                 }
             }
 
-            if (self.hashed) |*hashed| try hashed.add(record, sequence) else try self.duplicates.add("", record.identifier, sequence);
+            try self.hashed.add(record, sequence);
             if (self.analysis) |analysis| {
                 const role: fasta.Role = if (fasta.movedByTag(self.decoy_tag, record.identifier)) .decoy else counts.role;
                 try analysis.add(role, "", record.identifier, sequence);
@@ -363,7 +363,6 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     defer if (analysis) |*found| found.deinit();
     var checker = try Checker.init(allocator, request.extra_tags, request.decoy_tag, if (analysis) |*found| found else null, scratch);
     defer checker.deinit();
-    checker.hashed = Hashed.init(allocator, scratch);
     checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;
     checker.duplicates.sequences.capacity = Hashed.EXACT_BUFFER_BYTES;
     var copy = try streams.spoolStandardInput(allocator, io, job_inputs, scratch, failure);
@@ -387,7 +386,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     {
         var candidates = spill.PairSorter.init(allocator, scratch);
         defer candidates.deinit();
-        try checker.hashed.?.collect(&candidates);
+        try checker.hashed.collect(&candidates);
         try confirmCandidates(allocator, io, job_inputs, &checker, &candidates, copied, failure);
     }
     var report = try checker.finish(counts[0..job_inputs.len]);
@@ -523,7 +522,6 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     defer spill_area.deinit();
     var checker = try Checker.init(allocator, &.{}, null, null, &spill_area);
     defer checker.deinit();
-    checker.hashed = Hashed.init(allocator, &spill_area);
     var failure: Failure = .{};
     {
         var opened = try streams.open(allocator, std.testing.io, &job_inputs, 0, .{ .lenient = &checker.issues }, null, &failure);
@@ -534,7 +532,7 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "db.fa", .data = ">a\nMKRA\n>b\nMKRW\n>c\nGGGG\n" });
     var candidates = spill.PairSorter.init(allocator, &spill_area);
     defer candidates.deinit();
-    try checker.hashed.?.collect(&candidates);
+    try checker.hashed.collect(&candidates);
     try std.testing.expectError(error.InputChangedDuringCheck, confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, null, &failure));
 }
 
@@ -575,7 +573,6 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
 
         var checker = try Checker.init(allocator, &.{}, null, null, &spill_area);
         defer checker.deinit();
-        checker.hashed = Hashed.init(allocator, &spill_area);
         var buffer: [4096]u8 = undefined;
         {
             var log_reader = try copy.reader(&buffer);
@@ -587,7 +584,7 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
         }
         var candidates = spill.PairSorter.init(allocator, &spill_area);
         defer candidates.deinit();
-        try checker.hashed.?.collect(&candidates);
+        try checker.hashed.collect(&candidates);
         var failure: Failure = .{};
         try confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copy, &failure);
         var report = try checker.finish(&.{.{ .path = "-", .role = .target }});

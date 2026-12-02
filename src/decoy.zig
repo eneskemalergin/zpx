@@ -21,7 +21,6 @@
 
 const std = @import("std");
 
-const digest = @import("digest.zig");
 const fasta = @import("fasta.zig");
 const streams = @import("streams.zig");
 const overlap = @import("overlap.zig");

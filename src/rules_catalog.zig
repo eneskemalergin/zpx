@@ -1,8 +1,6 @@
 //! The profile catalog: every built-in rule, its canonical name, a one-line summary, and the
 //! sources it was checked against, with how each agrees.
 
-const std = @import("std");
-
 const fasta = @import("fasta.zig");
 const rules = @import("rules.zig");
 

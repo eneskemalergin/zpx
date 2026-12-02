@@ -305,6 +305,10 @@ pub const Record = struct {
     value: []const u8,
 };
 
+inline fn prefetch(bytes: []const u8, at: usize) void {
+    if (at < bytes.len) @prefetch(&bytes[at], .{});
+}
+
 pub const Sorter = struct {
     allocator: std.mem.Allocator,
     scratch: *Scratch,
@@ -414,7 +418,7 @@ pub const Sorter = struct {
                 continue;
             }
             for (run, 0..) |*entry, index| {
-                if (index + PREFETCH_AHEAD < run.len) @prefetch(&self.bytes.items[run[index + PREFETCH_AHEAD].start + start], .{});
+                if (index + PREFETCH_AHEAD < run.len) prefetch(self.bytes.items, run[index + PREFETCH_AHEAD].start + start);
                 entry.prefix = prefixOf(keyFrom(self.bytes.items, entry.*, start));
             }
             std.sort.pdq(Entry, run, {}, prefixLess);
@@ -440,7 +444,7 @@ pub const Sorter = struct {
             try self.runs.append(self.allocator, run.id);
             const entries = self.entries.items;
             for (entries, 0..) |entry, index| {
-                if (index + PREFETCH_AHEAD < entries.len) @prefetch(&self.bytes.items[entries[index + PREFETCH_AHEAD].start], .{});
+                if (index + PREFETCH_AHEAD < entries.len) prefetch(self.bytes.items, entries[index + PREFETCH_AHEAD].start);
                 try run.record(recordOf(self.bytes.items, entry));
             }
         }
@@ -568,7 +572,7 @@ pub const Reader = struct {
         if (self.cursors.len == 0) {
             if (self.index == self.entries.len) return null;
             const entry = self.entries[self.index];
-            if (self.index + PREFETCH_AHEAD < self.entries.len) @prefetch(&self.bytes[self.entries[self.index + PREFETCH_AHEAD].start], .{});
+            if (self.index + PREFETCH_AHEAD < self.entries.len) prefetch(self.bytes, self.entries[self.index + PREFETCH_AHEAD].start);
             self.index += 1;
             return Sorter.recordOf(self.bytes, entry);
         }
@@ -1986,6 +1990,30 @@ test "[property] - [spill]: records come out by key, then value, at every buffer
             }
         }
     }
+}
+
+test "[unit] - [spill]: a buffer past the small sort, its last record a key that ends where a tied run's next word starts, sorts by key" {
+    const allocator = std.testing.allocator;
+    var scratch = Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var sorter = Sorter.init(allocator, &scratch);
+    defer sorter.deinit();
+    var name: [4]u8 = undefined;
+    for (0..Sorter.SMALL_SORT) |index| {
+        std.mem.writeInt(u32, &name, @intCast(index), .big);
+        try sorter.add(&.{ "B", &name }, &.{});
+    }
+    for (0..9) |index| try sorter.add(&.{ "AAAAAAAA", &.{@as(u8, @intCast('a' + index))} }, &.{});
+    try sorter.add(&.{"AAAAAAAA"}, &.{});
+    var sorted = try sorter.finish();
+    defer sorted.deinit();
+    var reader = try sorted.reader();
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("AAAAAAAA", (try reader.next()).?.key);
+    for (0..9) |index| try std.testing.expectEqual(@as(u8, @intCast('a' + index)), (try reader.next()).?.key[8]);
+    var seen: usize = 0;
+    while (try reader.next()) |record| : (seen += 1) try std.testing.expectEqual(@as(u8, 'B'), record.key[0]);
+    try std.testing.expectEqual(Sorter.SMALL_SORT, seen);
 }
 
 test "[property] - [spill]: pairs come out by key, equal keys in the order added, at every chunk size and fan-in, on disk and in memory" {

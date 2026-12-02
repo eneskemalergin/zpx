@@ -1352,7 +1352,6 @@ pub const Iterator = struct {
         self.items.items.len = start;
         const items = self.items.items;
         if (self.spans) |*spans| spans.deinit();
-        self.spans = null;
         self.spans = space.spansWithin(slice.min, slice.max);
         const spans = &self.spans.?;
         for (space.records.items, 0..) |stored, index| {
@@ -5401,11 +5400,6 @@ fn targetSide(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader, row
     return entries;
 }
 
-fn deltaOf(reader: *const FileReader, entry: FileEntry) i128 {
-    _ = reader;
-    return @as(i128, entry.mass) - entry.base;
-}
-
 fn baseRows(reader: *const FileReader, low: i128, high: i128) FileWindow {
     const from: u64 = @intCast(std.math.clamp(low, 0, std.math.maxInt(u64)));
     const to: u64 = @intCast(std.math.clamp(high, 0, std.math.maxInt(u64)));
@@ -5437,7 +5431,7 @@ pub const FilePeptidoforms = struct {
             var entries = try targetSide(allocator, io, reader, baseRows(reader, @as(i128, low) - bounds.up, @as(i128, high) + bounds.down));
             defer entries.deinit();
             while (try entries.next()) |entry| {
-                if (entry.mass >= low and entry.mass < high) try deltas.put(allocator, deltaOf(reader, entry), {});
+                if (entry.mass >= low and entry.mass < high) try deltas.put(allocator, @as(i128, entry.mass) - entry.base, {});
             }
         }
         const lanes = try allocator.alloc(DeltaLane, deltas.count());

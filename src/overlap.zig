@@ -287,15 +287,13 @@ const Counter = struct {
         for (peptides) |entry| {
             const peptide = entry.key(keys);
             try self.countPeptide(entry.state, peptide.len);
-            var folded: std.ArrayList(u8) = .empty;
-            defer folded.deinit(self.allocator);
-            try folded.resize(self.allocator, peptide.len);
-            for (folded.items, peptide) |*into, letter| into.* = fasta.foldLetter(letter);
-            const found = try self.parts.getOrPut(self.allocator, folded.items);
-            if (!found.found_existing) {
-                found.key_ptr.* = try folded.toOwnedSlice(self.allocator);
-                found.value_ptr.* = 0;
-            }
+            const folded = try self.allocator.alloc(u8, peptide.len);
+            for (folded, peptide) |*into, letter| into.* = fasta.foldLetter(letter);
+            const found = self.parts.getOrPut(self.allocator, folded) catch |err| {
+                self.allocator.free(folded);
+                return err;
+            };
+            if (found.found_existing) self.allocator.free(folded) else found.value_ptr.* = 0;
             found.value_ptr.* |= entry.state.roles;
         }
     }
@@ -446,7 +444,6 @@ pub const Duplicates = struct {
     allocator: std.mem.Allocator,
     names: spill.Sorter,
     sequences: spill.Sorter,
-    records: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Duplicates {
         return .{ .allocator = allocator, .names = .init(allocator, scratch), .sequences = .init(allocator, scratch) };
@@ -455,14 +452,6 @@ pub const Duplicates = struct {
     pub fn deinit(self: *Duplicates) void {
         self.names.deinit();
         self.sequences.deinit();
-    }
-
-    pub fn add(self: *Duplicates, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
-        try self.names.add(&.{ prefix, identifier }, &.{});
-        var record: [8]u8 = undefined;
-        std.mem.writeInt(u64, &record, self.records, .big);
-        try self.sequences.add(&.{sequence}, &.{ &record, prefix, identifier });
-        self.records += 1;
     }
 
     pub fn addAt(self: *Duplicates, record: u64, kinds: u8, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
@@ -496,8 +485,10 @@ pub const Duplicates = struct {
         errdefer result.deinit(self.allocator);
         var identifier_examples: std.ArrayList(Example) = .empty;
         defer identifier_examples.deinit(self.allocator);
+        errdefer for (identifier_examples.items) |example| self.allocator.free(example.identifier);
         var sequence_examples: std.ArrayList(Example) = .empty;
         defer sequence_examples.deinit(self.allocator);
+        errdefer for (sequence_examples.items) |example| self.allocator.free(example.identifier);
         result.identifiers = try countGroups(self.allocator, &self.names, max_examples, &identifier_examples, false);
         result.sequences = try countGroups(self.allocator, &self.sequences, max_examples, &sequence_examples, true);
         result.identifier_examples = try identifier_examples.toOwnedSlice(self.allocator);
@@ -595,6 +586,39 @@ fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: u
 }
 
 // --- Tests ---
+
+test "[failure] - [overlap]: a part's peptides counted with any allocation failing free each folded key once" {
+    const keys = "PEPTIDEKPEPTLDEKSAMPLERK";
+    const entries = [_]Counter.Entry{
+        .{ .hash = 1, .key_start = 0, .key_len = 8, .state = PeptideState.init(.target, 0), .siblings = false },
+        .{ .hash = 1, .key_start = 8, .key_len = 8, .state = PeptideState.init(.decoy, 1), .siblings = false },
+        .{ .hash = 1, .key_start = 16, .key_len = 8, .state = PeptideState.init(.target, 2), .siblings = false },
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator, part: []const Counter.Entry, bytes: []const u8) !void {
+            var counter: Counter = .{ .allocator = allocator, .occurrences = .initFill(0) };
+            defer counter.deinit();
+            try counter.visitPart(part, bytes);
+        }
+    }.run, .{ &entries, keys });
+}
+
+test "[failure] - [overlap]: duplicates finished with any allocation failing free their examples" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+            defer scratch.deinit();
+            var duplicates = Duplicates.init(allocator, &scratch);
+            defer duplicates.deinit();
+            const both = Duplicates.KIND_IDENTIFIER | Duplicates.KIND_SEQUENCE;
+            for ([_][2][]const u8{ .{ "a", "MKR" }, .{ "a", "MKR" }, .{ "b", "PEK" }, .{ "b", "PEK" } }, 0..) |record, at| {
+                try duplicates.addAt(at, both, "", record[0], record[1]);
+            }
+            var result = try duplicates.finish(4);
+            result.deinit(allocator);
+        }
+    }.run, .{});
+}
 
 test "[failure] - [overlap]: a count reads back as written, and a run of continuation bytes stops at the bytes a 64-bit count takes" {
     var bytes: [Count.MAX_COUNT_BYTES + 2]u8 = undefined;

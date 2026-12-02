@@ -102,15 +102,6 @@ fn sortedCopy(buffer: []u8, bytes: []const u8) []u8 {
 
 // --- Tests ---
 
-fn findSites(finder: rules.SiteFinder, sequence: []const u8, out: []usize) usize {
-    var found: std.ArrayList(usize) = .empty;
-    defer found.deinit(std.testing.allocator);
-    const boundaries = finder.boundaries(std.testing.allocator, &found, sequence) catch @panic("out of memory");
-    const sites = boundaries[1 .. boundaries.len - 1];
-    @memcpy(out[0..sites.len], sites);
-    return sites.len;
-}
-
 test "[property] - [decoy transforms]: every rule-free and residue-set method equals its oracle on every short sequence" {
     const alphabet = "AKRDM";
     const max_len = 7;

@@ -10,7 +10,6 @@ pub const version: std.SemanticVersion = std.SemanticVersion.parse(@import("buil
 pub const failure = @import("failure.zig");
 pub const fasta = @import("fasta.zig");
 pub const streams = @import("streams.zig");
-pub const tsv = @import("tsv.zig");
 pub const mzpithos = @import("mzpithos.zig");
 pub const rules = @import("rules.zig");
 pub const digest = @import("digest.zig");

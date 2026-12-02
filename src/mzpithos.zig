@@ -68,11 +68,6 @@ pub const Entry = struct {
     check: u64,
 };
 
-pub const Parent = struct {
-    kind: Name,
-    identity: u64,
-};
-
 pub const NameError = error{InvalidName};
 
 pub const Bytes = std.array_list.Aligned(u8, .fromByteUnits(SMALL_ALIGN));
@@ -508,11 +503,6 @@ pub const File = struct {
         };
     }
 
-    pub fn parent(file: File, index: u32) Parent {
-        const at = HEADER_BYTES + @as(usize, file.section_count) * ENTRY_BYTES + @as(usize, index) * PARENT_BYTES;
-        return .{ .kind = file.bytes[at..][0..NAME_BYTES].*, .identity = int(u64, file.bytes, at + NAME_BYTES) };
-    }
-
     pub fn find(file: File, text: []const u8) ?u32 {
         const wanted = name(text) catch return null;
         for (0..file.section_count) |index| {
@@ -540,7 +530,8 @@ pub const File = struct {
     }
 
     fn parentKindAt(file: File, index: u32) Name {
-        return file.parent(index).kind;
+        const at = HEADER_BYTES + @as(usize, file.section_count) * ENTRY_BYTES + @as(usize, index) * PARENT_BYTES;
+        return file.bytes[at..][0..NAME_BYTES].*;
     }
 
     fn entryCount(file: File) usize {

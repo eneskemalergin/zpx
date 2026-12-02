@@ -14,7 +14,6 @@ const digest_command = @import("main").digest_command;
 const rules = @import("zpx").rules;
 const definition = @import("zpx").definition;
 const mods = @import("zpx").mods;
-const ResidueSet = @import("zpx").fasta.Set;
 const oracle = @import("oracle");
 const mass = @import("zpx").mass;
 
