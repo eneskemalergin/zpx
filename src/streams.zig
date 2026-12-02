@@ -16,8 +16,10 @@
 //! - Outputs: a file a job writes besides standard output (`Output`). A path that names a regular
 //!   file, or nothing yet, is written under a temporary name in its directory and replaces the
 //!   path only when `publish` is called, so a failed job leaves the path as it was; a device, a
-//!   pipe, or a symbolic link is written in place, as `/dev/stdout` must be. `createWhole` refuses
-//!   any path but a regular file or nothing yet, for a file written out of order.
+//!   pipe, or a symbolic link is written in place, as `/dev/stdout` must be. `publish` syncs the
+//!   file's bytes, renames it over the path, then syncs the directory's entry, so after a crash the
+//!   path names the old file or the whole new one. `createWhole` refuses any path but a regular
+//!   file or nothing yet, for a file written out of order.
 
 const std = @import("std");
 
@@ -282,15 +284,10 @@ pub const Output = struct {
 
     pub const PublishError = std.Io.File.SyncError || std.Io.File.Atomic.ReplaceError || std.Io.Dir.OpenError;
 
-    /// Gives a file written under a temporary name the output's path: its bytes reach the disk
-    /// first, then it replaces the path, then the directory's new entry reaches the disk, so after
-    /// a crash the path names the file it named before or the whole new one.
     pub fn publish(self: *Output, io: std.Io) PublishError!void {
         const whole = if (self.whole) |*whole| whole else return;
         try whole.file.sync(io);
         try whole.replace(io);
-        // The atomic file's directory handle may be a path-only handle, which cannot be synced, so
-        // the directory is opened again for reading.
         var dir = try whole.dir.openDir(io, ".", .{ .iterate = true });
         defer dir.close(io);
         try (std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(io);

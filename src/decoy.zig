@@ -8,7 +8,10 @@
 //!   generator) to a decoy of the same length and composition. Each writes `out[0..sequence.len]`,
 //!   which must not overlap `sequence`; with `ROOM` bytes or more past that in `out`, some work 32
 //!   bytes at a time and leave those bytes unspecified. The peptide-level decoy of the search space
-//!   is one permutation: the residues reversed, the cleavage-side residue kept in place.
+//!   is one permutation: the residues reversed but those `Kept` names, which stay in place: the
+//!   cleavage-side one under `enzyme-reverse` (the last for a rule that cuts after a residue, the
+//!   first for one that cuts before) and both ends under `both-ends-reverse`. `peptideReverse`
+//!   gives the position a residue takes in the decoy, and is its own inverse.
 //! - The decoy job: writes target and decoy protein records, one protein at a time, by one named
 //!   method, with contaminant, entrapment, and decoy inputs, entrapment proteins made of shuffled
 //!   peptides, and the JSON report. `run` writes the records to the data writer, then the report,
@@ -333,21 +336,16 @@ fn reverseInto(out: []u8, source: []const u8) void {
     while (i < n) : (i += 1) out[i] = source[n - 1 - i];
 }
 
-/// The residues a generated peptide decoy keeps in place, the others reversed: the cleavage-side
-/// one under `enzyme-reverse` (the last for a rule that cuts after a residue, the first for one
-/// that cuts before), or the first and the last under `both-ends-reverse`.
 pub const Kept = enum {
     first,
     last,
     both,
 
-    /// The residue `enzyme-reverse` keeps for a rule that cuts on `side`.
     pub fn cleavage(side: rules.Direction) Kept {
         return if (side == .after) .last else .first;
     }
 };
 
-/// The position the residue at `index` of a peptide of `len` residues takes in its decoy.
 pub fn peptideReverse(kept: Kept, index: usize, len: usize) usize {
     return switch (kept) {
         .last => if (index + 1 == len) index else len - 2 - index,
@@ -356,7 +354,6 @@ pub fn peptideReverse(kept: Kept, index: usize, len: usize) usize {
     };
 }
 
-/// Writes the decoy of `peptide` into `out`, `peptideReverse` position by position.
 pub fn peptideDecoy(out: []u8, peptide: []const u8, kept: Kept) void {
     const len = peptide.len;
     switch (kept) {

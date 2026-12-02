@@ -66,7 +66,7 @@ $ zpx space two.fasta --digest trypsin --length 3: | head -n 1 | grep -o '"decoy
 "decoys":{"method":"enzyme-reverse","collisions":"flag"},"identity":"il"}
 ```
 
-[Definition files](Definition-Files#every-table-records-its-definition) explains that line. The rule and the digestion and modification options are those of `zpx digest`: [Digestion](Digestion) explains them, and the [cheat sheet](Command-Cheat-Sheet#space) gives the command line. A [definition file](Definition-Files) holds the rule and the modifications in one file, and the command takes it in place of them:
+[Definition files](Definition-Files#the-tables-record-their-definition) explains that line. The rule and the digestion and modification options are those of `zpx digest`: [Digestion](Digestion) explains them, and the [cheat sheet](Command-Cheat-Sheet#space) gives the command line. A [definition file](Definition-Files) holds the rule and the modifications in one file, and the command takes it in place of them:
 
 <!-- file: peptides.json -->
 ```json
@@ -268,21 +268,23 @@ EDLTR        3        target,contaminant
 
 ## Save it as a file
 
-A search that runs many times on one space should not build it each time. `--format mzpithos` writes the space into one file of kind `zpx.space`, in the [mzPithos](https://github.com/Zenteomics/mzPithos) format, and `--output` names it. Standard output stays empty:
+A search that runs many times on one space should not build it each time. `--format mzpithos` writes the space into one file of kind `zpx.space`, in the [mzPithos](https://github.com/Zenteomics/mzPithos) format, and `--output` names it. Standard output gets the `--format count` line with the file's identity added:
 
 ```console
 $ zpx space two.fasta --digest trypsin --length 3: --format mzpithos --output two.mzpithos; echo $?
+records=2	residues=24	occurrences=6	skipped=0	peptidoforms=6	targets=5	decoys=5	collisions=2	identity=40d2886315fe91fe
 0
 $ wc -c < two.mzpithos
-3808
+175824
 ```
 
-The file holds peptides, not peptidoforms: each distinct peptide with its mass, the protein ends its occurrences take, whether its decoy collides, the roles that hold it, its missed cleavages, how many of its residues each variable modification may take, and every occurrence; the proteins with their identifiers and descriptions; each input's role, size, and XXH3-64 hash; the counts of `--format count`; and the set definition. Decoys and modified forms are worked out from the definition when the file is read, so the forms add nothing to it: with `--variable '[Phospho]@S,T' --max-variable 2`, the same two proteins give 8 targets instead of 5, and 3,872 bytes, 64 more than without it: the one byte a peptide that counts its S and T, padded to 64. The zpx library maps the file read-only, so processes that read one file share one copy of it. [Output reference](Output-Reference#space) lists its sections.
+The file holds peptides, not peptidoforms: each distinct peptide with its mass, the protein ends its occurrences take, whether its decoy collides, the roles that hold it, its missed cleavages, how many of its residues each variable modification may take, and every occurrence; the proteins with their identifiers and descriptions; each input's role, size, and XXH3-64 hash; the counts of `--format count`; and the set definition. Decoys and modified forms are worked out from the definition when the file is read, so its rows do not grow with the forms. What the forms add is their count by mass in at most 16,384 bins, which lets a reader split the space into parts of equal work without reading the rows; the bins are most of this small file, 170,816 of its bytes. With `--variable '[Phospho]@S,T' --max-variable 2`, the same two proteins give 8 targets instead of 5, and 215,376 bytes: the phosphorylated forms span more mass, 13,059 bins against 10,676, and each peptide takes one more byte, which counts its S and T. The zpx library maps the file read-only, so processes that read one file share one copy of it. [Output reference](Output-Reference#space) lists its sections.
 
 Inputs are named by their bytes, not their paths, so the same proteins and settings give the same file from a path or from standard input:
 
 ```console
 $ zpx space - --digest trypsin --length 3: --format mzpithos --output again.mzpithos < two.fasta
+records=2	residues=24	occurrences=6	skipped=0	peptidoforms=6	targets=5	decoys=5	collisions=2	identity=40d2886315fe91fe
 $ cmp two.mzpithos again.mzpithos; echo $?
 0
 ```

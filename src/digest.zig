@@ -966,8 +966,6 @@ pub const Spans = struct {
         self.options.mass = .{ .running = running, .unknown = self.unknown_buffer.items, .min = self.residue_min, .max = self.residue_max };
     }
 
-    // The running masses of `sequence`; `checked` adds with overflow checks, which only a sequence
-    // whose length times its heaviest residue could pass the largest mass needs.
     inline fn sumMasses(self: *Spans, sequence: []const u8, running: []mass.Mass, comptime checked: bool) error{ OutOfMemory, ProteinTooHeavy }!mass.Mass {
         var sum: mass.Mass = 0;
         for (sequence, running[1..], 0..) |residue, *slot, position| {
@@ -1309,7 +1307,6 @@ const FormWriter = struct {
         self.head_len = 0;
     }
 
-    // The record's and the span's fields, rendered once per span; false when they outgrow the buffer.
     inline fn fillHead(self: *FormWriter) bool {
         if (self.head_len != 0) return true;
         const numbers = [_]usize{ self.span.start, self.span.end, self.span.missed };

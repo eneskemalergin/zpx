@@ -1,6 +1,6 @@
 # Output reference
 
-Every column of every table and every field of both reports. The FASTA that `zpx decoy` writes is not a table or a report; [Decoys](Decoys) describes it. zpx writes tables as tab-separated text with a header row above the rows; these pages show them as tables. The `digest` tables (`tsv`, `forms`) and the `space` table have one more line above the header: `#` and the [set definition](Definition-Files#every-table-records-its-definition) they were made under. With no rows, a `digest` table and `rules --compare` write nothing, not even the header. `space` writes both lines anyway, and `mods --mass` writes its header.
+Every column of every table and every field of both reports. The FASTA that `zpx decoy` writes is not a table or a report; [Decoys](Decoys) describes it. zpx writes tables as tab-separated text with a header row above the rows; these pages show them as tables. The `digest` tables (`tsv`, `forms`) and the `space` table have one more line above the header: `#` and the [set definition](Definition-Files#the-tables-record-their-definition) they were made under. With no rows, a `digest` table and `rules --compare` write nothing, not even the header. `space` writes both lines anyway, and `mods --mass` writes its header.
 
 Record numbers, entry and input numbers, bonds, and coordinates count from zero, and a span is `[start, end)` ([Digestion](Digestion#coordinates)). The check report's line and column count from one. Masses are in daltons, printed with nine decimals, except `unimod_delta`, which keeps the digits Unimod prints; peptide masses are neutral and monoisotopic.
 
@@ -260,47 +260,43 @@ skipped=0
 peptidoforms=5
 ```
 
-**`--format mzpithos`** writes one file to `--output` and nothing to standard output ([Search space](Search-Space#save-it-as-a-file)). It is an [mzPithos](https://github.com/Zenteomics/mzPithos) file, frame version 0, of kind `zpx.space`, version 1: a 128-byte header, a table of sections, and the sections, each checked by its XXH3-64 hash; mzPithos's own `mzpithos info` and `mzpithos verify` read it. The twenty-five sections, in file order, hold little-endian integers, masses in nanodaltons:
+**`--format mzpithos`** writes one file to `--output`, and standard output gets the `--format count` line with the file's `identity=` added ([Search space](Search-Space#save-it-as-a-file)). It is an [mzPithos](https://github.com/Zenteomics/mzPithos) file, frame version 0, of kind `zpx.space`, version 3: a 128-byte header, a table of sections, and the sections, each checked by its XXH3-64 hash; mzPithos's own `mzpithos info` and `mzpithos verify` read it. The twenty-one sections, in file order, hold little-endian integers, masses in nanodaltons:
 
-| Section                      | Layout   | Width | Count             |
-| ---------------------------- | -------- | ----: | ----------------- |
-| `definition`                 | bytes    |     1 | text bytes        |
-| `record.residues.bytes`      | bytes    |     1 | residues          |
-| `record.residues.offsets`    | offsets  |     8 | records + 1       |
-| `record.identifier.bytes`    | bytes    |     1 | identifier bytes  |
-| `record.identifier.offsets`  | offsets  |     8 | records + 1       |
-| `record.role`                | unsigned |     1 | records           |
-| `record.input`               | unsigned |     2 | records           |
-| `record.ordinal`             | unsigned |     4 | records           |
-| `record.description.bytes`   | bytes    |     1 | description bytes |
-| `record.description.offsets` | offsets  |     8 | records + 1       |
-| `input.role`                 | unsigned |     1 | inputs            |
-| `input.size`                 | unsigned |     8 | inputs            |
-| `input.hash`                 | unsigned |     8 | inputs            |
-| `peptide.mass`               | unsigned |     8 | peptides          |
-| `peptide.start`              | unsigned |     4 | peptides          |
-| `peptide.length`             | unsigned |     2 | peptides          |
-| `peptide.flags`              | unsigned |     1 | peptides          |
-| `peptide.sources`            | unsigned |     1 | peptides          |
-| `peptide.missed`             | unsigned |     1 | peptides          |
-| `peptide.sites`              | records  |     k | peptides or 0     |
-| `peptide.bucket`             | unsigned |     4 | buckets + 1       |
-| `peptide.bucket.forms`       | unsigned |     8 | buckets + 1       |
-| `repeat.peptide`             | unsigned |     4 | repeats           |
-| `repeat.start`               | unsigned |     4 | repeats           |
-| `meta`                       | records  |    96 | 1                 |
+| Section                      | Layout   |  Width | Count             |
+| ---------------------------- | -------- | -----: | ----------------- |
+| `definition`                 | bytes    |      1 | text bytes        |
+| `record.residues.bytes`      | bytes    |      1 | residues          |
+| `record.residues.offsets`    | offsets  |      8 | records + 1       |
+| `record.identifier.bytes`    | bytes    |      1 | identifier bytes  |
+| `record.identifier.offsets`  | offsets  |      8 | records + 1       |
+| `record.role`                | unsigned |      1 | records           |
+| `record.input`               | unsigned |      2 | records           |
+| `record.ordinal`             | unsigned |      4 | records           |
+| `record.description.bytes`   | bytes    |      1 | description bytes |
+| `record.description.offsets` | offsets  |      8 | records + 1       |
+| `input.role`                 | unsigned |      1 | inputs            |
+| `input.size`                 | unsigned |      8 | inputs            |
+| `input.hash`                 | unsigned |      8 | inputs            |
+| `peptide.row`                | records  | 12 + k | peptides          |
+| `peptide.missed`             | unsigned |      1 | peptides          |
+| `peptide.bucket`             | unsigned |      4 | buckets + 1       |
+| `form.bin.forms`             | unsigned |      8 | bins + 1          |
+| `form.bin.residues`          | unsigned |      8 | bins + 1          |
+| `repeat.peptide`             | unsigned |      4 | repeats           |
+| `repeat.start`               | unsigned |      4 | repeats           |
+| `meta`                       | records  |    144 | 1                 |
 
 - `definition` is the set definition as one `zpx.definition.v3` document, with the decoys and the identity policy used. Decoys and modified forms are derived from it when the file is read.
 - The `record` sections hold every protein the space kept, in reading order: its residues, its identifier, its role (0 target, 1 contaminant, 2 entrapment, 3 decoy), its input, numbered as the table's `input` column numbers it, its record number in that input, and its FASTA description (the header after the identifier). Each `offsets` section runs from 0 to the length of its `bytes` section.
 - The `input` sections hold each input in that order: its role, its size in bytes, and the XXH3-64 hash, seed 0, of those bytes. No path or time is stored, so the file does not depend on where the inputs sit or when they were read.
-- The `peptide` sections hold one row per distinct peptide of the target side and of supplied decoys with a form in the mass bounds, in the table's order: by `mass`, the mass without variable and terminal modifications, then targets first, then residues with I read as L. `start` is the offset of its first occurrence in `record.residues.bytes`, and `length` its residues; `sources` has bit r set when a protein of role r holds it.
-- In `peptide.flags`, bits 0 to 3 mark the protein ends its occurrences take: bit 0 neither end, bit 1 the protein's N-terminus, bit 2 its C-terminus, bit 3 both. Ends count only when a modification sits on a protein terminus, so without one, bit 0 is the only one of bits 0 to 3 set. Bit 4 is a collision: of the row's decoy for a target-side row, of the row itself for a supplied decoy. Bit 5 says the row has further occurrences. Bit 6 says some occurrence starts its protein (at its first residue, or its second after an initiator M under `--initiator-met`), and bit 7 that some occurrence ends it, whatever modifications are declared.
+- `peptide.row` holds one record per distinct peptide of the target side and of supplied decoys with a form in the mass bounds, in the table's order: by `mass`, the mass without variable and terminal modifications, then targets first, then residues with I read as L. From byte 0, a record holds the 32-bit offset of `mass` from its bucket's floor, the 32-bit `start`, the 16-bit `length`, the flags byte, the `sources` byte, and the site counts. `start` is the offset of its first occurrence in `record.residues.bytes`, and `length` its residues; `sources` has bit r set when a protein of role r holds it.
+- In the flags byte, bits 0 to 3 mark the protein ends its occurrences take: bit 0 neither end, bit 1 the protein's N-terminus, bit 2 its C-terminus, bit 3 both. Ends count only when a modification sits on a protein terminus, so without one, bit 0 is the only one of bits 0 to 3 set. Bit 4 is a collision: of the row's decoy for a target-side row, of the row itself for a supplied decoy. Bit 5 says the row has further occurrences. Bit 6 says some occurrence starts its protein (at its first residue, or its second after an initiator M under `--initiator-met`), and bit 7 that some occurrence ends it, whatever modifications are declared.
 - `peptide.missed` counts the rule's cleavage sites inside the row's first occurrence, as `zpx digest` counts them in its `missed` column, up to 255.
-- `peptide.sites` holds one byte per site column, up to 255: a site column is a variable modification that may sit on residues anywhere in a peptide, in declaration order, and its byte is the count of the row's residues it may take. k is the number of site columns; with none, the section is empty and k is 1.
-- `peptide.bucket` finds a mass window without a search of every row: bucket b holds the rows whose mass m has `(m >> shift) - first == b`, from entry b up to, not including, entry b + 1.
-- `peptide.bucket.forms` holds, for each bucket, the target-side forms in the rows before it; its last entry is the targets of `--format count`. It splits the space into parts of equal work without reading the rows.
+- The site counts are one byte per site column, up to 255: a site column is a variable modification that may sit on residues anywhere in a peptide, in declaration order, and its byte is the count of the row's residues it may take. k is the number of site columns; with none, a record is 12 bytes.
+- `peptide.bucket` finds a mass window without a search of every row: bucket b holds the rows whose mass m has `(m >> shift) - first == b`, from entry b up to, not including, entry b + 1. Its floor is `(first + b) << shift`; `shift` is at most 32, so a row's offset from the floor fits in 32 bits.
+- `form.bin.forms` holds, for each bin of the target-side forms' own masses, the forms in the bins before it, and `form.bin.residues` their residues. Bin i holds the forms whose mass m has `(m >> form_shift) - form_first == i`; `form_shift` is the least from 20 (about 1 mDa) that keeps the bins to 16,384. Each protein-end combination a row takes counts its forms on its own, so a form that two of them give counts twice, and the last entry of `form.bin.forms` is at least the targets of `--format count`. The bins split the space into parts of equal work without reading the rows.
 - The `repeat` sections hold every occurrence after a row's first: its row and its offset in `record.residues.bytes`, sorted by row, then offset.
-- `meta` holds twelve 64-bit numbers: records, residues, rejected, skipped, occurrences, peptides, peptidoforms, targets, decoys, collisions, then the buckets' `first` and `shift`. All but `peptides`, the row count, and the last two are `--format count`'s.
+- `meta` holds eighteen 64-bit numbers: records, residues, rejected, skipped, occurrences, peptides, peptidoforms, targets, decoys, collisions, the buckets' `first` and `shift`, the form bins' `form_first` and `form_shift`, then the forms of the rows that proteins of each role hold, roles 0 to 3. Of the first ten, all but `peptides`, the row count, are `--format count`'s.
 
 ## rules
 

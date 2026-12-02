@@ -2,7 +2,9 @@
 //!
 //! Sums of integers are exact and do not depend on order, so equal peptides always have equal
 //! masses, and a peptide at a window's edge is always on the same side of it. Residue masses are
-//! summed from elemental compositions in picodaltons and rounded once to nanodaltons.
+//! summed from elemental compositions in picodaltons and rounded once to nanodaltons. `PROTON`
+//! (CODATA 2018) and `C13_STEP` (a 13C in place of a 12C, AME2020) serve a reader that turns a
+//! neutral mass into m/z or places isotope peaks; zpx itself stops at the neutral mass.
 
 const std = @import("std");
 const tsv = @import("tsv.zig");
@@ -119,12 +121,8 @@ pub fn formulaDelta(text: []const u8) CompositionError!Delta {
 
 pub const WATER: Mass = fromComposition(&.{ .{ .element = .H, .count = 2 }, .{ .element = .O, .count = 1 } });
 
-/// The proton's mass, CODATA 2018 (1.007276466621 Da), for a reader that turns a neutral mass into
-/// m/z; zpx itself stops at the neutral mass.
 pub const PROTON: Mass = 1_007_276_467;
 
-/// A 13C in place of a 12C (AME2020, 1.003354835340 Da): the spacing of a peptide's isotope peaks,
-/// for a reader that places them.
 pub const C13_STEP: Mass = fromComposition(&.{.{ .element = .@"13C", .count = 1 }}) - fromComposition(&.{.{ .element = .C, .count = 1 }});
 
 pub const Window = struct {
@@ -379,7 +377,7 @@ test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to na
     for ('A'..'Z' + 1) |letter| try std.testing.expectEqual(std.mem.indexOfScalar(u8, "BJXZ", @intCast(letter)) != null, table.of(@intCast(letter)) == 0);
 }
 
-test "[unit] - [mass]: residues stay within 6 nanodaltons of Pyteomics' older element table, apart from S and Se" {
+test "[unit] - [mass]: residues stay within 6 nanodaltons of Pyteomics' older element table, apart from those holding S or Se (C, M, U)" {
     const pyteomics = [_]struct { u8, f64 }{
         .{ 'G', 57.02146372057 },  .{ 'A', 71.03711378471 },  .{ 'S', 87.03202840427 },  .{ 'P', 97.05276384885 },
         .{ 'V', 99.06841391299 },  .{ 'T', 101.04767846841 }, .{ 'C', 103.00918478471 }, .{ 'L', 113.08406397713 },

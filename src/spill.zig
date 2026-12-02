@@ -1127,8 +1127,6 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             }
         }
 
-        // Between an entry's home slot and its own, every slot holds an entry put before it, so
-        // emptying the slots newest first walks each probe sequence while it is still whole.
         fn emptySlots(self: *Self) void {
             if (self.slots.len == 0) return;
             const mask = self.slots.len - 1;

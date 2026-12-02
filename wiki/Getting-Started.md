@@ -47,7 +47,7 @@ The rest of the explanation lists the exact rule and the sources it was checked 
 
 ## 3. Digest
 
-zpx writes tab-separated rows under one line that starts with `#`: the definition of the peptide set, every setting written out, so the table says how it was made ([Definition files](Definition-Files#every-table-records-its-definition)). Its start:
+zpx writes tab-separated rows under one line that starts with `#`: the definition of the peptide set, every setting written out, so the table says how it was made ([Definition files](Definition-Files#the-tables-record-their-definition)). Its start:
 
 ```console
 $ zpx digest example.fasta --digest trypsin | head -n 1 | cut -c 1-60

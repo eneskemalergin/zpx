@@ -284,7 +284,7 @@ record  identifier  start  end  missed  peptide
 - **`forms`**: one row per [peptidoform](Modifications-and-Masses): the `tsv` columns, with the peptidoform and its mass in place of the peptide.
 - **`count`**: one line for the whole run: records, residues, sites (internal cleavage sites, protein ends excluded), and occurrences. Further fields follow when they apply: `skipped`, `rejected`, and the forms fields, listed in the [Output reference](Output-Reference).
 
-The `tsv` and `forms` tables start with one line above the column header: `#` and the [definition](Definition-Files#every-table-records-its-definition) the peptides were made under, every setting written out. A reader of the table skips lines that start with `#`. This is the start of the `tsv` output for `example.fasta`:
+The `tsv` and `forms` tables start with one line above the column header: `#` and the [definition](Definition-Files#the-tables-record-their-definition) the peptides were made under, every setting written out. A reader of the table skips lines that start with `#`. This is the start of the `tsv` output for `example.fasta`:
 
 ```console
 $ zpx digest example.fasta --digest trypsin | head -n 1 | cut -c 1-60

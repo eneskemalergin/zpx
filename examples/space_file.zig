@@ -42,10 +42,12 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout.interface;
     try out.print("peptides={d}\n", .{reader.rowCount()});
 
-    const lightest = reader.masses[0];
-    var candidates = zpx.space.FileCandidates.init(&reader, lightest, lightest + zpx.mass.PER_DALTON);
+    const lightest = (reader.massRange() orelse return).low;
+    const decoys = try init.gpa.alloc(u8, reader.decoyBound());
+    defer init.gpa.free(decoys);
+    var candidates = zpx.space.FileCandidates.init(&reader, lightest, lightest + zpx.mass.PER_DALTON, decoys);
     while (try candidates.next()) |candidate| {
-        try out.print("candidate\t{s}\t{s}\tmissed={d}\n", .{ candidate.residues, if (candidate.decoy) "decoy" else "target", candidate.missed });
+        try out.print("candidate\t{s}\t{s}\tmissed={d}\n", .{ candidate.residues, if (candidate.decoy) "decoy" else "target", reader.rowMissed(candidate.row) });
     }
 
     var forms = try zpx.space.FilePeptidoforms.init(init.gpa, init.io, &reader, 0, std.math.maxInt(u64));

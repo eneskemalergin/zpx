@@ -98,7 +98,7 @@ Quote the whole declaration in a shell, since brackets and `>` mean something th
 - `--variable MOD` makes it optional at each position. Each choice is a separate form.
 - `--max-variable N`, from 0 to 5, is the most variable modifications one form carries. It is required with `--variable` and refused without one.
 
-`--fixed` and `--variable` can repeat; the other options are refused when given twice. The command behind Figure 1 is below, on `peptide.fasta`. The `forms` table starts with a `#` line: the whole digestion settings as a zpx.definition.v3 document. `sed 1d` leaves that line out, and `column` aligns the columns. Saved without the `#`, that line is a definition file that gives the same peptides ([Definition files](Definition-Files#every-table-records-its-definition)).
+`--fixed` and `--variable` can repeat; the other options are refused when given twice. The command behind Figure 1 is below, on `peptide.fasta`. The `forms` table starts with a `#` line: the whole digestion settings as a zpx.definition.v3 document. `sed 1d` leaves that line out, and `column` aligns the columns. Saved without the `#`, that line is a definition file that gives the same peptides ([Definition files](Definition-Files#the-tables-record-their-definition)).
 
 ```console
 $ zpx digest peptide.fasta --digest trypsin \

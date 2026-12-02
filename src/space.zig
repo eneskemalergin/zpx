@@ -23,21 +23,35 @@
 //! gives it each input's digest (`streams.openDigested`); `writeFile` then reads the peptides into
 //! column logs on the scratch (64 KiB batches, so a row costs a few stores): mass, first
 //! occurrence, length, flags with the protein ends any occurrence takes, sources, missed
-//! cleavages, site counts (one byte a column, eight columns summed in one 64-bit word a residue),
-//! and target-side forms. It finishes the file: the record and input sections, the peptide columns
-//! with their mass buckets (the largest power-of-two width that keeps at most 512 rows a bucket on
-//! average, built while the masses are copied, with the forms before each bucket), the repeats,
-//! and the counts. Decoys and modified forms are not stored; a reader derives them from the
-//! definition the file carries.
+//! cleavages, site counts (one byte a column, eight columns summed in one 64-bit word); the
+//! target-side forms stay in memory, in bins of `2^shift` nanodaltons of their own mass from shift
+//! 20 (about 1 mDa), coarsened so that at most 16,384 bins cover them. It finishes the file: the
+//! record and input sections, one record a row (the mass as a u32 offset from its bucket's floor,
+//! start, length, flags, sources, then a byte a site column), its mass buckets (the largest
+//! power-of-two width up to 2^32 nanodaltons that keeps at most 512 rows a bucket on average, built
+//! while the masses are copied), the forms by mass, the repeats, and the counts. Decoys and
+//! modified forms are not stored; a reader derives them from the definition the file carries.
 //!
-//! The file reader part opens such a file, mapped (`streams.Mapped`) or in memory, and refuses at
-//! open what the frame refuses and what the kind does: another section list, counts that disagree
-//! with each other or with `meta`, an offsets section that does not run from 0 to its bytes, a
-//! shift or a bucket table out of range or falling, a definition that does not parse; it reads no
-//! row, record, or repeat page to do so. A row, an occurrence, or a record checks every value it
-//! hands out and names a bad one by section and offset (`FileReader.diagnostic`). A window by
-//! peptide mass is a bucket lookup and a binary search inside one bucket. A borrowed value lives
-//! until `deinit`.
+//! The file reader part opens such a file: `FileReader.openPath` maps a path read-only and shared
+//! with no read-ahead, `openMapped` opens over a read-only map another owner holds (the mzPithos
+//! package's `File.bytes`), and `open` over bytes in memory; the map or the bytes must outlive
+//! the reader. Opening refuses what the frame refuses and what the kind does: another section list,
+//! counts that disagree with each other or with `meta`, an offsets section that does not run from
+//! 0 to its bytes, a shift or a bucket table out of range or falling, a definition that does not
+//! parse; it reads no row, record, or repeat page to do so. The `row...` accessors give a row's
+//! stored fields as they are; `row`, `rowResidues`, `occurrencesAt`, and `record` check every
+//! value they hand out, the residues a page at a time (letters A to Z, so a fault anywhere on a
+//! row's page refuses the row), and name a bad one by section and offset
+//! (`FileReader.diagnostic`). `verify` checks the rest: every section's hash, the masses ascending
+//! and inside their buckets, the repeats in order, and every row, occurrence, and record.
+//! `release` advises the kernel to drop a mapped file's pages from resident memory; a later read
+//! maps them in again. A window by peptide mass is a bucket lookup and a binary search inside one
+//! bucket. A generated decoy's residues need `decoyBound()` bytes, the definition's longest row,
+//! and a form's marks `mods.marksBound(len)`, one a slot (0 the N-terminal group, `i + 1` residue
+//! `i`, `len + 1` the C-terminal group). `formMassRange` gives the masses the file's peptidoforms
+//! can have, `heldForms` the forms of the rows each record role holds, and `identity` the file's
+//! identity, which a file derived from it names as its parent. A borrowed value lives until
+//! `deinit`.
 //!
 //! The file entries part reads a file's rows back as the table's entries (`FileEntries`), one
 //! mass group at a time: the group's rows become the build's runs, and the build's own code
@@ -47,9 +61,11 @@
 //! entries to another window, one row's forms and decoys for an engine that places a row's forms.
 //!
 //! The file candidates part (`FileCandidates`) gives an engine's mass window: each row in base-mass
-//! order with its residues, mass, missed cleavages, site counts, protein ends, collision, and
-//! sources, each target-side row followed by its generated decoy. `FileReader.accession` gives the
-//! Unimod accession of a placement's mark.
+//! order with its residues, mass, site counts, protein ends, collision, and sources, each
+//! target-side row followed by its generated decoy, written into the caller's buffer of
+//! `decoyBound()` bytes. Missed cleavages are left out, so the scan never reads `peptide.missed`;
+//! `FileReader.rowMissed` gives them for the rows a search keeps. `reset` starts the same iterator
+//! on another window. `FileReader.accession` gives the Unimod accession of a placement's mark.
 //!
 //! The file peptidoforms part (`FilePeptidoforms`) gives the peptidoforms whose own mass is in a
 //! range [low, high), ascending, each named by its key: its row, its rank among the row's forms,
@@ -61,11 +77,13 @@
 //! bounds reach finds the deltas. A row's forms of one mass share a delta, so its lane gives them
 //! in rank order. A lane reads the target side alone and makes the decoy of each form it gives, so
 //! the cost is a pass of the reached rows' forms for each delta and one more.
-//! `FileReader.parts` gives the edges of n ranges of about equal work, from the residues of the
-//! target-side forms by their own mass (`form.bin.residues`), without reading a row. `FileKeys` resolves a key alone: it places that
-//! one row's forms and gives the one ranked, or its generated decoy; a key's pair flips the decoy
-//! flag. A record gives its description and its UniProt gene name (`GN=`); `FileReader.fold` puts a
-//! row, and so a target and its generated decoy, in one of k folds by the XXH3-64 of its residues.
+//! `FileReader.parts` gives the edges of n ranges of about equal work as a `PartCost` weighs a form
+//! and a residue (by default a residue each and nothing a form), from the target-side forms by
+//! their own mass (`form.bin.forms`, `form.bin.residues`), without reading a row; every form of one
+//! mass falls in one part. `FileKeys` resolves a key alone: it places that one row's forms and
+//! gives the one ranked, or its generated decoy; a key's pair flips the decoy flag. A record gives
+//! its description and its UniProt gene name (`GN=`); `FileReader.fold` puts a row, and so a
+//! target and its generated decoy, in one of k folds by the XXH3-64 of its residues.
 //!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
@@ -486,7 +504,6 @@ fn prefixOf(residues: []const u8) u32 {
     return prefix;
 }
 
-// The residues a definition's generated decoys keep in place; `.last` for none, which makes none.
 fn keptFor(method: definition.Decoys.Method, rule: rules.Rule) decoy.Kept {
     return switch (method) {
         .none => .last,
@@ -3510,7 +3527,6 @@ fn mirror(source: mods.Placement, len: u32, kept: decoy.Kept) mods.Placement {
     while (low < slots.len and slots[low] == 0) : (low += 1) result.push(0, source.ids[low]);
     var high = slots.len;
     while (high > low and slots[high - 1] == len + 1) high -= 1;
-    // The kept residues' marks stay on their slots; the rest reverse between them.
     if (kept != .last and high > low and slots[low] == 1) {
         result.push(1, source.ids[low]);
         low += 1;
@@ -3644,8 +3660,6 @@ fn writeCountFields(writer: *std.Io.Writer, counts: anytype, set: *const Definit
     if (@TypeOf(counts) == Built) try writer.print("\ttargets={d}\tdecoys={d}\tcollisions={d}", .{ counts.targets, counts.decoys, counts.collisions });
 }
 
-/// The line `zpx space --format mzpithos` writes once the file is published: the fields of the
-/// `--format count` line, then the file's identity in 16 hexadecimal digits.
 pub fn writeFileLine(writer: *std.Io.Writer, written: Written, set: *const Definition) std.Io.Writer.Error!void {
     try writeCountFields(writer, written.built, set);
     try writer.print("\tidentity={x:0>16}\n", .{written.identity});
@@ -3690,8 +3704,6 @@ fn writeTableHead(built: *const Space, writer: *std.Io.Writer) std.Io.Writer.Err
 
 const HEAD_FIELDS_BYTES = 2 * tsv.MAX_DECIMAL_DIGITS + mass.MAX_DALTONS_TEXT + "\tdecoy\t".len + "\t\t".len + "\t1".len;
 const TAIL_FIELDS_BYTES = 6 * tsv.MAX_DECIMAL_DIGITS + "target,contaminant,entrapment,decoy".len + "\t".len * 8 + "\n".len;
-// A row's fields from records to end depend only on its occurrences, which the forms of one peptide
-// share, so the table renders them once per occurrence set into a buffer of this size.
 const TAIL_CAPACITY = 512;
 
 fn renderRow(built: *const Space, entry: anytype, tail: []const u8, out: []u8) usize {
@@ -3778,39 +3790,40 @@ fn writeRow(built: *const Space, entry: anytype, spread: Spread, occurrences: us
 // --- File ---
 
 pub const FILE_KIND = "zpx.space";
-pub const FILE_KIND_VERSION: u32 = 2;
-const FILE_SECTIONS = 25;
+pub const FILE_KIND_VERSION: u32 = 3;
+const FILE_SECTIONS = 21;
 const COLUMN_BATCH = 64 << 10;
 const COLUMN_LOG = 4 << 10;
 const BUCKET_ROWS = 512;
-const META_FIELDS = 14;
+const META_FIELDS = 18;
+const ROW_FIXED = 12;
+const MAX_BUCKET_SHIFT = 32;
 const FORM_SHIFT = 20;
 const FORM_BINS = 1 << 14;
 
-// The residues of target-side forms in bins of their own mass, `2^shift` nanodaltons each and
-// aligned to 0: from shift 20 (about 1 mDa), raised by one, adjacent bins merged, whenever the
-// bins would pass 16,384, so the bins are those of one binning at the final shift whatever the
-// order of the forms. Counts saturate at 2^64 - 1.
 const FormBins = struct {
     shift: u6 = FORM_SHIFT,
     first: u64 = 0,
-    bins: std.ArrayList(u64) = .empty,
+    bins: std.ArrayList(Bin) = .empty,
+
+    const Bin = struct { forms: u64 = 0, residues: u64 = 0 };
 
     fn deinit(self: *FormBins, allocator: std.mem.Allocator) void {
         self.bins.deinit(allocator);
     }
 
-    inline fn add(self: *FormBins, allocator: std.mem.Allocator, form_mass: u64, residues: u64) !void {
+    inline fn add(self: *FormBins, allocator: std.mem.Allocator, form_mass: u64, forms: u64, residues: u64) !void {
         const bin = form_mass >> self.shift;
         if (bin -% self.first < self.bins.items.len) {
-            self.bins.items[@intCast(bin - self.first)] +|= residues;
+            const at = &self.bins.items[@intCast(bin - self.first)];
+            at.forms +|= forms;
+            at.residues +|= residues;
             return;
         }
-        return self.grow(allocator, form_mass, residues);
+        return self.grow(allocator, form_mass, forms, residues);
     }
 
-    // The bins grow, at either end or coarser, to take a mass outside them.
-    noinline fn grow(self: *FormBins, allocator: std.mem.Allocator, form_mass: u64, residues: u64) !void {
+    noinline fn grow(self: *FormBins, allocator: std.mem.Allocator, form_mass: u64, forms: u64, residues: u64) !void {
         var bin = form_mass >> self.shift;
         if (self.bins.items.len == 0) self.first = bin;
         while (@max(self.first + self.bins.items.len, bin + 1) - @min(self.first, bin) > FORM_BINS) {
@@ -3821,29 +3834,30 @@ const FormBins = struct {
             const missing: usize = @intCast(self.first - bin);
             const kept = self.bins.items.len;
             try self.bins.resize(allocator, kept + missing);
-            std.mem.copyBackwards(u64, self.bins.items[missing..], self.bins.items[0..kept]);
-            @memset(self.bins.items[0..missing], 0);
+            std.mem.copyBackwards(Bin, self.bins.items[missing..], self.bins.items[0..kept]);
+            @memset(self.bins.items[0..missing], .{});
             self.first = bin;
         }
-        while (self.first + self.bins.items.len <= bin) try self.bins.append(allocator, 0);
-        self.bins.items[@intCast(bin - self.first)] +|= residues;
+        while (self.first + self.bins.items.len <= bin) try self.bins.append(allocator, .{});
+        const at = &self.bins.items[@intCast(bin - self.first)];
+        at.forms +|= forms;
+        at.residues +|= residues;
     }
 
-    // Merges each pair of bins that one bin at the next shift covers, in place: a merged bin's
-    // index is never past the first bin it takes.
     fn coarsen(self: *FormBins) void {
         const items = self.bins.items;
         const first = self.first >> 1;
         var into: usize = 0;
-        var sum: u64 = 0;
+        var sum: Bin = .{};
         for (items, 0..) |value, at| {
             const target: usize = @intCast(((self.first + at) >> 1) - first);
             if (target != into) {
                 items[into] = sum;
-                sum = 0;
+                sum = .{};
                 into = target;
             }
-            sum +|= value;
+            sum.forms +|= value.forms;
+            sum.residues +|= value.residues;
         }
         items[into] = sum;
         self.bins.items.len = into + 1;
@@ -3878,6 +3892,14 @@ const Column = struct {
         self.used += @sizeOf(T);
     }
 
+    inline fn words(self: *Column, low: u64, high: u64, count: usize) spill.Error!void {
+        std.debug.assert(count <= 16);
+        if (self.used + 16 > self.batch.len) try self.flush();
+        std.mem.writeInt(u64, self.batch[self.used..][0..8], low, .little);
+        std.mem.writeInt(u64, self.batch[self.used..][8..16], high, .little);
+        self.used += count;
+    }
+
     fn bytes(self: *Column, data: []const u8) spill.Error!void {
         if (self.used + data.len > self.batch.len) try self.flush();
         if (data.len > self.batch.len) return self.log.append(data);
@@ -3896,7 +3918,7 @@ const Column = struct {
     }
 };
 
-const ColumnName = enum { identifiers, identifier_ends, record_inputs, ordinals, descriptions, description_ends, masses, starts, lengths, flags, sources, missed, sites, repeat_rows, repeat_starts };
+const ColumnName = enum { identifiers, identifier_ends, record_inputs, ordinals, descriptions, description_ends, masses, rows, missed, repeat_rows, repeat_starts };
 
 const RECORD_ROLE: u8 = 3;
 const RECORD_INITIATOR: u8 = 0x80;
@@ -3929,13 +3951,24 @@ const SiteColumns = struct {
         return @max(self.count, 1);
     }
 
+    fn inLanes(self: *const SiteColumns, residues: usize) bool {
+        return self.count <= LANES and residues <= std.math.maxInt(u8);
+    }
+
+    fn laneSum(self: *const SiteColumns, residues: []const u8) u64 {
+        std.debug.assert(self.inLanes(residues.len));
+        var sum: u64 = 0;
+        for (residues) |letter| sum += self.lanes[letter];
+        return sum;
+    }
+
+    fn groupSum(self: *const SiteColumns, groups: *const mods.LetterGroups, slots: u64) u64 {
+        var sum: u64 = 0;
+        for (groups.letters[0..groups.count], 0..) |members, at| sum += ((slots >> @intCast(16 * at)) & 0xffff) * self.lanes['A' + @as(u8, @ctz(members))];
+        return sum;
+    }
+
     fn tally(self: *const SiteColumns, residues: []const u8, out: []u8) void {
-        if (self.count <= LANES and residues.len <= std.math.maxInt(u8)) {
-            var sum: u64 = 0;
-            for (residues) |letter| sum += self.lanes[letter];
-            for (out, 0..) |*slot, column| slot.* = @truncate(sum >> @intCast(8 * column));
-            return;
-        }
         @memset(out, 0);
         for (residues) |letter| {
             if (letter < 'A' or letter > 'Z') continue;
@@ -3958,12 +3991,12 @@ pub const FileWriter = struct {
     residues: u64 = 0,
     initiator_met: bool,
     sites: SiteColumns,
-    // Places a target-side row's forms by mass for `form_bins`, inside the definition's window.
     placer: mods.Placer,
     letter_spread: mods.LetterSpread,
     window_min: u64,
     window_max: u64,
     form_bins: FormBins = .{},
+    held_forms: [4]u64 = @splat(0),
     input_roles: std.ArrayList(u8) = .empty,
     input_sizes: std.ArrayList(u64) = .empty,
     input_hashes: std.ArrayList(u64) = .empty,
@@ -4062,11 +4095,11 @@ pub const FileWriter = struct {
         if (self.rows == std.math.maxInt(u32) or found.forms > std.math.maxInt(u32)) return error.SpaceFileTooLarge;
         const row: u32 = @intCast(self.rows);
         var each = found.occurrences;
-        const first = (try each.next()) orelse return error.PlanMismatch;
+        const first = (try @call(.always_inline, OccurrenceIterator.next, .{&each})) orelse return error.PlanMismatch;
         var held: Held = .{};
         self.hold(first, &held);
         var repeated = false;
-        while (try each.next()) |occurrence| {
+        while (try @call(.always_inline, OccurrenceIterator.next, .{&each})) |occurrence| {
             if (self.repeats == std.math.maxInt(u32)) return error.SpaceFileTooLarge;
             repeated = true;
             self.hold(occurrence, &held);
@@ -4075,25 +4108,12 @@ pub const FileWriter = struct {
             self.repeats += 1;
         }
         const flags: u8 = (found.ends & 0x0f) | @as(u8, @intFromBool(found.collision)) << 4 | @as(u8, @intFromBool(repeated)) << 5 | held.outer << 6;
-        try self.columns.getPtr(.masses).put(u64, found.mass);
-        try self.columns.getPtr(.starts).put(u32, self.record_starts.items[first.record] + @as(u32, @intCast(first.start)));
-        try self.columns.getPtr(.lengths).put(u16, @intCast(found.residues.len));
-        try self.columns.getPtr(.flags).put(u8, flags);
-        try self.columns.getPtr(.sources).put(u8, held.sources);
-        try self.columns.getPtr(.missed).put(u8, found.missed);
-        if (self.sites.count > 0) {
-            var counts: [mods.MAX_DECLARATIONS]u8 = undefined;
-            self.sites.tally(found.residues, counts[0..self.sites.count]);
-            try self.columns.getPtr(.sites).bytes(counts[0..self.sites.count]);
-        }
+        var group_slots: ?u64 = null;
         if (found.side == .target) {
             const sink = FormSink{ .writer = self, .residues = found.residues.len };
             if (self.placer.anywhere_only) {
-                // The plan reads no end, so the forms are those of the row's letters.
-                try self.letter_spread.spread(self.allocator, &self.placer, found.residues, found.mass, self.window_min, self.window_max, sink);
+                group_slots = try self.letter_spread.spread(self.allocator, &self.placer, found.residues, found.mass, self.window_min, self.window_max, sink);
             } else for (0..4) |ends| {
-                // Each protein-end combination the row takes on its own, so a form two of them
-                // give counts under both.
                 if ((found.ends >> @intCast(ends)) & 1 == 0) continue;
                 self.placer.selectPeptide(found.residues, ends & 1 != 0, ends & 2 != 0) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -4101,6 +4121,23 @@ pub const FileWriter = struct {
                 };
                 try self.placer.spreadWithin(found.mass, self.window_min, self.window_max, sink);
             }
+        }
+        try self.columns.getPtr(.masses).put(u64, found.mass);
+        const start: u64 = self.record_starts.items[first.record] + @as(u32, @intCast(first.start));
+        const fixed = start | @as(u64, @as(u16, @intCast(found.residues.len))) << 32 | @as(u64, flags) << 48 | @as(u64, held.sources) << 56;
+        const rows = self.columns.getPtr(.rows);
+        if (self.sites.inLanes(found.residues.len)) {
+            const counts = if (group_slots) |slots| self.sites.groupSum(&self.letter_spread.groups, slots) else self.sites.laneSum(found.residues);
+            try rows.words(fixed, counts, 8 + self.sites.count);
+        } else {
+            var row_bytes: [ROW_FIXED - 4 + mods.MAX_DECLARATIONS]u8 = undefined;
+            std.mem.writeInt(u64, row_bytes[0..8], fixed, .little);
+            self.sites.tally(found.residues, row_bytes[8..][0..self.sites.count]);
+            try rows.bytes(row_bytes[0 .. 8 + self.sites.count]);
+        }
+        try self.columns.getPtr(.missed).put(u8, found.missed);
+        for (0..4) |role| {
+            if ((held.sources >> @intCast(role)) & 1 != 0) self.held_forms[role] +|= found.forms;
         }
         if (self.rows == 0) self.least = found.mass;
         self.most = found.mass;
@@ -4115,7 +4152,8 @@ pub const FileWriter = struct {
 
         pub inline fn add(self: FormSink, form_mass: u64, forms: u128) error{OutOfMemory}!void {
             const residues = std.math.cast(u64, forms *| self.residues) orelse std.math.maxInt(u64);
-            try self.writer.form_bins.add(self.writer.allocator, form_mass, residues);
+            const count = std.math.cast(u64, forms) orelse std.math.maxInt(u64);
+            try self.writer.form_bins.add(self.writer.allocator, form_mass, count, residues);
         }
     };
 
@@ -4151,7 +4189,7 @@ pub const FileWriter = struct {
         try self.copyColumn(.identifiers, "record.identifier.bytes", .bytes, 1, .none, read_buffer);
         try self.begin("record.identifier.offsets", .offsets, 8, .none);
         try self.write(&([_]u8{0} ** 8));
-        try self.streamColumn(.identifier_ends, read_buffer, null);
+        try self.streamColumn(.identifier_ends, read_buffer);
         try self.end();
         try self.begin("record.role", .unsigned, 1, .none);
         var roles = self.record_roles.items;
@@ -4167,7 +4205,7 @@ pub const FileWriter = struct {
         try self.copyColumn(.descriptions, "record.description.bytes", .bytes, 1, .none, read_buffer);
         try self.begin("record.description.offsets", .offsets, 8, .none);
         try self.write(&([_]u8{0} ** 8));
-        try self.streamColumn(.description_ends, read_buffer, null);
+        try self.streamColumn(.description_ends, read_buffer);
         try self.end();
         try self.section("input.role", .unsigned, 1, .none, self.input_roles.items);
         try self.section("input.size", .unsigned, 8, .none, std.mem.sliceAsBytes(self.input_sizes.items));
@@ -4177,76 +4215,107 @@ pub const FileWriter = struct {
         var firsts: std.ArrayList(u32) = .empty;
         defer firsts.deinit(self.allocator);
         try firsts.ensureTotalCapacityPrecise(self.allocator, buckets.count + 1);
-        try self.begin("peptide.mass", .unsigned, 8, .random);
-        try self.streamColumn(.masses, read_buffer, .{ .firsts = &firsts, .buckets = buckets });
+        try self.begin("peptide.row", .records, ROW_FIXED + self.sites.count, .random);
+        try self.writeRows(read_buffer, &firsts, buckets);
         while (firsts.items.len < buckets.count + 1) firsts.appendAssumeCapacity(@intCast(self.rows));
         try self.end();
-        try self.copyColumn(.starts, "peptide.start", .unsigned, 4, .random, read_buffer);
-        try self.copyColumn(.lengths, "peptide.length", .unsigned, 2, .random, read_buffer);
-        try self.copyColumn(.flags, "peptide.flags", .unsigned, 1, .random, read_buffer);
-        try self.copyColumn(.sources, "peptide.sources", .unsigned, 1, .random, read_buffer);
         try self.copyColumn(.missed, "peptide.missed", .unsigned, 1, .random, read_buffer);
-        try self.copyColumn(.sites, "peptide.sites", .records, self.sites.width(), .random, read_buffer);
         try self.section("peptide.bucket", .unsigned, 4, .none, std.mem.sliceAsBytes(firsts.items));
-        try self.begin("form.bin.residues", .unsigned, 8, .none);
-        var before: u64 = 0;
-        try self.write(&std.mem.toBytes(std.mem.nativeToLittle(u64, before)));
-        for (self.form_bins.bins.items) |residues| {
-            before +|= residues;
+        inline for (.{ "form.bin.forms", "form.bin.residues" }, .{ "forms", "residues" }) |name, field| {
+            try self.begin(name, .unsigned, 8, .none);
+            var before: u64 = 0;
             try self.write(&std.mem.toBytes(std.mem.nativeToLittle(u64, before)));
+            for (self.form_bins.bins.items) |bin| {
+                before +|= @field(bin, field);
+                try self.write(&std.mem.toBytes(std.mem.nativeToLittle(u64, before)));
+            }
+            try self.end();
         }
-        try self.end();
         try self.copyColumn(.repeat_rows, "repeat.peptide", .unsigned, 4, .random, read_buffer);
         try self.copyColumn(.repeat_starts, "repeat.start", .unsigned, 4, .random, read_buffer);
 
-        const meta = [META_FIELDS]u64{ built.records, built.residues, built.rejected, built.skipped, built.occurrences, self.rows, built.peptidoforms, built.targets, built.decoys, built.collisions, buckets.first, buckets.shift, self.form_bins.first, self.form_bins.shift };
+        const held = self.held_forms;
+        const meta = [META_FIELDS]u64{ built.records, built.residues, built.rejected, built.skipped, built.occurrences, self.rows, built.peptidoforms, built.targets, built.decoys, built.collisions, buckets.first, buckets.shift, self.form_bins.first, self.form_bins.shift, held[0], held[1], held[2], held[3] };
         var meta_bytes: [META_FIELDS * 8]u8 = undefined;
         for (meta, 0..) |value, at| std.mem.writeInt(u64, meta_bytes[at * 8 ..][0..8], value, .little);
         try self.section("meta", .records, META_FIELDS * 8, .none, &meta_bytes);
         return self.frame.finish() catch |err| return frameFailed(&self.cause, err);
     }
 
+    fn writeRows(self: *FileWriter, read_buffer: []u8, firsts: *std.ArrayList(u32), buckets: Buckets) FileError!void {
+        const masses = self.columns.getPtr(.masses);
+        const rows = self.columns.getPtr(.rows);
+        inline for (.{ masses, rows }) |column| {
+            try column.flush();
+            try column.log.finish();
+        }
+        const row_buffer = try self.allocator.alloc(u8, COLUMN_BATCH);
+        defer self.allocator.free(row_buffer);
+        var mass_reader = try masses.log.reader(read_buffer);
+        defer mass_reader.deinit();
+        var row_reader = try rows.log.reader(row_buffer);
+        defer row_reader.deinit();
+        const rest: usize = 8 + @as(usize, self.sites.count);
+        const width = 4 + rest;
+        const batch = try self.allocator.alloc(u8, COLUMN_BATCH - COLUMN_BATCH % width);
+        defer self.allocator.free(batch);
+        var used: usize = 0;
+        var row: u32 = 0;
+        const mass_source = mass_reader.interface();
+        const row_source = row_reader.interface();
+        while (row < self.rows) {
+            const mass_bytes = mass_source.peekGreedy(8) catch |err| switch (err) {
+                error.EndOfStream => return error.PlanMismatch,
+                error.ReadFailed => return mass_reader.failed(),
+            };
+            const row_bytes = row_source.peekGreedy(rest) catch |err| switch (err) {
+                error.EndOfStream => return error.PlanMismatch,
+                error.ReadFailed => return row_reader.failed(),
+            };
+            const count = @min(mass_bytes.len / 8, row_bytes.len / rest, self.rows - row);
+            for (0..count) |at| {
+                const peptide_mass = std.mem.readInt(u64, mass_bytes[at * 8 ..][0..8], .little);
+                const bucket = (peptide_mass >> buckets.shift) - buckets.first;
+                while (firsts.items.len <= bucket) firsts.appendAssumeCapacity(row + @as(u32, @intCast(at)));
+                const floor = (buckets.first + bucket) << buckets.shift;
+                if (used == batch.len) {
+                    try self.write(batch[0..used]);
+                    used = 0;
+                }
+                std.mem.writeInt(u32, batch[used..][0..4], @intCast(peptide_mass - floor), .little);
+                @memcpy(batch[used + 4 ..][0..rest], row_bytes[at * rest ..][0..rest]);
+                used += width;
+            }
+            mass_source.toss(count * 8);
+            row_source.toss(count * rest);
+            row += @intCast(count);
+        }
+        try self.write(batch[0..used]);
+    }
+
     fn copyColumn(self: *FileWriter, name: ColumnName, section_name: []const u8, layout: mzpithos.Layout, width: u32, hint: mzpithos.Hint, read_buffer: []u8) FileError!void {
         try self.begin(section_name, layout, width, hint);
-        try self.streamColumn(name, read_buffer, null);
+        try self.streamColumn(name, read_buffer);
         try self.end();
     }
 
-    fn streamColumn(self: *FileWriter, name: ColumnName, read_buffer: []u8, bucketing: ?Bucketing) FileError!void {
+    fn streamColumn(self: *FileWriter, name: ColumnName, read_buffer: []u8) FileError!void {
         const column = self.columns.getPtr(name);
         try column.flush();
         try column.log.finish();
         var reader = try column.log.reader(read_buffer);
         defer reader.deinit();
         const source = reader.interface();
-        var row: u32 = 0;
         while (true) {
-            const data = source.peekGreedy(8) catch |err| switch (err) {
+            const data = source.peekGreedy(1) catch |err| switch (err) {
                 error.EndOfStream => break,
                 error.ReadFailed => return reader.failed(),
             };
-            const whole = data.len - data.len % 8;
-            try self.write(data[0..whole]);
-            if (bucketing) |found| {
-                var at: usize = 0;
-                while (at < whole) : (at += 8) {
-                    const bucket = (std.mem.readInt(u64, data[at..][0..8], .little) >> found.buckets.shift) - found.buckets.first;
-                    while (found.firsts.items.len <= bucket) found.firsts.appendAssumeCapacity(row);
-                    row += 1;
-                }
-            }
-            source.toss(whole);
-        }
-        const rest = source.buffered();
-        if (rest.len > 0) {
-            if (bucketing != null) return error.PlanMismatch;
-            try self.write(rest);
-            source.toss(rest.len);
+            try self.write(data);
+            source.toss(data.len);
         }
     }
 };
-
-const Bucketing = struct { firsts: *std.ArrayList(u32), buckets: Buckets };
 
 fn frameFailed(cause: *?anyerror, err: mzpithos.WriteError) FileError {
     return switch (err) {
@@ -4264,7 +4333,7 @@ const Buckets = struct { first: u64, shift: u6, count: u64 };
 
 fn bucketsFor(rows: u64, least: u64, most: u64) Buckets {
     if (rows == 0) return .{ .first = 0, .shift = 0, .count = 0 };
-    var shift: u6 = 63;
+    var shift: u6 = MAX_BUCKET_SHIFT;
     while (true) : (shift -= 1) {
         const count: u128 = @as(u128, most >> shift) - (least >> shift) + 1;
         if (rows <= BUCKET_ROWS * count or shift == 0) return .{ .first = least >> shift, .shift = shift, .count = @intCast(count) };
@@ -4308,6 +4377,17 @@ pub const FileRecord = struct {
 
 pub const FileWindow = struct { start: usize, end: usize };
 
+pub const MassRange = struct { low: u64, high: u64 };
+
+pub const PartCost = struct {
+    per_form: u64 = 0,
+    per_residue: u64 = 1,
+
+    fn of(self: PartCost, forms: u64, residues: u64) u128 {
+        return @as(u128, forms) * self.per_form + @as(u128, residues) * self.per_residue;
+    }
+};
+
 const FILE_LAYOUT = [FILE_SECTIONS]struct { []const u8, mzpithos.Layout, u32 }{
     .{ "definition", .bytes, 1 },                  .{ "record.residues.bytes", .bytes, 1 },
     .{ "record.residues.offsets", .offsets, 8 },   .{ "record.identifier.bytes", .bytes, 1 },
@@ -4315,27 +4395,22 @@ const FILE_LAYOUT = [FILE_SECTIONS]struct { []const u8, mzpithos.Layout, u32 }{
     .{ "record.input", .unsigned, 2 },             .{ "record.ordinal", .unsigned, 4 },
     .{ "record.description.bytes", .bytes, 1 },    .{ "record.description.offsets", .offsets, 8 },
     .{ "input.role", .unsigned, 1 },               .{ "input.size", .unsigned, 8 },
-    .{ "input.hash", .unsigned, 8 },               .{ "peptide.mass", .unsigned, 8 },
-    .{ "peptide.start", .unsigned, 4 },            .{ "peptide.length", .unsigned, 2 },
-    .{ "peptide.flags", .unsigned, 1 },            .{ "peptide.sources", .unsigned, 1 },
-    .{ "peptide.missed", .unsigned, 1 },           .{ "peptide.sites", .records, 0 },
-    .{ "peptide.bucket", .unsigned, 4 },           .{ "form.bin.residues", .unsigned, 8 },
+    .{ "input.hash", .unsigned, 8 },               .{ "peptide.row", .records, 0 },
+    .{ "peptide.missed", .unsigned, 1 },           .{ "peptide.bucket", .unsigned, 4 },
+    .{ "form.bin.forms", .unsigned, 8 },           .{ "form.bin.residues", .unsigned, 8 },
     .{ "repeat.peptide", .unsigned, 4 },           .{ "repeat.start", .unsigned, 4 },
     .{ "meta", .records, META_FIELDS * 8 },
 };
 
-const Section = enum(u32) { definition, residues, record_offsets, identifiers, identifier_offsets, record_roles, record_inputs, record_ordinals, descriptions, description_offsets, input_roles, input_sizes, input_hashes, masses, starts, lengths, flags, sources, missed, sites, buckets, form_residues, repeat_rows, repeat_starts, meta };
+const Section = enum(u32) { definition, residues, record_offsets, identifiers, identifier_offsets, record_roles, record_inputs, record_ordinals, descriptions, description_offsets, input_roles, input_sizes, input_hashes, rows, missed, buckets, form_forms, form_residues, repeat_rows, repeat_starts, meta };
 
 pub const FileReader = struct {
     allocator: std.mem.Allocator,
     set: Definition,
     frame: mzpithos.File,
     mapped: ?Mapping = null,
-    // Whether the bytes are a read-only map of the file, so `release` may advise the kernel over them.
     file_backed: bool = false,
     diagnostic: mzpithos.Diagnostic = .{},
-    // The pages of `residues` found to hold only letters A to Z: each is checked whole the first
-    // time a row or a record reaches it, so a row's check is a bit test once its page is seen.
     letter_pages: std.DynamicBitSetUnmanaged = .{},
     residues: []const u8,
     record_offsets: []const i64,
@@ -4349,29 +4424,26 @@ pub const FileReader = struct {
     input_roles: []const u8,
     input_sizes: []const u64,
     input_hashes: []const u64,
-    masses: []const u64,
-    starts: []const u32,
-    lengths: []const u16,
-    flags: []const u8,
-    sources: []const u8,
+    row_bytes: []const u8,
+    row_width: usize,
+    row_count: usize,
+    max_length: usize = mods.MAX_PEPTIDE_LEN,
     missed: []const u8,
-    sites: []const u8,
     site_columns: SiteColumns,
     buckets: []const u32,
+    form_forms: []const u64,
     form_residues: []const u64,
+    held_forms: [4]u64,
     repeat_rows: []const u32,
     repeat_starts: []const u32,
     counts: Built,
     first: u64,
     shift: u6,
-    // The bins of `form.bin.residues`: bin `b` holds the forms whose own mass `m` has
-    // `(m >> form_shift) - form_first == b`.
     form_first: u64,
     form_shift: u6,
     decoys: definition.Decoys.Method,
     kept: decoy.Kept,
 
-    /// Maps the file at `path` read-only and shared, with no page read ahead, and opens it.
     pub fn openPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, diagnostic: *mzpithos.Diagnostic) (FileOpenError || streams.Mapped.OpenError)!FileReader {
         var mapped = try streams.Mapped.open(io, path);
         errdefer mapped.deinit(io);
@@ -4380,17 +4452,12 @@ pub const FileReader = struct {
         return reader;
     }
 
-    /// Opens the file through a read-only map another owner holds, such as the mzPithos package's
-    /// `File.bytes` from its `open`, so one map serves both. The map must outlive the reader, and
-    /// `release` advises the kernel over it.
     pub fn openMapped(allocator: std.mem.Allocator, bytes: []align(std.heap.page_size_min) const u8, diagnostic: *mzpithos.Diagnostic) FileOpenError!FileReader {
         var reader = try open(allocator, bytes, diagnostic);
         reader.file_backed = true;
         return reader;
     }
 
-    /// Opens the file from bytes in memory, which must outlive the reader. Reads the header, the
-    /// section table, and the bucket table, and no other data page.
     pub fn open(allocator: std.mem.Allocator, bytes: []align(mzpithos.SMALL_ALIGN) const u8, diagnostic: *mzpithos.Diagnostic) FileOpenError!FileReader {
         const frame = try mzpithos.open(allocator, bytes, diagnostic);
         if (!std.mem.eql(u8, mzpithos.nameText(&frame.kind), FILE_KIND) or frame.kind_version != FILE_KIND_VERSION) return error.NotSpaceFile;
@@ -4422,16 +4489,15 @@ pub const FileReader = struct {
             .input_roles = try sectionColumn(frame, diagnostic, u8, .input_roles),
             .input_sizes = try sectionColumn(frame, diagnostic, u64, .input_sizes),
             .input_hashes = try sectionColumn(frame, diagnostic, u64, .input_hashes),
-            .masses = try sectionColumn(frame, diagnostic, u64, .masses),
-            .starts = try sectionColumn(frame, diagnostic, u32, .starts),
-            .lengths = try sectionColumn(frame, diagnostic, u16, .lengths),
-            .flags = try sectionColumn(frame, diagnostic, u8, .flags),
-            .sources = try sectionColumn(frame, diagnostic, u8, .sources),
+            .row_bytes = frame.sectionBytes(@intFromEnum(Section.rows)),
+            .row_width = frame.entry(@intFromEnum(Section.rows)).width,
+            .row_count = 0,
             .missed = try sectionColumn(frame, diagnostic, u8, .missed),
-            .sites = frame.sectionBytes(@intFromEnum(Section.sites)),
             .site_columns = .{},
             .buckets = try sectionColumn(frame, diagnostic, u32, .buckets),
+            .form_forms = try sectionColumn(frame, diagnostic, u64, .form_forms),
             .form_residues = try sectionColumn(frame, diagnostic, u64, .form_residues),
+            .held_forms = meta[14..18].*,
             .repeat_rows = try sectionColumn(frame, diagnostic, u32, .repeat_rows),
             .repeat_starts = try sectionColumn(frame, diagnostic, u32, .repeat_starts),
             .counts = .{ .records = meta[0], .residues = meta[1], .rejected = meta[2], .skipped = meta[3], .occurrences = meta[4], .peptidoforms = meta[6], .targets = meta[7], .decoys = meta[8], .collisions = meta[9] },
@@ -4442,19 +4508,33 @@ pub const FileReader = struct {
             .decoys = .none,
             .kept = .last,
         };
+        reader.set = definition.parse(allocator, frame.sectionBytes(@intFromEnum(Section.definition)), null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return refuse(diagnostic, @intFromEnum(Section.definition), frame.entry(@intFromEnum(Section.definition)).offset),
+        };
+        errdefer reader.set.deinit();
+        const decoys = reader.set.decoys orelse DEFAULT_DECOYS;
+        reader.set.admits(decoys, reader.set.identity orelse DEFAULT_IDENTITY) catch return refuse(diagnostic, @intFromEnum(Section.definition), frame.entry(@intFromEnum(Section.definition)).offset);
+        reader.decoys = decoys.method;
+        reader.kept = keptFor(decoys.method, reader.set.rule.rule);
+        reader.site_columns = .of(&reader.set.modifications);
+        reader.max_length = @min(reader.set.length.max orelse mods.MAX_PEPTIDE_LEN, mods.MAX_PEPTIDE_LEN);
         const records = reader.record_roles.len;
-        const rows = reader.masses.len;
+        const rows_at = frame.entry(@intFromEnum(Section.rows)).offset;
+        if (reader.row_width != ROW_FIXED + reader.site_columns.count or reader.row_bytes.len % reader.row_width != 0) return refuse(diagnostic, @intFromEnum(Section.rows), rows_at);
+        const rows = reader.row_bytes.len / reader.row_width;
+        reader.row_count = rows;
         const meta_at = frame.entry(@intFromEnum(Section.meta)).offset;
         if (reader.record_offsets.len != records + 1 or reader.identifier_offsets.len != records + 1 or reader.description_offsets.len != records + 1 or reader.record_inputs.len != records or reader.record_ordinals.len != records) return refuse(diagnostic, @intFromEnum(Section.record_roles), frame.entry(@intFromEnum(Section.record_roles)).offset);
         if (reader.input_sizes.len != reader.input_roles.len or reader.input_hashes.len != reader.input_roles.len) return refuse(diagnostic, @intFromEnum(Section.input_roles), frame.entry(@intFromEnum(Section.input_roles)).offset);
-        if (reader.starts.len != rows or reader.lengths.len != rows or reader.flags.len != rows or reader.sources.len != rows or reader.missed.len != rows) return refuse(diagnostic, @intFromEnum(Section.masses), frame.entry(@intFromEnum(Section.masses)).offset);
+        if (reader.missed.len != rows) return refuse(diagnostic, @intFromEnum(Section.missed), frame.entry(@intFromEnum(Section.missed)).offset);
         if (reader.repeat_starts.len != reader.repeat_rows.len) return refuse(diagnostic, @intFromEnum(Section.repeat_rows), frame.entry(@intFromEnum(Section.repeat_rows)).offset);
         if (meta[5] != rows or meta[2] > meta[0] or meta[0] - meta[2] != records or meta[1] < reader.residues.len) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at);
         if (meta[4] < rows or meta[4] > @as(u64, rows) + reader.repeat_rows.len) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 32);
         try offsetsEnd(frame, diagnostic, .record_offsets, reader.record_offsets, reader.residues.len);
         try offsetsEnd(frame, diagnostic, .identifier_offsets, reader.identifier_offsets, reader.identifiers.len);
         try offsetsEnd(frame, diagnostic, .description_offsets, reader.description_offsets, reader.descriptions.len);
-        if (meta[11] > 63) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 88);
+        if (meta[11] > MAX_BUCKET_SHIFT) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 88);
         reader.shift = @intCast(meta[11]);
         if (reader.buckets.len == 0) return refuse(diagnostic, @intFromEnum(Section.buckets), frame.entry(@intFromEnum(Section.buckets)).offset);
         const bucket_count = reader.buckets.len - 1;
@@ -4467,26 +4547,17 @@ pub const FileReader = struct {
         }
         if (meta[13] < FORM_SHIFT or meta[13] > 63) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 104);
         reader.form_shift = @intCast(meta[13]);
-        const forms_at = frame.entry(@intFromEnum(Section.form_residues)).offset;
         const form_bins = reader.form_residues.len -| 1;
-        if (reader.form_residues.len == 0 or reader.form_residues[0] != 0 or form_bins > FORM_BINS) return refuse(diagnostic, @intFromEnum(Section.form_residues), forms_at);
+        if (reader.form_forms.len != reader.form_residues.len) return refuse(diagnostic, @intFromEnum(Section.form_forms), frame.entry(@intFromEnum(Section.form_forms)).offset);
+        for ([_]Section{ .form_forms, .form_residues }, [_][]const u64{ reader.form_forms, reader.form_residues }) |section, cumulative| {
+            const at = frame.entry(@intFromEnum(section)).offset;
+            if (cumulative.len == 0 or cumulative[0] != 0 or form_bins > FORM_BINS) return refuse(diagnostic, @intFromEnum(section), at);
+            for (cumulative[1..], cumulative[0..form_bins], 1..) |later, earlier, entry| {
+                if (later < earlier) return refuse(diagnostic, @intFromEnum(section), at + 8 * entry);
+            }
+        }
         if ((@as(u128, reader.form_first) + form_bins) << reader.form_shift > @as(u128, 1) << 64) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 96);
         if (form_bins == 0 and reader.form_first != 0) return refuse(diagnostic, @intFromEnum(Section.meta), meta_at + 96);
-        for (reader.form_residues[1..], reader.form_residues[0..form_bins], 1..) |later, earlier, at| {
-            if (later < earlier) return refuse(diagnostic, @intFromEnum(Section.form_residues), forms_at + 8 * at);
-        }
-        reader.set = definition.parse(allocator, frame.sectionBytes(@intFromEnum(Section.definition)), null) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return refuse(diagnostic, @intFromEnum(Section.definition), frame.entry(@intFromEnum(Section.definition)).offset),
-        };
-        errdefer reader.set.deinit();
-        const decoys = reader.set.decoys orelse DEFAULT_DECOYS;
-        reader.set.admits(decoys, reader.set.identity orelse DEFAULT_IDENTITY) catch return refuse(diagnostic, @intFromEnum(Section.definition), frame.entry(@intFromEnum(Section.definition)).offset);
-        reader.decoys = decoys.method;
-        reader.kept = keptFor(decoys.method, reader.set.rule.rule);
-        reader.site_columns = .of(&reader.set.modifications);
-        const sites = frame.entry(@intFromEnum(Section.sites));
-        if (sites.width != reader.site_columns.width() or reader.sites.len != rows * reader.site_columns.count) return refuse(diagnostic, @intFromEnum(Section.sites), sites.offset);
         reader.letter_pages = try .initEmpty(allocator, (reader.residues.len + LETTER_PAGE - 1) / LETTER_PAGE);
         return reader;
     }
@@ -4498,21 +4569,88 @@ pub const FileReader = struct {
     }
 
     pub fn rowCount(self: *const FileReader) usize {
-        return self.masses.len;
+        return self.row_count;
     }
 
-    /// The file's identity, from its header: what a file derived from this space names as its parent.
+    inline fn recordOf(self: *const FileReader, index: usize) *const [ROW_FIXED]u8 {
+        return self.row_bytes[index * self.row_width ..][0..ROW_FIXED];
+    }
+
+    inline fn massOffset(self: *const FileReader, index: usize) u32 {
+        return std.mem.readInt(u32, self.recordOf(index)[0..4], .little);
+    }
+
+    pub inline fn rowStart(self: *const FileReader, index: usize) u32 {
+        return std.mem.readInt(u32, self.recordOf(index)[4..8], .little);
+    }
+
+    pub inline fn rowLength(self: *const FileReader, index: usize) u16 {
+        return std.mem.readInt(u16, self.recordOf(index)[8..10], .little);
+    }
+
+    pub inline fn rowFlags(self: *const FileReader, index: usize) u8 {
+        return self.recordOf(index)[10];
+    }
+
+    pub inline fn rowSources(self: *const FileReader, index: usize) u8 {
+        return self.recordOf(index)[11];
+    }
+
+    pub inline fn rowMissed(self: *const FileReader, index: usize) u8 {
+        return self.missed[index];
+    }
+
+    pub inline fn rowSites(self: *const FileReader, index: usize) []const u8 {
+        return self.row_bytes[index * self.row_width + ROW_FIXED ..][0..self.site_columns.count];
+    }
+
+    pub fn rowMass(self: *const FileReader, index: usize) u64 {
+        return self.massIn(index, self.bucketOf(index));
+    }
+
+    pub fn massRange(self: *const FileReader) ?MassRange {
+        if (self.row_count == 0) return null;
+        return .{ .low = self.rowMass(0), .high = self.rowMass(self.row_count - 1) };
+    }
+
+    pub fn formMassRange(self: *const FileReader) ?MassRange {
+        const base = self.massRange() orelse return null;
+        const bounds = self.set.modifications.deltaBounds();
+        const bounded = self.set.mass orelse mass.Window{};
+        return .{ .low = @max(base.low -| bounds.down, bounded.min), .high = @min(base.high +| bounds.up, bounded.max orelse std.math.maxInt(u64)) };
+    }
+
+    pub fn heldForms(self: *const FileReader, role: fasta.Role) u64 {
+        return self.held_forms[@intFromEnum(role)];
+    }
+
+    fn bucketOf(self: *const FileReader, index: usize) usize {
+        var low: usize = 0;
+        var high: usize = self.buckets.len - 1;
+        while (low + 1 < high) {
+            const middle = low + (high - low) / 2;
+            if (self.buckets[middle] <= index) low = middle else high = middle;
+        }
+        return low;
+    }
+
+    inline fn bucketFrom(self: *const FileReader, index: usize, hint: usize) usize {
+        var bucket = hint;
+        while (self.buckets[bucket + 1] <= index) bucket += 1;
+        return bucket;
+    }
+
+    inline fn massIn(self: *const FileReader, index: usize, bucket: usize) u64 {
+        return ((self.first + bucket) << self.shift) + self.massOffset(index);
+    }
+
     pub fn identity(self: *const FileReader) u64 {
         return self.frame.identity;
     }
 
-    /// Tells the kernel this process needs none of the file's pages for now, so they leave its
-    /// resident memory; any later read maps them in again from the file. Nothing for a reader
-    /// over bytes in memory (`open`), whose pages would be lost.
     pub fn release(self: *const FileReader) void {
         if (!self.file_backed or self.frame.bytes.len == 0) return;
         const start: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(@constCast(self.frame.bytes.ptr)));
-        // Advice only: a refusal leaves the pages resident and every read as it was.
         std.posix.madvise(start, self.frame.bytes.len, std.posix.MADV.DONTNEED) catch {};
     }
 
@@ -4522,23 +4660,19 @@ pub const FileReader = struct {
         try entries.writeTable(writer);
     }
 
-    /// Fills `edges` with the mass edges of `edges.len - 1` parts of about equal work, counted as the
-    /// residues of target-side forms by their own mass (`form.bin.residues`): 0 first, the largest
-    /// mass last, and each inner edge the floor of the first bin that reaches its share. A part is
-    /// the peptidoforms of one edge up to the next by their own mass, as `FilePeptidoforms` reads
-    /// them, so every form of one mass falls in one part.
-    pub fn parts(self: *const FileReader, edges: []u64) void {
+    pub fn parts(self: *const FileReader, edges: []u64, cost: PartCost) void {
         if (edges.len == 0) return;
         const count = edges.len - 1;
-        const total = self.form_residues[self.form_residues.len - 1];
+        const last = self.form_residues.len - 1;
+        const total = cost.of(self.form_forms[last], self.form_residues[last]);
         var bin: usize = 0;
         for (edges, 0..) |*edge, part| {
             if (part == 0 or part == count) {
                 edge.* = if (part == 0) 0 else std.math.maxInt(u64);
                 continue;
             }
-            const want: u64 = @intCast(@as(u128, total) * part / count);
-            while (bin + 1 < self.form_residues.len and self.form_residues[bin] < want) bin += 1;
+            const want = total * part / count;
+            while (bin < last and cost.of(self.form_forms[bin], self.form_residues[bin]) < want) bin += 1;
             edge.* = @intCast(@min((@as(u128, self.form_first) + bin) << self.form_shift, std.math.maxInt(u64)));
         }
     }
@@ -4548,11 +4682,6 @@ pub const FileReader = struct {
         return @intCast(std.hash.XxHash3.hash(0, found.residues) % @max(folds, 1));
     }
 
-    /// The modifications of a form (a peptidoform's residues and placement, its decoy's included) in
-    /// slot order, one a slot, each with its Unimod accession (none for a custom modification) and
-    /// its delta: fixed modifications on residues anywhere too, a placed mark replacing a fixed one
-    /// on its slot. The residues' masses, water, and the deltas sum to the form's mass. `out` holds
-    /// at least `mods.marksBound(residues.len)` marks.
     pub fn marks(self: *const FileReader, residues: []const u8, placement: *const mods.Placement, out: []FileMark) []FileMark {
         std.debug.assert(out.len >= mods.marksBound(residues.len));
         const plan = &self.set.modifications;
@@ -4581,82 +4710,75 @@ pub const FileReader = struct {
     }
 
     fn firstAtLeast(self: *const FileReader, key: u64, past: bool) usize {
-        const rows = self.masses.len;
+        const rows = self.row_count;
         if (rows == 0) return 0;
         const bucket_raw = key >> self.shift;
         if (bucket_raw < self.first) return 0;
         const bucket = bucket_raw - self.first;
         if (bucket >= self.buckets.len - 1) return rows;
+        const offset = key - (bucket_raw << self.shift);
         var low: usize = self.buckets[bucket];
         var high: usize = self.buckets[bucket + 1];
         while (low < high) {
             const middle = low + (high - low) / 2;
-            const below = if (past) self.masses[middle] <= key else self.masses[middle] < key;
+            const found = self.massOffset(middle);
+            const below = if (past) found <= offset else found < offset;
             if (below) low = middle + 1 else high = middle;
         }
         return low;
     }
 
-    /// Checks what opening and use do not: the frame's rules (every section's check, offsets never
-    /// falling), then the masses ascending and each inside its bucket, the repeats in order of row
-    /// and then offset, each of a row flagged as repeated and after its first occurrence, and every
-    /// row, occurrence, and record as reading them checks them; the records cover the residues, so
-    /// every residue is a letter A to Z. A failure names the section and the file offset in
-    /// `diagnostic`.
     pub fn verify(self: *FileReader) (mzpithos.VerifyError || error{BadSpaceFile})!void {
         try mzpithos.verify(self.frame, &self.diagnostic);
         if (self.buckets.len > 1) {
-            for (self.buckets[0 .. self.buckets.len - 1], self.buckets[1..], 0..) |low, high, bucket| {
+            for (self.buckets[0 .. self.buckets.len - 1], self.buckets[1..]) |low, high| {
                 for (low..high) |index| {
-                    if (index > 0 and self.masses[index] < self.masses[index - 1]) return self.failAt(.masses, index * 8);
-                    if ((self.masses[index] >> self.shift) -% self.first != bucket) return self.failAt(.masses, index * 8);
+                    const offset = self.massOffset(index);
+                    if (index > low and offset < self.massOffset(index - 1)) return self.failAt(.rows, index * self.row_width);
+                    if (@as(u64, offset) >> self.shift != 0) return self.failAt(.rows, index * self.row_width);
                 }
             }
         }
         for (self.repeat_rows, 0..) |repeat_row, at| {
-            if (repeat_row >= self.masses.len or self.flags[repeat_row] & 0x20 == 0) return self.failAt(.repeat_rows, at * 4);
+            if (repeat_row >= self.row_count or self.rowFlags(repeat_row) & 0x20 == 0) return self.failAt(.repeat_rows, at * 4);
             if (at > 0 and repeat_row < self.repeat_rows[at - 1]) return self.failAt(.repeat_rows, at * 4);
         }
         for (self.repeat_rows, self.repeat_starts, 0..) |repeat_row, start, at| {
             const run_starts = at == 0 or repeat_row != self.repeat_rows[at - 1];
-            const before = if (run_starts) self.starts[repeat_row] else self.repeat_starts[at - 1];
+            const before = if (run_starts) self.rowStart(repeat_row) else self.repeat_starts[at - 1];
             if (start <= before) return self.failAt(.repeat_starts, at * 4);
         }
-        for (0..self.masses.len) |index| {
+        for (0..self.row_count) |index| {
             var held = try self.occurrences(index, try self.row(index));
             while (try held.next()) |_| {}
         }
         for (0..self.record_roles.len) |index| _ = try self.record(index);
     }
 
-    /// The row at `index`, below `rowCount()`; every field it reads from the file is checked, its
-    /// residues included: letters A to Z, checked a page of the residues at a time, so a fault
-    /// elsewhere on a row's page refuses the row too.
     pub fn row(self: *FileReader, index: usize) error{BadSpaceFile}!FileRow {
-        return self.rowAt(index, true);
+        return self.rowIn(index, self.bucketOf(index), true, true);
     }
 
-    // The row at `index`, with the checks of `row` when `checked`; unchecked only for a row that
-    // `row` gave before, since the mapped bytes do not change.
-    fn rowAt(self: *FileReader, index: usize, comptime checked: bool) error{BadSpaceFile}!FileRow {
-        std.debug.assert(index < self.masses.len);
-        const start = self.starts[index];
-        const length = self.lengths[index];
-        const flags = self.flags[index];
-        const sources = self.sources[index];
+    inline fn rowIn(self: *FileReader, index: usize, bucket: usize, comptime checked: bool, comptime with_missed: bool) error{BadSpaceFile}!FileRow {
+        std.debug.assert(index < self.row_count);
+        const fields = self.recordOf(index);
+        const start = std.mem.readInt(u32, fields[4..8], .little);
+        const length = std.mem.readInt(u16, fields[8..10], .little);
+        const flags = fields[10];
+        const sources = fields[11];
+        const at = index * self.row_width;
         if (checked) {
-            if (length == 0 or length > mods.MAX_PEPTIDE_LEN) return self.failAt(.lengths, index * 2);
-            if (@as(u64, start) + length > self.residues.len) return self.failAt(.starts, index * 4);
-            if (flags & 0x0f == 0) return self.failAt(.flags, index);
-            if (sources & 0xf0 != 0 or sources == 0) return self.failAt(.sources, index);
+            if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
+            if (@as(u64, start) + length > self.residues.len) return self.failAt(.rows, at + 4);
+            if (flags & 0x0f == 0) return self.failAt(.rows, at + 10);
+            if (sources & 0xf0 != 0 or sources == 0) return self.failAt(.rows, at + 11);
             try self.letters(start, length);
         }
         var roles: std.EnumSet(fasta.Role) = .{};
         roles.bits.mask = @intCast(sources);
-        const columns = self.site_columns.count;
         return .{
             .residues = self.residues[start..][0..length],
-            .mass = self.masses[index],
+            .mass = self.massIn(index, bucket),
             .start = start,
             .ends = flags & 0x0f,
             .collision = flags & 0x10 != 0,
@@ -4664,45 +4786,40 @@ pub const FileReader = struct {
             .starts_protein = flags & 0x40 != 0,
             .ends_protein = flags & 0x80 != 0,
             .sources = roles,
-            .missed = self.missed[index],
-            .sites = self.sites[index * columns ..][0..columns],
+            .missed = if (with_missed) self.missed[index] else 0,
+            .sites = self.row_bytes[at + ROW_FIXED ..][0..self.site_columns.count],
         };
     }
 
-    /// The residues of row `index`, below `rowCount()`, checked as `row` checks them, from the
-    /// row's start and length alone: a reader that needs only a row's peptide brings no other
-    /// column's pages in.
     pub fn rowResidues(self: *FileReader, index: usize) error{BadSpaceFile}![]const u8 {
-        std.debug.assert(index < self.masses.len);
-        const start = self.starts[index];
-        const length = self.lengths[index];
-        if (length == 0 or length > mods.MAX_PEPTIDE_LEN) return self.failAt(.lengths, index * 2);
-        if (@as(u64, start) + length > self.residues.len) return self.failAt(.starts, index * 4);
+        std.debug.assert(index < self.row_count);
+        const start = self.rowStart(index);
+        const length = self.rowLength(index);
+        const at = index * self.row_width;
+        if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
+        if (@as(u64, start) + length > self.residues.len) return self.failAt(.rows, at + 4);
         try self.letters(start, length);
         return self.residues[start..][0..length];
     }
 
-    /// The occurrences of row `index`, below `rowCount()`, whose `row` gave `found`.
     pub fn occurrences(self: *FileReader, index: usize, found: FileRow) error{BadSpaceFile}!FileOccurrences {
         return self.occurrencesOf(index, found.start, @intCast(found.residues.len), found.repeated);
     }
 
-    /// The occurrences of row `index`, below `rowCount()`, from its start, length, and flags alone,
-    /// each checked as `row` checks it: a reader that needs only where a row occurs brings no other
-    /// column's pages in.
     pub fn occurrencesAt(self: *FileReader, index: usize) error{BadSpaceFile}!FileOccurrences {
-        std.debug.assert(index < self.masses.len);
-        const start = self.starts[index];
-        const length = self.lengths[index];
-        const flags = self.flags[index];
-        if (length == 0 or length > mods.MAX_PEPTIDE_LEN) return self.failAt(.lengths, index * 2);
-        if (@as(u64, start) + length > self.residues.len) return self.failAt(.starts, index * 4);
-        if (flags & 0x0f == 0) return self.failAt(.flags, index);
+        std.debug.assert(index < self.row_count);
+        const start = self.rowStart(index);
+        const length = self.rowLength(index);
+        const flags = self.rowFlags(index);
+        const at = index * self.row_width;
+        if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
+        if (@as(u64, start) + length > self.residues.len) return self.failAt(.rows, at + 4);
+        if (flags & 0x0f == 0) return self.failAt(.rows, at + 10);
         return self.occurrencesOf(index, start, length, flags & 0x20 != 0);
     }
 
     fn occurrencesOf(self: *FileReader, index: usize, start: u32, length: u32, repeated: bool) error{BadSpaceFile}!FileOccurrences {
-        std.debug.assert(index < self.masses.len);
+        std.debug.assert(index < self.row_count);
         var repeat_at = self.repeat_rows.len;
         if (repeated) {
             var low: usize = 0;
@@ -4711,14 +4828,12 @@ pub const FileReader = struct {
                 const middle = low + (high - low) / 2;
                 if (self.repeat_rows[middle] < index) low = middle + 1 else high = middle;
             }
-            if (low == self.repeat_rows.len or self.repeat_rows[low] != index) return self.failAt(.flags, index);
+            if (low == self.repeat_rows.len or self.repeat_rows[low] != index) return self.failAt(.rows, index * self.row_width + 10);
             repeat_at = low;
         }
         return .{ .reader = self, .index = index, .length = length, .first = start, .repeat_at = repeat_at };
     }
 
-    /// The record at `index`, below the record count (`record_roles.len`); its residues are
-    /// checked as a row's are.
     pub fn record(self: *FileReader, index: usize) error{BadSpaceFile}!FileRecord {
         std.debug.assert(index < self.record_roles.len);
         const start = self.record_offsets[index];
@@ -4744,16 +4859,16 @@ pub const FileReader = struct {
         };
     }
 
-    /// The generated decoy of a target-side row `row` gave, written into `out`, which holds its
-    /// residues; none when the definition generates no decoys.
+    pub fn decoyBound(self: *const FileReader) usize {
+        return self.max_length;
+    }
+
     pub fn decoyResidues(self: *const FileReader, found: FileRow, out: []u8) ?[]u8 {
         if (self.decoys == .none) return null;
         decoy.peptideDecoy(out[0..found.residues.len], found.residues, self.kept);
         return out[0..found.residues.len];
     }
 
-    /// The generated decoy of target-side row `index`, below `rowCount()`, from its residues alone
-    /// (`rowResidues`), written into `out`; none when the definition generates no decoys.
     pub fn decoyResiduesAt(self: *FileReader, index: usize, out: []u8) error{BadSpaceFile}!?[]u8 {
         if (self.decoys == .none) return null;
         const residues = try self.rowResidues(index);
@@ -4777,9 +4892,6 @@ pub const FileReader = struct {
 
     const LETTER_PAGE = 4096;
 
-    // Refuses a byte outside A to Z in `residues[start..][0..length]`, checking each page of the
-    // section it reaches whole, once. The common case, one page already seen, stays small enough
-    // for `row` to inline; the scan is out of line.
     fn letters(self: *FileReader, start: usize, length: usize) error{BadSpaceFile}!void {
         if (length == 0) return;
         const page = start / LETTER_PAGE;
@@ -4805,8 +4917,6 @@ pub const FileReader = struct {
         return null;
     }
 
-    // Whether every byte is a letter A to Z: sixteen bytes a step, the last step overlapping the one
-    // before it, and 8 to 15 bytes as their first and last eight.
     fn allLetters(bytes: []const u8) bool {
         const Lanes = @Vector(16, u8);
         const a: Lanes = @splat('A');
@@ -4881,6 +4991,7 @@ pub const FileEntry = struct {
     residues: []const u8,
     placement: mods.Placement,
     mass: u64,
+    base: u64,
     pair: ?u64,
     collision: bool,
     row: usize,
@@ -4897,6 +5008,7 @@ pub const FileEntries = struct {
     groups: Iterator,
     row: usize,
     end: usize,
+    bucket: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader, rows: FileWindow) !FileEntries {
         const scratch = try allocator.create(spill.Scratch);
@@ -4931,6 +5043,7 @@ pub const FileEntries = struct {
             },
             .row = @min(rows.start, reader.rowCount()),
             .end = @min(@max(rows.start, rows.end), reader.rowCount()),
+            .bucket = if (rows.start < reader.rowCount()) reader.bucketOf(rows.start) else 0,
         };
     }
 
@@ -4947,6 +5060,7 @@ pub const FileEntries = struct {
         const groups = &self.groups;
         self.row = @min(rows.start, self.reader.rowCount());
         self.end = @min(@max(rows.start, rows.end), self.reader.rowCount());
+        self.bucket = if (rows.start < self.reader.rowCount()) self.reader.bucketOf(rows.start) else 0;
         groups.emission.clearRetainingCapacity();
         groups.emit_at = 0;
         groups.emit_form = 0;
@@ -4995,6 +5109,7 @@ pub const FileEntries = struct {
             .residues = residues,
             .placement = .{},
             .mass = groups.group_base,
+            .base = groups.group_base,
             .pair = if (peptide_run.partner == NO_PARTNER) null else groups.group_id + groups.runs.items[peptide_run.partner].first,
             .collision = collision,
             .row = peptide_run.start,
@@ -5008,6 +5123,7 @@ pub const FileEntries = struct {
             .residues = residues,
             .placement = form.placement,
             .mass = form.mass,
+            .base = groups.group_base,
             .pair = if (form.pair == NO_PAIR) null else groups.pair_base + form.pair,
             .collision = collision,
             .row = peptide_run.start,
@@ -5021,9 +5137,13 @@ pub const FileEntries = struct {
         const groups = &self.groups;
         const allocator = self.space.allocator;
         const start = self.row;
-        const base = reader.masses[start];
+        const bucket = reader.bucketFrom(start, self.bucket);
+        self.bucket = bucket;
+        const group_offset = reader.massOffset(start);
+        const base = reader.massIn(start, bucket);
+        const bucket_end = @min(self.end, reader.buckets[bucket + 1]);
         var end = start + 1;
-        while (end < self.end and reader.masses[end] == base) end += 1;
+        while (end < bucket_end and reader.massOffset(end) == group_offset) end += 1;
         self.row = end;
         groups.runs.clearRetainingCapacity();
         groups.forms.clearRetainingCapacity();
@@ -5037,9 +5157,9 @@ pub const FileEntries = struct {
         if (groups.runs.capacity < 2 * (end - start)) try groups.runs.ensureTotalCapacity(allocator, 2 * (end - start));
         var target_runs: usize = 0;
         for (start..end) |index| {
-            const found = try reader.row(index);
+            const found = try reader.rowIn(index, bucket, true, false);
             const side: fasta.Side = if (found.sources.contains(.decoy)) .decoy else .target;
-            if (side == .target and target_runs < groups.runs.items.len) return reader.failAt(.sources, index);
+            if (side == .target and target_runs < groups.runs.items.len) return reader.failAt(.rows, index * reader.row_width + 11);
             const offset = groups.scratch.items.len;
             try groups.scratch.appendSlice(allocator, found.residues);
             groups.runs.appendAssumeCapacity(.{
@@ -5079,7 +5199,7 @@ pub const FileEntries = struct {
             result.spread.records += 1;
             result.spread.sources.insert(holder.role);
         }
-        if (result.occurrences == 0) return reader.failAt(.flags, found.row);
+        if (result.occurrences == 0) return reader.failAt(.rows, found.row * reader.row_width + 10);
         return result;
     }
 
@@ -5111,9 +5231,6 @@ pub const FileEntries = struct {
 
 // --- File candidates ---
 
-/// A modification on one slot of a form: the slot (0 the N-terminal group, `i + 1` residue `i`,
-/// `len + 1` the C-terminal group), its Unimod accession, none for a custom modification, and its
-/// delta in nanodaltons.
 pub const FileMark = struct { slot: u16, accession: ?u16, delta: mass.Delta };
 
 pub const FileCandidate = struct {
@@ -5121,7 +5238,6 @@ pub const FileCandidate = struct {
     decoy: bool,
     residues: []const u8,
     mass: u64,
-    missed: u8,
     sites: []const u8,
     ends: u8,
     starts_protein: bool,
@@ -5135,38 +5251,48 @@ pub const FileCandidates = struct {
     row: usize,
     end: usize,
     pending: ?usize = null,
-    decoy_residues: [mods.MAX_PEPTIDE_LEN]u8 = undefined,
+    bucket: usize = 0,
+    decoy_residues: []u8,
 
-    pub fn init(reader: *FileReader, low: u64, high: u64) FileCandidates {
-        const rows = reader.window(low, high);
-        return .{ .reader = reader, .row = rows.start, .end = rows.end };
+    pub fn init(reader: *FileReader, low: u64, high: u64, buffer: []u8) FileCandidates {
+        std.debug.assert(reader.decoys == .none or buffer.len >= reader.decoyBound());
+        var result: FileCandidates = .{ .reader = reader, .row = 0, .end = 0, .decoy_residues = buffer };
+        result.reset(low, high);
+        return result;
     }
 
-    pub fn next(self: *FileCandidates) error{BadSpaceFile}!?FileCandidate {
+    pub fn reset(self: *FileCandidates, low: u64, high: u64) void {
+        const rows = self.reader.window(low, high);
+        self.row = rows.start;
+        self.end = rows.end;
+        self.pending = null;
+        self.bucket = if (rows.start < rows.end) self.reader.bucketOf(rows.start) else 0;
+    }
+
+    pub inline fn next(self: *FileCandidates) error{BadSpaceFile}!?FileCandidate {
         if (self.pending) |index| {
             self.pending = null;
-            const found = try self.reader.rowAt(index, false);
+            const found = try self.reader.rowIn(index, self.bucket, false, false);
             var generated = candidateOf(index, found);
             generated.decoy = true;
-            // A row is pending only when the definition generates decoys, so its decoy exists.
-            generated.residues = self.reader.decoyResidues(found, &self.decoy_residues).?;
+            generated.residues = self.reader.decoyResidues(found, self.decoy_residues).?;
             return generated;
         }
         if (self.row >= self.end) return null;
         const index = self.row;
         self.row += 1;
-        const found = try self.reader.row(index);
+        self.bucket = self.reader.bucketFrom(index, self.bucket);
+        const found = try self.reader.rowIn(index, self.bucket, true, false);
         if (!found.sources.contains(.decoy) and self.reader.decoys != .none) self.pending = index;
         return candidateOf(index, found);
     }
 
-    fn candidateOf(index: usize, found: FileRow) FileCandidate {
+    inline fn candidateOf(index: usize, found: FileRow) FileCandidate {
         return .{
             .row = index,
             .decoy = false,
             .residues = found.residues,
             .mass = found.mass,
-            .missed = found.missed,
             .sites = found.sites,
             .ends = found.ends,
             .starts_protein = found.starts_protein,
@@ -5265,7 +5391,7 @@ fn generatedDecoy(entries: *const FileEntries, buffer: *std.ArrayList(u8), targe
     result.role = .decoy;
     result.residues = buffer.items;
     result.placement = mirror(target.placement, @intCast(target.residues.len), space.kept);
-    result.collision = entries.reader.flags[target.row] & 0x10 != 0;
+    result.collision = entries.reader.rowFlags(target.row) & 0x10 != 0;
     return result;
 }
 
@@ -5276,7 +5402,8 @@ fn targetSide(allocator: std.mem.Allocator, io: std.Io, reader: *FileReader, row
 }
 
 fn deltaOf(reader: *const FileReader, entry: FileEntry) i128 {
-    return @as(i128, entry.mass) - reader.masses[entry.row];
+    _ = reader;
+    return @as(i128, entry.mass) - entry.base;
 }
 
 fn baseRows(reader: *const FileReader, low: i128, high: i128) FileWindow {
@@ -5294,10 +5421,6 @@ fn peptidoformBefore(a: *const FileEntry, b: *const FileEntry) bool {
     return a.row < b.row;
 }
 
-/// Every peptidoform whose own mass is in a range, ascending, each with its key; a generated decoy
-/// right after its target. Opening it reads the rows the plan's deltas can bring into the range
-/// once, to find the deltas present; then one lane a delta reads its rows, the lanes merged by
-/// mass and row. Memory is one mass group of entries a lane.
 pub const FilePeptidoforms = struct {
     allocator: std.mem.Allocator,
     lanes: []DeltaLane,
@@ -6119,7 +6242,7 @@ test "[property] - [space file]: form bins in any order equal one binning at the
         const low = random.uintLessThan(u64, 1 << 40);
         var masses: [300]u64 = undefined;
         for (&masses) |*value| value.* = low + random.uintLessThan(u64, @as(u64, 1) << spread_bits);
-        for (masses, 0..) |value, at| try bins.add(std.testing.allocator, value, at % 7 + 1);
+        for (masses, 0..) |value, at| try bins.add(std.testing.allocator, value, 1, at % 7 + 1);
         var least: u64 = std.math.maxInt(u64);
         var most: u64 = 0;
         for (masses) |value| {
@@ -6131,10 +6254,14 @@ test "[property] - [space file]: form bins in any order equal one binning at the
         try std.testing.expectEqual(shift, bins.shift);
         try std.testing.expectEqual(least >> shift, bins.first);
         try std.testing.expectEqual((most >> shift) - (least >> shift) + 1, bins.bins.items.len);
-        const want = try std.testing.allocator.alloc(u64, bins.bins.items.len);
+        const want = try std.testing.allocator.alloc(FormBins.Bin, bins.bins.items.len);
         defer std.testing.allocator.free(want);
-        @memset(want, 0);
-        for (masses, 0..) |value, at| want[@intCast((value >> shift) - bins.first)] += at % 7 + 1;
-        try std.testing.expectEqualSlices(u64, want, bins.bins.items);
+        @memset(want, .{});
+        for (masses, 0..) |value, at| {
+            const bin = &want[@intCast((value >> shift) - bins.first)];
+            bin.forms += 1;
+            bin.residues += at % 7 + 1;
+        }
+        try std.testing.expectEqualSlices(FormBins.Bin, want, bins.bins.items);
     }
 }

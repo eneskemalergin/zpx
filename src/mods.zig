@@ -14,7 +14,14 @@
 //!   `i`, and `len + 1` its C-terminal group. Each slot carries at most one modification. Fixed
 //!   modifications take every slot they match; a variable one may take any slot it matches,
 //!   replacing a fixed one there, at most `max_variable` per peptidoform and at most its cap of
-//!   each capped one.
+//!   each capped one. `Placer.spreadWithin` hands a sink the forms a span's placements give, by
+//!   mass, counts exact up to 2^128. For a plan whose modifications all take residues anywhere,
+//!   `spreadLetters` works from the count of each `LetterGroups` group (the letters that take the
+//!   same modifications and displace the same fixed one), and `LetterSpread` remembers each such
+//!   count's forms by delta, for at most four groups below 65,536 residues each and 65,536 deltas
+//!   in all, and gives back each group's count. `Marks` lists a peptidoform's modifications in
+//!   slot order, one a slot and at most `marksBound(len)`: the placement's and the fixed ones on
+//!   residues anywhere, a placed mark replacing a fixed one on its slot.
 //! - The mods job: the compiled table as TSV, one modification's explanation, and the records and
 //!   pairs of records whose delta matches a mass shift.
 
@@ -1201,8 +1208,6 @@ pub const Placer = struct {
 
     const MAX_BATCHES = 26 + 4;
 
-    /// The forms `countWithin` counts, by mass: `sink.add(form_mass, forms)` for each set of forms
-    /// of one mass, a mass possibly in several calls. A count is exact up to 2^128.
     pub fn spreadWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !void {
         var batches: [MAX_BATCHES]Batch = undefined;
         var len: usize = 0;
@@ -1225,9 +1230,6 @@ pub const Placer = struct {
         try self.spreadWalk(batches[0..len], batches[0].mask, batches[0].slots, self.plan.max_variable, start, min, max, 1, sink);
     }
 
-    /// `spreadWithin` for a plan whose modifications all take residues anywhere (`anywhere_only`),
-    /// from a peptide's count of each letter: the slots of one letter group are alike, so no
-    /// peptide is selected and no slot visited.
     pub fn spreadLetters(self: *Placer, groups: *const LetterGroups, letters: *const [26]u32, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !void {
         std.debug.assert(self.anywhere_only);
         var batches: [26]Batch = undefined;
@@ -1402,8 +1404,6 @@ pub fn renderPeptidoform(plan: *const Plan, residues: []const u8, placement: *co
     return sink.at;
 }
 
-/// The letters a plan's residue-anywhere variable modifications take, grouped by the modifications a
-/// letter takes and the fixed one they displace: `Placer.spreadLetters` makes one batch a group.
 pub const LetterGroups = struct {
     letters: [26]u32 = undefined,
     candidates: [26]Candidate = undefined,
@@ -1428,7 +1428,6 @@ pub const LetterGroups = struct {
         return groups;
     }
 
-    /// One walk batch a group the peptide's letters reach, its slots their count.
     pub fn batches(self: *const LetterGroups, letters: *const [26]u32, out: *[26]Placer.Batch) []Placer.Batch {
         var len: usize = 0;
         for (self.letters[0..self.count], self.candidates[0..self.count]) |members, candidate| {
@@ -1442,17 +1441,22 @@ pub const LetterGroups = struct {
     }
 };
 
-/// `Placer.spreadLetters` with each letter count's forms by delta remembered: peptides of one count
-/// of each letter group share their forms by delta, so each count is walked once. Remembers counts
-/// of up to four groups below 65,536 slots each, and at most 65,536 deltas in all.
 pub const LetterSpread = struct {
     groups: LetterGroups,
-    known: std.AutoHashMapUnmanaged(u64, [2]u32) = .empty,
+    known: std.HashMapUnmanaged(u64, [2]u32, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
     deltas: std.ArrayList(DeltaForms) = .empty,
 
     const DeltaForms = struct { delta: i128, forms: u128 };
+
+    const KeyContext = struct {
+        pub fn hash(_: KeyContext, key: u64) u64 {
+            return (key ^ (key >> 29)) *% 0x9e3779b97f4a7c15;
+        }
+        pub fn eql(_: KeyContext, a: u64, b: u64) bool {
+            return a == b;
+        }
+    };
     const MAX_DELTAS = 1 << 16;
-    // Leaves are walked from this total, so every delta lands inside the walk's window.
     const ORIGIN: i128 = 1 << 63;
 
     pub fn of(plan: *const Plan) LetterSpread {
@@ -1464,16 +1468,13 @@ pub const LetterSpread = struct {
         self.deltas.deinit(allocator);
     }
 
-    /// Hands `sink` the forms of `residues` by mass, as `Placer.spreadWithin` would.
-    pub fn spread(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, residues: []const u8, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !void {
+    pub fn spread(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, residues: []const u8, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !?u64 {
         const groups = &self.groups;
         var letters: [26]u32 = @splat(0);
         if (groups.count > 4) return spreadCounted(placer, groups, residues, &letters, base, min, max, sink);
-        // Each group's slots by comparing sixteen residues a step, the last step zero-padded.
         const Lanes = @Vector(16, u8);
-        var tail: [16]u8 = @splat(0);
         const whole = residues.len & ~@as(usize, 15);
-        @memcpy(tail[0 .. residues.len - whole], residues[whole..]);
+        const tail = shortLanes(residues[whole..]);
         var key: u64 = 0;
         for (groups.letters[0..groups.count], 0..) |members, at| {
             var slots: u64 = 0;
@@ -1482,13 +1483,16 @@ pub const LetterSpread = struct {
                 const letter: Lanes = @splat(@as(u8, 'A') + @ctz(each));
                 var chunk: usize = 0;
                 while (chunk < whole) : (chunk += 16) slots += @popCount(@as(u16, @bitCast(@as(Lanes, residues[chunk..][0..16].*) == letter)));
-                slots += @popCount(@as(u16, @bitCast(@as(Lanes, tail) == letter)));
+                slots += @popCount(@as(u16, @bitCast(tail == letter)));
             }
             if (slots >= 1 << 16) return spreadCounted(placer, groups, residues, &letters, base, min, max, sink);
             key |= slots << @intCast(16 * at);
         }
         const found = self.known.get(key) orelse found: {
-            if (self.deltas.items.len >= MAX_DELTAS) return spreadCounted(placer, groups, residues, &letters, base, min, max, sink);
+            if (self.deltas.items.len >= MAX_DELTAS) {
+                _ = try spreadCounted(placer, groups, residues, &letters, base, min, max, sink);
+                return key;
+            }
             const first = self.deltas.items.len;
             const Collect = struct {
                 list: *std.ArrayList(DeltaForms),
@@ -1510,27 +1514,40 @@ pub const LetterSpread = struct {
             const reached = @as(i128, base) + leaf.delta;
             if (reached > 0 and reached >= min and reached <= max) try sink.add(@intCast(reached), leaf.forms);
         }
+        return key;
     }
 
-    fn spreadCounted(placer: *Placer, groups: *const LetterGroups, residues: []const u8, letters: *[26]u32, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !void {
+    inline fn shortLanes(bytes: []const u8) @Vector(16, u8) {
+        const n = bytes.len;
+        std.debug.assert(n < 16);
+        var low: u64 = 0;
+        var high: u64 = 0;
+        if (n >= 8) {
+            low = std.mem.readInt(u64, bytes[0..8], .little);
+            if (n > 8) high = std.mem.readInt(u64, bytes[n - 8 ..][0..8], .little) >> @intCast(8 * (16 - n));
+        } else if (n >= 4) {
+            const last: u64 = std.mem.readInt(u32, bytes[n - 4 ..][0..4], .little);
+            low = std.mem.readInt(u32, bytes[0..4], .little) | (last >> @intCast(8 * (8 - n))) << 32;
+        } else if (n > 0) {
+            low = @as(u64, bytes[0]) | @as(u64, bytes[n / 2]) << @intCast(8 * (n / 2)) | @as(u64, bytes[n - 1]) << @intCast(8 * (n - 1));
+        }
+        return @bitCast([2]u64{ low, high });
+    }
+
+    fn spreadCounted(placer: *Placer, groups: *const LetterGroups, residues: []const u8, letters: *[26]u32, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !?u64 {
         @memset(letters, 0);
         for (residues) |letter| letters[letter - 'A'] += 1;
-        return placer.spreadLetters(groups, letters, base, min, max, sink);
+        try placer.spreadLetters(groups, letters, base, min, max, sink);
+        return null;
     }
 };
 
-/// A modification on one slot of a peptidoform: its slot (0 the N-terminal group, `i + 1` residue
-/// `i`, `len + 1` the C-terminal group) and its declaration.
 pub const Mark = struct { slot: u16, id: Id };
 
-/// The most marks a peptidoform of `len` residues carries: one a slot.
 pub fn marksBound(len: usize) usize {
     return len + 2;
 }
 
-/// Every modification of a peptidoform in slot order, one a slot: the placement's marks and the fixed
-/// modifications on residues anywhere, a placed mark replacing a fixed one on its slot, as its
-/// ProForma text shows them.
 pub const Marks = struct {
     placement: *const Placement,
     fixed: FixedScan,
@@ -2232,6 +2249,16 @@ test "[property] - [placements]: spans longer than the u64 path count the same i
     }
 }
 
+test "[unit] - [placements]: a peptide tail of 0 to 15 residues fills the first lanes and leaves the rest zero" {
+    const source = "ABCDEFGHIJKLMNOP";
+    for (0..16) |n| {
+        const lanes: [16]u8 = LetterSpread.shortLanes(source[0..n]);
+        var want: [16]u8 = @splat(0);
+        @memcpy(want[0..n], source[0..n]);
+        try std.testing.expectEqualSlices(u8, &want, &lanes);
+    }
+}
+
 test "[property] - [placements]: a peptide's forms spread by mass are the forms its placements give, mass for mass" {
     const allocator = std.testing.allocator;
     const pool = [_]struct { Kind, []const u8 }{
@@ -2243,21 +2270,18 @@ test "[property] - [placements]: a peptide's forms spread by mass are the forms 
     };
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const random = prng.random();
-    // Five letter groups, past the four whose counts `LetterSpread` remembers.
     const five_groups = [_][]const u8{ "[Oxidation]@M", "[Phospho]@S", "[Deamidated]@N", "[Methyl]@E", "[Acetyl]@K" };
     for (0..300) |trial| {
         var plan = Plan{};
         if (trial % 10 == 1) {
             for (five_groups) |text| try plan.add(.variable, text);
         } else for (pool) |entry| {
-            // Every second plan takes residues anywhere only, the plans `spreadLetters` serves.
             if (trial % 2 == 0 and std.mem.indexOf(u8, entry[1], "term") != null) continue;
             if (random.boolean()) plan.add(entry[0], entry[1]) catch {};
         }
         try plan.setMaxVariable(random.uintAtMost(usize, MAX_VARIABLE_LIMIT));
         var placer = Placer.init(allocator, &plan);
         defer placer.deinit();
-        // One remembering spread across the plan's peptides, so counts recur and are remembered.
         var remembered: LetterSpread = .of(&plan);
         defer remembered.deinit(allocator);
         const groups = LetterGroups.of(&plan);
@@ -2288,13 +2312,18 @@ test "[property] - [placements]: a peptide's forms spread by mass are the forms 
             try placed.expectSame(&counted);
             var again = SpreadVisitor{ .base = base, .min = min, .max = max };
             defer again.masses.deinit(allocator);
-            try remembered.spread(allocator, &placer, peptide[0..len], base, min, max, &again);
+            const slots = try remembered.spread(allocator, &placer, peptide[0..len], base, min, max, &again);
+            if (slots) |held| for (groups.letters[0..groups.count], 0..) |members, at| {
+                var want: u64 = 0;
+                var each = members;
+                while (each != 0) : (each &= each - 1) want += letters[@ctz(each)];
+                try std.testing.expectEqual(want, (held >> @intCast(16 * at)) & 0xffff);
+            };
             try placed.expectSame(&again);
         }
     }
 }
 
-// The forms of a peptide by mass, from its placements (`form`) or from a spread (`add`).
 const SpreadVisitor = struct {
     masses: std.AutoArrayHashMapUnmanaged(u64, u128) = .empty,
     base: mass.Mass,

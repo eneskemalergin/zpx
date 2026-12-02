@@ -24,7 +24,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 - A record past the 2^32 - 1 of one input stops the job with `limit.records`.
 - `space` refuses a peptide longer than 65,534 residues only among the peptides `--length` and `--mass` admit, so a bound such as `--length 7:50` or `--mass 0:1000` avoids it.
 - A `space` job counts the records it keeps: those `--ambiguity reject` leaves out do not count.
-- A `space --format mzpithos` file holds one row per distinct peptide and one repeat per occurrence after a peptide's first; passing any of these limits stops the job with `limit.space-size` before the file replaces `--output`.
+- A `space --format mzpithos` file holds one row per distinct peptide and one repeat per occurrence after a peptide's first; passing its limits on peptides, repeats, or forms of one peptide stops the job with `limit.space-size` before the file replaces `--output`.
 - A peptide section is what `decoy --overlap` and `check --definition` count; its records include the decoys and entrapment proteins `decoy` writes.
 - The mass of one protein, its residues and one water, summed when a job needs masses, ends near 1.8 × 10^10 Da: one record of 90 million W passes `digest --mass`, and one of 100 million fails with `input.protein-mass`. `space` always sums masses.
 - Spaces and tabs at either end of a sequence line, and a carriage return before its line feed, are dropped. Any other byte in a sequence line that is not a letter fails the job, except in `check`, which logs it, drops it, and reads on ([Checking a database](Checking-a-Database#malformed-records)).
@@ -72,7 +72,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | TSV tables              |                            | yes     |
 
 - A `zpx.definition.v1` file is refused, with a message to write v3.
-- zpx writes the definition above the `digest` and `space` tables, and in both reports when the job was given one (`null` otherwise); a rule that is not in the catalog goes into it as a `zpx.rule.v1` object ([Definition files](Definition-Files#every-table-records-its-definition)). The `rules` and `mods` listings carry no definition.
+- zpx writes the definition above the `digest` and `space` tables, and in both reports when the job was given one (`null` otherwise); a rule that is not in the catalog goes into it as a `zpx.rule.v1` object ([Definition files](Definition-Files#the-tables-record-their-definition)). The `rules` and `mods` listings carry no definition.
 
 zpx does not detect compression: a gzip file fails as text before the first header, so decompress it into a pipe.
 

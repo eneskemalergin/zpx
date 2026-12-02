@@ -194,7 +194,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - Where the set definition leaves `decoys` and `identity` null, the space makes enzyme-reverse decoys and reads I as L when it compares residues for collisions.
 - `zpx.mass.formatDaltons` writes an integer mass in nanodaltons as daltons with nine decimals.
 - The `examples/` directory holds a digest program and two space programs, one that counts a space and one that writes a space file and reads it back as an engine and a prediction stage would, each explained in its opening comment. `zig build examples` builds them and checks their output.
-- A space file the mzPithos package opened, with its kind and lineage checks, is read by passing the bytes it mapped to `space.FileReader.open`; `FileReader.openPath` maps a path itself.
+- A space file the mzPithos package opened, with its kind and lineage checks, is read by passing the bytes it mapped to `space.FileReader.openMapped`; `FileReader.openPath` maps a path itself.
 
 ## The modules
 
@@ -231,4 +231,4 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - **Jobs take an allocator.** `streams.openPath`, `digest.runReader`, and `space.Space.init` each take one. A record borrows its reader's buffer until the next call to `next`. An entry's `residues` and `occurrences` borrow the iterator's buffers, so copy what must outlive the next call to `next`.
 - **A failure names where it happened.** A strict read stops at the first malformed record with an error value, such as `InvalidSequenceByte`. `streams.openPath` returns an `Opened`, whose `failure()` method gives an optional `failure.Failure`, null when the reader has no failure. A failure has the path, position, and byte: for a FASTA file whose fourth line is `MS1GK`, its path, line 4, column 3, byte 49, the `1`. A refused definition field is named in its `Fault` by `parent` and `key`, such as `length` and `min`.
 - **One thread.** The library starts none.
-- **Input is untrusted.** `zig build test` runs the protein reader, the modification declarations, and the rule and definition file parsers each on a corpus and then on seeded mutations of it: 2,000 mutations by default.
+- **Input is untrusted.** `zig build test` runs the protein reader, the argument parser, the modification declarations, the rule and definition file parsers, and the search space each on a corpus and then on seeded mutations of it: 2,000 mutations by default.

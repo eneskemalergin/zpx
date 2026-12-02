@@ -223,8 +223,6 @@ pub fn expectFieldPosition(document: []const u8, diagnostic: *const definition.D
 
 fn quotedKey(path: []const u8, buffer: []u8) ![]const u8 {
     if (std.mem.endsWith(u8, path, "\"]")) {
-        // A quoted key may itself hold `["`, so the last quoted segment is found by reading the
-        // segments from the start, past each quoted key's escapes.
         var open: ?usize = null;
         var at: usize = 0;
         while (at < path.len) : (at += 1) {

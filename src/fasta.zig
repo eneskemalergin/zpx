@@ -96,7 +96,6 @@ pub fn foldInto(out: []u8, letters: []const u8) []u8 {
     while (at + 8 <= letters.len) : (at += 8) {
         std.mem.writeInt(u64, out[at..][0..8], foldWord(std.mem.readInt(u64, letters[at..][0..8], .little)), .little);
     }
-    // The last word overlaps the one before it; a letter folded twice is the same letter.
     if (at < letters.len) {
         const last = letters.len - 8;
         std.mem.writeInt(u64, out[last..][0..8], foldWord(std.mem.readInt(u64, letters[last..][0..8], .little)), .little);

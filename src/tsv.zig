@@ -19,8 +19,6 @@ pub fn checkField(bytes: []const u8) error{InvalidField}!void {
 }
 
 pub inline fn decimalLength(value: usize) usize {
-    // 1233 / 4096 is just under log10(2): from the bit width it gives a digit count that is right or
-    // one too many, and the power of ten settles which; `| 1` counts zero as one digit.
     const bits: usize = @bitSizeOf(usize) - @clz(value | 1);
     const guess = bits * 1233 >> 12;
     return guess + 1 - @intFromBool((value | 1) < POWERS_OF_TEN[guess]);

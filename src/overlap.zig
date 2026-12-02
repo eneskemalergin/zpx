@@ -123,9 +123,6 @@ pub const Analysis = struct {
     }
 };
 
-// Wyhash with seed 0, as `std.hash.Wyhash.hash` computes it, of the peptide with I read as L. The
-// hash reads the peptide only in words of 3, 4, or 8 bytes at fixed offsets, and folding works
-// byte by byte, so each word is folded as it is read and no folded copy is made.
 fn peptideHash(peptide: []const u8) u64 {
     const len = peptide.len;
     var state = WYHASH_SEED_STATE;

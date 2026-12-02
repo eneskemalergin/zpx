@@ -509,9 +509,10 @@ fn space(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Record,
             }
         }
     }
-    var compared: std.StringHashMapUnmanaged(void) = .empty;
+    var folds: std.StringHashMapUnmanaged(void) = .empty;
     var keys = distinct.keyIterator();
-    while (keys.next()) |key| try compared.put(arena, if (il) try folded(arena, key.*) else key.*, {});
+    if (il) while (keys.next()) |key| try folds.put(arena, try folded(arena, key.*), {});
+    const compared = if (il) &folds else &distinct;
     var targets: u64 = 0;
     var collisions: u64 = 0;
     var decoy: std.ArrayList(u8) = .empty;
