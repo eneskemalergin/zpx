@@ -4684,9 +4684,27 @@ pub const FileReader = struct {
 
     /// The occurrences of row `index`, below `rowCount()`, whose `row` gave `found`.
     pub fn occurrences(self: *FileReader, index: usize, found: FileRow) error{BadSpaceFile}!FileOccurrences {
+        return self.occurrencesOf(index, found.start, @intCast(found.residues.len), found.repeated);
+    }
+
+    /// The occurrences of row `index`, below `rowCount()`, from its start, length, and flags alone,
+    /// each checked as `row` checks it: a reader that needs only where a row occurs brings no other
+    /// column's pages in.
+    pub fn occurrencesAt(self: *FileReader, index: usize) error{BadSpaceFile}!FileOccurrences {
+        std.debug.assert(index < self.masses.len);
+        const start = self.starts[index];
+        const length = self.lengths[index];
+        const flags = self.flags[index];
+        if (length == 0 or length > mods.MAX_PEPTIDE_LEN) return self.failAt(.lengths, index * 2);
+        if (@as(u64, start) + length > self.residues.len) return self.failAt(.starts, index * 4);
+        if (flags & 0x0f == 0) return self.failAt(.flags, index);
+        return self.occurrencesOf(index, start, length, flags & 0x20 != 0);
+    }
+
+    fn occurrencesOf(self: *FileReader, index: usize, start: u32, length: u32, repeated: bool) error{BadSpaceFile}!FileOccurrences {
         std.debug.assert(index < self.masses.len);
         var repeat_at = self.repeat_rows.len;
-        if (found.repeated) {
+        if (repeated) {
             var low: usize = 0;
             var high: usize = self.repeat_rows.len;
             while (low < high) {
@@ -4696,7 +4714,7 @@ pub const FileReader = struct {
             if (low == self.repeat_rows.len or self.repeat_rows[low] != index) return self.failAt(.flags, index);
             repeat_at = low;
         }
-        return .{ .reader = self, .index = index, .length = @intCast(found.residues.len), .first = found.start, .repeat_at = repeat_at };
+        return .{ .reader = self, .index = index, .length = length, .first = start, .repeat_at = repeat_at };
     }
 
     /// The record at `index`, below the record count (`record_roles.len`); its residues are
@@ -4726,10 +4744,21 @@ pub const FileReader = struct {
         };
     }
 
+    /// The generated decoy of a target-side row `row` gave, written into `out`, which holds its
+    /// residues; none when the definition generates no decoys.
     pub fn decoyResidues(self: *const FileReader, found: FileRow, out: []u8) ?[]u8 {
         if (self.decoys == .none) return null;
         decoy.peptideDecoy(out[0..found.residues.len], found.residues, self.kept);
         return out[0..found.residues.len];
+    }
+
+    /// The generated decoy of target-side row `index`, below `rowCount()`, from its residues alone
+    /// (`rowResidues`), written into `out`; none when the definition generates no decoys.
+    pub fn decoyResiduesAt(self: *FileReader, index: usize, out: []u8) error{BadSpaceFile}!?[]u8 {
+        if (self.decoys == .none) return null;
+        const residues = try self.rowResidues(index);
+        decoy.peptideDecoy(out[0..residues.len], residues, self.kept);
+        return out[0..residues.len];
     }
 
     fn recordAt(self: *FileReader, start_at: u64, length: u32) error{BadSpaceFile}!Occurrence {

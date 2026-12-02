@@ -1041,18 +1041,27 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
         try std.testing.expectEqual(@as(u32, @intCast(std.hash.XxHash3.hash(0, want.residues) % 7)), try reader.fold(index, 7));
         var holding: std.EnumSet(InputRole) = .{};
         var each = try reader.occurrences(index, found);
+        var alone = try reader.occurrencesAt(index);
         for (want.occurrences) |occurrence| {
             const got = (try each.next()).?;
             try std.testing.expectEqual(occurrence, [3]usize{ got.record, got.start, got.end });
+            const by_index = (try alone.next()).?;
+            try std.testing.expectEqual(occurrence, [3]usize{ by_index.record, by_index.start, by_index.end });
             holding.insert(records[occurrence[0]].role);
         }
         try std.testing.expectEqual(null, try each.next());
+        try std.testing.expectEqual(null, try alone.next());
         try std.testing.expectEqual(holding.bits.mask, found.sources.bits.mask);
         if (reader.decoyResidues(found, &decoy_buffer)) |residues| {
             try std.testing.expect(generate);
             const reversed = try reverseForm(allocator, found.residues, keptOf(settings));
             try std.testing.expectEqualStrings(reversed.residues, residues);
-        } else try std.testing.expect(!generate);
+            var by_index: [256]u8 = undefined;
+            try std.testing.expectEqualStrings(reversed.residues, (try reader.decoyResiduesAt(index, &by_index)).?);
+        } else {
+            try std.testing.expect(!generate);
+            try std.testing.expectEqual(null, try reader.decoyResiduesAt(index, &decoy_buffer));
+        }
     }
     for (records, 0..) |want, index| {
         const found = try reader.record(index);
@@ -1695,6 +1704,10 @@ test "[failure] - [space file]: open and use refuse a damaged file, naming its s
         } else {
             try std.testing.expectEqual(opened_first.len, (try reader.rowResidues(0)).len);
         }
+        // Occurrences by index read the start, the length, and the flags.
+        if (case.section == starts.index or case.section == flags.index) {
+            try std.testing.expectError(error.BadSpaceFile, reader.occurrencesAt(0));
+        } else _ = try reader.occurrencesAt(0);
     }
 
     @memcpy(copy, good);

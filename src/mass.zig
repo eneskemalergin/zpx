@@ -119,6 +119,14 @@ pub fn formulaDelta(text: []const u8) CompositionError!Delta {
 
 pub const WATER: Mass = fromComposition(&.{ .{ .element = .H, .count = 2 }, .{ .element = .O, .count = 1 } });
 
+/// The proton's mass, CODATA 2018 (1.007276466621 Da), for a reader that turns a neutral mass into
+/// m/z; zpx itself stops at the neutral mass.
+pub const PROTON: Mass = 1_007_276_467;
+
+/// A 13C in place of a 12C (AME2020, 1.003354835340 Da): the spacing of a peptide's isotope peaks,
+/// for a reader that places them.
+pub const C13_STEP: Mass = fromComposition(&.{.{ .element = .@"13C", .count = 1 }}) - fromComposition(&.{.{ .element = .C, .count = 1 }});
+
 pub const Window = struct {
     min: Mass = 0,
     max: ?Mass = null,
@@ -350,6 +358,11 @@ const RESIDUE_COMPOSITIONS = [_]struct { u8, []const Atoms }{
 };
 
 // --- Tests ---
+
+test "[unit] - [mass]: the proton and the 13C step are their published values in nanodaltons" {
+    try std.testing.expectEqual(@as(Mass, 1_007_276_467), PROTON);
+    try std.testing.expectEqual(@as(Mass, 1_003_354_835), C13_STEP);
+}
 
 test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to nanodaltons" {
     const expected = [_]struct { u8, Mass }{
