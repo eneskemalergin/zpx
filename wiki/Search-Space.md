@@ -299,7 +299,7 @@ zpx: usage error: --output needs a regular file or a path that names nothing yet
 
 ## Memory
 
-A slice is a range of peptide masses. `space` builds its table one slice at a time, in turn, and each slice is held in memory. `space --help` gives the slices about 40 MB of memory, and [Memory and disk](Memory-and-Disk#peak-memory-by-job) gives the measured peaks of `space` on the human proteome and on Swiss-Prot. A small input makes no scratch directory; a larger database has its proteins spooled to scratch disk ([Memory and disk](Memory-and-Disk#two-kinds-of-job)).
+A slice is a range of peptide masses. `space` builds its table one slice at a time, in turn, and each slice is held in memory. `space --help` gives the slices under 40 MB of memory, and [Memory and disk](Memory-and-Disk#peak-memory-by-job) gives the measured peaks of `space` on the human proteome and on Swiss-Prot. A small input makes no scratch directory; a larger database has its proteins spooled to scratch disk ([Memory and disk](Memory-and-Disk#two-kinds-of-job)).
 
 In the default mode, which spools to scratch disk, three cases take more memory, as `space --help` lists them:
 

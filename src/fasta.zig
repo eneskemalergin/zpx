@@ -204,6 +204,7 @@ pub const Reader = struct {
     failed_header: ?Stopped = null,
     byte_order_mark: bool = false,
     line_returns: bool = false,
+    line_letters: usize = 0,
     at: Location = .{},
     consumed: u64 = 0,
     line_offset: u64 = 0,
@@ -269,8 +270,28 @@ pub const Reader = struct {
         if (self.finished) return null;
 
         while (true) {
-            if (self.have_record) try self.letterLines();
-            const read = (try self.readLine()) orelse break;
+            if (self.have_record) while (true) {
+                try self.letterLines();
+                if (self.line_letters == 0 or self.reader.end - self.reader.seek >= 2 * SIMD_CHUNK) break;
+                self.reader.fillMore() catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    error.ReadFailed => {
+                        self.at.line = std.math.add(usize, self.at.line, 1) catch return error.CounterOverflow;
+                        self.at.column = self.line_letters + 1;
+                        return error.ReadFailed;
+                    },
+                };
+            };
+            const read = (try self.readLine()) orelse {
+                self.line_letters = 0;
+                break;
+            };
+            const continued = self.line_letters;
+            self.line_letters = 0;
+            if (continued > 0) {
+                try self.appendSequenceLine(read, continued);
+                continue;
+            }
             const line = if (self.at.line == 1) self.skipByteOrderMark(read) else read;
             if (line.len == 0) continue;
 
@@ -299,7 +320,7 @@ pub const Reader = struct {
                 }
                 return error.SequenceBeforeHeader;
             }
-            try self.appendSequenceLine(line);
+            try self.appendSequenceLine(line, 0);
         }
 
         self.finished = true;
@@ -358,7 +379,7 @@ pub const Reader = struct {
         };
     }
 
-    fn currentRecord(self: *Reader) Error!Record {
+    inline fn currentRecord(self: *Reader) Error!Record {
         if (self.number == std.math.maxInt(u32)) return error.TooManyRecords;
         const header = self.header.items;
         const split = self.header_split;
@@ -424,7 +445,7 @@ pub const Reader = struct {
                     return stripTrailingCr(self.line.items);
                 },
                 error.ReadFailed => {
-                    self.at.column = self.line.items.len + 1;
+                    self.at.column = self.line_letters + self.line.items.len + 1;
                     return error.ReadFailed;
                 },
             };
@@ -478,9 +499,9 @@ pub const Reader = struct {
         const out_bytes = self.sequence.allocatedSlice();
         var in: usize = 0;
         var out = start;
-        var taken: usize = 0;
         var taken_out = start;
         var lines: usize = 0;
+        var stop: ?usize = null;
         while (in + 2 * SIMD_CHUNK <= window.len) : (in += SIMD_CHUNK) {
             const chunk: SimdBytes = window[in..][0..SIMD_CHUNK].*;
             const upper = (chunk >= @as(SimdBytes, @splat('A'))) & (chunk <= @as(SimdBytes, @splat('Z')));
@@ -530,27 +551,28 @@ pub const Reader = struct {
             }
             if (ends != 0) {
                 const last = 31 - @clz(ends);
-                taken = in + last + 1;
                 taken_out = out + last - @popCount((newlines | line_returns) & ((@as(u32, 1) << @intCast(last)) - 1));
                 lines += @popCount(ends);
             }
             out = at;
             if (other != 0) {
-                const stop = in + @ctz(other);
-                if (!crlf and window[stop] == '\r' and window[stop + 1] == '\n') self.line_returns = true;
+                stop = in + @ctz(other);
+                if (!crlf and window[stop.?] == '\r' and window[stop.? + 1] == '\n') self.line_returns = true;
                 break;
             }
         }
-        self.sequence.items.len = taken_out;
-        self.reader.seek += taken;
-        self.consumed += taken;
+        const read = stop orelse in;
+        self.line_letters = if (lines > 0) out - taken_out else self.line_letters + (out - start);
+        self.sequence.items.len = out;
+        self.reader.seek += read;
+        self.consumed += read;
         self.at.line = std.math.add(usize, self.at.line, lines) catch return error.CounterOverflow;
     }
 
-    fn appendSequenceLine(self: *Reader, line: []const u8) Error!void {
+    fn appendSequenceLine(self: *Reader, line: []const u8, continued: usize) Error!void {
         var first: usize = 0;
         var last = line.len;
-        while (first < last and isBlank(line[first])) : (first += 1) {}
+        while (continued == 0 and first < last and isBlank(line[first])) : (first += 1) {}
         while (last > first and isBlank(line[last - 1])) : (last -= 1) {}
         const trimmed = line[first..last];
         if (trimmed.len == 0) return;
@@ -573,9 +595,9 @@ pub const Reader = struct {
         for (trimmed[pos..], pos..) |byte, index| {
             const normalized = if (byte >= 'a' and byte <= 'z') byte - ('a' - 'A') else byte;
             if (normalized < 'A' or normalized > 'Z') {
-                if (self.log()) |issues| return self.finishLineLeniently(issues, trimmed, first, index, start);
+                if (self.log()) |issues| return self.finishLineLeniently(issues, trimmed, continued + first, index, start);
                 self.sequence.items.len = start;
-                self.at.column = first + index + 1;
+                self.at.column = continued + first + index + 1;
                 self.at.byte = byte;
                 return error.InvalidSequenceByte;
             }
@@ -769,6 +791,25 @@ pub fn movedByTag(tag: ?[]const u8, identifier: []const u8) bool {
 }
 
 // --- Tests ---
+
+test "[property] - [fasta]: a record on one line reaches the sequence a window at a time, so its letters never fill the line buffer" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x0ae1);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    try text.appendSlice(allocator, ">long\n");
+    const letters = 1 << 20;
+    for (0..letters) |_| try text.append(allocator, 'A' + random.uintLessThan(u8, 26));
+    try text.appendSlice(allocator, "\n>next\nMK\n");
+    var buffer: [4096]u8 = undefined;
+    var source = std.testing.Reader.init(&buffer, &.{.{ .buffer = text.items }});
+    var reader = Reader.init(allocator, &source.interface, 0, .strict);
+    defer reader.deinit();
+    try std.testing.expectEqualStrings(text.items[6..][0..letters], (try reader.next()).?.sequence);
+    try std.testing.expect(reader.line.capacity <= buffer.len);
+    try std.testing.expectEqualStrings("MK", (try reader.next()).?.sequence);
+}
 
 test "[property] - [residue folding]: foldInto folds every letter as foldLetter does, at every length" {
     var prng = std.Random.DefaultPrng.init(0xf01d);

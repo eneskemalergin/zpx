@@ -839,7 +839,8 @@ pub const Counter = struct {
     plan: *const Plan,
     sequence: []const u8 = &.{},
     prefix: std.ArrayList(u32) = .empty,
-    sums: std.ArrayList([MAX_VARIABLE_LIMIT]u64) = .empty,
+    sums: std.ArrayList(u64) = .empty,
+    width: usize = 1,
     unknown: std.ArrayList(u32) = .empty,
     anywhere_only: bool,
     single_choice: bool,
@@ -867,15 +868,23 @@ pub const Counter = struct {
 
     pub fn prepare(self: *Counter, sequence: []const u8) error{OutOfMemory}!void {
         if (self.single_choice) return self.prepareSingle(sequence);
+        switch (self.plan.max_variable) {
+            inline 0...MAX_VARIABLE_LIMIT => |limit| return self.prepareSums(@max(limit, 1), sequence),
+            else => unreachable,
+        }
+    }
+
+    fn prepareSums(self: *Counter, comptime width: usize, sequence: []const u8) error{OutOfMemory}!void {
         self.sequence = sequence;
-        try self.sums.resize(self.allocator, sequence.len + 1);
+        self.width = width;
+        try self.sums.resize(self.allocator, (sequence.len + 1) * width);
         try self.unknown.resize(self.allocator, sequence.len + 1);
         const anywhere = &self.plan.variable_residue[0];
         const standard = mass.Residues.standard();
         var sum: [MAX_VARIABLE_LIMIT]u64 = @splat(0);
         var unknown: u32 = 0;
-        for (sequence, self.sums.items[0..sequence.len], self.unknown.items[0..sequence.len]) |letter, *sum_slot, *unknown_slot| {
-            sum_slot.* = sum;
+        for (sequence, self.unknown.items[0..sequence.len], 0..) |letter, *unknown_slot, at| {
+            self.sums.items[at * width ..][0..width].* = sum[0..width].*;
             unknown_slot.* = unknown;
             const index = letter -% 'A';
             if (index >= 26 or standard.masses[index] == 0) {
@@ -884,12 +893,12 @@ pub const Counter = struct {
             }
             const options: u64 = @popCount(anywhere[index]);
             var power: u64 = options;
-            for (&sum) |*slot| {
+            for (sum[0..width]) |*slot| {
                 slot.* += power;
                 power *= options;
             }
         }
-        self.sums.items[sequence.len] = sum;
+        self.sums.items[sequence.len * width ..][0..width].* = sum[0..width].*;
         self.unknown.items[sequence.len] = unknown;
     }
 
@@ -969,12 +978,14 @@ pub const Counter = struct {
                     interior[k] = term;
                 }
             } else {
-                const high = self.sums.items[interior_end];
-                const low = self.sums.items[interior_start];
-                var power: [MAX_VARIABLE_LIMIT]u64 = undefined;
-                for (&power, high, low) |*slot, h, l| slot.* = h - l;
+                const width = comptime @max(limit, 1);
+                std.debug.assert(self.width == width);
+                const high = self.sums.items[interior_end * width ..][0..width];
+                const low = self.sums.items[interior_start * width ..][0..width];
+                var power: [MAX_VARIABLE_LIMIT]u64 = @splat(0);
+                for (power[0..width], high, low) |*slot, h, l| slot.* = h - l;
                 if (power[0] > 0) modifiable = true;
-                const e = elementary(T, power) orelse return error.CounterOverflow;
+                const e = elementary(T, limit, power) orelse return error.CounterOverflow;
                 inline for (1..limit + 1) |k| interior[k] = e[k];
             }
         }
@@ -1018,7 +1029,7 @@ pub const Placer = struct {
     sequence: []const u8 = &.{},
     prefix: std.ArrayList(u32) = .empty,
     positions: std.ArrayList(u32) = .empty,
-    fixed_marks: std.ArrayList(FixedMark) = .empty,
+    fixed_positions: std.ArrayList(u32) = .empty,
     fixed_prefix: std.ArrayList(u32) = .empty,
     candidates: std.ArrayList(Candidate) = .empty,
     conditional_delta: Delta = 0,
@@ -1041,7 +1052,7 @@ pub const Placer = struct {
     pub fn deinit(self: *Placer) void {
         self.prefix.deinit(self.allocator);
         self.positions.deinit(self.allocator);
-        self.fixed_marks.deinit(self.allocator);
+        self.fixed_positions.deinit(self.allocator);
         self.fixed_prefix.deinit(self.allocator);
         self.candidates.deinit(self.allocator);
     }
@@ -1063,16 +1074,16 @@ pub const Placer = struct {
             }
         }
         self.prefix.items[sequence.len] = found;
-        self.fixed_marks.clearRetainingCapacity();
+        self.fixed_positions.clearRetainingCapacity();
         if (self.plan.fixed_letter_count == 0) return;
         try self.fixed_prefix.resize(self.allocator, sequence.len + 1);
         const fixed = &self.plan.fixed_residue[0];
         for (sequence, self.fixed_prefix.items[0..sequence.len], 0..) |letter, *slot, position| {
-            slot.* = @intCast(self.fixed_marks.items.len);
+            slot.* = @intCast(self.fixed_positions.items.len);
             const index = letter -% 'A';
-            if (index < 26 and fixed[index] != 0) try self.fixed_marks.append(self.allocator, .{ .slot = position, .term = self.plan.term(.fixed(fixed[index] - 1)) });
+            if (index < 26 and fixed[index] != 0) try self.fixed_positions.append(self.allocator, @intCast(position));
         }
-        self.fixed_prefix.items[sequence.len] = @intCast(self.fixed_marks.items.len);
+        self.fixed_prefix.items[sequence.len] = @intCast(self.fixed_positions.items.len);
     }
 
     pub fn select(self: *Placer, span: SpanContext) error{ OutOfMemory, PeptideTooLong }!void {
@@ -1382,8 +1393,8 @@ pub const Placer = struct {
         const span = self.span;
         const peptide = self.sequence[span.start..span.end];
         if (self.alone) return render(sink, self.plan, peptide, marks, FixedScan{ .plan = self.plan, .residues = peptide });
-        const fixed = if (self.plan.fixed_letter_count == 0) &.{} else self.fixed_marks.items[self.fixed_prefix.items[span.start]..self.fixed_prefix.items[span.end]];
-        return render(sink, self.plan, peptide, marks, FixedList{ .marks = fixed, .start = span.start });
+        const fixed = if (self.plan.fixed_letter_count == 0) &.{} else self.fixed_positions.items[self.fixed_prefix.items[span.start]..self.fixed_prefix.items[span.end]];
+        return render(sink, self.plan, peptide, marks, FixedList{ .plan = self.plan, .sequence = self.sequence, .positions = fixed, .start = span.start });
     }
 };
 
@@ -1615,15 +1626,17 @@ const FixedMark = struct { slot: usize, term: []const u8 };
 const NO_FIXED = FixedMark{ .slot = std.math.maxInt(usize), .term = "" };
 
 const FixedList = struct {
-    marks: []const FixedMark,
+    plan: *const Plan,
+    sequence: []const u8,
+    positions: []const u32,
     start: usize,
     at: usize = 0,
 
     inline fn next(self: *FixedList) FixedMark {
-        if (self.at == self.marks.len) return NO_FIXED;
+        if (self.at == self.positions.len) return NO_FIXED;
         self.at += 1;
-        const found = self.marks[self.at - 1];
-        return .{ .slot = found.slot - self.start + 1, .term = found.term };
+        const position = self.positions[self.at - 1];
+        return .{ .slot = position - self.start + 1, .term = self.plan.term(.fixed(self.plan.fixed_residue[0][self.sequence[position] - 'A'] - 1)) };
     }
 };
 
@@ -1698,11 +1711,11 @@ inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
     }
 }
 
-inline fn elementary(comptime T: type, power: [MAX_VARIABLE_LIMIT]u64) ?[MAX_VARIABLE_LIMIT + 1]T {
+inline fn elementary(comptime T: type, comptime limit: usize, power: [MAX_VARIABLE_LIMIT]u64) ?[limit + 1]T {
     const S = if (T == u64) i128 else i256;
-    var e: [MAX_VARIABLE_LIMIT + 1]S = undefined;
+    var e: [limit + 1]S = undefined;
     e[0] = 1;
-    inline for (1..MAX_VARIABLE_LIMIT + 1) |k| {
+    inline for (1..limit + 1) |k| {
         var sum: S = 0;
         inline for (1..k + 1) |i| {
             const term = e[k - i] * @as(S, power[i - 1]);
@@ -1710,7 +1723,7 @@ inline fn elementary(comptime T: type, power: [MAX_VARIABLE_LIMIT]u64) ?[MAX_VAR
         }
         e[k] = @divExact(sum, k);
     }
-    var result: [MAX_VARIABLE_LIMIT + 1]T = undefined;
+    var result: [limit + 1]T = undefined;
     inline for (&result, e) |*slot, value| slot.* = std.math.cast(T, value) orelse return null;
     return result;
 }

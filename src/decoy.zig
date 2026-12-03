@@ -562,6 +562,7 @@ const Entrapper = struct {
     const BLOCK_WORDS = 8;
     const BLOOM_PROBES = 6;
     const SPOOL_BUFFER_BYTES = 128 << 10;
+    const SORT_BYTES = 8 << 20;
 
     const Pending = struct { k: u32, start: u32, end: u32, hash: u64, five: bool };
 
@@ -587,10 +588,16 @@ const Entrapper = struct {
             .fives = fives,
             .bloom = bloom,
             .bloom_mask = bloom_bits / 512 - 1,
-            .pieces = .init(allocator, scratch),
-            .candidates = .init(allocator, scratch),
-            .finals = .init(allocator, scratch),
+            .pieces = sorter(allocator, scratch),
+            .candidates = sorter(allocator, scratch),
+            .finals = sorter(allocator, scratch),
         };
+    }
+
+    fn sorter(allocator: std.mem.Allocator, scratch: *spill.Scratch) spill.Sorter {
+        var made = spill.Sorter.init(allocator, scratch);
+        made.capacity = SORT_BYTES;
+        return made;
     }
 
     fn deinit(self: *Entrapper) void {
@@ -1169,7 +1176,11 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
             return err;
         };
     }
-    if (entrapper) |*generator| summary.counts.entrapment = generator.counts;
+    if (entrapper) |*generator| {
+        summary.counts.entrapment = generator.counts;
+        generator.deinit();
+        entrapper = null;
+    }
     if (analysis) |*found| {
         summary.peptides = try found.finish();
         summary.duplicates = try found.duplicateCounts();

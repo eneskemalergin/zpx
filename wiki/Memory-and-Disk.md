@@ -8,15 +8,15 @@ Peak resident memory of one run per job on the human proteome (11.5 million resi
 
 | Job                                        | Settings                         | Human (MiB) | Limit (MiB) | Limit from      |
 | ------------------------------------------ | -------------------------------- | ----------- | ----------- | --------------- |
-| `digest`                                   | trypsin, 2 missed, 7 to 50       | 1.6         | 8           | memory stage    |
-| `digest --format count --specificity semi` | trypsin, semi, 2 missed, 7 to 50 | 1.6         | 8           | memory stage    |
-| `digest --format forms`                    | the definition below             | 2.3         | 8           | memory stage    |
-| `decoy`                                    | reverse, no rule                 | 1.6         | 8           | memory stage    |
-| `decoy --overlap`                          | the definition below             | 16.3 to 16.4 | 40          | `decoy --help`  |
-| `decoy --entrapment-copies 1`              | trypsin                          | 23.6        | 55          | `decoy --help`  |
-| `check`                                    | no rule                          | 2.9         | 6           | `check --help`  |
-| `check --definition`                       | the definition below             | 15.4 to 15.5 | 24         | `check --help`  |
-| `space`                                    | the definition below             | 22.5 to 22.9 | 40          | `space --help`  |
+| `digest`                                   | trypsin, 2 missed, 7 to 50       | 1.8 to 1.9  | 8           | memory stage    |
+| `digest --format count --specificity semi` | trypsin, semi, 2 missed, 7 to 50 | 1.8 to 1.9  | 8           | memory stage    |
+| `digest --format forms`                    | the definition below             | 2.5         | 8           | memory stage    |
+| `decoy`                                    | reverse, no rule                 | 1.9 to 2.1  | 8           | memory stage    |
+| `decoy --overlap`                          | the definition below             | 16.5        | 40          | `decoy --help`  |
+| `decoy --entrapment-copies 1`              | trypsin                          | 15.8        | 55          | `decoy --help`  |
+| `check`                                    | no rule                          | 2.8         | 6           | `check --help`  |
+| `check --definition`                       | the definition below             | 15.6        | 24          | `check --help`  |
+| `space`                                    | the definition below             | 22.8 to 23.0 | 40          | `space --help`  |
 
 The rows that say "the definition below" use this set definition, which `--definition` reads. [Definition files](Definition-Files) explains its fields.
 
@@ -30,7 +30,7 @@ The rows that say "the definition below" use this set definition, which `--defin
 - `decoy --entrapment-copies N` writes N shuffled copies of each target protein after it. Each piece between cleavage sites is shuffled among letters the rule treats alike. A piece of five or more residues that equals a target piece is shuffled again, up to 20 draws in all, and otherwise kept as the target's, so a copy can keep some pieces unchanged ([Decoys](Decoys#entrapment) explains entrapment). `decoy --overlap` adds a peptide section to its report: the distinct peptides on each side, and how many the two sides share ([The report](Decoys#the-report)). The row writes its report.
 - On whole Swiss-Prot, `space` with `validation/definition.json`, the definition below, peaks at 35.4 MiB writing its table, and at 25.9 MiB with `--format count`. zpx 0.2.0-dev, ReleaseFast, GNU `time`. The other rows are not given for whole Swiss-Prot.
 - `space --format mzpithos` with the same definition peaks at 23.9 to 24.1 MiB on the human proteome, against 21.8 MiB with `--format count` in the same runs, and at 30.2 to 31.3 MiB on whole Swiss-Prot, against 25.9 to 26.8 MiB. The file adds about 2.3 MiB of buffers and 5 bytes a protein, kept in arrays that grow by half again as they fill; Swiss-Prot has 575,748 proteins. Its file is 58.6 MB for the human proteome and 991.8 MB for Swiss-Prot ([Save it as a file](Search-Space#save-it-as-a-file)).
-- On the human proteome, the largest row is `decoy --entrapment-copies 1` at 23.6 MiB, then `space` at 22.5 to 22.9 MiB.
+- On the human proteome, the largest row is `space` at 22.8 to 23.0 MiB, then `decoy --overlap` at 16.5 MiB.
 
 ## Two kinds of job
 
@@ -122,7 +122,7 @@ Bytes written to scratch per residue of the human proteome (11,456,418 residues)
 | ----------------------------- | -------------- | ---------------- | ---------------- | ------------------ |
 | `space`                       | 22.5 to 22.9   | 38.6             | 18.6             | 8.4                |
 | `decoy --overlap`             | 16.3 to 16.4   | 171.8 to 171.9   | 16.7             | 26.1               |
-| `decoy --entrapment-copies 1` | 23.6           | 34.4             | 8.4              | 8.4                |
+| `decoy --entrapment-copies 1` | 15.7           | 31.4 to 31.6     | 8.4              | 8.4                |
 | `check --definition`          | 15.4 to 15.5   | 76.8             | 15.7             | 18.9               |
 | `check`                       | 2.9            | 2.9              | 1.9              | 1.9                |
 
@@ -166,23 +166,25 @@ with open(out, "w") as f:
 
 | Job                                        | Settings                         | 10 proteins of 1 M (MiB) | 1 protein of 10 M (MiB) | Bytes per residue |
 | ------------------------------------------ | -------------------------------- | ------------------------ | ----------------------- | ----------------- |
-| `digest --format count --specificity semi` | trypsin, semi, 2 missed, 7 to 50 | about 4                  | about 28                | about 3           |
-| `digest --format forms`                    | the definition below             | about 20                 | about 184               | about 19          |
-| `decoy`                                    | reverse, no rule                 | about 4                  | about 30                | about 3           |
-| `check`                                    | no rule                          | about 3                  | about 21                | about 2           |
-| `check --definition`                       | the definition below             | about 18                 | about 42                | about 3           |
-| `decoy --overlap`                          | the definition below             | about 19                 | about 53                | about 4           |
-| `decoy --entrapment-copies 1`              | trypsin                          | about 28                 | about 88                | about 7           |
+| `digest --format count --specificity semi` | trypsin, semi, 2 missed, 7 to 50 | about 3                  | about 18                | about 2           |
+| `digest --format forms`                    | the definition below             | about 19                 | about 175               | about 18          |
+| `decoy`                                    | reverse, no rule                 | about 3                  | about 20                | about 2           |
+| `check`                                    | no rule                          | about 2                  | about 11                | about 1           |
+| `check --definition`                       | the definition below             | about 18                 | about 33                | about 2           |
+| `decoy --overlap`                          | the definition below             | about 18                 | about 43                | about 3           |
+| `decoy --entrapment-copies 1`              | trypsin                          | about 20                 | about 79                | about 7           |
 | `space`                                    | the definition below             | about 23                 | about 107               | about 10          |
 
 - The inputs have one line per protein, as the generator writes them by default. Bytes per residue is the extra peak, in bytes, divided by the 9 million extra residues.
-- The line layout changes the cost. The 10-million-residue protein wrapped at 60 columns (`make_proteins.py ... 60`) peaks at about 18 MiB for `digest --format count, semi` and at about 11 MiB for `check`, against about 28 and about 21 MiB on one line.
-- One protein of 10 million residues goes past the figures `--help` states: `decoy --entrapment-copies 1` peaks at about 88 MiB against its 55 MiB, and `space` at about 107 MiB against 40 MB.
+- The line layout does not change the cost: the 10-million-residue protein wrapped at 60 columns (`make_proteins.py ... 60`) peaks as it does on one line, at about 18 MiB for `digest --format count, semi` and at about 11 MiB for `check`.
+- One protein of 10 million residues goes past the figures `--help` states: `decoy --entrapment-copies 1` peaks at about 79 MiB against its 55 MiB, and `space` at about 107 MiB against 40 MB.
+- A long header costs the same way: a record whose header is 50 MB takes `check` to about 97 MiB, about 2 bytes per header byte.
+- With no length maximum, `check --definition` and `decoy --overlap` count peptides by length up to the longest one counted, 8 bytes per residue of it on each side. One protein of 10 million residues with no K or R, under trypsin with lengths from 1 and no maximum, takes `check --definition` to about 88 MiB and `decoy --overlap`, which counts its decoys too, to about 184 MiB.
 
 ### A crowded peptide mass
 
-`space --help` names three cases that take more memory. The first: a single exact mass, the same mass to the last decimal, that occurs more often than a slice holds gets a slice of its own. A slice is one range of peptide masses that `space` builds at a time, in at most 16 MiB. The help's example is Swiss-Prot's single residue K at default lengths (lengths from 1, with no maximum), which the help says occurs 1.5 million times and takes about 90 MB.
+`space --help` names three cases that take more memory. The first: a single exact mass, the same mass to the last decimal, that occurs more often than a slice holds gets a slice of its own. A slice is one range of peptide masses that `space` builds at a time, in at most 16 MiB. The help's example is Swiss-Prot's single residue K at default lengths (lengths from 1, with no maximum), which the help says occurs 1.5 million times and takes about 64 MB.
 
-The second and third: a mass that occurs more than 1,572,864 times is sorted on scratch in a pass of its own, and a mass with more than 131,072 [modified forms](Modifications-and-Masses) is built again on scratch one peptide at a time. The help gives about 25 MB more for each of those two while their entries are written. This page does not reproduce the 90 MB figure.
+The second and third: a mass that occurs more than 1,572,864 times is sorted on scratch in a pass of its own, and a mass with more than 131,072 [modified forms](Modifications-and-Masses) is built again on scratch one peptide at a time. The help gives under 25 MB more for each of those two while their entries are written. One protein of 40 M residues and a K, with `[Oxidation]@M` at up to five (658,008 forms of the mass with five), peaks at about 27 MiB writing its table, against about 15 MiB at up to four, under that threshold: the large group costs about 12 MiB. On Swiss-Prot, `space --digest trypsin --format count` peaks at about 61 MiB.
 
 A synthetic protein of 2 million K residues is in the second case, since its K peptide occurs more than 1,572,864 times. Written on lines of 60 columns, with `--digest trypsin` at default lengths, `space --format count` peaks at about 46 MiB. With `--length 2:`, which leaves out the single K, the protein has no peptides at all (occurrences=0), and it peaks at about 35 MiB. The K peptides cost about 10 MiB here, less than the help's 25 MB.

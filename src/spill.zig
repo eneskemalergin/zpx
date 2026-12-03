@@ -1302,7 +1302,8 @@ const Shelf = struct {
     fills: []u32,
     used: u32 = 0,
     bytes: []u64,
-    segments: []std.ArrayList(Segment),
+    header: []u8,
+    flushes: std.ArrayList(u64) = .empty,
     gathered: [][]const u8,
     run: ?RunWriter = null,
     run_id: ?u32 = null,
@@ -1310,7 +1311,6 @@ const Shelf = struct {
     scratch_written: u64 = 0,
     writing: bool = true,
 
-    const Segment = struct { offset: u64, len: u64 };
     const NONE = std.math.maxInt(u32);
 
     fn init(allocator: std.mem.Allocator, scratch: *Scratch, shift: u6, bits: u4, pool_bytes: usize) Error!Shelf {
@@ -1327,30 +1327,29 @@ const Shelf = struct {
             .tails = &.{},
             .fills = &.{},
             .bytes = &.{},
-            .segments = &.{},
+            .header = &.{},
             .gathered = &.{},
         };
         errdefer self.deinit();
         self.pool = try allocator.alloc(u8, chunks * TALLY_CHUNK);
         self.next = try allocator.alloc(u32, chunks);
-        self.gathered = try allocator.alloc([]const u8, chunks);
+        self.gathered = try allocator.alloc([]const u8, chunks + 1);
         self.heads = try allocator.alloc(u32, parts);
         self.tails = try allocator.alloc(u32, parts);
         self.fills = try allocator.alloc(u32, parts);
         self.bytes = try allocator.alloc(u64, parts);
-        self.segments = try allocator.alloc(std.ArrayList(Segment), parts);
+        self.header = try allocator.alloc(u8, headerLen(parts));
         @memset(self.heads, NONE);
         @memset(self.tails, NONE);
         @memset(self.bytes, 0);
-        @memset(self.segments, .empty);
         return self;
     }
 
     fn deinit(self: *Shelf) void {
         if (self.run) |*run| run.abandon();
         if (self.run_id) |id| self.scratch.freeRun(id);
-        for (self.segments) |*list| list.deinit(self.allocator);
-        self.allocator.free(self.segments);
+        self.flushes.deinit(self.allocator);
+        self.allocator.free(self.header);
         self.allocator.free(self.bytes);
         self.allocator.free(self.fills);
         self.allocator.free(self.tails);
@@ -1358,6 +1357,10 @@ const Shelf = struct {
         self.allocator.free(self.gathered);
         self.allocator.free(self.next);
         self.allocator.free(self.pool);
+    }
+
+    fn headerLen(parts: usize) usize {
+        return (parts + 1) * @sizeOf(u32);
     }
 
     fn of(self: *const Shelf, hash: u64) usize {
@@ -1395,21 +1398,24 @@ const Shelf = struct {
             self.run = try RunWriter.open(self.scratch, &.{});
             self.run_id = self.run.?.id;
         }
-        var count: usize = 0;
+        try self.flushes.append(self.allocator, self.written);
+        var count: usize = 1;
+        var len: u32 = 0;
         for (0..self.parts) |part| {
+            std.mem.writeInt(u32, self.header[part * @sizeOf(u32) ..][0..@sizeOf(u32)], len, .little);
             var chunk = self.heads[part];
-            var len: u64 = 0;
             while (chunk != NONE) : (chunk = self.next[chunk]) {
-                const fill: usize = if (chunk == self.tails[part]) self.fills[part] else TALLY_CHUNK;
+                const fill: u32 = if (chunk == self.tails[part]) self.fills[part] else TALLY_CHUNK;
                 self.gathered[count] = self.pool[@as(usize, chunk) * TALLY_CHUNK ..][0..fill];
                 count += 1;
                 len += fill;
             }
-            if (len > 0) try self.segments[part].append(self.allocator, .{ .offset = self.written, .len = len });
-            self.written += len;
             self.heads[part] = NONE;
             self.tails[part] = NONE;
         }
+        std.mem.writeInt(u32, self.header[self.parts * @sizeOf(u32) ..][0..@sizeOf(u32)], len, .little);
+        self.gathered[0] = self.header;
+        self.written += self.header.len + len;
         const run = &self.run.?;
         run.writer().writeVecAll(self.gathered[0..count]) catch return run.failed();
         self.scratch.written += self.written - self.scratch_written;
@@ -1428,10 +1434,12 @@ const Shelf = struct {
         }
         self.allocator.free(self.pool);
         self.pool = &.{};
+        self.allocator.free(self.header);
+        self.header = &.{};
     }
 
     fn reader(self: *const Shelf, part: usize, buffer: []u8) Error!ShelfReader {
-        var result = ShelfReader{ .shelf = self, .segments = self.segments[part].items, .buffer = buffer };
+        var result = ShelfReader{ .shelf = self, .part = part, .buffer = buffer };
         const id = self.run_id orelse return result;
         if (self.scratch.place == .memory) {
             result.memory = self.scratch.memory_runs.items[id].items;
@@ -1445,11 +1453,13 @@ const Shelf = struct {
 
 const ShelfReader = struct {
     shelf: *const Shelf,
-    segments: []const Shelf.Segment,
+    part: usize,
     buffer: []u8,
     file: ?std.Io.File = null,
     memory: []const u8 = &.{},
-    segment: usize = 0,
+    flush: usize = 0,
+    segment_offset: u64 = 0,
+    segment_len: u64 = 0,
     within: u64 = 0,
     start: usize = 0,
     end: usize = 0,
@@ -1489,23 +1499,34 @@ const ShelfReader = struct {
     }
 
     fn load(self: *ShelfReader) Error!void {
-        const scratch = self.shelf.scratch;
-        if (self.segment == self.segments.len) return scratch.fail(error.EndOfStream);
-        const segment = self.segments[self.segment];
-        const n: usize = @intCast(@min(segment.len - self.within, self.buffer.len - self.end));
-        const offset = segment.offset + self.within;
-        const into = self.buffer[self.end..][0..n];
-        if (self.file) |file| {
-            const got = file.readPositionalAll(scratch.io, into, offset) catch |err| return scratch.fail(err);
-            if (got != n) return scratch.fail(error.EndOfStream);
-        } else {
-            @memcpy(into, self.memory[@intCast(offset)..][0..n]);
+        const shelf = self.shelf;
+        while (self.within == self.segment_len) {
+            if (self.flush == shelf.flushes.items.len) return shelf.scratch.fail(error.EndOfStream);
+            const base = shelf.flushes.items[self.flush];
+            self.flush += 1;
+            var bounds: [2 * @sizeOf(u32)]u8 = undefined;
+            try self.readAt(&bounds, base + self.part * @sizeOf(u32));
+            const start = std.mem.readInt(u32, bounds[0..4], .little);
+            const end = std.mem.readInt(u32, bounds[4..8], .little);
+            if (end < start) return shelf.scratch.fail(error.InvalidRecord);
+            self.segment_offset = base + Shelf.headerLen(shelf.parts) + start;
+            self.segment_len = end - start;
+            self.within = 0;
         }
+        const n: usize = @intCast(@min(self.segment_len - self.within, self.buffer.len - self.end));
+        try self.readAt(self.buffer[self.end..][0..n], self.segment_offset + self.within);
         self.end += n;
         self.within += n;
-        if (self.within == segment.len) {
-            self.segment += 1;
-            self.within = 0;
+    }
+
+    fn readAt(self: *ShelfReader, into: []u8, offset: u64) Error!void {
+        const scratch = self.shelf.scratch;
+        if (self.file) |file| {
+            const got = file.readPositionalAll(scratch.io, into, offset) catch |err| return scratch.fail(err);
+            if (got != into.len) return scratch.fail(error.EndOfStream);
+        } else {
+            if (offset > self.memory.len or into.len > self.memory.len - offset) return scratch.fail(error.InvalidRecord);
+            @memcpy(into, self.memory[@intCast(offset)..][0..into.len]);
         }
     }
 };
