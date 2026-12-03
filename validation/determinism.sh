@@ -4,8 +4,7 @@
 # reads the input from standard input; a `file` case compares the files it
 # writes. Every run must also leave stderr empty,
 # which is where the Debug build's allocator reports, at exit, each allocation
-# the job did not free. zpx leaves through `exit` when a job fails, before
-# that report, so the leak check covers the runs that succeed.
+# the job did not free.
 stage_determinism() {
     local tier spec name traits args
     local -a base run

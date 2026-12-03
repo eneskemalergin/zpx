@@ -1893,14 +1893,16 @@ fn takeVarint(in: *std.Io.Reader) std.Io.Reader.TakeLeb128Error!u32 {
     const buffered = in.buffered();
     if (buffered.len >= 5) {
         var value: u32 = 0;
-        for (buffered[0..5], 0..) |byte, index| {
+        for (buffered[0..4], 0..) |byte, index| {
             value |= @as(u32, byte & 0x7f) << @intCast(7 * index);
             if (byte < 0x80) {
                 in.toss(index + 1);
                 return value;
             }
         }
-        return error.Overflow;
+        if (buffered[4] > 0x0f) return error.Overflow;
+        in.toss(5);
+        return value | @as(u32, buffered[4]) << 28;
     }
     return in.takeLeb128(u32);
 }
@@ -2576,6 +2578,24 @@ test "[unit] - [spill]: groups hand out the records of one compared key, passing
     try std.testing.expectEqualStrings("AC", groups.key.items);
     try std.testing.expectEqualStrings("0", (try groups.next()).?.value);
     try std.testing.expect(!try groups.nextGroup());
+}
+
+test "[edge] - [spill]: a length past 32 bits is refused whether its bytes are buffered or not" {
+    const cases = [_]struct { bytes: [5]u8, value: ?u32 }{
+        .{ .bytes = .{ 0xff, 0xff, 0xff, 0xff, 0x0f }, .value = std.math.maxInt(u32) },
+        .{ .bytes = .{ 0xff, 0xff, 0xff, 0xff, 0x10 }, .value = null },
+        .{ .bytes = .{ 0x80, 0x80, 0x80, 0x80, 0x7f }, .value = null },
+        .{ .bytes = .{ 0x81, 0x80, 0x80, 0x80, 0x01 }, .value = 1 | 1 << 28 },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |buffered| {
+        var source = std.Io.Reader.fixed(&case.bytes);
+        var small: [2]u8 = undefined;
+        var through = source.limited(.unlimited, &small);
+        const in = if (buffered) &source else &through.interface;
+        if (case.value) |value| {
+            try std.testing.expectEqual(value, try takeVarint(in));
+        } else try std.testing.expectError(error.Overflow, takeVarint(in));
+    };
 }
 
 test "[unit] - [spill]: records that fit one buffer make no directory, and a spilled sort removes its directory" {

@@ -2056,6 +2056,80 @@ test "[fuzz] - [search space]: any small database and declarations build the spa
     });
 }
 
+test "[fuzz] - [space file]: any bytes changed in a space file open, read, and verify, or are refused with a named error, never read out of bounds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1, .modifications = &OXIDATION, .max_variable = 1 }, null);
+    var text: std.ArrayList(u8) = .empty;
+    var prng = std.Random.DefaultPrng.init(0xf11e);
+    for (0..3) |record| {
+        try text.print(allocator, ">r{d} protein {d}\n", .{ record, record });
+        for (0..150) |_| try text.append(allocator, "ACDEFGHIKLMNPQRSTVWY"[prng.random().uintLessThan(usize, 20)]);
+        try text.append(allocator, '\n');
+    }
+    const inputs = [_]Input{.{ .role = .target, .text = text.items }};
+    fuzz_space_file = try spaceFile(allocator, &settings, &inputs, null);
+    defer fuzz_space_file = null;
+    try fuzz.run(fuzzSpaceFile, &.{
+        &.{"\x00\x10\x00\x00\x01"},
+        &.{"\x00\x80\x00\x00\xff"},
+        &.{"\x01\x00\x00\x00\x7f\x02\x04\x00\x00\x00"},
+        &.{"\x03\x08\x00\x00\xff\x05\x00\x00\x00\x80"},
+        &.{"\x07\x01\x00\x00\x00\x09\x02\x00\x00\xff\x0b\x00\x00\x00\x01"},
+    });
+}
+
+var fuzz_space_file: ?[]align(zpx_mzpithos.SMALL_ALIGN) const u8 = null;
+
+fn fuzzSpaceFile(_: void, smith: *std.testing.Smith) !void {
+    const allocator = std.testing.allocator;
+    const good = fuzz_space_file.?;
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    const frame = try zpx_mzpithos.open(allocator, good, &diagnostic);
+    const bytes = try allocator.alignedAlloc(u8, .fromByteUnits(zpx_mzpithos.SMALL_ALIGN), good.len);
+    defer allocator.free(bytes);
+    @memcpy(bytes, good);
+    var edits: [fuzz.MAX_PART]u8 = undefined;
+    const list = edits[0..smith.slice(&edits)];
+    var at: usize = 0;
+    while (at + 5 <= list.len) : (at += 5) {
+        const region = list[at] % (frame.section_count + 1);
+        const start: usize, const len: usize = if (region == 0) .{ 0, zpx_mzpithos.HEADER_BYTES + frame.section_count * zpx_mzpithos.ENTRY_BYTES } else blk: {
+            const entry = frame.entry(region - 1);
+            break :blk .{ @intCast(entry.offset), @intCast(entry.length) };
+        };
+        if (len == 0) continue;
+        bytes[start + std.mem.readInt(u24, list[at + 1 ..][0..3], .little) % len] = list[at + 4];
+    }
+    var reader = space.FileReader.open(allocator, bytes, &diagnostic) catch return;
+    defer reader.deinit();
+    readSpaceFile(allocator, &reader) catch {};
+    reader.verify() catch {};
+}
+
+fn readSpaceFile(allocator: std.mem.Allocator, reader: *space.FileReader) !void {
+    const decoys = try allocator.alloc(u8, reader.decoyBound());
+    defer allocator.free(decoys);
+    for (0..reader.rowCount()) |index| {
+        _ = reader.row(index) catch continue;
+        _ = reader.rowResidues(index) catch continue;
+        _ = reader.decoyResiduesAt(index, decoys) catch continue;
+        var each = reader.occurrencesAt(index) catch continue;
+        while (each.next() catch null) |_| {}
+    }
+    for (0..reader.record_roles.len) |index| _ = reader.record(index) catch continue;
+    const range = reader.massRange() orelse return;
+    var candidates = space.FileCandidates.init(reader, range.low, range.high, decoys);
+    while (candidates.next() catch null) |_| {}
+    var forms = try space.FilePeptidoforms.init(allocator, std.testing.io, reader, range.low, range.high);
+    defer forms.deinit();
+    while (forms.next() catch null) |_| {}
+    var entries = try space.FileEntries.init(allocator, std.testing.io, reader, .{ .start = 0, .end = reader.rowCount() });
+    defer entries.deinit();
+    while (entries.next() catch null) |_| {}
+}
+
 var fuzz_memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 
 fn fuzzSpace(_: void, smith: *std.testing.Smith) !void {

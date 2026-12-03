@@ -3,10 +3,10 @@
 # that is empty, malformed, oddly laid out, or holds bytes a reader must
 # refuse. On none may a job crash or trap. It either succeeds, `check` also
 # with status 3 for malformed records, and then leaves stderr empty, so
-# nothing leaked; or it refuses with status 1 or 2 and one diagnostic. A
-# diagnostic holding the bytes the Debug allocator writes over freed memory
-# (0xaa) read something already freed. No run may leave its scratch
-# directory behind.
+# nothing leaked; or it refuses with status 1 or 2, one diagnostic, and no
+# leak report. A diagnostic holding the bytes the Debug allocator writes over
+# freed memory (0xaa) read something already freed. No run may leave its
+# scratch directory behind.
 edge_verdict() { # job status
     local first
     first="$(head -n 1 -- "$CASE_WORK/err")"
@@ -15,7 +15,8 @@ edge_verdict() { # job status
         3) [[ "$1" == check* ]] || { printf 'exits 3, which only check may'; return; }
            [[ ! -s "$CASE_WORK/err" ]] || { printf 'exits 3 and writes to stderr: %s' "$(head -c 200 -- "$CASE_WORK/err")"; return; } ;;
         1 | 2) [[ "$first" == 'zpx: '* ]] || { printf 'exits %s without a diagnostic: %s' "$2" "$(head -c 200 -- "$CASE_WORK/err")"; return; }
-           ! grep -q 'xaa\\xaa\\xaa\\xaa' -- "$CASE_WORK/err" || { printf 'its diagnostic reads freed memory: %s' "$first"; return; } ;;
+           ! grep -q 'xaa\\xaa\\xaa\\xaa' -- "$CASE_WORK/err" || { printf 'its diagnostic reads freed memory: %s' "$first"; return; }
+           ! grep -q 'leaked' -- "$CASE_WORK/err" || { printf 'refuses and leaks: %s' "$(grep -m 1 'leaked' -- "$CASE_WORK/err")"; return; } ;;
         *) printf 'exits %s: %s' "$2" "$(head -c 300 -- "$CASE_WORK/err" | tr '\n' '|')"; return ;;
     esac
     ! scratch_left || printf 'leaves scratch under %s' "$TMPDIR"

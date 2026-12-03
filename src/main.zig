@@ -4,8 +4,9 @@
 //! - Main: the executable's root. It makes buffered writers for standard output (64 KiB, written
 //!   at the file's current offset) and standard error, calls `cli.run` with the arguments,
 //!   `TMPDIR`, and where the output's writer keeps the system's cause of a failed write, flushes,
-//!   and exits with the status `run` gives: 0 success, 1 failure, 2 usage error, 3 when `check`
-//!   logs a problem, 141 when the reader closes standard output early.
+//!   and returns the status `run` gives: 0 success, 1 failure, 2 usage error, 3 when `check` logs
+//!   a problem, 141 when the reader closes standard output early. Returning, never exiting, lets
+//!   the Debug build's allocator report a leak on every path, a failed job's included.
 //! - Command line (`cli`): `run` takes the scratch parent from `TMPDIR` (`/var/tmp` when it is
 //!   unset or empty), runs the command the first argument names, and prints the failure a job
 //!   stopped on as its line; the library's catalog (`zpx.failure`) gives each error its text and
@@ -30,7 +31,7 @@ const Failure = zpx.failure.Failure;
 
 // --- Main ---
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 0) return error.MissingExecutableArgument;
 
@@ -42,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
 
     var exit_code = cli.run(init.gpa, init.io, args[1..], init.environ_map.get("TMPDIR"), &stdout_writer.interface, &stdout_writer.err, &stderr_writer.interface);
     const flushed = if (stdout_writer.interface.flush()) true else |_| false;
-    if (stdout_writer.err) |err| if (err == error.BrokenPipe) std.process.exit(@intFromEnum(cli.Status.closed));
+    if (stdout_writer.err) |err| if (err == error.BrokenPipe) return @intFromEnum(cli.Status.closed);
     if (!flushed) {
         if (exit_code == .success) {
             (Failure{ .cause = stdout_writer.err }).write(error.WriteFailed, &stderr_writer.interface) catch {};
@@ -53,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
         exit_code = .failure;
     };
 
-    if (exit_code != .success) std.process.exit(@intFromEnum(exit_code));
+    return @intFromEnum(exit_code);
 }
 
 // --- Command line ---

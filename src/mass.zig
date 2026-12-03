@@ -144,13 +144,16 @@ pub const Residues = struct {
     };
 
     pub inline fn of(self: *const Residues, letter: u8) Mass {
-        return self.masses[letter -% 'A'];
+        const index = letter -% 'A';
+        return if (index < self.masses.len) self.masses[index] else 0;
     }
 
     pub fn shift(self: *Residues, letter: u8, delta: Delta) error{ResidueWithoutMass}!void {
-        const shifted = @as(i128, self.masses[letter - 'A']) + delta;
+        const index = letter -% 'A';
+        if (index >= self.masses.len) return error.ResidueWithoutMass;
+        const shifted = @as(i128, self.masses[index]) + delta;
         if (shifted <= 0) return error.ResidueWithoutMass;
-        self.masses[letter - 'A'] = @intCast(shifted);
+        self.masses[index] = @intCast(shifted);
     }
 };
 
@@ -424,6 +427,17 @@ test "[property] - [mass]: a shift refuses zero or less and leaves the table unc
     try std.testing.expectError(error.ResidueWithoutMass, exact.shift('G', -glycine));
     try exact.shift('G', 1 - glycine);
     try std.testing.expectEqual(@as(Mass, 1), exact.of('G'));
+}
+
+test "[edge] - [mass]: a byte outside A to Z has no mass and takes no shift" {
+    var table = Residues.standard();
+    for (0..256) |byte| {
+        const letter: u8 = @intCast(byte);
+        if (letter >= 'A' and letter <= 'Z') continue;
+        try std.testing.expectEqual(@as(Mass, 0), table.of(letter));
+        try std.testing.expectError(error.ResidueWithoutMass, table.shift(letter, 1));
+    }
+    try std.testing.expectEqual(Residues.standard(), table);
 }
 
 test "[unit] - [mass]: decimal daltons parse exactly" {
