@@ -1545,6 +1545,34 @@ test "[property] - [mass spans]: spans, counts, and forEach match the reference 
     }
 }
 
+test "[edge] - [definition file]: counts past 2^63 - 1 are written as 2^63 - 1, which reads back and selects the same spans" {
+    const allocator = std.testing.allocator;
+    const huge = std.math.maxInt(usize);
+    for ([_]definition.Length{ .{ .min = 1, .max = huge }, .{ .min = 1 << 63, .max = huge }, .{ .min = 2, .max = null } }) |length| {
+        const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = huge, .length = length }, null);
+        var text: std.Io.Writer.Allocating = .init(allocator);
+        defer text.deinit();
+        try definition.write(&set, &text.writer);
+        var parsed = try definition.parse(allocator, text.written(), null);
+        defer parsed.deinit();
+        var again: std.Io.Writer.Allocating = .init(allocator);
+        defer again.deinit();
+        try definition.write(&parsed, &again.writer);
+        try std.testing.expectEqualStrings(text.written(), again.written());
+        const sequence = "MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCPFEDHVK";
+        var expected = digest.Spans.init(allocator, &set, .all);
+        defer expected.deinit();
+        var actual = digest.Spans.init(allocator, &parsed, .all);
+        defer actual.deinit();
+        try expected.prepare(sequence);
+        try actual.prepare(sequence);
+        var want = expected.cursor();
+        var got = actual.cursor();
+        while (want.next()) |window| try std.testing.expectEqual(window, got.next().?);
+        try std.testing.expectEqual(null, got.next());
+    }
+}
+
 test "[fuzz] - [definition file]: any document parses to a set whose text reads back and whose spans keep its bounds, or is refused" {
     try fuzz.run(fuzzDefinition, &.{
         &.{ @embedFile("data/digest-definition.json"), "MAKRPKDDPEKGGR" },

@@ -91,9 +91,9 @@ pub const Definition = struct {
         try jw.objectField("specificity");
         try jw.write(@tagName(self.specificity));
         try jw.objectField("missed");
-        try jw.write(if (self.specificity == .none) null else @as(?usize, self.missed));
+        try jw.write(if (self.specificity == .none) null else fileCount(self.missed));
         try jw.objectField("length");
-        try jw.write(.{ .min = self.length.min, .max = self.length.max });
+        try jw.write(.{ .min = fileCount(self.length.min), .max = if (self.length.max) |max| fileCount(max) else null });
         try jw.objectField("initiator_met");
         try jw.write(self.initiator_met);
         try jw.objectField("ambiguity");
@@ -398,14 +398,23 @@ fn fromValue(
     return result;
 }
 
+fn fileCount(count: usize) u64 {
+    return @min(count, std.math.maxInt(i64));
+}
+
 pub fn modificationMessage(err: mods.Plan.AddError) []const u8 {
     return switch (err) {
         error.InvalidModification, error.InvalidComposition => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
         error.UnknownModification => "names no Unimod record",
+        error.RepeatedPosition => "names one position twice",
+        error.InvalidCap => "a cap ^N takes 1 to 5",
+        error.InvalidDelta => "a mass delta takes at most nine decimals",
+        error.DeltaTooLarge => "a mass delta lies within 576,460,752 Da of zero",
         error.ConflictingFixedModifications => "two fixed modifications on one position",
         error.CappedFixedModification => "a fixed modification takes no cap",
         error.RepeatedModification => "declared twice",
         error.TooManyModifications => "too many modifications",
+        error.ModificationTextTooLong => "the declarations hold more than 4,096 bytes of text",
     };
 }
 

@@ -162,7 +162,7 @@ pub fn covers(listed: Site, wanted: Site) bool {
     };
 }
 
-pub const TermError = error{ InvalidModification, InvalidComposition, UnknownModification };
+pub const TermError = error{ InvalidModification, InvalidComposition, UnknownModification, InvalidDelta, DeltaTooLarge };
 
 pub const Term = struct {
     text: []const u8,
@@ -181,10 +181,27 @@ pub fn resolve(text: []const u8) TermError!Term {
         return .{ .text = text, .delta = try mass.formulaDelta(text["Formula:".len..]) };
     }
     if (text[0] == '+' or text[0] == '-') {
-        return .{ .text = text, .delta = mass.parseSignedDaltons(text) catch return error.InvalidModification };
+        const delta = mass.parseSignedDaltons(text) catch return deltaFault(text[1..]);
+        if (@abs(delta) > MAX_DELTA) return error.DeltaTooLarge;
+        return .{ .text = text, .delta = delta };
     }
     const record = byName(if (std.mem.startsWith(u8, text, "U:")) text[2..] else text) orelse return error.UnknownModification;
     return .{ .text = text, .delta = record.delta(), .record = record };
+}
+
+fn deltaFault(digits: []const u8) TermError {
+    const dot = std.mem.indexOfScalar(u8, digits, '.');
+    const whole = digits[0 .. dot orelse digits.len];
+    const fraction = if (dot) |at| digits[at + 1 ..] else "";
+    if (!allDigits(whole) or dot != null and !allDigits(fraction)) return error.InvalidModification;
+    if (fraction.len > 9) return error.InvalidDelta;
+    return error.DeltaTooLarge;
+}
+
+fn allDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| if (byte < '0' or byte > '9') return false;
+    return true;
 }
 
 pub const MassMatches = struct {
@@ -334,7 +351,7 @@ fn sameEnd(position: Position) [2]Position {
     return if (position.isN()) .{ .n_term, .protein_n_term } else .{ .c_term, .protein_c_term };
 }
 
-pub const DeclarationError = TermError;
+pub const DeclarationError = TermError || error{ RepeatedPosition, InvalidCap };
 
 pub const Declaration = struct {
     term: Term,
@@ -371,7 +388,7 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     var rest = text[close + 2 ..];
     if (std.mem.lastIndexOfScalar(u8, rest, '^')) |caret| {
         const cap = decimal(u8, rest[caret + 1 ..]) orelse return error.InvalidModification;
-        if (cap == 0 or cap > MAX_VARIABLE_LIMIT) return error.InvalidModification;
+        if (cap == 0 or cap > MAX_VARIABLE_LIMIT) return error.InvalidCap;
         declaration.cap = cap;
         rest = rest[0..caret];
     }
@@ -380,7 +397,7 @@ pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     while (positions.next()) |position| {
         const target = try parsePosition(position);
         for (declaration.sites()) |seen| {
-            if (seen.position == target.position and seen.residue == target.residue) return error.InvalidModification;
+            if (seen.position == target.position and seen.residue == target.residue) return error.RepeatedPosition;
         }
         declaration.site_buffer[declaration.site_count] = target;
         declaration.site_count += 1;
@@ -486,12 +503,13 @@ pub const Plan = struct {
         ConflictingFixedModifications,
         RepeatedModification,
         TooManyModifications,
+        ModificationTextTooLong,
         CappedFixedModification,
     };
 
     pub fn add(self: *Plan, kind: Kind, text: []const u8) AddError!void {
         const declaration = try parseDeclaration(text);
-        if (@abs(declaration.term.delta) > MAX_DELTA) return error.InvalidModification;
+        if (@abs(declaration.term.delta) > MAX_DELTA) return error.DeltaTooLarge;
         if (kind == .fixed and declaration.cap != null) return error.CappedFixedModification;
         const same_kind = if (kind == .fixed) self.entries[MAX_DECLARATIONS..][0..self.fixed_count] else self.entries[0..self.variable_count];
         for (same_kind) |entry| {
@@ -501,7 +519,7 @@ pub const Plan = struct {
             if (self.alreadyOn(declaration.term, target)) return error.RepeatedModification;
         }
         if (self.declaration_count == self.declarations.len) return error.TooManyModifications;
-        if (self.text.len - self.text_len < text.len) return error.TooManyModifications;
+        if (self.text.len - self.text_len < text.len) return error.ModificationTextTooLong;
         var next = self.*;
         const term_start: u16 = next.text_len + 1;
         @memcpy(next.text[next.text_len..][0..text.len], text);
@@ -1956,14 +1974,18 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     for (unknown) |text| try std.testing.expectError(error.UnknownModification, parseDeclaration(text));
     const invalid = [_][]const u8{
         "",                  "Oxidation@M",        "[Oxidation]",     "[Oxidation]@",       "[Oxidation]M",
-        "[Oxidation]@m",     "[Oxidation]@X",      "[Oxidation]@B",   "[Oxidation]@MM",     "[Oxidation]@M,M",
+        "[Oxidation]@m",     "[Oxidation]@X",      "[Oxidation]@B",   "[Oxidation]@MM",     "[+1.2.3]@M",
         "[Oxidation]@M,",    "[]@M",               "[+1e3]@M",        "[Oxidation]@n-term", "[Acetyl]@N-term:",
-        "[Acetyl]@N-term:X", "[Acetyl]@Protein-N", "[Oxidation@M",    "[[Oxidation]@M",     "[Oxidation]@M^0",
-        "[Oxidation]@M^6",   "[Oxidation]@M^",     "[Oxidation]@M^x", "[Oxidation]@M^+1",   "[Oxidation]@^1",
-        "[Oxidation]@M^1^1", "[Oxidation]@M^0_2",
+        "[Acetyl]@N-term:X", "[Acetyl]@Protein-N", "[Oxidation@M",    "[[Oxidation]@M",     "[+]@M",
+        "[+.5]@M",           "[Oxidation]@M^",     "[Oxidation]@M^x", "[Oxidation]@M^+1",   "[Oxidation]@^1",
+        "[Oxidation]@M^1^1", "[Oxidation]@M^0_2",  "[+1.]@M",
     };
     for (invalid) |text| try std.testing.expectError(error.InvalidModification, parseDeclaration(text));
     try std.testing.expectError(error.InvalidComposition, parseDeclaration("[Formula:Xx]@M"));
+    for ([_][]const u8{ "[Oxidation]@M,M", "[Acetyl]@N-term,K,N-term" }) |text| try std.testing.expectError(error.RepeatedPosition, parseDeclaration(text));
+    for ([_][]const u8{ "[Oxidation]@M^0", "[Oxidation]@M^6", "[Oxidation]@M^255" }) |text| try std.testing.expectError(error.InvalidCap, parseDeclaration(text));
+    for ([_][]const u8{ "[+1.0000000001]@M", "[-0.0000000000]@M" }) |text| try std.testing.expectError(error.InvalidDelta, parseDeclaration(text));
+    for ([_][]const u8{ "[+576460753]@M", "[-9999999999]@M", "[+99999999999999999999.5]@M" }) |text| try std.testing.expectError(error.DeltaTooLarge, parseDeclaration(text));
 }
 
 test "[edge] - [declarations]: one declaration lists every position the grammar allows, each once" {
@@ -1983,7 +2005,7 @@ test "[edge] - [declarations]: one declaration lists every position the grammar 
     var plan = Plan{};
     try plan.add(.variable, every);
     var repeated: [2048]u8 = undefined;
-    try std.testing.expectError(error.InvalidModification, parseDeclaration(try std.fmt.bufPrint(&repeated, "{s},Protein-C-term:Y", .{every})));
+    try std.testing.expectError(error.RepeatedPosition, parseDeclaration(try std.fmt.bufPrint(&repeated, "{s},Protein-C-term:Y", .{every})));
 }
 
 test "[failure] - [counting]: the prefix-sum counter is made only for plans it counts exactly" {
@@ -2008,8 +2030,28 @@ test "[edge] - [plans]: a modification's delta is refused past a sixteenth of th
     const largest = MAX_DELTA / mass.PER_DALTON;
     try plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@M", .{largest}));
     try plan.add(.variable, try std.fmt.bufPrint(&text, "[-{d}]@W", .{largest}));
-    try std.testing.expectError(error.InvalidModification, plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@S", .{largest + 1})));
-    try std.testing.expectError(error.InvalidModification, plan.add(.fixed, try std.fmt.bufPrint(&text, "[-{d}]@C", .{largest + 1})));
+    try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@S", .{largest + 1})));
+    try std.testing.expectError(error.DeltaTooLarge, plan.add(.fixed, try std.fmt.bufPrint(&text, "[-{d}]@C", .{largest + 1})));
+    var formula: [64]u8 = undefined;
+    try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, try std.fmt.bufPrint(&formula, "[Formula:C{d}]@S", .{largest / 12 + 1})));
+}
+
+test "[edge] - [plans]: declarations past the plan's text are refused as text, not as a count" {
+    var plan = Plan{};
+    var text: [600]u8 = undefined;
+    var added: usize = 0;
+    while (true) : (added += 1) {
+        var fill: std.Io.Writer = .fixed(&text);
+        try fill.print("[Formula:C{d}", .{added + 1});
+        for (0..120) |_| try fill.writeAll("H1");
+        try fill.writeAll("]@S");
+        plan.add(.variable, fill.buffered()) catch |err| {
+            try std.testing.expectEqual(error.ModificationTextTooLong, err);
+            break;
+        };
+    }
+    try std.testing.expect(added < MAX_DECLARATIONS);
+    try std.testing.expectEqual(@as(u8, @intCast(added)), plan.variable_count);
 }
 
 test "[unit] - [plans]: queries give each site's modifications and each id's term, delta, cap, and record" {

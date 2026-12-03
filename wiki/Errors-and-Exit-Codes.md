@@ -343,7 +343,7 @@ zpx: settings error: I and L weigh differently after the fixed modifications [se
 $ zpx space example.fasta --digest trypsin --identity loose
 zpx: --identity loose: settings error: expected exact or il [settings.choice]
 $ zpx space example.fasta --digest trypsin --decoys reverse
-zpx: --decoys reverse: settings error: expected enzyme-reverse or none [settings.choice]
+zpx: --decoys reverse: settings error: expected enzyme-reverse, both-ends-reverse, or none [settings.choice]
 $ zpx decoy example.fasta --method bogus
 zpx: --method bogus: settings error: expected reverse, reverse-switch, pseudo-reverse, or shuffle [settings.choice]
 $ zpx decoy example.fasta --method reverse-switch --digest formic-acid
@@ -382,7 +382,7 @@ zpx: bad-definition.json:1:31: settings error: "lenght": unknown field [settings
 
 ### `settings.choice`
 
-Status 2. An option that takes one of a list of words got another. WHERE gives the option and its value, and WHAT lists the words it takes. These options take a list: `--format`, `--specificity`, `--ambiguity`, `--method`, `--decoys`, `--order`, `--tagged`, `--identity`, `--contaminant-decoys`, and `--combinations`. `--format` takes `tsv`, `fasta`, `count`, or `forms` in `digest`, `tsv`, `count`, or `plan` in `space`, and `tsv` or `count` in `rules --compare`.
+Status 2. An option that takes one of a list of words got another. WHERE gives the option and its value, and WHAT lists the words it takes. These options take a list: `--format`, `--specificity`, `--ambiguity`, `--method`, `--decoys`, `--order`, `--tagged`, `--identity`, `--contaminant-decoys`, and `--combinations`. `--format` takes `tsv`, `fasta`, `count`, or `forms` in `digest`, `tsv`, `count`, `plan`, or `mzpithos` in `space`, and `tsv` or `count` in `rules --compare`.
 
 ### `settings.number`
 
@@ -426,7 +426,7 @@ Status 2. `--missed` was given with `--specificity none`. Remove `--missed`.
 
 ### `settings.modification`
 
-Status 2. A declaration is not in the form `[TERM]@POSITIONS`, such as `[Oxidation]@M`. A name without brackets, as in `--fixed Oxidation`, is refused the same way. A declaration that is well formed can still fail on its term or its sites: see [`settings.formula`](#settingsformula), [`settings.unknown-modification`](#settingsunknown-modification), [`settings.repeated-modification`](#settingsrepeated-modification), [`settings.fixed-clash`](#settingsfixed-clash), and [`settings.fixed-cap`](#settingsfixed-cap).
+Status 2. A declaration is not in the form `[TERM]@POSITIONS`, such as `[Oxidation]@M`. A name without brackets, as in `--fixed Oxidation`, is refused the same way. A declaration in the form is refused with what is wrong in it: a position named twice, as in `[Oxidation]@M,M`; a cap outside 1 to 5, as in `^6`; a mass delta with more than nine decimals, or one past 576,460,752 Da either way. A declaration that is well formed can still fail on its term or its sites: see [`settings.formula`](#settingsformula), [`settings.unknown-modification`](#settingsunknown-modification), [`settings.repeated-modification`](#settingsrepeated-modification), [`settings.fixed-clash`](#settingsfixed-clash), and [`settings.fixed-cap`](#settingsfixed-cap).
 
 ### `settings.formula`
 
@@ -657,7 +657,7 @@ Status 1. `check` has built-in tags and takes up to 16 distinct `--tag` values i
 
 ### `limit.modifications`
 
-Status 1. A `--variable` set holds at most 32 declarations, and the 33rd is refused with this limit. The same limit applies to `--fixed` (`src/mods.zig`). A cap on a fixed declaration is a different error: [`settings.fixed-cap`](#settingsfixed-cap).
+Status 1. A `--variable` set holds at most 32 declarations, and the 33rd is refused with this limit. The same limit applies to `--fixed` (`src/mods.zig`). All the declarations' text together holds at most 4,096 bytes, and past it the message names that limit instead. A cap on a fixed declaration is a different error: [`settings.fixed-cap`](#settingsfixed-cap).
 
 ### `limit.file-size`
 

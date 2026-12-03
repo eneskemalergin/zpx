@@ -361,7 +361,7 @@ $ jq '.peptides | {target_side, decoys, collisions_exact, collisions_il, distinc
 
 - `target_side`: distinct target-side peptides: targets, contaminants, and entrapment proteins together, the generated entrapment proteins included.
 - `decoys`: distinct decoy peptides.
-- `collisions_exact`: target-side peptides that are also decoy peptides. `collisions_il` counts them reading I as L.
+- `collisions_exact`: target-side peptides that are also decoy peptides. `collisions_il` counts them reading I as L, so peptides that differ only in I and L count once.
 - `distinct_ratio`: `decoys` over `target_side`: 11 over 8 here, written 1.375000.
 - `length_distance`: the total variation distance between the two length distributions, as in [Which to use](#which-to-use).
 

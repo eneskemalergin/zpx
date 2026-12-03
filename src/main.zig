@@ -827,7 +827,12 @@ pub const rules_command = struct {
         }
         if (std.mem.eql(u8, request, "--explain")) return explain(allocator, io, args, writer, failure);
         if (std.mem.eql(u8, request, "--compare")) return compareRules(allocator, io, args, writer, failure);
-        if (request.len > 0 and request[0] == '-') return error.UnknownOption;
+        if (request.len > 0 and request[0] == '-') {
+            var suggestion: zpx.failure.Suggestion = .{ .given = request };
+            for ([_][]const u8{ "--list", "--explain", "--compare" }) |name| suggestion.consider(name);
+            failure.* = .{ .value = request, .suggestion = suggestion.best };
+            return error.UnknownOption;
+        }
         return error.UnexpectedArgument;
     }
 
@@ -875,6 +880,7 @@ pub const rules_command = struct {
         var profiles: [2]rules.Profile = undefined;
         for (&profiles, &owned) |*profile, *slot| {
             const text = args.next() orelse return error.MissingComparedRules;
+            if (text.len > 0 and text[0] == '-') return error.MissingComparedRules;
             profile.* = if (std.mem.endsWith(u8, text, ".json"))
                 try cli.loadRuleFile(allocator, io, text, slot, failure)
             else

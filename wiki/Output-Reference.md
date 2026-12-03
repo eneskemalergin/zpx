@@ -550,9 +550,9 @@ Written by `zpx check --definition` and `zpx decoy --overlap`. Every record is d
   - `decoys`: distinct peptides of every decoy: generated decoys, decoy inputs, and records passed through under `--tagged pass`.
 - **Between the sides:**
   - `collisions_exact`: target-side peptides that are also decoy peptides.
-  - `collisions_il`: the same, reading I as L.
+  - `collisions_il`: the same, reading I as L, so peptides that differ only in I and L count once.
   - `distinct_ratio`: `decoys` over `target_side`; `0` when `target_side` is `0`.
   - `length_distance`: the total variation distance between the two sides' length distributions over distinct peptides: half the sum, over lengths, of the absolute difference between each side's share of that length. It is `0` when the distributions are identical and `1` when they share no length; `0` when either side has no peptides.
 - **With entrapment**, otherwise `null`: that is, when the section holds no entrapment peptides, so an entrapment input with no peptides also gives `null`. The keys are present whenever the section is:
-  - `entrapment_known_il`: entrapment peptides, from the entrapment inputs and the generated copies, that are also target or contaminant peptides, reading I as L.
+  - `entrapment_known_il`: entrapment peptides, from the entrapment inputs and the generated copies, that are also target or contaminant peptides, reading I as L, so peptides that differ only in I and L count once.
   - `entrapment_ratio`: the entrapment peptides, from the inputs and the generated copies, that are not also target or contaminant peptides, over the distinct target and contaminant peptides, reading I as L; `0` when there are none.
