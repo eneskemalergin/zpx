@@ -194,7 +194,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - Where the set definition leaves `decoys` and `identity` null, the space makes enzyme-reverse decoys and reads I as L when it compares residues for collisions.
 - `zpx.mass.formatDaltons` writes an integer mass in nanodaltons as daltons with nine decimals.
 - The `examples/` directory holds a digest program and two space programs, one that counts a space and one that writes a space file and reads it back as an engine and a prediction stage would, each explained in its opening comment. `zig build examples` builds them and checks their output.
-- A space file the mzPithos package opened, with its kind and lineage checks, is read by passing the bytes it mapped to `space.FileReader.openMapped`; `FileReader.openPath` maps a path itself.
+- A space file the mzPithos package opened, with its kind and lineage checks, is read by passing the bytes it mapped to `space.FileReader.openMapped`; `FileReader.openPath` maps a path itself. A file of version 4, which a space past 4,294,967,295 residues or span occurrences gives, opens with `space.wide.Reader` and its iterators (`space.wide.Candidates`, `space.wide.Entries`, `space.wide.Peptidoforms`, `space.wide.Keys`), which answer as `FileReader` and its iterators do; each refuses the other's file (`error.WideSpaceFile`, `error.NarrowSpaceFile`), and code that reads both takes the reader type as a parameter.
 
 ## The modules
 

@@ -34,6 +34,7 @@ const unimod = @import("unimod.zig");
 
 pub const MAX_DECLARATIONS = 32;
 pub const MAX_VARIABLE_LIMIT = 5;
+const MAX_DELTA = std.math.maxInt(mass.Delta) / 16;
 
 const Delta = mass.Delta;
 
@@ -490,6 +491,7 @@ pub const Plan = struct {
 
     pub fn add(self: *Plan, kind: Kind, text: []const u8) AddError!void {
         const declaration = try parseDeclaration(text);
+        if (@abs(declaration.term.delta) > MAX_DELTA) return error.InvalidModification;
         if (kind == .fixed and declaration.cap != null) return error.CappedFixedModification;
         const same_kind = if (kind == .fixed) self.entries[MAX_DECLARATIONS..][0..self.fixed_count] else self.entries[0..self.variable_count];
         for (same_kind) |entry| {
@@ -1069,7 +1071,8 @@ pub const Placer = struct {
             const index = letter -% 'A';
             if (index >= 26) continue;
             if (anywhere[index] != 0) {
-                try self.positions.append(self.allocator, @intCast(position));
+                if (self.positions.items.len == self.positions.capacity) try self.positions.ensureUnusedCapacity(self.allocator, 1);
+                self.positions.appendAssumeCapacity(@intCast(position));
                 found += 1;
             }
         }
@@ -1081,7 +1084,10 @@ pub const Placer = struct {
         for (sequence, self.fixed_prefix.items[0..sequence.len], 0..) |letter, *slot, position| {
             slot.* = @intCast(self.fixed_positions.items.len);
             const index = letter -% 'A';
-            if (index < 26 and fixed[index] != 0) try self.fixed_positions.append(self.allocator, @intCast(position));
+            if (index < 26 and fixed[index] != 0) {
+                if (self.fixed_positions.items.len == self.fixed_positions.capacity) try self.fixed_positions.ensureUnusedCapacity(self.allocator, 1);
+                self.fixed_positions.appendAssumeCapacity(@intCast(position));
+            }
         }
         self.fixed_prefix.items[sequence.len] = @intCast(self.fixed_positions.items.len);
     }
@@ -1994,6 +2000,16 @@ test "[failure] - [counting]: the prefix-sum counter is made only for plans it c
     try light.finish(1, false);
     try std.testing.expect(Counter.init(std.testing.allocator, &light, 1) == null);
     try std.testing.expect(Counter.init(std.testing.allocator, &light, 10) != null);
+}
+
+test "[edge] - [plans]: a modification's delta is refused past a sixteenth of the delta range, so no placement's sum overflows" {
+    var plan = Plan{};
+    var text: [64]u8 = undefined;
+    const largest = MAX_DELTA / mass.PER_DALTON;
+    try plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@M", .{largest}));
+    try plan.add(.variable, try std.fmt.bufPrint(&text, "[-{d}]@W", .{largest}));
+    try std.testing.expectError(error.InvalidModification, plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@S", .{largest + 1})));
+    try std.testing.expectError(error.InvalidModification, plan.add(.fixed, try std.fmt.bufPrint(&text, "[-{d}]@C", .{largest + 1})));
 }
 
 test "[unit] - [plans]: queries give each site's modifications and each id's term, delta, cap, and record" {

@@ -370,6 +370,7 @@ pub const Repeats = struct {
     }
 
     pub fn add(self: *Repeats, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
+        if (prefix.len + identifier.len > std.math.maxInt(u32) or sequence.len > std.math.maxInt(u32)) return error.SortRecordTooLarge;
         self.name.clearRetainingCapacity();
         try self.name.appendSlice(self.allocator, prefix);
         try self.name.appendSlice(self.allocator, identifier);
@@ -437,7 +438,7 @@ fn countLength(allocator: std.mem.Allocator, counts: *std.ArrayList(usize), len:
 
 pub const Example = struct {
     identifier: []const u8,
-    records: u32,
+    records: u64,
 };
 
 pub const Duplicates = struct {
@@ -508,7 +509,7 @@ pub const Duplicates = struct {
         var duplicates: u64 = 0;
         while (try groups.nextGroup()) {
             const first = (try groups.next()).?;
-            var size: u32 = 1;
+            var size: u64 = 1;
             const listed = examples.items.len < max_examples;
             if (listed and by_identifier) {
                 label.clearRetainingCapacity();

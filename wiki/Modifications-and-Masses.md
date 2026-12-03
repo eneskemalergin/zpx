@@ -55,6 +55,8 @@ delta: 57.021464000
 positions: K
 ```
 
+Every term's delta, whatever its kind, is within 576,460,752 Da of zero, so no sum of a peptidoform's modifications overflows.
+
 **The positions** are residues and termini, separated by commas:
 
 | Position           | Meaning                                           |

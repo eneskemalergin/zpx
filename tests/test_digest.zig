@@ -1003,14 +1003,14 @@ test "[integration] - [digest job]: the call reads its input as the reader call 
     try std.testing.expect(failure.cause != null);
 
     failure = .{};
-    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+1000000000]@W" }};
+    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+500000000]@W" }};
     const overflow = try definition.init(.{ .rule = trypsin, .modifications = &heavy, .mass = .{ .min = mass.PER_DALTON } }, null);
     try std.testing.expectError(error.ProteinTooHeavy, digest.run(allocator, io, .{ .input = "tests/data/mass-overflow.fa", .definition = &overflow }, &writer, &failure));
     try std.testing.expectEqual(@as(?u64, 1), failure.record);
 }
 
 test "[failure] - [digest job]: a protein whose mass sum overflows names its record" {
-    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+1000000000]@W" }};
+    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+500000000]@W" }};
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &heavy, .mass = .{ .min = mass.PER_DALTON } }, null);
     var buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);

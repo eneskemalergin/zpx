@@ -553,10 +553,11 @@ fn layoutOf(comptime T: type) Layout {
 
 pub fn open(allocator: std.mem.Allocator, bytes: []align(SMALL_ALIGN) const u8, diagnostic: *Diagnostic) OpenError!File {
     diagnostic.* = .{};
-    if (bytes.len < HEADER_BYTES or !std.mem.eql(u8, bytes[0..8], MAGIC)) return error.NotMzpithos;
-    if (int(u32, bytes, 8) != 0) return error.UnknownFrameVersion;
+    if (bytes.len < HEADER_BYTES or !std.mem.eql(u8, bytes[0..8], MAGIC)) return fail(diagnostic, error.NotMzpithos, null, 0);
+    if (int(u32, bytes, 8) != 0) return fail(diagnostic, error.UnknownFrameVersion, null, 8);
     if (int(u64, bytes, 120) != hash(bytes[0..120])) return fail(diagnostic, error.HeaderCheck, null, 120);
-    if (int(u32, bytes, 12) != 0 or int(u64, bytes, 112) != 0) return fail(diagnostic, error.BadHeader, null, 12);
+    if (int(u32, bytes, 12) != 0) return fail(diagnostic, error.BadHeader, null, 12);
+    if (int(u64, bytes, 112) != 0) return fail(diagnostic, error.BadHeader, null, 112);
     if (int(u64, bytes, 16) != bytes.len) return fail(diagnostic, error.FileLength, null, 16);
     if (int(u64, bytes, 64) != HEADER_BYTES) return fail(diagnostic, error.TableBounds, null, 64);
     const file: File = .{
@@ -624,7 +625,7 @@ pub fn open(allocator: std.mem.Allocator, bytes: []align(SMALL_ALIGN) const u8, 
     if (try firstRepeat(allocator, ParentKinds{ .file = file }, file.parent_count)) |repeat| {
         return fail(diagnostic, error.BadParent, null, HEADER_BYTES + @as(u64, file.section_count) * ENTRY_BYTES + @as(u64, repeat) * PARENT_BYTES);
     }
-    if (data_end != bytes.len) return fail(diagnostic, error.TrailingBytes, null, data_end);
+    if (data_end != bytes.len) return fail(diagnostic, error.TrailingBytes, null, 16);
     if (file.identity != identityOf(&file.kind, file.kind_version, file)) return fail(diagnostic, error.IdentityCheck, null, 96);
     return file;
 }
@@ -674,7 +675,7 @@ pub fn verify(file: File, diagnostic: *Diagnostic) VerifyError!void {
         if (found.layout == .offsets) try checkOffsets(file, index, found, text, diagnostic);
         if (std.mem.endsWith(u8, text, ".valid")) try checkValid(file, index, found, text, diagnostic);
         if (std.mem.endsWith(u8, text, ".q") and (found.layout != .float or found.width != 8 or found.count != 2)) {
-            return verifyFail(diagnostic, error.Quantization, index, found.offset);
+            return verifyFail(diagnostic, error.Quantization, index, entryAt(index));
         }
     }
 }
@@ -704,7 +705,12 @@ fn checkOffsets(file: File, index: u32, found: Entry, text: []const u8, diagnost
 fn checkValid(file: File, index: u32, found: Entry, text: []const u8, diagnostic: *Diagnostic) VerifyError!void {
     const column_name = text[0 .. text.len - ".valid".len];
     const column_index = file.find(column_name) orelse return;
-    if (found.layout != .bitmap or found.count != file.entry(column_index).count) return verifyFail(diagnostic, error.Valid, index, found.offset);
+    if (found.layout != .bitmap) return verifyFail(diagnostic, error.Valid, index, entryAt(index) + 32);
+    if (found.count != file.entry(column_index).count) return verifyFail(diagnostic, error.Valid, index, entryAt(index) + 40);
+}
+
+fn entryAt(index: u32) u64 {
+    return HEADER_BYTES + @as(u64, index) * ENTRY_BYTES;
 }
 
 fn verifyFail(diagnostic: *Diagnostic, err: VerifyError, section_index: u32, offset: u64) VerifyError {

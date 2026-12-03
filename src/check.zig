@@ -128,9 +128,13 @@ const Checker = struct {
             role_counts.records += 1;
             role_counts.residues += sequence.len;
 
-            const letters = census(sequence);
-            for (&self.summary.residues, letters) |*total, count| total.* += count;
-            for (RARE_LETTERS, &self.summary.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
+            if (sequence.len > std.math.maxInt(u32)) {
+                self.countWideLetters(sequence);
+            } else {
+                const letters = census(sequence);
+                for (&self.summary.residues, letters) |*total, count| total.* += count;
+                for (RARE_LETTERS, &self.summary.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
+            }
 
             const identifier = record.identifier;
             if (identifier.len > 0) {
@@ -148,6 +152,12 @@ const Checker = struct {
             }
         }
         counts.byte_order_mark = reader.byteOrderMark();
+    }
+
+    noinline fn countWideLetters(self: *Checker, sequence: []const u8) void {
+        const letters = censusWide(sequence);
+        for (&self.summary.residues, letters) |*total, count| total.* += count;
+        for (RARE_LETTERS, &self.summary.records_with) |letter, *records| records.* += @intFromBool(letters[letter - 'A'] > 0);
     }
 
     fn finish(self: *Checker, input_counts: []const InputCounts) !Report {
@@ -172,6 +182,12 @@ fn census(sequence: []const u8) [26]u32 {
     for (sequence[at..]) |byte| tables[0][byte - 'A'] += 1;
     var letters: [26]u32 = undefined;
     for (&letters, tables[0], tables[1], tables[2], tables[3]) |*total, a, b, c, d| total.* = a + b + c + d;
+    return letters;
+}
+
+fn censusWide(sequence: []const u8) [26]u64 {
+    var letters: [26]u64 = @splat(0);
+    for (sequence) |byte| letters[byte - 'A'] += 1;
     return letters;
 }
 
@@ -494,6 +510,20 @@ fn LetterCounts(comptime letters: []const u8) type {
 }
 
 // --- Tests ---
+
+test "[property] - [check census]: the census of a record past 2^32 - 1 residues counts in 64 bits what the 32-bit census counts" {
+    var prng = std.Random.DefaultPrng.init(0xce45);
+    const random = prng.random();
+    var sequence: [300]u8 = undefined;
+    for (0..200) |_| {
+        const len = random.uintAtMost(usize, sequence.len);
+        for (sequence[0..len]) |*letter| letter.* = 'A' + random.uintLessThan(u8, 26);
+        var expected: [26]u64 = @splat(0);
+        for (sequence[0..len]) |letter| expected[letter - 'A'] += 1;
+        try std.testing.expectEqual(expected, censusWide(sequence[0..len]));
+        for (expected, census(sequence[0..len])) |want, count| try std.testing.expectEqual(want, count);
+    }
+}
 
 fn naiveDuplicates(items: []const []const u8) u64 {
     var duplicates: u64 = 0;

@@ -845,6 +845,7 @@ const Entrapper = struct {
     }
 
     fn prepare(self: *Entrapper, len: usize) ![]u8 {
+        if (len > std.math.maxInt(u32)) return error.RecordTooLarge;
         try self.out.resize(self.allocator, len);
         try self.positions.resize(self.allocator, len);
         try self.folded.resize(self.allocator, len);
@@ -1135,6 +1136,10 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
                     if (opened.failure()) |found| failure.* = found;
                     return err;
                 }) |record| {
+                    if (record.sequence.len > std.math.maxInt(u32)) {
+                        failure.* = opened.stopped(true);
+                        return error.RecordTooLarge;
+                    }
                     if (target_side) {
                         try generator.addTargetSide(record.sequence);
                     } else if (alreadyTagged(settings.tag, record.identifier) == null) {

@@ -1551,6 +1551,20 @@ fn withBytes(allocator: std.mem.Allocator, good: []align(zpx_mzpithos.SMALL_ALIG
     return bytes.items;
 }
 
+fn withData(allocator: std.mem.Allocator, good: []align(zpx_mzpithos.SMALL_ALIGN) const u8, changed: u32, replaced: []const u8) ![]align(zpx_mzpithos.SMALL_ALIGN) u8 {
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    const file = try zpx_mzpithos.open(allocator, good, &diagnostic);
+    var bytes: zpx_mzpithos.Bytes = .empty;
+    var writer = try zpx_mzpithos.Writer.init(allocator, .{ .memory = &bytes }, .{ .kind = space.FILE_KIND, .kind_version = space.FILE_KIND_VERSION, .section_count = file.section_count });
+    defer writer.deinit();
+    for (0..file.section_count) |index| {
+        const entry = file.entry(@intCast(index));
+        try writer.section(zpx_mzpithos.nameText(&entry.name), entry.layout, entry.width, entry.hint, if (index == changed) replaced else file.sectionBytes(@intCast(index)));
+    }
+    _ = try writer.finish();
+    return bytes.items;
+}
+
 fn jobOutput(allocator: std.mem.Allocator, inputs: *const streams.Inputs, set: *const Definition, format: space.Format, failure: *Failure) ![]u8 {
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
@@ -1682,6 +1696,27 @@ test "[integration] - [space file]: a mapped file reads as the bytes it holds, m
     try directory.dir.writeFile(io, .{ .sub_path = "empty.mzpithos", .data = "" });
     const empty = try directory.dir.realPathFileAlloc(io, "empty.mzpithos", allocator);
     try std.testing.expectError(error.NotMzpithos, space.FileReader.openPath(allocator, io, empty, &diagnostic));
+}
+
+test "[failure] - [space file]: a definition section past the definition file limit is refused before it is parsed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    const inputs = [_]Input{.{ .role = .target, .text = ">r\nMKLLPRAKWVTFISLLK\n" }};
+    const good = try spaceFile(allocator, &settings, &inputs, null);
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    var opened = try space.FileReader.open(allocator, good, &diagnostic);
+    const index = opened.frame.find("definition").?;
+    const text = opened.frame.sectionBytes(index);
+    const padded = try allocator.alloc(u8, definition.MAX_BYTES + 1);
+    @memcpy(padded[0..text.len], text);
+    @memset(padded[text.len..], ' ');
+    opened.deinit();
+    try std.testing.expectError(error.BadSpaceFile, space.FileReader.open(allocator, try withData(allocator, good, index, padded), &diagnostic));
+    try std.testing.expectEqual(@as(?u32, index), diagnostic.section);
+    var fits = try space.FileReader.open(allocator, try withData(allocator, good, index, padded[0 .. padded.len - 1]), &diagnostic);
+    fits.deinit();
 }
 
 test "[failure] - [space file]: open and use refuse a damaged file, naming its section and offset" {
@@ -2499,7 +2534,7 @@ test "[failure] - [search space job]: refuses stated settings, standard input tw
     const unread = try streams.Inputs.init(&.{ .{ .path = "tests/data/no-such-input.fa", .role = .target }, .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy } });
     try std.testing.expectError(error.DecoyInputWithDecoys, space.run(allocator, io, .{ .inputs = &unread, .definition = &plain, .scratch = &scratch }, &discard.writer, &failure));
 
-    const heavy = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &.{.{ .kind = .fixed, .text = "[+1000000000]@W" }} }, null);
+    const heavy = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &.{.{ .kind = .fixed, .text = "[+500000000]@W" }} }, null);
     const overflow = try streams.Inputs.init(&.{.{ .path = "tests/data/mass-overflow.fa", .role = .target }});
     failure = .{};
     try std.testing.expectError(error.ProteinTooHeavy, space.run(allocator, io, .{ .inputs = &overflow, .definition = &heavy, .scratch = &scratch }, &discard.writer, &failure));
@@ -2530,7 +2565,7 @@ test "[failure] - [search space job]: a scratch parent that cannot be opened is 
 }
 
 test "[failure] - [space job]: a protein whose mass sum overflows names its record" {
-    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+1000000000]@W" }};
+    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+500000000]@W" }};
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &heavy }, null);
     const input = [_]streams.Input{.{ .path = "tests/data/mass-overflow.fa", .role = .target }};
     var failure: Failure = .{};

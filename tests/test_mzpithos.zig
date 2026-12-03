@@ -6,12 +6,18 @@
 //! split of the checks between open and verify: a changed byte of the header or the tables is
 //! refused at open, every other changed byte by verify. Writing the same sections to a file and to
 //! memory gives the same bytes, and the writer refuses what a reader would refuse.
+//!
+//! mzPithos's malformed corpus (signed tag `v0.1.2`) is kept as each case's bytes changed from the
+//! all-layouts vector, with the case file's length and XXH3, so a rebuilt case is that file; each
+//! is refused in the phase and at the byte mzPithos names, rows 45 and 47 as its next release
+//! corrects them (900 and 1160).
 
 const std = @import("std");
 
 const mzpithos = @import("zpx").mzpithos;
 
 const ALL_LAYOUTS = @embedFile("data/mzpithos-all-layouts.mzpithos");
+const MALFORMED = @embedFile("data/mzpithos-malformed.tsv");
 const BLOCKS = @embedFile("data/mzpithos-blocks.mzpithos");
 
 fn aligned(allocator: std.mem.Allocator, bytes: []const u8) ![]align(mzpithos.SMALL_ALIGN) u8 {
@@ -104,6 +110,43 @@ test "[property] - [mzpithos]: mzPithos's test vectors open with their documente
         try std.testing.expectEqual(case[1], file.identity);
         try mzpithos.verify(file, &diagnostic);
     }
+}
+
+test "[failure] - [mzpithos]: each case of mzPithos's malformed corpus is refused in its phase at its byte" {
+    const allocator = std.testing.allocator;
+    var cases: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, MALFORMED, '\n');
+    while (lines.next()) |line| : (cases += 1) {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const name = fields.next().?;
+        const phase = fields.next().?;
+        const byte = try std.fmt.parseInt(u64, fields.next().?, 10);
+        const changes = fields.next().?;
+        const appended = fields.next().?;
+        const hash = try std.fmt.parseInt(u64, fields.next().?, 16);
+        const len = try std.fmt.parseInt(usize, fields.next().?, 10);
+        const bytes = try allocator.alignedAlloc(u8, .fromByteUnits(mzpithos.SMALL_ALIGN), len);
+        defer allocator.free(bytes);
+        @memcpy(bytes[0..ALL_LAYOUTS.len], ALL_LAYOUTS);
+        if (!std.mem.eql(u8, appended, "-")) _ = try std.fmt.hexToBytes(bytes[ALL_LAYOUTS.len..], appended);
+        var runs = std.mem.tokenizeScalar(u8, changes, ' ');
+        while (runs.next()) |run| {
+            const equals = std.mem.indexOfScalar(u8, run, '=').?;
+            const at = try std.fmt.parseInt(usize, run[0..equals], 10);
+            _ = try std.fmt.hexToBytes(bytes[at..][0 .. (run.len - equals - 1) / 2], run[equals + 1 ..]);
+        }
+        errdefer std.debug.print("case {s}\n", .{name});
+        try std.testing.expectEqual(hash, std.hash.XxHash3.hash(0, bytes));
+        var diagnostic: mzpithos.Diagnostic = .{};
+        if (mzpithos.open(allocator, bytes, &diagnostic)) |file| {
+            try std.testing.expectEqualStrings("verify", phase);
+            if (mzpithos.verify(file, &diagnostic)) |_| return error.TestUnexpectedResult else |_| {}
+        } else |_| {
+            try std.testing.expectEqualStrings("open", phase);
+        }
+        try std.testing.expectEqual(@as(?u64, byte), diagnostic.offset);
+    }
+    try std.testing.expectEqual(@as(usize, 49), cases);
 }
 
 test "[property] - [mzpithos]: open refuses a changed byte of the frame, and verify every other changed byte" {

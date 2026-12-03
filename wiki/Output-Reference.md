@@ -260,7 +260,7 @@ skipped=0
 peptidoforms=5
 ```
 
-**`--format mzpithos`** writes one file to `--output`, and standard output gets the `--format count` line with the file's `identity=` added ([Search space](Search-Space#save-it-as-a-file)). It is an [mzPithos](https://github.com/Zenteomics/mzPithos) file, frame version 0, of kind `zpx.space`, version 3: a 128-byte header, a table of sections, and the sections, each checked by its XXH3-64 hash; mzPithos's own `mzpithos info` and `mzpithos verify` read it. The twenty-one sections, in file order, hold little-endian integers, masses in nanodaltons:
+**`--format mzpithos`** writes one file to `--output`, and standard output gets the `--format count` line with the file's `identity=` added ([Search space](Search-Space#save-it-as-a-file)). It is an [mzPithos](https://github.com/Zenteomics/mzPithos) file, frame version 0, of kind `zpx.space`, version 3 (version 4 for a space past 4,294,967,295 residues or span occurrences, below): a 128-byte header, a table of sections, and the sections, each checked by its XXH3-64 hash; mzPithos's own `mzpithos info` and `mzpithos verify` read it. The twenty-one sections, in file order, hold little-endian integers, masses in nanodaltons:
 
 | Section                      | Layout   |  Width | Count             |
 | ---------------------------- | -------- | -----: | ----------------- |
@@ -296,6 +296,7 @@ peptidoforms=5
 - `peptide.bucket` finds a mass window without a search of every row: bucket b holds the rows whose mass m has `(m >> shift) - first == b`, from entry b up to, not including, entry b + 1. Its floor is `(first + b) << shift`; `shift` is at most 32, so a row's offset from the floor fits in 32 bits.
 - `form.bin.forms` holds, for each bin of the target-side forms' own masses, the forms in the bins before it, and `form.bin.residues` their residues. Bin i holds the forms whose mass m has `(m >> form_shift) - form_first == i`; `form_shift` is the least from 20 (about 1 mDa) that keeps the bins to 16,384. Each protein-end combination a row takes counts its forms on its own, so a form that two of them give counts twice, and the last entry of `form.bin.forms` is at least the targets of `--format count`. The bins split the space into parts of equal work without reading the rows.
 - The `repeat` sections hold every occurrence after a row's first: its row and its offset in `record.residues.bytes`, sorted by row, then offset.
+- Version 4, written for a space past 4,294,967,295 residues or span occurrences, differs in three places: a `peptide.row` record is 16 + k bytes, with the high 32 bits of `start` after the site counts and every other field where version 3 has it; `peptide.bucket`, `repeat.peptide`, and `repeat.start` are 8 bytes a value. A space that fits gives the version-3 file.
 - `meta` holds eighteen 64-bit numbers: records, residues, rejected, skipped, occurrences, peptides, peptidoforms, targets, decoys, collisions, the buckets' `first` and `shift`, the form bins' `form_first` and `form_shift`, then the forms of the rows that proteins of each role hold, roles 0 to 3. Of the first ten, all but `peptides`, the row count, are `--format count`'s.
 
 ## rules
