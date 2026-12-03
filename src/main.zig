@@ -493,6 +493,7 @@ pub const cli = struct {
                 bytes.* = try readDocument(allocator, io, path, .rule_file, failure);
                 return .{ .file = bytes.*.? };
             }
+            if (self.cut_after != null and self.cut_before != null) return error.ConflictingRuleDirections;
             if (self.custom()) return .{ .residues = .{ .after = self.cut_after orelse "", .before = self.cut_before orelse "", .restrict = self.restrict orelse "" } };
             return .{ .profile = self.profile_name orelse return null };
         }
