@@ -1016,7 +1016,6 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
         try std.testing.expectEqual(want.ends, found.ends);
         try std.testing.expectEqual(want.collision, found.collision);
         try std.testing.expectEqual(want.occurrences.len > 1, found.repeated);
-        try std.testing.expectEqual(@as(u32, @intCast(std.hash.XxHash3.hash(0, want.residues) % 7)), try reader.fold(index, 7));
         var holding: std.EnumSet(InputRole) = .{};
         var each = try reader.occurrences(index, found);
         var alone = try reader.occurrencesAt(index);
@@ -1263,13 +1262,11 @@ test "[property] - [space file]: the table and the count line rendered from the 
     }
 }
 
-fn expectMarks(reader: *const space.FileReader, residues: []const u8, placement: *const mods.Placement, form_mass: u64) !void {
+fn expectFormMass(reader: *const space.FileReader, residues: []const u8, placement: *const mods.Placement, form_mass: u64) !void {
     const plan = &reader.set.modifications;
-    const buffer = try std.testing.allocator.alloc(space.FileMark, mods.marksBound(residues.len));
-    defer std.testing.allocator.free(buffer);
-    const got = reader.marks(residues, placement, buffer);
-    var want: std.ArrayList(space.FileMark) = .empty;
-    defer want.deinit(std.testing.allocator);
+    const residue_masses = mass.Residues.standard();
+    var total: i128 = mass.WATER;
+    for (residues) |letter| total += residue_masses.of(letter);
     var placed: usize = 0;
     for (0..residues.len + 2) |slot| {
         var id: ?mods.Id = null;
@@ -1280,15 +1277,9 @@ fn expectMarks(reader: *const space.FileReader, residues: []const u8, placement:
             const fixed = plan.fixed_residue[0][residues[slot - 1] - 'A'];
             if (fixed != 0) id = .fixed(fixed - 1);
         }
-        const found = plan.modification(id orelse continue);
-        try want.append(std.testing.allocator, .{ .slot = @intCast(slot), .accession = if (found.record) |unimod| unimod.accession() else null, .delta = found.delta });
+        total += plan.modification(id orelse continue).delta;
     }
     try std.testing.expectEqual(placement.len, placed);
-    try std.testing.expectEqualSlices(space.FileMark, want.items, got);
-    const residue_masses = mass.Residues.standard();
-    var total: i128 = mass.WATER;
-    for (residues) |letter| total += residue_masses.of(letter);
-    for (got) |mark| total += mark.delta;
     try std.testing.expectEqual(@as(i128, form_mass), total);
 }
 
@@ -1362,7 +1353,7 @@ fn expectPeptidoformsInMassOrder(allocator: std.mem.Allocator, reader: *space.Fi
             try std.testing.expectEqual(want.entry.mass, got.mass);
             try std.testing.expectEqual(want.entry.collision, got.collision);
             if (index > 0) continue;
-            try expectMarks(reader, got.residues, &got.placement, got.mass);
+            try expectFormMass(reader, got.residues, &got.placement, got.mass);
             const kept = got;
             const residues = try allocator.dupe(u8, got.residues);
             const resolved = (try keys.get(kept.key())) orelse return error.TestUnexpectedResult;
@@ -1533,8 +1524,6 @@ test "[integration] - [space file]: the fixture's file holds the sections the co
         const want_forms: u64 = if (entry >= 16_104) 5 else if (entry >= 3_638) 4 else if (entry >= 1_015) 3 else if (entry >= 358) 2 else if (entry >= 1) 1 else 0;
         try std.testing.expectEqual(want_forms, forms_before);
     }
-    try std.testing.expectEqual(@as(u64, 5), reader.heldForms(.target));
-    try std.testing.expectEqual(@as(u64, 0), reader.heldForms(.entrapment));
     try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, reader.repeat_rows);
     try std.testing.expectEqualSlices(u32, &.{ 17, 14 }, reader.repeat_starts);
 

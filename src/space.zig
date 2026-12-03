@@ -55,10 +55,8 @@
 //! and inside their buckets, the repeats in order, and every row, occurrence, and record.
 //! `release` advises the kernel to drop a mapped file's pages from resident memory; a later read
 //! maps them in again. A window by peptide mass is a bucket lookup and a binary search inside one
-//! bucket. A generated decoy's residues need `decoyBound()` bytes, the definition's longest row,
-//! and a form's marks `mods.marksBound(len)`, one a slot (0 the N-terminal group, `i + 1` residue
-//! `i`, `len + 1` the C-terminal group). `formMassRange` gives the masses the file's peptidoforms
-//! can have, `heldForms` the forms of the rows each record role holds, and `identity` the file's
+//! bucket. A generated decoy's residues need `decoyBound()` bytes, the definition's longest row.
+//! `formMassRange` gives the masses the file's peptidoforms can have, and `identity` the file's
 //! identity, which a file derived from it names as its parent. A borrowed value lives until
 //! `deinit`.
 //!
@@ -91,8 +89,7 @@
 //! their own mass (`form.bin.forms`, `form.bin.residues`), without reading a row; every form of one
 //! mass falls in one part. `FileKeys` resolves a key alone: it places that one row's forms and
 //! gives the one ranked, or its generated decoy; a key's pair flips the decoy flag. A record gives
-//! its description and its UniProt gene name (`GN=`); `FileReader.fold` puts a row, and so a
-//! target and its generated decoy, in one of k folds by the XXH3-64 of its residues.
+//! its description and its UniProt gene name (`GN=`).
 //!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
@@ -4524,8 +4521,6 @@ pub const FileSpread = struct { spread: Spread, occurrences: usize };
 
 // --- File candidates ---
 
-pub const FileMark = struct { slot: u16, accession: ?u16, delta: mass.Delta };
-
 pub const FileCandidate = struct {
     row: usize,
     decoy: bool,
@@ -4617,7 +4612,6 @@ fn FileLayout(comptime wide_rows: bool) type {
             buckets: []const Index,
             form_forms: []const u64,
             form_residues: []const u64,
-            held_forms: [4]u64,
             repeat_rows: []const Index,
             repeat_starts: []const Index,
             counts: Built,
@@ -4683,7 +4677,6 @@ fn FileLayout(comptime wide_rows: bool) type {
                     .buckets = try sectionColumn(frame, diagnostic, Index, .buckets),
                     .form_forms = try sectionColumn(frame, diagnostic, u64, .form_forms),
                     .form_residues = try sectionColumn(frame, diagnostic, u64, .form_residues),
-                    .held_forms = meta[14..18].*,
                     .repeat_rows = try sectionColumn(frame, diagnostic, Index, .repeat_rows),
                     .repeat_starts = try sectionColumn(frame, diagnostic, Index, .repeat_starts),
                     .counts = .{ .records = meta[0], .residues = meta[1], .rejected = meta[2], .skipped = meta[3], .occurrences = meta[4], .peptidoforms = meta[6], .targets = meta[7], .decoys = meta[8], .collisions = meta[9] },
@@ -4810,10 +4803,6 @@ fn FileLayout(comptime wide_rows: bool) type {
                 return .{ .low = @max(base.low -| bounds.down, bounded.min), .high = @min(base.high +| bounds.up, bounded.max orelse std.math.maxInt(u64)) };
             }
 
-            pub fn heldForms(self: *const Reader, role: fasta.Role) u64 {
-                return self.held_forms[@intFromEnum(role)];
-            }
-
             fn bucketOf(self: *const Reader, index: usize) usize {
                 var low: usize = 0;
                 var high: usize = self.buckets.len - 1;
@@ -4865,23 +4854,6 @@ fn FileLayout(comptime wide_rows: bool) type {
                     while (bin < last and cost.of(self.form_forms[bin], self.form_residues[bin]) < want) bin += 1;
                     edge.* = @intCast(@min((@as(u128, self.form_first) + bin) << self.form_shift, std.math.maxInt(u64)));
                 }
-            }
-
-            pub fn fold(self: *Reader, index: usize, folds: u32) error{BadSpaceFile}!u32 {
-                const found = try self.row(index);
-                return @intCast(std.hash.XxHash3.hash(0, found.residues) % @max(folds, 1));
-            }
-
-            pub fn marks(self: *const Reader, residues: []const u8, placement: *const mods.Placement, out: []FileMark) []FileMark {
-                std.debug.assert(out.len >= mods.marksBound(residues.len));
-                const plan = &self.set.modifications;
-                var all = mods.Marks.init(plan, residues, placement);
-                var count: usize = 0;
-                while (all.next()) |mark| : (count += 1) {
-                    const found = plan.modification(mark.id);
-                    out[count] = .{ .slot = mark.slot, .accession = if (found.record) |unimod| unimod.accession() else null, .delta = found.delta };
-                }
-                return out[0..count];
             }
 
             pub fn accession(self: *const Reader, id: mods.Id) ?u16 {
