@@ -491,8 +491,7 @@ const Decoyer = struct {
     out: std.ArrayList(u8) = .empty,
     boundaries: std.ArrayList(usize) = .empty,
 
-    fn init(allocator: std.mem.Allocator, options: Options) error{ RuleWithoutCleavageSide, InvalidTag }!Decoyer {
-        try checkTag(options.tag);
+    fn init(allocator: std.mem.Allocator, options: Options) error{RuleWithoutCleavageSide}!Decoyer {
         var self = Decoyer{ .allocator = allocator, .options = options };
         if (options.method.rule()) |profile| {
             self.cleavage = cleavageOf(profile.rule) orelse return error.RuleWithoutCleavageSide;
@@ -668,7 +667,7 @@ const Entrapper = struct {
                 defer start = end;
                 if (end - start < checked_len) continue;
                 const piece = folded[start..end];
-                const five = if (piece.len == checked_len and fiveNumber(sequence[start..end]) != null) fiveNumber(piece) else null;
+                const five = if (piece.len == checked_len) fiveNumber(piece) else null;
                 const hash = if (five) |number| number else std.hash.Wyhash.hash(0, piece);
                 if (five) |number| @prefetch(&self.fives[number / 64], .{}) else @prefetch(&self.bloom[self.blockOf(hash)], .{});
                 try self.pending.append(self.allocator, .{ .k = @intCast(k), .start = @intCast(start), .end = @intCast(end), .hash = hash, .five = five != null });

@@ -15,7 +15,6 @@
 const std = @import("std");
 
 const Failure = @import("failure.zig").Failure;
-const spill = @import("spill.zig");
 
 // --- Residues ---
 
@@ -271,7 +270,7 @@ pub const Reader = struct {
 
         while (true) {
             if (self.have_record) while (true) {
-                try self.letterLines();
+                if (self.line_returns) try self.letterLinesEnding(true) else try self.letterLinesEnding(false);
                 if (self.line_letters == 0 or self.reader.end - self.reader.seek >= 2 * SIMD_CHUNK) break;
                 self.reader.fillMore() catch |err| switch (err) {
                     error.EndOfStream => break,
@@ -453,9 +452,8 @@ pub const Reader = struct {
     }
 
     fn storeHeader(self: *Reader, destination: *std.ArrayList(u8), split: *HeaderSplit, bytes: []const u8) Error!void {
-        const room = std.math.add(usize, bytes.len, SIMD_CHUNK) catch return error.RecordTooLarge;
         destination.clearRetainingCapacity();
-        try destination.ensureTotalCapacity(self.allocator, room);
+        try destination.ensureTotalCapacity(self.allocator, bytes.len);
         destination.items.len = bytes.len;
         var invalid_offset: usize = 0;
         split.* = copySplitHeader(destination.allocatedSlice(), bytes, &invalid_offset) catch |err| {
@@ -482,11 +480,6 @@ pub const Reader = struct {
             split.* = splitHeaderAsRead(destination.items);
             return;
         };
-    }
-
-    fn letterLines(self: *Reader) Error!void {
-        if (self.line_returns) return self.letterLinesEnding(true);
-        return self.letterLinesEnding(false);
     }
 
     inline fn letterLinesEnding(self: *Reader, comptime crlf: bool) Error!void {

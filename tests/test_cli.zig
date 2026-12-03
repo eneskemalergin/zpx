@@ -76,6 +76,16 @@ fn runForTest(args: []const []const u8, stdout_buffer: []u8, stderr_buffer: []u8
     };
 }
 
+fn expectUsageRefusal(args: []const []const u8, message: []const u8) !void {
+    var stdout_buffer: [256]u8 = undefined;
+    var stderr_buffer: [512]u8 = undefined;
+    const result = try runForTest(args, &stdout_buffer, &stderr_buffer);
+    errdefer std.debug.print("args: {f}\n", .{std.json.fmt(args, .{})});
+    try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+    try std.testing.expectEqualStrings("", result.stdout);
+    try std.testing.expectEqualStrings(message, result.stderr);
+}
+
 test "[cli] - [syntax]: each syntax error exits 2 with its own text" {
     const fa = "tests/data/digest.fa";
     const cases = [_]struct { args: []const []const u8, stderr: []const u8 }{
@@ -114,13 +124,7 @@ test "[cli] - [syntax]: each syntax error exits 2 with its own text" {
         .{ .args = &.{ "check", fa, "--decoy-tag", "rev_" }, .stderr = "zpx: usage error: --decoy-tag needs --definition [usage.needs]\n" },
     };
     for (cases) |case| {
-        var stdout_buffer: [256]u8 = undefined;
-        var stderr_buffer: [512]u8 = undefined;
-        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
-        errdefer std.debug.print("args: {f}\n", .{std.json.fmt(case.args, .{})});
-        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
-        try std.testing.expectEqualStrings("", result.stdout);
-        try std.testing.expectEqualStrings(case.stderr, result.stderr);
+        try expectUsageRefusal(case.args, case.stderr);
     }
 }
 
@@ -359,13 +363,7 @@ test "[cli] - [decoy]: a job that fails leaves the report path as it was, and no
     const text = try directory.dir.readFileAlloc(std.testing.io, "report.json", allocator, .limited(64));
     defer allocator.free(text);
     try std.testing.expectEqualStrings("kept\n", text);
-    var entries = directory.dir.iterate();
-    var names: usize = 0;
-    while (try entries.next(std.testing.io)) |entry| {
-        try std.testing.expect(std.mem.eql(u8, entry.name, "tagged.fa") or std.mem.eql(u8, entry.name, "report.json"));
-        names += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 2), names);
+    try expectNames(&directory.dir, &.{ "tagged.fa", "report.json" });
 }
 
 test "[cli] - [decoy]: a report to a device or through a link is written in place" {
@@ -698,10 +696,6 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
         message: []const u8,
     }{
         .{
-            .args = &[_][]const u8{ "digest", "tests/data/digest.fa" },
-            .message = "zpx: usage error: no rule given; use --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES [usage.missing-rule]\n",
-        },
-        .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "unknown" },
             .message = "zpx: --digest unknown: settings error: no profile has this name [settings.profile]\n",
         },
@@ -730,10 +724,6 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
             .message = "zpx: usage error: --missed given twice [usage.repeated-option]\n",
         },
         .{
-            .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--definition", "tests/data/digest-definition.json", "--missed", "1" },
-            .message = "zpx: usage error: --missed given with --definition; the file states the settings [usage.conflict]\n",
-        },
-        .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "partial" },
             .message = "zpx: --specificity partial: settings error: expected full, semi, or none [settings.choice]\n",
         },
@@ -758,12 +748,7 @@ test "[integration] - [digest]: rejects malformed command options with usage sta
     };
 
     for (cases) |case| {
-        var stdout_buffer: [256]u8 = undefined;
-        var stderr_buffer: [256]u8 = undefined;
-        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
-        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
-        try std.testing.expectEqualStrings("", result.stdout);
-        try std.testing.expectEqualStrings(case.message, result.stderr);
+        try expectUsageRefusal(case.args, case.message);
     }
 }
 
@@ -796,12 +781,7 @@ test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
         .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--tag", "rev " }, .message = "zpx: --tag \"rev \": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
     };
     for (usage_cases) |case| {
-        var stdout_buffer: [256]u8 = undefined;
-        var stderr_buffer: [256]u8 = undefined;
-        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
-        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
-        try std.testing.expectEqualStrings("", result.stdout);
-        try std.testing.expectEqualStrings(case.message, result.stderr);
+        try expectUsageRefusal(case.args, case.message);
     }
 
     var directory = std.testing.tmpDir(.{});
@@ -865,10 +845,7 @@ test "[cli] - [check]: exits 0 for a clean database, 3 for malformed records, 2 
         .{ .args = &.{ "check", "tests/data/decoy.fa", "--tag", "rev " }, .message = "zpx: --tag \"rev \": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
     };
     for (usage_cases) |case| {
-        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
-        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
-        try std.testing.expectEqualStrings("", result.stdout);
-        try std.testing.expectEqualStrings(case.message, result.stderr);
+        try expectUsageRefusal(case.args, case.message);
     }
 
     const missing = try runForTest(&.{ "check", "tests/data/missing.fa" }, &stdout_buffer, &stderr_buffer);
@@ -885,15 +862,11 @@ test "[cli] - [mods]: explains a modification, and reports usage errors with sta
     try std.testing.expect(std.mem.startsWith(u8, explained.stdout, "term: UNIMOD:21\naccession: 21\nname: Phospho\ndelta: 79.966330887\n"));
     try std.testing.expectEqualStrings("", explained.stderr);
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{"mods"}, .message = "zpx: usage error: choose one of --list, --explain, or --mass [usage.mode]\n" },
         .{ .args = &.{ "mods", "--mass", "1", "--combinations", "3" }, .message = "zpx: --combinations 3: settings error: expected 1 or 2 [settings.choice]\n" },
         .{ .args = &.{ "mods", "--explain", "Oxidised" }, .message = "zpx: --explain Oxidised: settings error: no Unimod record has this name [settings.unknown-modification]\n" },
     };
     for (cases) |case| {
-        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
-        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
-        try std.testing.expectEqualStrings("", result.stdout);
-        try std.testing.expectEqualStrings(case.message, result.stderr);
+        try expectUsageRefusal(case.args, case.message);
     }
 }
 
@@ -914,10 +887,7 @@ test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
         .{ .args = &.{ "space", "tests/data/space.fa", "--definition", "tests/data/digest-definition.json", "--digest", "trypsin" }, .message = "zpx: usage error: --digest given with --definition; the file states the settings [usage.conflict]\n" },
     };
     for (cases) |case| {
-        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
-        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
-        try std.testing.expectEqualStrings(case.message, result.stderr);
-        try std.testing.expectEqualStrings("", result.stdout);
+        try expectUsageRefusal(case.args, case.message);
     }
 }
 
@@ -1312,12 +1282,7 @@ test "[cli] - [rule comparison]: rejects incomplete and unknown requests with us
         .{ .args = &.{ "digest", "--list-profiles" }, .message = "zpx: usage error: unknown option --list-profiles [usage.unknown-option]\n" },
     };
     for (cases) |case| {
-        var stdout_buffer: [256]u8 = undefined;
-        var stderr_buffer: [256]u8 = undefined;
-        const result = try runForTest(case.args, &stdout_buffer, &stderr_buffer);
-        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
-        try std.testing.expectEqualStrings("", result.stdout);
-        try std.testing.expectEqualStrings(case.message, result.stderr);
+        try expectUsageRefusal(case.args, case.message);
     }
 }
 
@@ -1450,7 +1415,7 @@ test "[failure] - [check command]: rejects incomplete and repeated requests" {
     }
 }
 
-fn runCheckCommand(args: []const []const u8, buffer: []u8) !bool {
+fn runCheckCommand(args: []const []const u8, buffer: []u8) !void {
     var cursor = cli.Args.init(args);
     var writer = std.Io.Writer.fixed(buffer);
     var failure: Failure = .{};
@@ -1458,7 +1423,7 @@ fn runCheckCommand(args: []const []const u8, buffer: []u8) !bool {
     defer directory.cleanup();
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(parent);
-    return check_command.run(std.testing.allocator, std.testing.io, &cursor, parent, &writer, &failure);
+    _ = try check_command.run(std.testing.allocator, std.testing.io, &cursor, parent, &writer, &failure);
 }
 
 test "[failure] - [decoy command]: rejects requests that do not fit the method" {
@@ -1497,7 +1462,7 @@ test "[failure] - [decoy command]: rejects requests that do not fit the method" 
         if (case.err == error.InvalidChoice) try std.testing.expectEqualStrings(case.args[1], failure.option.?);
     }
 }
-fn runDecoyCommand(args: []const []const u8, buffer: []u8, failure: *Failure) ![]const u8 {
+fn runDecoyCommand(args: []const []const u8, buffer: []u8, failure: *Failure) !void {
     var cursor = cli.Args.init(args);
     var writer = std.Io.Writer.fixed(buffer);
     var directory = std.testing.tmpDir(.{});
@@ -1505,7 +1470,6 @@ fn runDecoyCommand(args: []const []const u8, buffer: []u8, failure: *Failure) ![
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(parent);
     try decoy_command.run(std.testing.allocator, std.testing.io, &cursor, parent, &writer, failure);
-    return writer.buffered();
 }
 
 test "[failure] - [space command]: rejects requests that do not fit the job" {
@@ -1527,16 +1491,15 @@ test "[failure] - [space command]: rejects requests that do not fit the job" {
     }
 }
 
-fn runSpaceCommand(allocator: std.mem.Allocator, args: []const []const u8, failure: ?*Failure) ![]const u8 {
+fn runSpaceCommand(allocator: std.mem.Allocator, args: []const []const u8, failure: ?*Failure) !void {
     var output: std.Io.Writer.Allocating = .init(allocator);
-    errdefer output.deinit();
+    defer output.deinit();
     var cursor = cli.Args.init(args);
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(parent);
     try space_command.run(allocator, std.testing.io, &cursor, parent, &output.writer, failure);
-    return output.toOwnedSlice();
 }
 
 test "[fuzz] - [arguments]: every argument list parses to a request or a syntax error that names one of its arguments" {

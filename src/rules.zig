@@ -162,8 +162,6 @@ pub fn catalogIds() []const []const u8 {
     return &CATALOG_IDS;
 }
 
-pub const FLAG_RULE_NAME = catalog.CUSTOM_NAME;
-
 pub const MAX_BYTES: usize = 1 << 20;
 
 pub const Source = union(enum) {
@@ -189,7 +187,7 @@ pub fn load(
 }
 
 pub fn reservedName(name: []const u8) bool {
-    if (std.mem.eql(u8, name, FLAG_RULE_NAME)) return true;
+    if (std.mem.eql(u8, name, catalog.CUSTOM_NAME)) return true;
     _ = resolve(name) catch return false;
     return true;
 }
@@ -521,8 +519,8 @@ const ContextAnchor = struct {
             const match = &alternative.match;
             if (match.before.len == 0 and match.after.len == 0) return null;
             const use_before = match.after.len == 0 or
-                (match.before.len != 0 and members(&match.before[0]) <= members(&match.after[0]));
-            if (use_before) addSet(&before, &match.before[0]) else addSet(&after, &match.after[0]);
+                (match.before.len != 0 and match.before[0].count() <= match.after[0].count());
+            if (use_before) before = before.with(match.before[0]) else after = after.with(match.after[0]);
         }
         return .{
             .before = ResidueList.of(before) orelse return null,
@@ -554,14 +552,6 @@ const ContextAnchor = struct {
             if (byte >= 'A' and byte <= 'Z') total += RESIDUE_FREQUENCY[byte - 'A'];
         }
         return total;
-    }
-
-    fn members(set: *const fasta.Set) u32 {
-        return set.count();
-    }
-
-    fn addSet(into: *fasta.Set, from: *const fasta.Set) void {
-        into.* = into.with(from.*);
     }
 };
 
@@ -786,7 +776,7 @@ pub fn write(jw: anytype, profile: Profile) !void {
     try jw.objectField("schema");
     try jw.write(RULE_FILE_SCHEMA);
     try jw.objectField("name");
-    if (std.mem.eql(u8, profile.canonical_id, FLAG_RULE_NAME)) {
+    if (std.mem.eql(u8, profile.canonical_id, catalog.CUSTOM_NAME)) {
         const pocket = profile.rule.pockets;
         var buffer: [80]u8 = undefined;
         var name = std.Io.Writer.fixed(&buffer);
@@ -1414,10 +1404,7 @@ fn writeByteSetList(writer: *std.Io.Writer, sets: []const fasta.Set) !void {
 
 fn writeByteSet(writer: *std.Io.Writer, set: fasta.Set) !void {
     try writer.writeByte('[');
-    var byte: u8 = 'A';
-    while (byte <= 'Z') : (byte += 1) {
-        if (set.contains(byte)) try writer.writeByte(byte);
-    }
+    try writeLetters(writer, set);
     try writer.writeByte(']');
 }
 

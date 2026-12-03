@@ -58,12 +58,12 @@ pub const Summary = struct {
 const InputCounts = struct {
     path: []const u8,
     role: fasta.Role,
+    byte_order_mark: bool = false,
     records: u64 = 0,
     residues: u64 = 0,
     empty_records: u64 = 0,
     shortest: ?usize = null,
     longest: usize = 0,
-    byte_order_mark: bool = false,
 };
 
 const Checker = struct {
@@ -80,12 +80,10 @@ const Checker = struct {
     analysis: ?*overlap.Analysis,
     decoy_tag: ?[]const u8,
 
-    fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{ TooManyTags, InvalidTag }!Checker {
-        if (decoy_tag) |tag| try decoy.checkTag(tag);
+    fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{TooManyTags}!Checker {
         var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .hashed = .init(allocator, scratch), .analysis = analysis, .decoy_tag = decoy_tag };
         for (COMMON_TAGS) |tag| checker.addTag(tag);
         for (extra_tags) |tag| {
-            try decoy.checkTag(tag);
             if (checker.tag_count == MAX_TAGS and !checker.holds(.{ .text = tag })) return error.TooManyTags;
             checker.addTag(.{ .text = tag });
         }
@@ -268,11 +266,6 @@ const Source = struct {
         self.file_reader.seekTo(offset) catch return error.InputChangedDuringCheck;
     }
 
-    fn logicalPos(self: *const Source) u64 {
-        if (self.copy) |*copy| return copy.logicalPos();
-        return self.file_reader.logicalPos();
-    }
-
     fn cause(self: *const Source) ?anyerror {
         return if (self.file != null) self.file_reader.err else null;
     }
@@ -341,7 +334,7 @@ fn confirmCandidates(
             kinds |= kind;
             next = try reader.next();
         }
-        try checker.duplicates.addAt(at, kinds, "", record.identifier, record.sequence);
+        try checker.duplicates.addAt(at, kinds, record.identifier, record.sequence);
     }
 }
 
@@ -424,18 +417,6 @@ const Report = struct {
 fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     const checker = report.checker;
     const summary = &checker.summary;
-    const ReportInput = struct { path: []const u8, role: []const u8, byte_order_mark: bool, records: u64, residues: u64, empty_records: u64, shortest: ?usize, longest: usize };
-    var listed: [streams.MAX_INPUTS]ReportInput = undefined;
-    for (report.inputs, 0..) |input, index| listed[index] = .{
-        .path = input.path,
-        .role = @tagName(input.role),
-        .byte_order_mark = input.byte_order_mark,
-        .records = input.records,
-        .residues = input.residues,
-        .empty_records = input.empty_records,
-        .shortest = input.shortest,
-        .longest = input.longest,
-    };
     const MalformedIssue = struct { input: []const u8, line: usize, column: usize, kind: []const u8, byte: ?u8 };
     var first: [fasta.IssueLog.capacity]MalformedIssue = undefined;
     for (checker.issues.first[0..checker.issues.len], 0..) |issue, index| first[index] = .{
@@ -459,7 +440,7 @@ fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Erro
         .schema = "zpx.check-report.v4",
         .definition = if (checker.analysis) |analysis| @as(?*const Definition, analysis.definition()) else null,
         .settings = .{ .decoy_tag = checker.decoy_tag },
-        .inputs = listed[0..report.inputs.len],
+        .inputs = report.inputs,
         .roles = .{
             .target = summary.roles.get(.target),
             .contaminant = summary.roles.get(.contaminant),

@@ -209,7 +209,7 @@ pub const MassMatches = struct {
 
     pub const Match = struct { error_nda: Delta, first: Record, second: ?Record };
 
-    pub fn find(allocator: std.mem.Allocator, target: Delta, tolerance: u64, pairs: bool) !MassMatches {
+    pub fn find(allocator: std.mem.Allocator, target: Delta, tolerance: u64, pairs: bool) std.mem.Allocator.Error!MassMatches {
         var result = MassMatches{};
         errdefer result.matches.deinit(allocator);
         var order: [UNIMOD_LEN]u16 = undefined;
@@ -735,22 +735,6 @@ pub const Plan = struct {
         return .{ .term = self.term(id), .delta = entry.delta, .cap = entry.cap, .record = entry.record };
     }
 
-    pub fn declared(self: *const Plan, kind: Kind) usize {
-        return if (kind == .fixed) self.fixed_count else self.variable_count;
-    }
-
-    pub fn variableAt(self: *const Plan, site: Site) u32 {
-        const position = @intFromEnum(site.position);
-        if (site.residue) |letter| return if (letter < 'A' or letter > 'Z') 0 else self.variable_residue[position][letter - 'A'];
-        return if (position == 0) 0 else self.variable_group[position - 1];
-    }
-
-    pub fn fixedAt(self: *const Plan, site: Site) ?Id {
-        const position = @intFromEnum(site.position);
-        const mark = if (site.residue) |letter| (if (letter < 'A' or letter > 'Z') 0 else self.fixed_residue[position][letter - 'A']) else if (position == 0) 0 else self.fixed_group[position - 1];
-        return if (mark == 0) null else .fixed(mark - 1);
-    }
-
     pub fn usesProteinEnds(self: *const Plan) struct { n: bool, c: bool } {
         const n = @intFromEnum(Position.protein_n_term);
         const c = @intFromEnum(Position.protein_c_term);
@@ -951,19 +935,14 @@ pub const Counter = struct {
             const n: u64 = self.prefix.items[span.end] - self.prefix.items[span.start];
             return .{ .forms = binomialSum(u64, n, self.plan.max_variable), .modifiable = n > 0 };
         }
-        return self.countSpanGeneral(span);
-    }
-
-    pub const SpanCount = struct { forms: u64, modifiable: bool };
-
-    inline fn countSpanGeneral(self: *Counter, span: SpanContext) error{ CounterOverflow, PeptideTooLong }!SpanCount {
-        const len = span.end - span.start;
         if (len > SHORT_SPAN) {
             @branchHint(.unlikely);
             return self.countLongSpan(span);
         }
         return self.countSpanIn(u64, span);
     }
+
+    pub const SpanCount = struct { forms: u64, modifiable: bool };
 
     noinline fn countLongSpan(self: *Counter, span: SpanContext) error{ CounterOverflow, PeptideTooLong }!SpanCount {
         if (span.end - span.start > MAX_PEPTIDE_LEN) return error.PeptideTooLong;
@@ -1671,17 +1650,11 @@ const FixedScan = struct {
     hits: u16 = 0,
 
     inline fn next(self: *FixedScan) FixedMark {
-        while (self.hits == 0) {
-            if (self.chunk >= self.residues.len) return NO_FIXED;
-            self.hits = fixedHits(self.plan, self.residues, self.chunk);
-            self.chunk += 16;
-        }
-        const slot = self.chunk - 16 + @ctz(self.hits) + 1;
-        self.hits &= self.hits - 1;
-        return .{ .slot = slot, .term = self.plan.term(.fixed(self.plan.fixed_residue[0][self.residues[slot - 1] - 'A'] - 1)) };
+        const hit = self.nextMark() orelse return NO_FIXED;
+        return .{ .slot = hit.slot, .term = self.plan.term(hit.id) };
     }
 
-    fn nextMark(self: *FixedScan) ?Mark {
+    inline fn nextMark(self: *FixedScan) ?Mark {
         while (self.hits == 0) {
             if (self.chunk >= self.residues.len) return null;
             self.hits = fixedHits(self.plan, self.residues, self.chunk);
@@ -2054,24 +2027,13 @@ test "[edge] - [plans]: declarations past the plan's text are refused as text, n
     try std.testing.expectEqual(@as(u8, @intCast(added)), plan.variable_count);
 }
 
-test "[unit] - [plans]: queries give each site's modifications and each id's term, delta, cap, and record" {
+test "[unit] - [plans]: queries give each id's term, delta, cap, and record" {
     var plan = Plan{};
     try plan.add(.fixed, "[Carbamidomethyl]@C");
     try plan.add(.fixed, "[TMT6plex]@N-term");
     try plan.add(.variable, "[Oxidation]@M^1");
     try plan.add(.variable, "[Acetyl]@Protein-N-term,K");
     try plan.finish(2, false);
-    try std.testing.expectEqual(2, plan.declared(.fixed));
-    try std.testing.expectEqual(2, plan.declared(.variable));
-    try std.testing.expectEqual(0b01, plan.variableAt(.{ .position = .anywhere, .residue = 'M' }));
-    try std.testing.expectEqual(0b10, plan.variableAt(.{ .position = .anywhere, .residue = 'K' }));
-    try std.testing.expectEqual(0b10, plan.variableAt(.{ .position = .protein_n_term }));
-    try std.testing.expectEqual(0, plan.variableAt(.{ .position = .n_term }));
-    try std.testing.expectEqual(Id.fixed(0), plan.fixedAt(.{ .position = .anywhere, .residue = 'C' }).?);
-    try std.testing.expectEqual(Id.fixed(1), plan.fixedAt(.{ .position = .n_term }).?);
-    try std.testing.expectEqual(null, plan.fixedAt(.{ .position = .anywhere, .residue = 'M' }));
-    try std.testing.expectEqual(0, plan.variableAt(.{ .position = .anywhere, .residue = 'm' }));
-    try std.testing.expectEqual(null, plan.fixedAt(.{ .position = .anywhere, .residue = 'c' }));
     const oxidation = plan.modification(.variable(0));
     try std.testing.expectEqualStrings("Oxidation", oxidation.term);
     try std.testing.expectEqual(byName("Oxidation").?.delta(), oxidation.delta);

@@ -210,15 +210,15 @@ pub const Digest = struct {
     }
 };
 
-pub fn openDigested(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, mode: fasta.Mode, failure: *Failure) (spill.Error || error{InputOpenFailed})!Opened {
-    var opened = try open(allocator, io, list, index, mode, null, failure);
+pub fn openDigested(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, failure: *Failure) (spill.Error || error{InputOpenFailed})!Opened {
+    var opened = try open(allocator, io, list, index, .strict, null, failure);
     errdefer opened.deinit();
     const buffer = try allocator.alloc(u8, READ_BYTES);
     errdefer allocator.free(buffer);
     const hashed = try allocator.create(std.Io.Reader.Hashed(Digest));
     hashed.* = .init(opened.sourceReader(), .{}, buffer);
     opened.reader.deinit();
-    opened.reader = fasta.Reader.init(allocator, &hashed.reader, @intCast(index), mode);
+    opened.reader = fasta.Reader.init(allocator, &hashed.reader, @intCast(index), .strict);
     opened.hashed = hashed;
     return opened;
 }
@@ -347,7 +347,7 @@ test "[property] - [inputs]: a digested input reads the records a plain one does
         var direct = fasta.Reader.init(allocator, &direct_source, 0, .strict);
         defer direct.deinit();
         var failure: Failure = .{};
-        var opened = try openDigested(allocator, io, &list, 0, .strict, &failure);
+        var opened = try openDigested(allocator, io, &list, 0, &failure);
         defer opened.deinit();
         while (try direct.next()) |expected| {
             const record = (try opened.reader.next()).?;

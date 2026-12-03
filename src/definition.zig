@@ -61,10 +61,6 @@ pub const Definition = struct {
     residue_masses: mass.Residues = .standard(),
     owned_rule: ?rules.OwnedRule = null,
 
-    pub fn residues(self: *const Definition) *const mass.Residues {
-        return &self.residue_masses;
-    }
-
     pub fn rejects(self: *const Definition, sequence: []const u8) bool {
         return self.ambiguity == .reject and std.mem.indexOfAny(u8, sequence, AMBIGUITY_CODES) != null;
     }
@@ -308,11 +304,7 @@ fn fromValue(
     };
     var fields: Fields = .{ .rule = profile };
 
-    if (object.get("specificity")) |field| {
-        if (field != .string) return invalid(diagnostic, "specificity", "expected full, semi, or none");
-        fields.specificity = std.meta.stringToEnum(digest.Specificity, field.string) orelse
-            return invalid(diagnostic, "specificity", "expected full, semi, or none");
-    }
+    if (object.get("specificity")) |field| fields.specificity = try choice(digest.Specificity, field, null, "specificity", "expected full, semi, or none", diagnostic);
     if (stated(&object, "missed", current)) |field| fields.missed = try unsigned(field, null, "missed", 0, diagnostic);
     if (object.get("length")) |field| {
         const length = switch (field) {
@@ -332,11 +324,7 @@ fn fromValue(
         if (field != .bool) return invalid(diagnostic, "initiator_met", "expected true or false");
         fields.initiator_met = field.bool;
     }
-    if (object.get("ambiguity")) |field| {
-        if (field != .string) return invalid(diagnostic, "ambiguity", "expected skip or reject");
-        fields.ambiguity = std.meta.stringToEnum(Ambiguity, field.string) orelse
-            return invalid(diagnostic, "ambiguity", "expected skip or reject");
-    }
+    if (object.get("ambiguity")) |field| fields.ambiguity = try choice(Ambiguity, field, null, "ambiguity", "expected skip or reject", diagnostic);
     if (stated(&object, "mass", current)) |field| {
         const bounds = switch (field) {
             .object => |bounds| bounds,
@@ -357,25 +345,13 @@ fn fromValue(
         .object => |decoys| {
             try rejectUnknownKeys(&decoys, DECOYS_KEYS[0..], "decoys", diagnostic);
             var given_decoys: Decoys = .{};
-            if (decoys.get("method")) |method| {
-                if (method != .string) return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse, both-ends-reverse, or none");
-                given_decoys.method = std.meta.stringToEnum(Decoys.Method, method.string) orelse
-                    return invalidIn(diagnostic, "decoys", "method", "expected enzyme-reverse, both-ends-reverse, or none");
-            }
-            if (decoys.get("collisions")) |collisions| {
-                if (collisions != .string) return invalidIn(diagnostic, "decoys", "collisions", "expected flag");
-                given_decoys.collisions = std.meta.stringToEnum(Decoys.Collisions, collisions.string) orelse
-                    return invalidIn(diagnostic, "decoys", "collisions", "expected flag");
-            }
+            if (decoys.get("method")) |method| given_decoys.method = try choice(Decoys.Method, method, "decoys", "method", "expected enzyme-reverse, both-ends-reverse, or none", diagnostic);
+            if (decoys.get("collisions")) |collisions| given_decoys.collisions = try choice(Decoys.Collisions, collisions, "decoys", "collisions", "expected flag", diagnostic);
             fields.decoys = given_decoys;
         },
         else => return invalid(diagnostic, "decoys", "expected an object or null"),
     };
-    if (stated(&object, "identity", current)) |field| switch (field) {
-        .string => |name| fields.identity = std.meta.stringToEnum(overlap.Policy, name) orelse
-            return invalid(diagnostic, "identity", "expected exact, il, or null"),
-        else => return invalid(diagnostic, "identity", "expected exact, il, or null"),
-    };
+    if (stated(&object, "identity", current)) |field| fields.identity = try choice(overlap.Policy, field, null, "identity", "expected exact, il, or null", diagnostic);
 
     fields.owned_rule = owned_rule;
     var fault: Fault = .{};
@@ -493,6 +469,11 @@ fn rejectUnknownKeys(
     diagnostic: ?*Diagnostic,
 ) error{InvalidDefinitionFile}!void {
     if (unknownKey(object, allowed)) |key| return invalidIn(diagnostic, parent, key, "unknown field");
+}
+
+fn choice(comptime T: type, value: std.json.Value, parent: ?[]const u8, key: []const u8, message: []const u8, diagnostic: ?*Diagnostic) error{InvalidDefinitionFile}!T {
+    if (value == .string) if (std.meta.stringToEnum(T, value.string)) |found| return found;
+    return invalidIn(diagnostic, parent, key, message);
 }
 
 fn invalid(diagnostic: ?*Diagnostic, key: []const u8, message: []const u8) error{InvalidDefinitionFile} {

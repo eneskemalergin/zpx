@@ -33,8 +33,6 @@ fn scalarSpans(
     max_len: usize,
     out: []digest.Span,
 ) usize {
-    if (sequence_len == 0 or min_len == 0 or min_len > max_len) return 0;
-
     var count: usize = 0;
     for (0..sequence_len) |start| {
         const start_bounded = start == 0 or std.mem.indexOfScalar(usize, sites, start) != null or (initiator and start == 1);
@@ -55,6 +53,16 @@ fn scalarSpans(
             out[count] = .{ .start = start, .end = end, .missed = internal };
             count += 1;
         }
+    }
+    return count;
+}
+
+fn collectSites(sequence: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    for (1..@max(sequence.len, 1)) |bond| {
+        if (sequence[bond - 1] != 'K') continue;
+        out[count] = bond;
+        count += 1;
     }
     return count;
 }
@@ -326,7 +334,7 @@ test "[unit] - [definition file]: applies every field and the documented default
     try std.testing.expectEqual(@as(mass.Mass, 500_000_000_000), window.min);
     try std.testing.expectEqual(@as(?mass.Mass, 4_999_999_999_999), window.max);
     const standard = mass.Residues.standard();
-    const residues = masses.residues();
+    const residues = &masses.residue_masses;
     try std.testing.expectEqual(standard.of('C') + 57_021_464_000, residues.of('C'));
     try std.testing.expectEqual(standard.of('S') - 500_000_000, residues.of('S'));
     try std.testing.expectEqual(standard.of('T') - 500_000_000, residues.of('T'));
@@ -505,8 +513,8 @@ test "[failure] - [definition]: the validator names the field of every refused s
     _ = try definition.init(.{ .rule = try rules.resolve("formic-acid"), .decoys = .{ .method = .none } }, null);
     _ = try definition.init(.{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[+1]@I" }}, .identity = .exact }, null);
     const stated = try definition.init(.{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[+1]@I,L" }}, .decoys = .{}, .identity = .il }, null);
-    try std.testing.expectEqual(stated.residues().of('I'), stated.residues().of('L'));
-    try std.testing.expectEqual(mass.Residues.standard().of('I') + mass.PER_DALTON, stated.residues().of('I'));
+    try std.testing.expectEqual(stated.residue_masses.of('I'), stated.residue_masses.of('L'));
+    try std.testing.expectEqual(mass.Residues.standard().of('I') + mass.PER_DALTON, stated.residue_masses.of('I'));
 }
 
 test "[unit] - [definition]: a job's defaults fill only what the definition leaves unstated" {
@@ -1001,12 +1009,6 @@ test "[integration] - [digest job]: the call reads its input as the reader call 
     try std.testing.expectError(error.InputOpenFailed, digest.run(allocator, io, .{ .input = "tests/data/no-such-input.fa", .definition = &plain }, &writer, &failure));
     try std.testing.expectEqualStrings("tests/data/no-such-input.fa", failure.path.?);
     try std.testing.expect(failure.cause != null);
-
-    failure = .{};
-    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+500000000]@W" }};
-    const overflow = try definition.init(.{ .rule = trypsin, .modifications = &heavy, .mass = .{ .min = mass.PER_DALTON } }, null);
-    try std.testing.expectError(error.ProteinTooHeavy, digest.run(allocator, io, .{ .input = "tests/data/mass-overflow.fa", .definition = &overflow }, &writer, &failure));
-    try std.testing.expectEqual(@as(?u64, 1), failure.record);
 }
 
 test "[failure] - [digest job]: a protein whose mass sum overflows names its record" {
@@ -1143,13 +1145,7 @@ test "[property] - [spans]: prepare, sites, count, and cursor match the referenc
                 residue.* = "AKM"[rest % 3];
                 rest /= 3;
             }
-            var site_count: usize = 0;
-            for (1..@max(length, 1)) |bond| {
-                if (sequence[bond - 1] == 'K') {
-                    expected_sites[site_count] = bond;
-                    site_count += 1;
-                }
-            }
+            const site_count = collectSites(sequence[0..length], &expected_sites);
             for ([_]digest.Specificity{ .full, .semi, .none }) |specificity| {
                 for ([_]bool{ false, true }) |initiator_met| {
                     for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |missed| {
@@ -1201,7 +1197,9 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
     const profile = try rules.compileCustom("K", "", "");
     var prng = std.Random.DefaultPrng.init(0x3a55);
     const random = prng.random();
-    const fixed = try residuesWith("[+57.021464]@C");
+    var plan = mods.Plan{};
+    try plan.add(.fixed, "[+57.021464]@C");
+    const fixed = try plan.residues();
     var sequence: [14]u8 = undefined;
     var sites: [14]usize = undefined;
     var reference: [128]digest.Span = undefined;
@@ -1210,13 +1208,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
         const length = random.uintLessThan(usize, sequence.len + 1);
         const alphabet: []const u8 = if (round % 3 == 0) "GKMCWX" else "GKMCW";
         for (sequence[0..length]) |*residue| residue.* = alphabet[random.uintLessThan(usize, alphabet.len)];
-        var site_count: usize = 0;
-        for (1..@max(length, 1)) |bond| {
-            if (sequence[bond - 1] == 'K') {
-                sites[site_count] = bond;
-                site_count += 1;
-            }
-        }
+        const site_count = collectSites(sequence[0..length], &sites);
         const residues = if (round % 2 == 0) fixed else mass.Residues.standard();
         const specificities = [_]digest.Specificity{ .full, .semi, .none };
         const specificity = specificities[(round / 3) % 3];
@@ -1326,12 +1318,6 @@ const SpanCollector = struct {
     }
 };
 
-fn residuesWith(declaration: []const u8) !mass.Residues {
-    var plan = mods.Plan{};
-    try plan.add(.fixed, declaration);
-    return plan.residues();
-}
-
 fn summedMass(residues: mass.Residues, peptide: []const u8) ?mass.Mass {
     var sum = mass.WATER;
     for (peptide) |residue| {
@@ -1398,27 +1384,27 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
     var failure: Failure = .{};
     _ = try digest.run(std.testing.allocator, std.testing.io, .{ .input = fasta_path, .definition = &unfiltered_set }, &unfiltered_writer, &failure);
 
-    const fixed = try residuesWith("[+57.021464]@C");
-    const cases = [_]struct { mass: mass.Window, fixed: ?[]const u8, window: mass.Window, residues: mass.Residues = .standard() }{
-        .{ .mass = .{ .min = 400_000_000_000, .max = 800_000_000_000 }, .fixed = null, .window = .{ .min = 400_000_000_000, .max = 800_000_000_000 } },
-        .{ .mass = .{ .min = 400_000_000_000, .max = 800_000_000_000 }, .fixed = "[+57.021464]@C", .window = .{ .min = 400_000_000_000, .max = 800_000_000_000 }, .residues = fixed },
-        .{ .mass = .{}, .fixed = null, .window = .{} },
-        .{ .mass = .{ .min = 700_500_000_000 }, .fixed = "[+57.021464]@C", .window = .{ .min = 700_500_000_000 }, .residues = fixed },
+    const cases = [_]struct { mass: mass.Window, fixed: ?[]const u8 }{
+        .{ .mass = .{ .min = 400_000_000_000, .max = 800_000_000_000 }, .fixed = null },
+        .{ .mass = .{ .min = 400_000_000_000, .max = 800_000_000_000 }, .fixed = "[+57.021464]@C" },
+        .{ .mass = .{}, .fixed = null },
+        .{ .mass = .{ .min = 700_500_000_000 }, .fixed = "[+57.021464]@C" },
     };
     for (cases) |case| {
-        var expected_buffer: [16384]u8 = undefined;
-        var expected_writer = std.Io.Writer.fixed(&expected_buffer);
-        var skipped: usize = 0;
-        const rows = try filterRowsByMass(unfiltered_writer.buffered(), case.window, case.residues, &expected_writer, &skipped);
-        try std.testing.expect(rows > 0);
-        try std.testing.expect(skipped > 0);
-
         var modifications: [1]definition.Declaration = undefined;
         const declared: []const definition.Declaration = if (case.fixed) |text| blk: {
             modifications[0] = .{ .kind = .fixed, .text = text };
             break :blk modifications[0..1];
         } else &.{};
         const set = try definition.init(.{ .rule = cut, .specificity = .semi, .missed = 1, .length = .{ .min = 2, .max = 9 }, .initiator_met = true, .mass = case.mass, .modifications = declared }, null);
+
+        var expected_buffer: [16384]u8 = undefined;
+        var expected_writer = std.Io.Writer.fixed(&expected_buffer);
+        var skipped: usize = 0;
+        const rows = try filterRowsByMass(unfiltered_writer.buffered(), case.mass, set.residue_masses, &expected_writer, &skipped);
+        try std.testing.expect(rows > 0);
+        try std.testing.expect(skipped > 0);
+
         var buffer: [16384]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         const counts = try digest.run(std.testing.allocator, std.testing.io, .{ .input = fasta_path, .definition = &set }, &writer, &failure);
@@ -1583,12 +1569,6 @@ test "[fuzz] - [definition file]: any document parses to a set whose text reads 
 
 const MAX_FUZZ_SEQUENCE = 160;
 
-fn fuzzSequence(smith: *std.testing.Smith, out: *[MAX_FUZZ_SEQUENCE]u8) []const u8 {
-    const sequence = out[0..smith.slice(out)];
-    for (sequence) |*byte| byte.* = 'A' + byte.* % 26;
-    return sequence;
-}
-
 fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
     const allocator = std.testing.allocator;
     var document: [fuzz.MAX_PART]u8 = undefined;
@@ -1613,7 +1593,7 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
     try definition.write(&again, &retext.writer);
     try std.testing.expectEqualStrings(text.written(), retext.written());
     var letters: [MAX_FUZZ_SEQUENCE]u8 = undefined;
-    const sequence = fuzzSequence(smith, &letters);
+    const sequence = fuzz.letters(smith, &letters);
     var spans = digest.Spans.init(allocator, &parsed, .all);
     defer spans.deinit();
     try spans.prepare(sequence);
@@ -1627,14 +1607,12 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) !void {
 
 const DETERMINISM_COUNT = 4;
 
-const FIXED_C = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+57.021464]@C" }};
-
 fn determinismDefinition(index: usize, ambiguity: definition.Ambiguity) !definition.Definition {
     const trypsin = try rules.resolve("trypsin");
     return switch (index) {
         0 => definition.init(.{ .rule = trypsin, .ambiguity = ambiguity }, null),
         1 => definition.init(.{ .rule = try rules.compileCustom("K", "", ""), .specificity = .semi, .missed = 1, .length = .{ .min = 2, .max = 9 }, .initiator_met = true, .ambiguity = ambiguity }, null),
-        2 => definition.init(.{ .rule = trypsin, .missed = 2, .mass = .{ .min = 300 * mass.PER_DALTON, .max = 1500 * mass.PER_DALTON }, .modifications = &FIXED_C, .ambiguity = ambiguity }, null),
+        2 => definition.init(.{ .rule = trypsin, .missed = 2, .mass = .{ .min = 300 * mass.PER_DALTON, .max = 1500 * mass.PER_DALTON }, .modifications = &.{.{ .kind = .fixed, .text = "[+57.021464]@C" }}, .ambiguity = ambiguity }, null),
         3 => definition.init(.{ .rule = try rules.resolve("asp-n"), .specificity = .none, .length = .{ .min = 1, .max = 4 }, .ambiguity = ambiguity }, null),
         else => unreachable,
     };

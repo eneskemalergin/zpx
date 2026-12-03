@@ -46,10 +46,6 @@ fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: usize
     return count;
 }
 
-fn maxWidth(missed: usize, segment_count: usize) usize {
-    return @min(missed +| 1, segment_count);
-}
-
 fn initiatorAdds(initiator_start: bool, sequence_len: usize, first_site: ?usize) bool {
     return initiator_start and sequence_len >= 2 and first_site != 1;
 }
@@ -78,7 +74,7 @@ fn WindowCursorOf(comptime with_initiator: bool) type {
             max_len: usize,
         ) Self {
             const segment_count = sites.len + 1;
-            const max_width = maxWidth(missed, segment_count);
+            const max_width = @min(missed +| 1, segment_count);
             var self = Self{
                 .sites = sites,
                 .sequence_len = sequence_len,
@@ -918,7 +914,7 @@ pub const Spans = struct {
     pub fn initWindow(allocator: std.mem.Allocator, set: *const Definition, sites_found: Sites, window: ?mass.Window) Spans {
         var self = Spans{ .allocator = allocator, .definition = set, .window = window, .sites_found = sites_found, .finder = .init(set.rule.rule) };
         if (window) |bounds| {
-            for (set.residues().masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
+            for (set.residue_masses.masses, 'A'..) |residue_mass, letter| self.residue_masses[letter] = residue_mass;
             self.heaviest_residue = std.mem.max(mass.Mass, &self.residue_masses);
             self.residue_min = bounds.min -| mass.WATER;
             self.residue_max = (bounds.max orelse std.math.maxInt(mass.Mass)) -| mass.WATER;

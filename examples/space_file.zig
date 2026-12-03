@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
     space.file = &file;
     const inputs = try zpx.streams.Inputs.init(&.{.{ .path = args[1], .role = .target }});
     var failure: zpx.failure.Failure = .{};
-    var input = try zpx.streams.openDigested(init.gpa, init.io, &inputs, 0, .strict, &failure);
+    var input = try zpx.streams.openDigested(init.gpa, init.io, &inputs, 0, &failure);
     defer input.deinit();
     try space.add(&input.reader, .target);
     try file.input(.target, input.digest() orelse return error.Unhashed);

@@ -70,10 +70,10 @@ const Sample = struct {
 
 const OPTIONS: mzpithos.Options = .{ .kind = "zpx.test", .kind_version = 3, .section_count = Sample.SECTIONS };
 
-fn writeSample(allocator: std.mem.Allocator, bytes: *mzpithos.Bytes, piece: usize) !u64 {
+fn writeSample(allocator: std.mem.Allocator, sink: mzpithos.Sink, piece: usize) !u64 {
     var sample = try Sample.init(allocator);
     defer sample.deinit(allocator);
-    var writer = try mzpithos.Writer.init(allocator, .{ .memory = bytes }, OPTIONS);
+    var writer = try mzpithos.Writer.init(allocator, sink, OPTIONS);
     defer writer.deinit();
     try sample.write(&writer, piece);
     return writer.finish();
@@ -153,7 +153,7 @@ test "[property] - [mzpithos]: open refuses a changed byte of the frame, and ver
     const allocator = std.testing.allocator;
     var written: mzpithos.Bytes = .empty;
     defer written.deinit(allocator);
-    _ = try writeSample(allocator, &written, 997);
+    _ = try writeSample(allocator, .{ .memory = &written }, 997);
     for ([_][]const u8{ ALL_LAYOUTS, BLOCKS, written.items }) |original| {
         const copy = try aligned(allocator, original);
         defer allocator.free(copy);
@@ -177,7 +177,7 @@ test "[unit] - [mzpithos]: sections are placed by the format's rules and read ba
     const allocator = std.testing.allocator;
     var bytes: mzpithos.Bytes = .empty;
     defer bytes.deinit(allocator);
-    const identity = try writeSample(allocator, &bytes, 997);
+    const identity = try writeSample(allocator, .{ .memory = &bytes }, 997);
     var sample = try Sample.init(allocator);
     defer sample.deinit(allocator);
 
@@ -229,12 +229,12 @@ test "[property] - [mzpithos]: the same sections give the same bytes in pieces o
     const io = std.testing.io;
     var expected: mzpithos.Bytes = .empty;
     defer expected.deinit(allocator);
-    _ = try writeSample(allocator, &expected, 60_000);
+    _ = try writeSample(allocator, .{ .memory = &expected }, 60_000);
 
     for ([_]usize{ 1, 12, 997, 4096, 60_000 }) |piece| {
         var bytes: mzpithos.Bytes = .empty;
         defer bytes.deinit(allocator);
-        _ = try writeSample(allocator, &bytes, piece);
+        _ = try writeSample(allocator, .{ .memory = &bytes }, piece);
         try std.testing.expectEqualSlices(u8, expected.items, bytes.items);
     }
 
@@ -244,12 +244,7 @@ test "[property] - [mzpithos]: the same sections give the same bytes in pieces o
         const file = try dir.dir.createFile(io, "sample.mzpithos", .{ .read = true, .truncate = true });
         {
             defer file.close(io);
-            var sample = try Sample.init(allocator);
-            defer sample.deinit(allocator);
-            var writer = try mzpithos.Writer.init(allocator, .{ .file = .{ .file = file, .io = io } }, OPTIONS);
-            defer writer.deinit();
-            try sample.write(&writer, piece);
-            _ = try writer.finish();
+            _ = try writeSample(allocator, .{ .file = .{ .file = file, .io = io } }, piece);
         }
         const read = try dir.dir.readFileAlloc(io, "sample.mzpithos", allocator, .limited(1 << 20));
         defer allocator.free(read);
@@ -332,7 +327,7 @@ test "[failure] - [mzpithos]: open names the refusal, the section, and the offse
     const allocator = std.testing.allocator;
     var written: mzpithos.Bytes = .empty;
     defer written.deinit(allocator);
-    _ = try writeSample(allocator, &written, 997);
+    _ = try writeSample(allocator, .{ .memory = &written }, 997);
     const copy = try aligned(allocator, written.items);
     defer allocator.free(copy);
     var diagnostic: mzpithos.Diagnostic = .{};

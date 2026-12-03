@@ -263,29 +263,6 @@ test "[integration] - [custom rule file]: preserves allocation errors and frees 
     }
 }
 
-test "[integration] - [digest profiles]: preserves semantic rule differences" {
-    const cases = [_]struct { name: []const u8, sequence: []const u8, sites: []const usize }{
-        .{ .name = "trypsin-with-x", .sequence = "AAKPAKRXPAA", .sites = &.{ 6, 7 } },
-        .{ .name = "trypsin-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 7, 8 } },
-        .{ .name = "lys-c-with-x", .sequence = "AAKPAKRXPAA", .sites = &.{6} },
-        .{ .name = "lys-c-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 8 } },
-        .{ .name = "lys-c-proline-blocked", .sequence = "AKPAKARPARA", .sites = &.{5} },
-        .{ .name = "trypsin-lys-c", .sequence = "AKPAKARPARA", .sites = &.{ 2, 5, 10 } },
-        .{ .name = "trypsin-low", .sequence = "AKPAKARPARA", .sites = &.{ 5, 10 } },
-        .{ .name = "trypsin", .sequence = "WKPA", .sites = &.{2} },
-        .{ .name = "trypsin", .sequence = "MRPA", .sites = &.{2} },
-        .{ .name = "trypsin-with-x", .sequence = "WKPA", .sites = &.{} },
-        .{ .name = "trypsin-with-x", .sequence = "MRPA", .sites = &.{} },
-        .{ .name = "trypsin-no-proline", .sequence = "AAAK", .sites = &.{} },
-    };
-    for (cases) |case| {
-        var sites: [32]usize = undefined;
-        const profile = try rules.resolve(case.name);
-        const count = findSites(profile.rule, case.sequence, &sites);
-        try std.testing.expectEqualSlices(usize, case.sites, sites[0..count]);
-    }
-}
-
 test "[property] - [digest profiles]: sites match a scalar oracle across dense cuts and boundaries" {
     const profile_names = [_][]const u8{
         "trypsin",
@@ -409,6 +386,18 @@ test "[integration] - [digest profiles]: executes promoted source rules" {
         .{ .name = "trypsin-low", .sequence = "WKP", .sites = &.{} },
         .{ .name = "unspecific-cleavage", .sequence = "ABCD", .sites = &.{ 1, 2, 3 } },
         .{ .name = "no-cleavage", .sequence = "AKRPA", .sites = &.{} },
+        .{ .name = "trypsin-with-x", .sequence = "AAKPAKRXPAA", .sites = &.{ 6, 7 } },
+        .{ .name = "trypsin-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 7, 8 } },
+        .{ .name = "lys-c-with-x", .sequence = "AAKPAKRXPAA", .sites = &.{6} },
+        .{ .name = "lys-c-with-x-no-proline", .sequence = "AAKPAKRXPAA", .sites = &.{ 3, 6, 8 } },
+        .{ .name = "lys-c-proline-blocked", .sequence = "AKPAKARPARA", .sites = &.{5} },
+        .{ .name = "trypsin-lys-c", .sequence = "AKPAKARPARA", .sites = &.{ 2, 5, 10 } },
+        .{ .name = "trypsin-low", .sequence = "AKPAKARPARA", .sites = &.{ 5, 10 } },
+        .{ .name = "trypsin", .sequence = "WKPA", .sites = &.{2} },
+        .{ .name = "trypsin", .sequence = "MRPA", .sites = &.{2} },
+        .{ .name = "trypsin-with-x", .sequence = "WKPA", .sites = &.{} },
+        .{ .name = "trypsin-with-x", .sequence = "MRPA", .sites = &.{} },
+        .{ .name = "trypsin-no-proline", .sequence = "AAAK", .sites = &.{} },
     };
 
     for (cases) |case| {
@@ -1132,9 +1121,6 @@ test "[integration] - [rule catalog]: fixed context and no-cleavage rules preser
 
     count = findSites(proline.rule, "AKPAPHRXAP", &sites);
     try std.testing.expectEqualSlices(usize, &.{ 3, 8 }, sites[0..count]);
-
-    count = findSites(no_cleavage.rule, "AKRPA", &sites);
-    try std.testing.expectEqual(@as(usize, 0), count);
 }
 
 test "[unit] - [trypsin rules]: positive branches and exception precedence are distinct" {
@@ -1308,12 +1294,6 @@ test "[fuzz] - [custom rule file]: any document compiles to a rule that cuts as 
 
 const MAX_FUZZ_SEQUENCE = 160;
 
-fn fuzzSequence(smith: *std.testing.Smith, out: *[MAX_FUZZ_SEQUENCE]u8) []const u8 {
-    const sequence = out[0..smith.slice(out)];
-    for (sequence) |*byte| byte.* = 'A' + byte.* % 26;
-    return sequence;
-}
-
 fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
     var document: [fuzz.MAX_PART]u8 = undefined;
     const bytes = document[0..smith.slice(&document)];
@@ -1328,7 +1308,7 @@ fn fuzzRuleFile(_: void, smith: *std.testing.Smith) !void {
     };
     defer owned.deinit();
     var letters: [MAX_FUZZ_SEQUENCE]u8 = undefined;
-    const sequence = fuzzSequence(smith, &letters);
+    const sequence = fuzz.letters(smith, &letters);
     var expected: [MAX_FUZZ_SEQUENCE]usize = undefined;
     var actual: [MAX_FUZZ_SEQUENCE]usize = undefined;
     const rule = owned.profile().rule;

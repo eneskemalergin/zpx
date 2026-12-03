@@ -80,8 +80,8 @@ fn roundPicodaltons(total: i128) CompositionError!Delta {
 }
 
 pub fn formulaDelta(text: []const u8) CompositionError!Delta {
+    if (std.mem.allEqual(u8, text, ' ')) return error.InvalidComposition;
     var total: i128 = 0;
-    var terms: usize = 0;
     var at: usize = 0;
     while (true) {
         while (at < text.len and text[at] == ' ') at += 1;
@@ -113,9 +113,7 @@ pub fn formulaDelta(text: []const u8) CompositionError!Delta {
             at += 1;
         }
         total = std.math.add(i128, total, @as(i128, count) * ELEMENT_PICODALTONS.get(element)) catch return error.InvalidComposition;
-        terms += 1;
     }
-    if (terms == 0) return error.InvalidComposition;
     return roundPicodaltons(total);
 }
 

@@ -942,18 +942,6 @@ pub const Log = struct {
         const file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, run.id), .{}) catch |err| return scratch.fail(err);
         return .{ .scratch = scratch, .file = file, .file_reader = std.Io.File.reader(file, scratch.io, buffer) };
     }
-
-    pub fn read(self: *const Log, out: []u8) Error!void {
-        std.debug.assert(!self.writing and out.len == self.len);
-        const scratch = self.scratch;
-        const run = self.run orelse return @memcpy(out, self.buffer[0..out.len]);
-        if (scratch.place == .memory) return @memcpy(out, scratch.memory_runs.items[run.id].items);
-        var name: [16]u8 = undefined;
-        const file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, run.id), .{}) catch |err| return scratch.fail(err);
-        defer file.close(scratch.io);
-        const got = file.readPositionalAll(scratch.io, out, 0) catch |err| return scratch.fail(err);
-        if (got != out.len) return scratch.fail(error.EndOfStream);
-    }
 };
 
 pub const LogReader = struct {
@@ -1177,10 +1165,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
         }
 
         pub fn add(self: *Self, key: []const u8, state: State) Error!void {
-            return self.addHashed(hashOf(key), key, state);
-        }
-
-        pub fn addHashed(self: *Self, hash: u64, key: []const u8, state: State) Error!void {
+            const hash = hashOf(key);
             if (self.top) |*partitions| return append(partitions, hash, key, state);
             if (try self.put(hash, key, state)) return;
             const pool = std.math.clamp(self.budget / 4, TALLY_SUB_POOL_BYTES, TALLY_POOL_BYTES);
@@ -1456,7 +1441,6 @@ const Shelf = struct {
     run: ?RunWriter = null,
     run_id: ?u32 = null,
     written: u64 = 0,
-    scratch_written: u64 = 0,
     writing: bool = true,
 
     const NONE = std.math.maxInt(u32);
@@ -1566,8 +1550,7 @@ const Shelf = struct {
         self.written += self.header.len + len;
         const run = &self.run.?;
         run.writer().writeVecAll(self.gathered[0..count]) catch return run.failed();
-        self.scratch.written += self.written - self.scratch_written;
-        self.scratch_written = self.written;
+        self.scratch.written += self.header.len + len;
         self.used = 0;
     }
 
@@ -1761,16 +1744,6 @@ const PREFETCH_AHEAD = 8;
 
 const SHORT_RECORD = 64;
 
-fn copy(dest: []u8, source: []const u8) void {
-    if (source.len < 8) {
-        for (dest, source) |*into, byte| into.* = byte;
-        return;
-    }
-    var at: usize = 0;
-    while (at + 8 <= source.len) : (at += 8) dest[at..][0..8].* = source[at..][0..8].*;
-    if (at < source.len) dest[source.len - 8 ..][0..8].* = source[source.len - 8 ..][0..8].*;
-}
-
 fn prefixOf(key: []const u8) u64 {
     if (key.len >= 8) return std.mem.readInt(u64, key[0..8], .big);
     var prefix: [8]u8 = @splat(0);
@@ -1867,9 +1840,9 @@ const RunWriter = struct {
         self.scratch.written += len;
         if (len <= SHORT_RECORD) {
             const room = out.writableSlice(len) catch return self.failed();
-            copy(room[0..end], lengths[0..end]);
-            copy(room[end..][0..found.key.len], found.key);
-            copy(room[end + found.key.len ..], found.value);
+            tsv.copyShort(room[0..end], lengths[0..end]);
+            tsv.copyShort(room[end..][0..found.key.len], found.key);
+            tsv.copyShort(room[end + found.key.len ..], found.value);
             return;
         }
         out.writeAll(lengths[0..end]) catch return self.failed();
@@ -2378,7 +2351,10 @@ test "[property] - [spill]: a log reads back its bytes whole, written in pieces 
         var out: [bytes.len]u8 = undefined;
         for (0..2) |_| {
             @memset(&out, 0);
-            try log.read(&out);
+            var buffer: [64]u8 = undefined;
+            var reader = try log.reader(&buffer);
+            defer reader.deinit();
+            try reader.interface().readSliceAll(&out);
             try std.testing.expectEqualSlices(u8, &bytes, &out);
         }
         try std.testing.expectEqual(buffer_bytes == 64, scratch.written == bytes.len);

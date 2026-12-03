@@ -289,7 +289,7 @@ pub const Failure = struct {
                 const separator = if (path.len == 0 or path[path.len - 1] == '/') "" else "/";
                 const quoted = needsQuotes(path, .path);
                 if (quoted) try writer.writeByte('"');
-                try writeEscaped(path, quoted, writer);
+                try writeEscaped(path, writer);
                 try writer.print("{s}{s}", .{ separator, name });
                 if (quoted) try writer.writeByte('"');
             } else {
@@ -336,7 +336,7 @@ pub const Failure = struct {
             var cut: usize = @min(identifier.len, IDENTIFIER_SHOWN);
             while (cut > 0 and cut < identifier.len and identifier.bytes[cut] & 0xc0 == 0x80) cut -= 1;
             const shown = identifier.slice()[0..cut];
-            try writeEscaped(shown, true, writer);
+            try writeEscaped(shown, writer);
             if (identifier.full > shown.len) {
                 try writer.writeAll("...; ");
                 try writeCount(identifier.full, writer);
@@ -347,7 +347,7 @@ pub const Failure = struct {
         if (std.mem.eql(u8, name, "identifier")) {
             const identifier = self.identifier orelse return;
             try writer.writeAll(prefix);
-            return writeEscaped(identifier.slice(), true, writer);
+            return writeEscaped(identifier.slice(), writer);
         }
         if (std.mem.eql(u8, name, "value")) {
             const value = self.value orelse return;
@@ -367,7 +367,7 @@ pub const Failure = struct {
         if (std.mem.eql(u8, name, "field")) {
             const field = self.field orelse return;
             try writer.print("{s}\"", .{prefix});
-            try writeEscaped(field.slice(), true, writer);
+            try writeEscaped(field.slice(), writer);
             return writer.writeAll(if (field.truncated) "...\"" else "\"");
         }
         if (std.mem.eql(u8, name, "message")) {
@@ -413,12 +413,11 @@ fn needsQuotes(text: []const u8, kind: Kind) bool {
 fn writeQuoted(text: []const u8, kind: Kind, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     if (!needsQuotes(text, kind)) return writer.writeAll(text);
     try writer.writeByte('"');
-    try writeEscaped(text, true, writer);
+    try writeEscaped(text, writer);
     try writer.writeByte('"');
 }
 
-fn writeEscaped(text: []const u8, quoted: bool, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    if (!quoted) return writer.writeAll(text);
+fn writeEscaped(text: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     const valid = std.unicode.utf8ValidateSlice(text);
     for (text) |byte| {
         if (byte == '"' or byte == '\\') {

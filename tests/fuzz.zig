@@ -1,6 +1,7 @@
 //! Drives the fuzz targets of the code that reads outside bytes. Each target runs on its corpus
 //! under `std.testing.fuzz`, then on a fixed number of seeded mutations of that corpus, so every
 //! `zig build test` searches past the corpus. `zig build test -Dfuzz-rounds=N` sets the number.
+//! `letters` turns the next part of a target's input into residues A to Z.
 
 const std = @import("std");
 
@@ -38,6 +39,12 @@ pub fn run(comptime target: Target, comptime corpus: []const []const []const u8)
             return err;
         };
     }
+}
+
+pub fn letters(smith: *std.testing.Smith, out: []u8) []const u8 {
+    const sequence = out[0..smith.slice(out)];
+    for (sequence) |*byte| byte.* = 'A' + byte.* % 26;
+    return sequence;
 }
 
 fn encode(comptime parts: []const []const u8) []const u8 {

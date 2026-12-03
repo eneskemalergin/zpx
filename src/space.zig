@@ -397,11 +397,8 @@ const Holder = struct {
 
 const DIVIDED: u32 = 1 << 31;
 
-fn sliceBytes(layout: Layout, spans: u64, residues: u64) u64 {
-    return switch (layout) {
-        .store => spans * @sizeOf(Item),
-        .arena => spans * (@sizeOf(Item) + HEADER_BYTES) + residues,
-    };
+fn sliceBytes(spans: u64, residues: u64) u64 {
+    return spans * (@sizeOf(Item) + HEADER_BYTES) + residues;
 }
 
 fn spoolWritten(spool: spill.Spool) u64 {
@@ -863,7 +860,7 @@ pub const Space = struct {
     }
 
     fn crowded(self: *const Space, spans: u64, residues: u64) bool {
-        return spans > self.tuning.capacity or (self.layout == .arena and sliceBytes(.arena, spans, residues) > self.tuning.slice_bytes);
+        return spans > self.tuning.capacity or (self.layout == .arena and sliceBytes(spans, residues) > self.tuning.slice_bytes);
     }
 
     fn countPass(self: *Space, binned: bool, count_forms: bool) !void {
@@ -1363,10 +1360,6 @@ pub const Iterator = struct {
         }
     }
 
-    fn residueBase(self: *const Iterator) []const u8 {
-        return if (self.space.layout == .arena) self.arena.items else self.space.residues.items;
-    }
-
     fn holder(self: *const Iterator, name: u32) RecordView {
         const found = self.holders.items[name];
         return .{ .input = found.input, .ordinal = found.ordinal, .identifier = self.identifiers.items[found.start..][0..found.len], .role = found.role };
@@ -1555,7 +1548,7 @@ pub const Iterator = struct {
     fn buildGroup(self: *Iterator) !void {
         const space = self.space;
         const allocator = space.allocator;
-        const store = self.residueBase();
+        const store = if (self.space.layout == .arena) self.arena.items else self.space.residues.items;
         const items = self.items.items;
         const start = self.position;
         while (start >= self.starts[self.bucket + 1]) self.bucket += 1;
@@ -1878,7 +1871,6 @@ pub const Iterator = struct {
         const allocator = self.space.allocator;
         const large = &self.large.?;
         const info = &self.large_runs.items[index];
-        info.form_offset = large.forms.len;
         info.decoy_offset = large.decoys.len;
         large.run = index;
         large.run_start = self.forms.items.len;
@@ -1920,10 +1912,6 @@ pub const Iterator = struct {
             self.forms.items.len = large.run_start;
         }
         peptide_run.forms_len = @intFromBool(info.forms > 0);
-        try self.countLarge(info.*, by_ends);
-    }
-
-    fn countLarge(self: *Iterator, info: LargeRun, by_ends: [4]u64) error{CounterOverflow}!void {
         const counts = &self.built;
         for (by_ends, info.held) |occurrences, held| {
             if (held == 0) continue;
@@ -2074,14 +2062,12 @@ pub const Iterator = struct {
         const allocator = self.space.allocator;
         const crowded = &self.crowded.?;
         crowded.spreads.clearRetainingCapacity();
-        var spreads: u8 = 0;
         if (crowded.emit) {
             for (1..16) |mask| {
                 if (mask & ~@as(usize, scan.ends_present) != 0) continue;
                 const first = scan.first[mask];
                 const spread = CrowdSpread{ .records = scan.records[mask], .first_record = first.record, .first_start = first.start, .first_len = first.len, .mask = @intCast(mask), .sources = scan.sources[mask] };
                 try crowded.spreads.appendSlice(allocator, std.mem.asBytes(&spread));
-                spreads += 1;
                 var key: [13]u8 = undefined;
                 std.mem.writeInt(u32, key[0..4], first.record, .big);
                 std.mem.writeInt(u64, key[4..12], run_index, .big);
@@ -2096,7 +2082,6 @@ pub const Iterator = struct {
             .residues_len = @intCast(scan.residues().len),
             .side = scan.peptide.items[0],
             .ends_present = scan.ends_present,
-            .spreads = spreads,
         };
         try CrowdRecord.write(&crowded.record, allocator, peptide_run, scan.residues(), crowded.spreads.items);
         _ = try crowded.scanned.add(&.{}, &.{crowded.record.items});
@@ -2174,9 +2159,7 @@ pub const Iterator = struct {
             const info = self.large_runs.items[0];
             peptide_run.forms = info.forms;
             peptide_run.first = position;
-            peptide_run.form_offset = info.form_offset;
             peptide_run.decoy_offset = info.decoy_offset;
-            peptide_run.held = info.held;
             position += info.forms;
             if (peptide_run.side == @intFromEnum(fasta.Side.target)) self.built.targets += info.forms else self.built.decoys += info.forms;
             crowded.spreads.clearRetainingCapacity();
@@ -2721,7 +2704,6 @@ const NO_PAIR = std.math.maxInt(u64);
 const LargeRun = struct {
     forms: u64 = 0,
     first: u64 = 0,
-    form_offset: u64 = 0,
     decoy_offset: u64 = 0,
     held: [4]u64 = @splat(0),
 };
@@ -3020,14 +3002,11 @@ const CrowdRun = extern struct {
     by_ends: [4]u64,
     forms: u64 = 0,
     first: u64 = 0,
-    form_offset: u64 = 0,
     decoy_offset: u64 = 0,
-    held: [4]u64 = .{ 0, 0, 0, 0 },
     target_first: u64 = 0,
     residues_len: u16,
     side: u8,
     ends_present: u8,
-    spreads: u8 = 0,
     collision: u8 = 0,
 };
 
@@ -3671,7 +3650,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     if (request.format == .mzpithos) file = try FileWriter.init(allocator, request.format.mzpithos, request.scratch, &set);
     if (file) |*started| built.file = started;
     for (job_inputs.items(), 0..) |input, index| {
-        var opened = try if (file == null) streams.open(allocator, io, job_inputs, index, .strict, null, failure) else streams.openDigested(allocator, io, job_inputs, index, .strict, failure);
+        var opened = try if (file == null) streams.open(allocator, io, job_inputs, index, .strict, null, failure) else streams.openDigested(allocator, io, job_inputs, index, failure);
         defer opened.deinit();
         built.add(&opened.reader, input.role) catch |err| {
             failure.* = opened.stopped(err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.SpaceTooLarge or err == error.PeptideTooLong);
@@ -4004,10 +3983,6 @@ const SiteColumns = struct {
         return result;
     }
 
-    fn width(self: SiteColumns) u32 {
-        return @max(self.count, 1);
-    }
-
     fn inLanes(self: *const SiteColumns, residues: usize) bool {
         return self.count <= LANES and residues <= std.math.maxInt(u8);
     }
@@ -4068,7 +4043,6 @@ const RecordStarts = struct {
 
 pub const FileWriter = struct {
     allocator: std.mem.Allocator,
-    scratch: *spill.Scratch,
     frame: mzpithos.Writer,
     columns: std.EnumArray(ColumnName, Column),
     record_starts: RecordStarts = .{},
@@ -4106,7 +4080,6 @@ pub const FileWriter = struct {
         const window = set.mass orelse mass.Window{};
         var result: FileWriter = .{
             .allocator = allocator,
-            .scratch = scratch,
             .frame = frame,
             .columns = columns,
             .initiator_met = set.initiator_met,
@@ -5518,11 +5491,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 self.decoy = null;
                 const entry = (try self.entries.nextOfDelta(self.delta)) orelse return;
                 self.head = entry;
-                if (generated and entry.role == .target) self.decoy = try self.decoyOf(entry);
-            }
-
-            fn decoyOf(self: *DeltaLane, target: FileEntry) !FileEntry {
-                return generatedDecoy(&self.entries, &self.decoy_residues, target);
+                if (generated and entry.role == .target) self.decoy = try generatedDecoy(&self.entries, &self.decoy_residues, entry);
             }
         };
 
@@ -5783,6 +5752,13 @@ test "[unit] - [search space]: packed keys decode to their placements and mirror
     }
 }
 
+fn addText(built: *Space, allocator: std.mem.Allocator, text: []const u8, role: fasta.Role) !void {
+    var source = std.Io.Reader.fixed(text);
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    try built.add(&reader, role);
+}
+
 const TestInput = struct { role: fasta.Role, text: []const u8 };
 
 fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
@@ -5791,10 +5767,7 @@ fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inp
     var built = try Space.initTuned(allocator, settings, &scratch, tuning);
     defer built.deinit();
     for (test_inputs) |input| {
-        var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, input.role);
+        try addText(&built, allocator, input.text, input.role);
     }
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -5826,10 +5799,7 @@ fn testPeptides(allocator: std.mem.Allocator, settings: *const Definition, test_
     var built = try Space.initTuned(allocator, settings, &scratch, tuning);
     defer built.deinit();
     for (test_inputs) |input| {
-        var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, input.role);
+        try addText(&built, allocator, input.text, input.role);
     }
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -5859,10 +5829,7 @@ fn testFile(allocator: std.mem.Allocator, settings: *const Definition, test_inpu
     defer file.deinit();
     built.file = &file;
     for (test_inputs) |input| {
-        var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, input.role);
+        try addText(&built, allocator, input.text, input.role);
         var content: streams.Digest = .{};
         content.update(input.text);
         try file.input(input.role, content);
@@ -5875,12 +5842,6 @@ fn testFile(allocator: std.mem.Allocator, settings: *const Definition, test_inpu
     return allocator.dupe(u8, bytes.items);
 }
 
-fn expectSameCounts(entries: []const u8, peptides: []const u8) !void {
-    const entries_line = std.mem.trimEnd(u8, entries, "\n");
-    const peptides_line = std.mem.trimEnd(u8, peptides, "\n");
-    try std.testing.expectEqualStrings(entries_line[(std.mem.lastIndexOfScalar(u8, entries_line, '\n') orelse 0)..], peptides_line[(std.mem.lastIndexOfScalar(u8, peptides_line, '\n') orelse 0)..]);
-}
-
 fn expectTuningsAgree(settings: *const Definition, test_inputs: []const TestInput, tunings: []const Tuning) !void {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
@@ -5891,7 +5852,9 @@ fn expectTuningsAgree(settings: *const Definition, test_inputs: []const TestInpu
     defer allocator.free(expected);
     const expected_peptides = try testPeptides(allocator, settings, test_inputs, null, .{});
     defer allocator.free(expected_peptides);
-    try expectSameCounts(expected, expected_peptides);
+    const entries_line = std.mem.trimEnd(u8, expected, "\n");
+    const peptides_line = std.mem.trimEnd(u8, expected_peptides, "\n");
+    try std.testing.expectEqualStrings(entries_line[(std.mem.lastIndexOfScalar(u8, entries_line, '\n') orelse 0)..], peptides_line[(std.mem.lastIndexOfScalar(u8, peptides_line, '\n') orelse 0)..]);
     const expected_file = try testFile(allocator, settings, test_inputs, null, .{});
     defer allocator.free(expected_file);
     for ([_]?[]const u8{ null, parent }) |place| for (tunings) |tuning| {
@@ -5983,7 +5946,11 @@ test "[property] - [space file]: a wide file reads back as the narrow file of th
                 for (0..20 + random.uintLessThan(usize, 30)) |_| try text.append(allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
                 try text.append(allocator, '\n');
             }
-            if (trial % 3 == 0) try text.appendSlice(allocator, texts[0].items[0..@min(texts[0].items.len, 60)]);
+            if (trial % 3 == 0) {
+                const len = @min(texts[0].items.len, 60);
+                try text.ensureUnusedCapacity(allocator, len);
+                text.appendSliceAssumeCapacity(texts[0].items[0..len]);
+            }
         }
         const test_inputs = [_]TestInput{ .{ .role = .target, .text = texts[0].items }, .{ .role = .contaminant, .text = texts[1].items } };
         const settings = try definition.init(.{
@@ -6038,10 +6005,7 @@ fn testCounts(allocator: std.mem.Allocator, settings: *const Definition, test_in
     var built = try Space.initTuned(allocator, settings, &scratch, tuning);
     defer built.deinit();
     for (test_inputs) |input| {
-        var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, input.role);
+        try addText(&built, allocator, input.text, input.role);
     }
     var entries = try built.iterator();
     defer entries.deinit();
@@ -6131,22 +6095,9 @@ test "[property] - [search space]: peptides past 70 kDa, in wide bins divided in
 }
 
 test "[property] - [search space]: one exact peptide mass past a slice, sorted on scratch or held whole, gives the same entries" {
-    const allocator = std.testing.allocator;
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none }, null);
-    const text = ">r\n" ++ "A" ** 64 ++ "\n";
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(parent);
-    const inputs_one = [_]TestInput{.{ .role = .target, .text = text }};
-    const expected = try testSpace(allocator, &settings, &inputs_one, null, .{});
-    defer allocator.free(expected);
-    const expected_peptides = try testPeptides(allocator, &settings, &inputs_one, null, .{});
-    defer allocator.free(expected_peptides);
-    try expectSameCounts(expected, expected_peptides);
-    const expected_file = try testFile(allocator, &settings, &inputs_one, null, .{});
-    defer allocator.free(expected_file);
-    for ([_]Tuning{
+    const inputs_one = [_]TestInput{.{ .role = .target, .text = ">r\n" ++ "A" ** 64 ++ "\n" }};
+    try expectTuningsAgree(&settings, &inputs_one, &.{
         .{ .layout = .arena, .slice_bytes = 40 * 40 },
         .{ .slice_bytes = 40 * 40 },
         .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = 2, .spool_buffer = 64 },
@@ -6155,17 +6106,7 @@ test "[property] - [search space]: one exact peptide mass past a slice, sorted o
         .{ .capacity = 10 },
         .{ .layout = .arena, .capacity = 10 },
         .{ .layout = .arena, .capacity = 10, .sort_bytes = 1024, .spool_buffer = 64, .group_forms = 1 },
-    }) |tuning| for ([_]?[]const u8{ null, parent }) |place| {
-        const actual = try testSpace(allocator, &settings, &inputs_one, place, tuning);
-        defer allocator.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
-        const actual_peptides = try testPeptides(allocator, &settings, &inputs_one, place, tuning);
-        defer allocator.free(actual_peptides);
-        try std.testing.expectEqualStrings(expected_peptides, actual_peptides);
-        const actual_file = try testFile(allocator, &settings, &inputs_one, place, tuning);
-        defer allocator.free(actual_file);
-        try std.testing.expectEqualSlices(u8, expected_file, actual_file);
-    };
+    });
 }
 
 test "[property] - [search space]: occurrences that compare the same give the same spread, across crowded batches" {
@@ -6193,10 +6134,7 @@ test "[property] - [search space]: occurrences that compare the same give the sa
         defer scratch.deinit();
         var built = try Space.initTuned(allocator, &settings, &scratch, .{ .layout = .arena, .capacity = 2, .sort_bytes = 1024, .spool_buffer = 64, .group_forms = group_forms });
         defer built.deinit();
-        var source = std.Io.Reader.fixed(text.written());
-        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, .target);
+        try addText(&built, allocator, text.written(), .target);
         var entries = try built.iterator();
         defer entries.deinit();
         var cached: Spread = undefined;
@@ -6232,10 +6170,7 @@ test "[property] - [search space]: a pass spools at most the larger of its byte 
         defer scratch.deinit();
         var built = try Space.initTuned(allocator, &settings, &scratch, .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_bytes = pass_bytes });
         defer built.deinit();
-        var source = std.Io.Reader.fixed(text);
-        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, .target);
+        try addText(&built, allocator, text, .target);
         const counts = try built.plan();
         const budget = @max(pass_bytes, PASS_SPOOL_FACTOR * (spoolWritten(built.proteins.?) + spoolWritten(built.identifiers.?)));
         try std.testing.expectEqual(budget, built.passBudget());
@@ -6270,10 +6205,7 @@ fn planCrowded(allocator: std.mem.Allocator, layout: Layout) !void {
     const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .specificity = .semi, .missed = 2 }, null);
     var built = try Space.initTuned(allocator, &settings, &scratch, .{ .capacity = 6, .divide_bins = 1, .layout = layout });
     defer built.deinit();
-    var source = std.Io.Reader.fixed(text.items);
-    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-    defer reader.deinit();
-    try built.add(&reader, .target);
+    try addText(&built, allocator, text.items, .target);
     _ = try built.plan();
     var divided: usize = 0;
     for (built.slices.items) |slice| divided += @intFromBool(!slice.whole);
@@ -6289,10 +6221,7 @@ fn buildCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none }, null);
     var built = try Space.initTuned(allocator, &settings, &scratch, .{ .capacity = 5, .sort_bytes = 1024, .spool_buffer = 64, .layout = layout });
     defer built.deinit();
-    var source = std.Io.Reader.fixed(">r\n" ++ "A" ** 24 ++ "\n");
-    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-    defer reader.deinit();
-    try built.add(&reader, .target);
+    try addText(&built, allocator, ">r\n" ++ "A" ** 24 ++ "\n", .target);
     var entries = try built.iterator();
     defer entries.deinit();
     var occurrences: usize = 0;
@@ -6316,10 +6245,7 @@ fn buildLargeGroups(allocator: std.mem.Allocator, layout: Layout) !void {
     const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1, .modifications = &plan, .max_variable = plan_limit }, null);
     var built = try Space.initTuned(allocator, &settings, &scratch, .{ .group_forms = 2, .sort_bytes = 1024, .spool_buffer = 64, .layout = layout });
     defer built.deinit();
-    var source = std.Io.Reader.fixed(">a\nMSTYKMSTYRSMK\n>b\nMSTYKSTMKR\n");
-    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-    defer reader.deinit();
-    try built.add(&reader, .target);
+    try addText(&built, allocator, ">a\nMSTYKMSTYRSMK\n>b\nMSTYKSTMKR\n", .target);
     var entries = try built.iterator();
     defer entries.deinit();
     var count: usize = 0;
@@ -6370,10 +6296,7 @@ test "[property] - [search space]: a peptidoform renders the same into a slice a
         const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .specificity = .semi, .missed = 1, .modifications = &plan, .max_variable = plan_limit }, null);
         var built = try Space.init(allocator, &settings, &scratch);
         defer built.deinit();
-        var source = std.Io.Reader.fixed(text.items);
-        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, .target);
+        try addText(&built, allocator, text.items, .target);
         var entries = try built.iterator();
         defer entries.deinit();
         var rendered: std.ArrayList(u8) = .empty;
@@ -6407,10 +6330,7 @@ test "[property] - [search space job]: a row renders the same into one slice as 
         .{ .entrapment, ">trap\nPEPTIDEKMCMR\n" },
     };
     for (roles) |input| {
-        var source = std.Io.Reader.fixed(input[1]);
-        var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, input[0]);
+        try addText(&built, allocator, input[1], input[0]);
     }
     var entries = try built.iterator();
     defer entries.deinit();
@@ -6445,10 +6365,7 @@ test "[property] - [search space job]: the table writes each row as a field at a
     var built = try Space.init(allocator, &set, &scratch);
     defer built.deinit();
     const long_name = "long" ** (TAIL_CAPACITY / 4);
-    var source = std.Io.Reader.fixed(">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>" ++ long_name ++ "\nAAMKLLCGRPEPTIDEKMWMR\n");
-    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
-    defer reader.deinit();
-    try built.add(&reader, .target);
+    try addText(&built, allocator, ">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>" ++ long_name ++ "\nAAMKLLCGRPEPTIDEKMWMR\n", .target);
 
     const table = try allocator.alloc(u8, 1 << 20);
     defer allocator.free(table);

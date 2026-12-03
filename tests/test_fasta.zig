@@ -171,14 +171,6 @@ test "[failure] - [protein reader]: a control byte anywhere in a long descriptio
     try std.testing.expectEqual(@as(usize, 79), (try reader.next()).?.description.len);
 }
 
-test "[failure] - [protein reader]: rejects sequence before the first header" {
-    var reader = std.Io.Reader.fixed("ACD\n>id\nK\n");
-    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
-    defer fasta_reader.deinit();
-
-    try std.testing.expectError(error.SequenceBeforeHeader, fasta_reader.next());
-}
-
 test "[failure] - [protein reader]: keeps byte locations across short reads and retries" {
     const input = ">first\r\nAK\r\n>next\r\n  " ++ "A" ** 40 ++ "*\r\n>last\nR\n";
     for ([_]usize{ 0, 1, 2, 64 }) |capacity| {
@@ -194,26 +186,6 @@ test "[failure] - [protein reader]: keeps byte locations across short reads and 
             try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 43, .byte = '*' }, reader.failure().?);
         }
     }
-}
-
-test "[failure] - [protein reader]: rejects invalid sequence bytes and empty headers" {
-    var invalid_reader = std.Io.Reader.fixed(">id\nAC*\n");
-    var invalid_fasta = fasta.Reader.init(std.testing.allocator, &invalid_reader, 0, .strict);
-    defer invalid_fasta.deinit();
-    try std.testing.expectError(error.InvalidSequenceByte, invalid_fasta.next());
-
-    var empty_header_reader = std.Io.Reader.fixed(">   \n");
-    var empty_header_fasta = fasta.Reader.init(std.testing.allocator, &empty_header_reader, 0, .strict);
-    defer empty_header_fasta.deinit();
-    try std.testing.expectError(error.EmptyIdentifier, empty_header_fasta.next());
-}
-
-test "[failure] - [protein reader]: rejects whitespace before a header" {
-    var reader = std.Io.Reader.fixed("  >id\nACD\n");
-    var fasta_reader = fasta.Reader.init(std.testing.allocator, &reader, 0, .strict);
-    defer fasta_reader.deinit();
-
-    try std.testing.expectError(error.SequenceBeforeHeader, fasta_reader.next());
 }
 
 test "[edge] - [protein reader]: returns no records for empty input" {
@@ -354,13 +326,10 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x1e9);
     const random = prng.random();
-    const Expected = struct { identifier: []const u8, sequence: []const u8 };
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(allocator);
     var issues: std.ArrayList(fasta.Issue) = .empty;
     defer issues.deinit(allocator);
-    var records: std.ArrayList(Expected) = .empty;
-    defer records.deinit(allocator);
     var names: std.ArrayList(u8) = .empty;
     defer names.deinit(allocator);
     var residues: std.ArrayList(u8) = .empty;
@@ -429,27 +398,19 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
             }
             try bounds.append(allocator, .{ name_start, names.items.len, residue_start, residues.items.len });
         }
-        records.clearRetainingCapacity();
-        for (bounds.items) |b| try records.append(allocator, .{ .identifier = names.items[b[0]..b[1]], .sequence = residues.items[b[2]..b[3]] });
-
         var source = std.Io.Reader.fixed(text.items);
         var log: fasta.IssueLog = .{};
         var reader = fasta.Reader.init(allocator, &source, 0, .{ .lenient = &log });
         defer reader.deinit();
-        for (records.items) |want| {
+        for (bounds.items) |b| {
             const got = (try reader.next()).?;
-            try std.testing.expectEqualStrings(want.identifier, got.identifier);
-            try std.testing.expectEqualStrings(want.sequence, got.sequence);
+            try std.testing.expectEqualStrings(names.items[b[0]..b[1]], got.identifier);
+            try std.testing.expectEqualStrings(residues.items[b[2]..b[3]], got.sequence);
         }
         try std.testing.expect((try reader.next()) == null);
         try std.testing.expectEqual(issues.items.len, log.total());
         try std.testing.expectEqual(@min(issues.items.len, fasta.IssueLog.capacity), log.len);
-        for (issues.items[0..log.len], log.first[0..log.len]) |want, got| {
-            try std.testing.expectEqual(want.kind, got.kind);
-            try std.testing.expectEqual(want.line, got.line);
-            try std.testing.expectEqual(want.column, got.column);
-            try std.testing.expectEqual(want.byte, got.byte);
-        }
+        try std.testing.expectEqualSlices(fasta.Issue, issues.items[0..log.len], log.first[0..log.len]);
     }
 }
 
@@ -477,6 +438,10 @@ test "[failure] - [protein reader]: repeats the first error without consuming mo
         .{ .input = ">first\nAK*\nAA\n>third\nR\n", .err = error.InvalidSequenceByte },
         .{ .input = "AK\n>next\nAA\n", .err = error.SequenceBeforeHeader },
         .{ .input = ">bad\x01\nAA\n>next\nR\n", .err = error.InvalidIdentifierByte },
+        .{ .input = "ACD\n>id\nK\n", .err = error.SequenceBeforeHeader },
+        .{ .input = "  >id\nACD\n", .err = error.SequenceBeforeHeader },
+        .{ .input = ">id\nAC*\n", .err = error.InvalidSequenceByte },
+        .{ .input = ">   \n", .err = error.EmptyIdentifier },
     };
     for (cases) |case| {
         var input = std.Io.Reader.fixed(case.input);

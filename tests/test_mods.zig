@@ -8,7 +8,6 @@ const mods = @import("zpx").mods;
 const cli = @import("main").cli;
 const definition = @import("zpx").definition;
 const digest = @import("zpx").digest;
-const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
 const Failure = @import("zpx").failure.Failure;
 const mass = @import("zpx").mass;
@@ -264,7 +263,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
         }
         const limit = random.uintLessThan(usize, 6);
         const max_variable: ?usize = if (variable.items.len > 0) limit else null;
-        const effective_limit = if (variable.items.len > 0) limit else 0;
+        try plan.finish(max_variable, false);
         var window = mass.Window{};
         var mass_window: ?mass.Window = null;
         if (random.boolean()) {
@@ -302,7 +301,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             const peptide = sequence[start..end];
             if (std.mem.indexOfScalar(u8, peptide, 'X') != null) continue;
             const protein_n = start == 0 or (initiator and start == 1 and sequence[0] == 'M');
-            const forms = try oracle.forms(allocator, &mass.Residues.standard(), fixed.items, variable.items, effective_limit, peptide, protein_n, end == sequence.len);
+            const forms = try oracle.forms(allocator, &mass.Residues.standard(), fixed.items, variable.items, plan.max_variable, peptide, protein_n, end == sequence.len);
             var kept: usize = 0;
             for (forms) |form| {
                 if (form.mass <= 0 or form.mass < window.min or (window.max != null and form.mass > window.max.?)) continue;

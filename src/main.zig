@@ -202,10 +202,6 @@ pub const cli = struct {
             return self.values[self.index];
         }
 
-        pub fn requireValue(self: *Args) Error![]const u8 {
-            return self.next() orelse error.MissingOptionValue;
-        }
-
         pub fn help(self: *Args, writer: *std.Io.Writer, text: []const u8) !bool {
             const first = self.peek() orelse return false;
             if (!std.mem.eql(u8, first, "--help")) return false;
@@ -525,16 +521,6 @@ pub const cli = struct {
         }
     };
 
-    pub fn loadRuleFile(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        path: []const u8,
-        owned: *?rules.OwnedRule,
-        failure: *Failure,
-    ) !rules.Profile {
-        return (try (RuleOptions{ .rule_file = path }).load(allocator, io, owned, failure)).?;
-    }
-
     pub fn loadDefinition(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -718,7 +704,6 @@ pub const cli = struct {
 // --- zpx digest ---
 
 pub const digest_command = struct {
-    const fasta = zpx.fasta;
     const definition = zpx.definition;
     const digest = zpx.digest;
 
@@ -867,7 +852,7 @@ pub const rules_command = struct {
             const made = try set.finish(allocator, io, &cli.SetOptions.OPTIONS, args, &owned_definition, failure);
             return rules.writeExplanation(writer, made.definition.rule, if (made.from_file) made.definition else null);
         }
-        const name = try args.requireValue();
+        const name = args.next() orelse return error.MissingOptionValue;
         try args.requireEnd();
         try rules.writeExplanation(writer, try resolve("--explain", name, failure), null);
     }
@@ -882,7 +867,7 @@ pub const rules_command = struct {
             const text = args.next() orelse return error.MissingComparedRules;
             if (text.len > 0 and text[0] == '-') return error.MissingComparedRules;
             profile.* = if (std.mem.endsWith(u8, text, ".json"))
-                try cli.loadRuleFile(allocator, io, text, slot, failure)
+                (try (cli.RuleOptions{ .rule_file = text }).load(allocator, io, slot, failure)).?
             else
                 try resolve("--compare", text, failure);
         }
@@ -913,7 +898,6 @@ pub const rules_command = struct {
 pub const decoy_command = struct {
     const decoy = zpx.decoy;
     const definition = zpx.definition;
-    const fasta = zpx.fasta;
     const streams = zpx.streams;
     const spill = zpx.spill;
     const rules = zpx.rules;
@@ -1130,7 +1114,6 @@ pub const decoy_command = struct {
 pub const check_command = struct {
     const check = zpx.check;
     const definition = zpx.definition;
-    const fasta = zpx.fasta;
     const streams = zpx.streams;
     const spill = zpx.spill;
 
@@ -1292,7 +1275,6 @@ pub const mods_command = struct {
 pub const space_command = struct {
     const definition = zpx.definition;
     const overlap = zpx.overlap;
-    const fasta = zpx.fasta;
     const streams = zpx.streams;
     const space = zpx.space;
     const spill = zpx.spill;

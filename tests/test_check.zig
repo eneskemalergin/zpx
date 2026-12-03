@@ -38,7 +38,7 @@ fn naiveDuplicates(items: []const []const u8) usize {
 }
 
 const ReportParts = struct {
-    duplicates: struct { examples: struct { identifiers: []const overlap.Example, sequences: []const overlap.Example } },
+    duplicates: struct { identifiers: u64, sequences: u64, examples: struct { identifiers: []const overlap.Example, sequences: []const overlap.Example } },
     decoy_tags: []const struct { tag: []const u8, position: []const u8, records: u64 },
 
     fn tagged(self: ReportParts, tag: []const u8) u64 {
@@ -455,13 +455,6 @@ test "[integration] - [check job]: two target inputs give what their concatenati
     try std.testing.expectEqualStrings(whole.output[whole_roles..], split.output[split_roles..]);
 }
 
-fn duplicateCounts(report: []const u8) !struct { identifiers: u64, sequences: u64 } {
-    const Parsed = struct { duplicates: struct { identifiers: u64, sequences: u64 } };
-    const parsed = try std.json.parseFromSlice(Parsed, std.testing.allocator, report, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    return .{ .identifiers = parsed.value.duplicates.identifiers, .sequences = parsed.value.duplicates.sequences };
-}
-
 test "[property] - [check]: two reads of path inputs count the duplicates a naive recount finds" {
     const allocator = std.testing.allocator;
     var generator = decoy.Generator.init(11);
@@ -502,8 +495,8 @@ test "[property] - [check]: two reads of path inputs count the duplicates a naiv
         }
         const buffer = try scratch.alloc(u8, 1 << 16);
         const result = try checkJob(inputs.items, &.{}, null, null, buffer);
-        const counts = try duplicateCounts(result.output);
-        try std.testing.expectEqual(@as(u64, naiveDuplicates(names.items)), counts.identifiers);
-        try std.testing.expectEqual(@as(u64, naiveDuplicates(sequences.items)), counts.sequences);
+        const report = try std.json.parseFromSlice(ReportParts, scratch, result.output, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(@as(u64, naiveDuplicates(names.items)), report.value.duplicates.identifiers);
+        try std.testing.expectEqual(@as(u64, naiveDuplicates(sequences.items)), report.value.duplicates.sequences);
     }
 }

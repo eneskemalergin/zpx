@@ -94,7 +94,9 @@ pub const Analysis = struct {
         if (self.duplicates) |*duplicates| duplicates.deinit();
     }
 
-    pub fn add(self: *Analysis, role: fasta.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) !void {
+    pub const AddError = spill.Error || error{ OffsetTooLarge, RecordTooLarge, ProteinTooHeavy };
+
+    pub fn add(self: *Analysis, role: fasta.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) AddError!void {
         if (self.duplicates) |*duplicates| try duplicates.add(prefix, identifier, sequence);
         const record = self.records;
         if (record >= 1 << 40) return error.OffsetTooLarge;
@@ -111,14 +113,14 @@ pub const Analysis = struct {
         }
     }
 
-    pub fn finish(self: *Analysis) !Peptides {
+    pub fn finish(self: *Analysis) spill.Error!Peptides {
         var counter: Counter = .{ .allocator = self.allocator, .occurrences = self.occurrences };
         defer counter.deinit();
         try self.peptides.finish(&counter, Counter.visit);
         return counter.result();
     }
 
-    pub fn duplicateCounts(self: *Analysis) !DuplicateCounts {
+    pub fn duplicateCounts(self: *Analysis) spill.Error!DuplicateCounts {
         return self.duplicates.?.finish();
     }
 };
@@ -455,12 +457,12 @@ pub const Duplicates = struct {
         self.sequences.deinit();
     }
 
-    pub fn addAt(self: *Duplicates, record: u64, kinds: u8, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
-        if (kinds & KIND_IDENTIFIER != 0) try self.names.add(&.{ prefix, identifier }, &.{});
+    pub fn addAt(self: *Duplicates, record: u64, kinds: u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
+        if (kinds & KIND_IDENTIFIER != 0) try self.names.add(&.{identifier}, &.{});
         if (kinds & KIND_SEQUENCE != 0) {
             var number: [8]u8 = undefined;
             std.mem.writeInt(u64, &number, record, .big);
-            try self.sequences.add(&.{sequence}, &.{ &number, prefix, identifier });
+            try self.sequences.add(&.{sequence}, &.{ &number, identifier });
         }
     }
 
@@ -613,7 +615,7 @@ test "[failure] - [overlap]: duplicates finished with any allocation failing fre
             defer duplicates.deinit();
             const both = Duplicates.KIND_IDENTIFIER | Duplicates.KIND_SEQUENCE;
             for ([_][2][]const u8{ .{ "a", "MKR" }, .{ "a", "MKR" }, .{ "b", "PEK" }, .{ "b", "PEK" } }, 0..) |record, at| {
-                try duplicates.addAt(at, both, "", record[0], record[1]);
+                try duplicates.addAt(at, both, record[0], record[1]);
             }
             var result = try duplicates.finish(4);
             result.deinit(allocator);

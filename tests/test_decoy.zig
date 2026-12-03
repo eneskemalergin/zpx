@@ -8,7 +8,6 @@ const digest = @import("zpx").digest;
 const decoy = @import("zpx").decoy;
 const decoy_command = @import("main").decoy_command;
 const definition = @import("zpx").definition;
-const mass = @import("zpx").mass;
 const Failure = @import("zpx").failure.Failure;
 const fasta = @import("zpx").fasta;
 const streams = @import("zpx").streams;
@@ -100,6 +99,21 @@ fn sortedCopy(buffer: []u8, bytes: []const u8) []u8 {
     return buffer[0..bytes.len];
 }
 
+fn checkCut(sequence: []const u8, cut: []const u8, side: rules.Direction, got: []u8, want: []u8, sites: []usize, boundaries: []usize) !void {
+    const table = decoy.Cut.init(fasta.Set.init(cut));
+    decoy.reverseSwitch(got, sequence, &table, side);
+    oracleReverseSwitch(want, sequence, cut, side);
+    try std.testing.expectEqualStrings(want[0..sequence.len], got[0..sequence.len]);
+
+    const count = siteOracle(sequence, cut, side, sites);
+    boundaries[0] = 0;
+    @memcpy(boundaries[1 .. count + 1], sites[0..count]);
+    boundaries[count + 1] = sequence.len;
+    decoy.pseudoReverse(got, sequence, boundaries[0 .. count + 2], side);
+    oraclePseudoReverse(want, sequence, sites[0..count], side);
+    try std.testing.expectEqualStrings(want[0..sequence.len], got[0..sequence.len]);
+}
+
 // --- Tests ---
 
 test "[property] - [decoy transforms]: every rule-free and residue-set method equals its oracle on every short sequence" {
@@ -126,20 +140,7 @@ test "[property] - [decoy transforms]: every rule-free and residue-set method eq
                 oracleReverse(&want, s, keep);
                 try std.testing.expectEqualStrings(want[0..len], got[0..len]);
             }
-            for (cases) |case| {
-                const table = decoy.Cut.init(fasta.Set.init(case.cut));
-                decoy.reverseSwitch(&got, s, &table, case.side);
-                oracleReverseSwitch(&want, s, case.cut, case.side);
-                try std.testing.expectEqualStrings(want[0..len], got[0..len]);
-
-                const count = siteOracle(s, case.cut, case.side, &sites);
-                boundaries[0] = 0;
-                @memcpy(boundaries[1 .. count + 1], sites[0..count]);
-                boundaries[count + 1] = len;
-                decoy.pseudoReverse(&got, s, boundaries[0 .. count + 2], case.side);
-                oraclePseudoReverse(&want, s, sites[0..count], case.side);
-                try std.testing.expectEqualStrings(want[0..len], got[0..len]);
-            }
+            for (cases) |case| try checkCut(s, case.cut, case.side, &got, &want, &sites, &boundaries);
             var digit: usize = 0;
             while (digit < len) : (digit += 1) {
                 index[digit] += 1;
@@ -214,20 +215,7 @@ test "[property] - [decoy transforms]: long random proteins equal the oracles on
         const alphabet = alphabets[@intCast(generator.below(alphabets.len))];
         for (sequence[0..len]) |*byte| byte.* = alphabet[@intCast(generator.below(alphabet.len))];
         const s = sequence[0..len];
-        for (cases) |case| {
-            const cut = decoy.Cut.init(fasta.Set.init(case.cut));
-            decoy.reverseSwitch(&got, s, &cut, case.side);
-            oracleReverseSwitch(&want, s, case.cut, case.side);
-            try std.testing.expectEqualStrings(want[0..len], got[0..len]);
-
-            const count = siteOracle(s, case.cut, case.side, &sites);
-            boundaries[0] = 0;
-            @memcpy(boundaries[1 .. count + 1], sites[0..count]);
-            boundaries[count + 1] = len;
-            decoy.pseudoReverse(&got, s, boundaries[0 .. count + 2], case.side);
-            oraclePseudoReverse(&want, s, sites[0..count], case.side);
-            try std.testing.expectEqualStrings(want[0..len], got[0..len]);
-        }
+        for (cases) |case| try checkCut(s, case.cut, case.side, &got, &want, &sites, &boundaries);
     }
 }
 
@@ -257,13 +245,6 @@ test "[unit] - [decoy rules]: cleavage sides come from residue sets and the narr
         .{ .name = "asp-n-before-d", .side = .before, .residues = "D" },
         .{ .name = "lys-n-before-k", .side = .before, .residues = "K" },
         .{ .name = "no-cleavage", .side = .after, .residues = "" },
-    }) |expected| {
-        const found = decoy.cleavageOf((try rules.resolve(expected.name)).rule).?;
-        try std.testing.expectEqual(expected.side, found.side);
-        try std.testing.expect(found.residues.eql(fasta.Set.init(expected.residues)));
-    }
-
-    for ([_]Expect{
         .{ .name = "chymotrypsin-high", .side = .after, .residues = "FWY" },
         .{ .name = "thermolysin", .side = .before, .residues = "AFILMV" },
         .{ .name = "lysarginase", .side = .before, .residues = "KR" },

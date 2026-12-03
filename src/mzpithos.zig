@@ -187,6 +187,10 @@ const Listed = struct {
     fn entryAt(listed: Listed, index: usize) Entry {
         return listed.entries[index];
     }
+
+    fn nameAt(listed: Listed, index: u32) Name {
+        return listed.entries[index].name;
+    }
 };
 
 fn firstRepeat(allocator: std.mem.Allocator, names: anytype, count: usize) error{OutOfMemory}!?usize {
@@ -351,7 +355,7 @@ pub const Writer = struct {
     pub fn finish(writer: *Writer) WriteError!u64 {
         if (writer.current != null) return error.SectionOutOfTurn;
         if (writer.done != writer.entries.len) return error.SectionCount;
-        if (try firstRepeat(writer.allocator, NamesOf{ .entries = writer.entries }, writer.entries.len) != null) return error.RepeatedName;
+        if (try firstRepeat(writer.allocator, Listed{ .entries = writer.entries }, writer.entries.len) != null) return error.RepeatedName;
         try writer.flush();
         const tables = try writer.allocator.alloc(u8, writer.entries.len * ENTRY_BYTES);
         defer writer.allocator.free(tables);
@@ -445,14 +449,6 @@ pub const Writer = struct {
     }
 };
 
-const NamesOf = struct {
-    entries: []const Entry,
-
-    fn nameAt(names: NamesOf, index: u32) Name {
-        return names.entries[index].name;
-    }
-};
-
 // --- Reader ---
 
 pub const OpenError = error{
@@ -484,8 +480,6 @@ pub const File = struct {
     parent_count: u32,
     part_index: u32,
     part_count: u32,
-    section_align: u32,
-    build: u64,
     identity: u64,
 
     pub fn entry(file: File, index: u32) Entry {
@@ -568,15 +562,13 @@ pub fn open(allocator: std.mem.Allocator, bytes: []align(SMALL_ALIGN) const u8, 
         .parent_count = int(u32, bytes, 72),
         .part_index = int(u32, bytes, 76),
         .part_count = int(u32, bytes, 80),
-        .section_align = int(u32, bytes, 84),
-        .build = int(u64, bytes, 88),
         .identity = int(u64, bytes, 96),
     };
     const frame = frameBytes(file.section_count, file.parent_count).?;
     if (frame > bytes.len) return fail(diagnostic, error.TableBounds, null, 60);
     if (!storedKind(&file.kind)) return fail(diagnostic, error.BadHeader, null, 24);
     if (file.part_index >= file.part_count) return fail(diagnostic, error.BadHeader, null, 76);
-    const section_align = file.section_align;
+    const section_align = int(u32, bytes, 84);
     if (section_align < MIN_SECTION_ALIGN or section_align > MAX_SECTION_ALIGN or !std.math.isPowerOfTwo(section_align)) return fail(diagnostic, error.BadHeader, null, 84);
     if (int(u64, bytes, 104) != hash(bytes[HEADER_BYTES..@intCast(frame)])) return fail(diagnostic, error.TableCheck, null, 104);
 

@@ -124,7 +124,6 @@ const TRYPSIN_LYS_C_SEMANTIC = contextSemantic(
             .after = &.{NOT_P},
         } },
     },
-    &.{},
 );
 
 const ARG_C_AFTER_R_SEMANTIC = residueSemantic(.after, "R", "");
@@ -142,7 +141,6 @@ const CHYMOTRYPSIN_HIGH_SEMANTIC = contextSemantic(
             .after = &.{NOT_MP},
         } },
     },
-    &.{},
 );
 
 const CHYMOTRYPSIN_LOW_SEMANTIC = contextSemantic(
@@ -164,7 +162,6 @@ const CHYMOTRYPSIN_LOW_SEMANTIC = contextSemantic(
             .after = &.{NOT_DMPW},
         } },
     },
-    &.{},
 );
 
 const CNBR_AFTER_M_SEMANTIC = residueSemantic(.after, "M", "");
@@ -176,7 +173,6 @@ const ENTEROKINASE_SEMANTIC = contextSemantic(
             .after = &.{ALL_RESIDUES},
         } },
     },
-    &.{},
 );
 
 const FACTOR_XA_SEMANTIC = contextSemantic(
@@ -186,7 +182,6 @@ const FACTOR_XA_SEMANTIC = contextSemantic(
             .after = &.{ALL_RESIDUES},
         } },
     },
-    &.{},
 );
 
 const FORMIC_ACID_AFTER_D_SEMANTIC = residueSemantic(.after, "D", "");
@@ -200,7 +195,6 @@ const GRANZYME_B_SEMANTIC = contextSemantic(
             .after = &.{ALL_RESIDUES},
         } },
     },
-    &.{},
 );
 
 const HYDROXYLAMINE_SEMANTIC = contextSemantic(
@@ -210,7 +204,6 @@ const HYDROXYLAMINE_SEMANTIC = contextSemantic(
             .after = &.{fasta.Set.init("G")},
         } },
     },
-    &.{},
 );
 
 const LYSN_BEFORE_K_SEMANTIC = residueSemantic(.before, "K", "");
@@ -221,7 +214,6 @@ const TRYPSIN_SIMPLE_SEMANTIC = contextSemantic(
             .before = &.{fasta.Set.init("KR")},
         } },
     },
-    &.{},
 );
 
 const LYS_C_FOLLOWED_SEMANTIC = contextSemantic(
@@ -231,7 +223,6 @@ const LYS_C_FOLLOWED_SEMANTIC = contextSemantic(
             .after = &.{ALL_RESIDUES},
         } },
     },
-    &.{},
 );
 
 const LYSARGINASE_SEMANTIC = contextSemantic(
@@ -241,7 +232,6 @@ const LYSARGINASE_SEMANTIC = contextSemantic(
             .after = &.{fasta.Set.init("KR")},
         } },
     },
-    &.{},
 );
 
 const NEUTROPHIL_ELASTASE_AFTER_AV_SEMANTIC = residueSemantic(.after, "AV", "");
@@ -253,7 +243,6 @@ const NTCB_SEMANTIC = contextSemantic(
             .after = &.{fasta.Set.init("C")},
         } },
     },
-    &.{},
 );
 
 const IODOSOBENZOATE_FOLLOWED_SEMANTIC = contextSemantic(
@@ -263,7 +252,6 @@ const IODOSOBENZOATE_FOLLOWED_SEMANTIC = contextSemantic(
             .after = &.{ALL_RESIDUES},
         } },
     },
-    &.{},
 );
 
 const PEPSIN_PH2_SEMANTIC = contextSemantic(
@@ -277,56 +265,11 @@ const PEPSIN_PH2_SEMANTIC = contextSemantic(
             .after = &.{ ALL_RESIDUES, NOT_P },
         } },
     },
-    &.{},
 );
 
-const PEPSIN_PH2_CLEAVER_SEMANTIC = contextSemantic(
-    &.{
-        .{ .match = .{
-            .before = &.{ NOT_R, NOT_P, NOT_HKR },
-            .after = &.{ fasta.Set.init("FLWY"), NOT_P },
-        } },
-        .{ .match = .{
-            .before = &.{ NOT_R, NOT_P },
-            .after = &.{ fasta.Set.init("FLWY"), NOT_P },
-            .anchor = .start,
-        } },
-        .{ .match = .{
-            .before = &.{ fasta.Set.init("FLWY"), NOT_P, NOT_HKR },
-            .after = &.{ ALL_RESIDUES, NOT_P },
-        } },
-        .{ .match = .{
-            .before = &.{ fasta.Set.init("FLWY"), NOT_P },
-            .after = &.{ ALL_RESIDUES, NOT_P },
-            .anchor = .start,
-        } },
-    },
-    &.{},
-);
+const PEPSIN_PH2_CLEAVER_SEMANTIC = pepsinSemantic("FLWY");
 
-const PEPSIN_13_SEMANTIC = contextSemantic(
-    &.{
-        .{ .match = .{
-            .before = &.{ NOT_R, NOT_P, NOT_HKR },
-            .after = &.{ fasta.Set.init("FL"), NOT_P },
-        } },
-        .{ .match = .{
-            .before = &.{ NOT_R, NOT_P },
-            .after = &.{ fasta.Set.init("FL"), NOT_P },
-            .anchor = .start,
-        } },
-        .{ .match = .{
-            .before = &.{ fasta.Set.init("FL"), NOT_P, NOT_HKR },
-            .after = &.{ ALL_RESIDUES, NOT_P },
-        } },
-        .{ .match = .{
-            .before = &.{ fasta.Set.init("FL"), NOT_P },
-            .after = &.{ ALL_RESIDUES, NOT_P },
-            .anchor = .start,
-        } },
-    },
-    &.{},
-);
+const PEPSIN_13_SEMANTIC = pepsinSemantic("FL");
 
 const PROLINE_CLASSIC_SEMANTIC = contextSemantic(
     &.{
@@ -335,7 +278,6 @@ const PROLINE_CLASSIC_SEMANTIC = contextSemantic(
             .after = &.{NOT_P},
         } },
     },
-    &.{},
 );
 
 const PROTEINASE_K_AFTER_AEFILTVWY_SEMANTIC = residueSemantic(.after, "AEFILTVWY", "");
@@ -347,7 +289,6 @@ const STAPHYLOCOCCAL_PEPTIDASE_I_SEMANTIC = contextSemantic(
             .after = &.{ALL_RESIDUES},
         } },
     },
-    &.{},
 );
 
 const THERMOLYSIN_SEMANTIC = contextSemantic(
@@ -357,7 +298,6 @@ const THERMOLYSIN_SEMANTIC = contextSemantic(
             .after = &.{fasta.Set.init("AFILMV")},
         } },
     },
-    &.{},
 );
 
 const TRYPSIN_LOW_SEMANTIC = residueSemantic(.after, "KR", "P");
@@ -378,7 +318,6 @@ const THROMBIN_SEMANTIC = contextSemantic(
             .after = &.{ NOT_DE, NOT_DE },
         } },
     },
-    &.{},
 );
 
 const CASPASE_1_SEMANTIC = contextSemantic(
@@ -388,7 +327,6 @@ const CASPASE_1_SEMANTIC = contextSemantic(
             .after = &.{NOT_PEDQKR},
         } },
     },
-    &.{},
 );
 
 const CASPASE_2_SEMANTIC = contextSemantic(
@@ -398,7 +336,6 @@ const CASPASE_2_SEMANTIC = contextSemantic(
             .after = &.{NOT_PEDQKR},
         } },
     },
-    &.{},
 );
 
 const CASPASE_3_SEMANTIC = contextSemantic(
@@ -408,7 +345,6 @@ const CASPASE_3_SEMANTIC = contextSemantic(
             .after = &.{NOT_PEDQKR},
         } },
     },
-    &.{},
 );
 
 const CASPASE_4_SEMANTIC = contextSemantic(
@@ -418,7 +354,6 @@ const CASPASE_4_SEMANTIC = contextSemantic(
             .after = &.{NOT_PEDQKR},
         } },
     },
-    &.{},
 );
 
 const CASPASE_5_SEMANTIC = contextSemantic(
@@ -428,7 +363,6 @@ const CASPASE_5_SEMANTIC = contextSemantic(
             .after = &.{},
         } },
     },
-    &.{},
 );
 
 const CASPASE_6_SEMANTIC = contextSemantic(
@@ -438,7 +372,6 @@ const CASPASE_6_SEMANTIC = contextSemantic(
             .after = &.{NOT_PEDQKR},
         } },
     },
-    &.{},
 );
 
 const CASPASE_7_SEMANTIC = contextSemantic(
@@ -448,7 +381,6 @@ const CASPASE_7_SEMANTIC = contextSemantic(
             .after = &.{NOT_PEDQKR},
         } },
     },
-    &.{},
 );
 
 const CASPASE_8_SEMANTIC = contextSemantic(
@@ -458,7 +390,6 @@ const CASPASE_8_SEMANTIC = contextSemantic(
             .after = &.{NOT_PEDQKR},
         } },
     },
-    &.{},
 );
 
 const CASPASE_9_SEMANTIC = contextSemantic(
@@ -468,7 +399,6 @@ const CASPASE_9_SEMANTIC = contextSemantic(
             .after = &.{},
         } },
     },
-    &.{},
 );
 
 const CASPASE_10_SEMANTIC = contextSemantic(
@@ -478,7 +408,6 @@ const CASPASE_10_SEMANTIC = contextSemantic(
             .after = &.{},
         } },
     },
-    &.{},
 );
 
 const OPENMS_REVISION = "v3.6.0@5d5cbff";
@@ -492,7 +421,6 @@ pub const DEFINITIONS = [_]RuleDefinition{
             pyteomicsEvidence(
                 "pyteomics:trypsin",
                 "([KR](?=[^P]))|((?<=W)K(?=P))|((?<=M)R(?=P))",
-                .equivalent,
                 "zpx's terminal policy is separate from Pyteomics wrapper behavior",
             ),
             sageEvidence(
@@ -574,7 +502,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         "after K; no next-residue restriction",
         residueSemantic(.after, "K", ""),
         &.{
-            pyteomicsEvidence("pyteomics:lysc", "K", .equivalent, ""),
+            pyteomicsEvidence("pyteomics:lysc", "K", ""),
             sageEvidence(
                 "sage:lysc_p",
                 "cut after K; no suffix restriction",
@@ -645,7 +573,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         CHYMOTRYPSIN_HIGH_SEMANTIC,
         &.{
             cleaverEvidence("cleaver:chymotrypsin-high", "([FY](?=[^P]))|(W(?=[^MP]))", "fixed-width context normalization"),
-            pyteomicsEvidence("pyteomics:chymotrypsin high specificity", "([FY](?=[^P]))|(W(?=[^MP]))", .equivalent, "source rule is represented as fixed-width predicates"),
+            pyteomicsEvidence("pyteomics:chymotrypsin high specificity", "([FY](?=[^P]))|(W(?=[^MP]))", "source rule is represented as fixed-width predicates"),
         },
     ),
     define(
@@ -725,7 +653,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         "pepsin pH 2 fixed-width context rule",
         PEPSIN_PH2_SEMANTIC,
         &.{
-            pyteomicsEvidence("pyteomics:pepsin ph2.0", "((?<=[^HKR][^P])[^R](?=[FLWY][^P]))|((?<=[^HKR][^P])[FLWY](?=\\w[^P]))", .equivalent, "source rule is represented as fixed-width predicates"),
+            pyteomicsEvidence("pyteomics:pepsin ph2.0", "((?<=[^HKR][^P])[^R](?=[FLWY][^P]))|((?<=[^HKR][^P])[FLWY](?=\\w[^P]))", "source rule is represented as fixed-width predicates"),
         },
     ),
     define(
@@ -784,7 +712,7 @@ pub const DEFINITIONS = [_]RuleDefinition{
         THROMBIN_SEMANTIC,
         &.{
             cleaverEvidence("cleaver:thrombin", "((?<=G)R(?=G))|((?<=[AFGILTVM][AFGILTVW]P)R(?=[^DE][^DE]))", "fixed-width context normalization"),
-            pyteomicsEvidence("pyteomics:thrombin", "((?<=G)R(?=G))|((?<=[AFGILTVM][AFGILTVWA]P)R(?=[^DE][^DE]))", .equivalent, "source rule is represented as fixed-width predicates"),
+            pyteomicsEvidence("pyteomics:thrombin", "((?<=G)R(?=G))|((?<=[AFGILTVM][AFGILTVWA]P)R(?=[^DE][^DE]))", "source rule is represented as fixed-width predicates"),
         },
     ),
     define(
@@ -1118,12 +1046,11 @@ fn makeEvidence(
 fn pyteomicsEvidence(
     selector: []const u8,
     expression: []const u8,
-    relation: EvidenceRelation,
     note: []const u8,
 ) Evidence {
     return makeEvidence(
         .implementation_exact,
-        relation,
+        .equivalent,
         "Pyteomics expasy_rules",
         selector,
         "5.0.2",
@@ -1206,12 +1133,29 @@ fn sageEvidence(
     );
 }
 
-fn contextSemantic(
-    comptime alternatives: []const ContextAlternative,
-    comptime reject: []const Pattern,
-) Rule {
-    return .{ .context = .{
-        .alternatives = alternatives,
-        .reject = reject,
-    } };
+fn contextSemantic(comptime alternatives: []const ContextAlternative) Rule {
+    return .{ .context = .{ .alternatives = alternatives } };
+}
+
+fn pepsinSemantic(comptime aromatic: []const u8) Rule {
+    return contextSemantic(&.{
+        .{ .match = .{
+            .before = &.{ NOT_R, NOT_P, NOT_HKR },
+            .after = &.{ fasta.Set.init(aromatic), NOT_P },
+        } },
+        .{ .match = .{
+            .before = &.{ NOT_R, NOT_P },
+            .after = &.{ fasta.Set.init(aromatic), NOT_P },
+            .anchor = .start,
+        } },
+        .{ .match = .{
+            .before = &.{ fasta.Set.init(aromatic), NOT_P, NOT_HKR },
+            .after = &.{ ALL_RESIDUES, NOT_P },
+        } },
+        .{ .match = .{
+            .before = &.{ fasta.Set.init(aromatic), NOT_P },
+            .after = &.{ ALL_RESIDUES, NOT_P },
+            .anchor = .start,
+        } },
+    });
 }
