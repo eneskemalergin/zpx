@@ -6,6 +6,8 @@
 //!   outgrows a buffer goes to a scratch directory, or in memory mode to a run held in memory, and
 //!   records that fit one buffer never leave it. Sorted records come out by key bytes, then value
 //!   bytes: one total order, so output never depends on the buffer size, the fan-in, or the place.
+//!   Regions cut one run into parts of sizes known in advance, each filled through its own buffer
+//!   and read back whole with one positional read; a part that fits its buffer never leaves it.
 //!   The scratch directory is removed when its owner is deinitialized. The first scratch failure
 //!   keeps its cause, and `describe` gives it with the parent and the name of the directory made.
 
@@ -983,6 +985,152 @@ pub const LogReader = struct {
 
     pub fn deinit(self: *LogReader) void {
         if (self.file) |file| file.close(self.scratch.io);
+    }
+};
+
+pub const Regions = struct {
+    allocator: std.mem.Allocator,
+    scratch: *Scratch,
+    rooms: [][]u8,
+    regions: []Region,
+    buffers: []u8,
+    buffer_bytes: usize,
+    total: u64,
+    run_id: ?u32 = null,
+    file: ?std.Io.File = null,
+    overflowed: bool = false,
+    finished: bool = false,
+
+    const Region = struct {
+        start: u64,
+        next: u64,
+        size: u64,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, sizes: []const u64, buffer_bytes: usize) Error!Regions {
+        const regions = try allocator.alloc(Region, sizes.len);
+        errdefer allocator.free(regions);
+        const rooms = try allocator.alloc([]u8, sizes.len);
+        errdefer allocator.free(rooms);
+        const buffers = try allocator.alloc(u8, sizes.len * buffer_bytes);
+        var total: u64 = 0;
+        for (regions, rooms, sizes, 0..) |*region, *room, size, index| {
+            region.* = .{ .start = total, .next = total, .size = size };
+            room.* = buffers[index * buffer_bytes ..][0..buffer_bytes];
+            if (size > buffer_bytes) total += size;
+        }
+        return .{ .allocator = allocator, .scratch = scratch, .rooms = rooms, .regions = regions, .buffers = buffers, .buffer_bytes = buffer_bytes, .total = total };
+    }
+
+    pub fn deinit(self: *Regions) void {
+        if (self.file) |file| file.close(self.scratch.io);
+        if (self.run_id) |id| self.scratch.freeRun(id);
+        self.allocator.free(self.buffers);
+        self.allocator.free(self.rooms);
+        self.allocator.free(self.regions);
+    }
+
+    pub fn len(self: *const Regions, index: usize) u64 {
+        const region = self.regions[index];
+        return region.next - region.start + self.used(index);
+    }
+
+    pub fn writable(self: *Regions, index: usize, bytes: usize) Error![]u8 {
+        std.debug.assert(!self.finished and bytes <= self.buffer_bytes);
+        const room = &self.rooms[index];
+        if (room.len < bytes) try self.flush(index);
+        const out = room.*[0..bytes];
+        room.* = room.*[bytes..];
+        return out;
+    }
+
+    pub fn append(self: *Regions, index: usize, bytes: []const u8) Error!void {
+        if (bytes.len <= self.buffer_bytes) return @memcpy(try self.writable(index, bytes.len), bytes);
+        try self.flush(index);
+        const region = &self.regions[index];
+        if (!self.fits(region, bytes.len)) return;
+        try self.put(bytes, region.next);
+        region.next += bytes.len;
+    }
+
+    pub fn finish(self: *Regions) Error!bool {
+        std.debug.assert(!self.finished);
+        var kept: usize = 0;
+        for (self.regions, 0..) |region, index| {
+            if (region.size > self.buffer_bytes) {
+                try self.flush(index);
+                continue;
+            }
+            const count = self.used(index);
+            if (count > region.size) self.overflowed = true;
+            kept += count;
+        }
+        const held = try self.allocator.alloc(u8, kept);
+        var at: usize = 0;
+        for (self.regions, 0..) |*region, index| {
+            if (region.size > self.buffer_bytes) continue;
+            const count = self.used(index);
+            @memcpy(held[at..][0..count], self.buffers[index * self.buffer_bytes ..][0..count]);
+            region.start = at;
+            region.next = at + count;
+            at += count;
+        }
+        self.allocator.free(self.buffers);
+        self.buffers = held;
+        self.finished = true;
+        return !self.overflowed;
+    }
+
+    pub fn read(self: *const Regions, index: usize, out: []u8) Error!void {
+        const region = self.regions[index];
+        std.debug.assert(self.finished and out.len == self.len(index));
+        if (region.size <= self.buffer_bytes) return @memcpy(out, self.buffers[@intCast(region.start)..][0..out.len]);
+        if (out.len == 0) return;
+        const scratch = self.scratch;
+        if (scratch.place == .memory) return @memcpy(out, scratch.memory_runs.items[self.run_id.?].items[@intCast(region.start)..][0..out.len]);
+        const got = self.file.?.readPositionalAll(scratch.io, out, region.start) catch |err| return scratch.fail(err);
+        if (got != out.len) return scratch.fail(error.EndOfStream);
+    }
+
+    fn used(self: *const Regions, index: usize) usize {
+        return if (self.finished) 0 else self.buffer_bytes - self.rooms[index].len;
+    }
+
+    fn fits(self: *Regions, region: *const Region, bytes: usize) bool {
+        if (region.size > self.buffer_bytes and region.next - region.start + bytes <= region.size) return true;
+        self.overflowed = true;
+        return false;
+    }
+
+    fn flush(self: *Regions, index: usize) Error!void {
+        const count = self.used(index);
+        if (count == 0) return;
+        const buffer = self.buffers[index * self.buffer_bytes ..][0..self.buffer_bytes];
+        self.rooms[index] = buffer;
+        const region = &self.regions[index];
+        if (!self.fits(region, count)) return;
+        try self.put(buffer[0..count], region.next);
+        region.next += count;
+    }
+
+    fn put(self: *Regions, bytes: []const u8, offset: u64) Error!void {
+        const scratch = self.scratch;
+        if (self.run_id == null) try self.open();
+        if (scratch.place == .memory) {
+            @memcpy(scratch.memory_runs.items[self.run_id.?].items[@intCast(offset)..][0..bytes.len], bytes);
+        } else {
+            self.file.?.writePositionalAll(scratch.io, bytes, offset) catch |err| return scratch.fail(err);
+        }
+        scratch.written += bytes.len;
+    }
+
+    fn open(self: *Regions) Error!void {
+        const scratch = self.scratch;
+        const id = try scratch.newRun();
+        self.run_id = id;
+        if (scratch.place == .memory) return scratch.memory_runs.items[id].resize(scratch.allocator, @intCast(self.total));
+        var name: [16]u8 = undefined;
+        self.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, id), .{ .mode = .read_write }) catch |err| return scratch.fail(err);
     }
 };
 
@@ -2273,6 +2421,88 @@ test "[property] - [spill]: a log's reader reads its bytes from any offset, kept
             }
         }
     }
+}
+
+test "[property] - [spill]: regions read back their bytes whole, filled in any order in pieces or past their buffers, on disk and in memory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+
+    var prng = std.Random.DefaultPrng.init(0x7e61);
+    const random = prng.random();
+    const sizes = [_]u64{ 0, 40, 64, 65, 3000, 2999 };
+    var bytes: [sizes.len][3000]u8 = undefined;
+    for (&bytes) |*region| random.bytes(region);
+    for ([_]Place{ .memory, .{ .disk = parent } }) |place| for ([_]usize{ 64, 1 << 12 }) |buffer_bytes| {
+        var scratch = Scratch.init(allocator, io, place);
+        defer scratch.deinit();
+        var regions = try Regions.init(allocator, &scratch, &sizes, buffer_bytes);
+        defer regions.deinit();
+        var at: [sizes.len]usize = @splat(0);
+        var done: usize = 0;
+        for (sizes) |size| done += @intFromBool(size == 0);
+        while (done < sizes.len) {
+            const index = random.uintLessThan(usize, sizes.len);
+            const size: usize = @intCast(sizes[index]);
+            if (at[index] == size) continue;
+            const len = @min(size - at[index], 1 + random.uintLessThan(usize, 200));
+            const piece = bytes[index][at[index]..][0..len];
+            if (len <= buffer_bytes and random.boolean()) {
+                @memcpy(try regions.writable(index, len), piece);
+            } else try regions.append(index, piece);
+            at[index] += len;
+            done += @intFromBool(at[index] == size);
+        }
+        try std.testing.expect(try regions.finish());
+        var spilled: u64 = 0;
+        for (sizes, 0..) |size, index| {
+            if (size > buffer_bytes) spilled += size;
+            try std.testing.expectEqual(size, regions.len(index));
+            var out: [3000]u8 = undefined;
+            for (0..2) |_| {
+                @memset(&out, 0);
+                try regions.read(index, out[0..@intCast(size)]);
+                try std.testing.expectEqualSlices(u8, bytes[index][0..@intCast(size)], out[0..@intCast(size)]);
+            }
+        }
+        try std.testing.expectEqual(spilled, scratch.written);
+    };
+}
+
+test "[unit] - [spill]: regions given more bytes than their size fail at finish, their neighbours intact" {
+    const allocator = std.testing.allocator;
+    const sizes = [_]u64{ 10, 100, 100 };
+    for (0..sizes.len) |over| for ([_]bool{ false, true }) |whole| {
+        var scratch = Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var regions = try Regions.init(allocator, &scratch, &sizes, 16);
+        defer regions.deinit();
+        var fill: [101]u8 = undefined;
+        for (sizes, 0..) |size, index| {
+            const count: usize = @intCast(size + @intFromBool(index == over));
+            @memset(fill[0..count], @intCast('a' + index));
+            if (whole) {
+                try regions.append(index, fill[0..count]);
+                continue;
+            }
+            var at: usize = 0;
+            while (at < count) : (at += 7) {
+                const piece = fill[at..@min(count, at + 7)];
+                @memcpy(try regions.writable(index, piece.len), piece);
+            }
+        }
+        try std.testing.expect(!try regions.finish());
+        for (sizes, 0..) |size, index| {
+            if (index == over) continue;
+            var out: [100]u8 = undefined;
+            try std.testing.expectEqual(size, regions.len(index));
+            try regions.read(index, out[0..@intCast(size)]);
+            for (out[0..@intCast(size)]) |byte| try std.testing.expectEqual(@as(u8, @intCast('a' + index)), byte);
+        }
+    };
 }
 
 test "[unit] - [spill]: 256 spools written in turn each read back their own records, holding only their write buffers on disk" {

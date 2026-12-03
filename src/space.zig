@@ -122,7 +122,10 @@ pub const SLICE_CAPACITY: usize = 3 << 19;
 
 pub const SLICE_BYTES: u64 = 16 << 20;
 
-pub const PASS_SLICES = 128;
+pub const PASS_SLICES = 1024;
+pub const PASS_BYTES: u64 = 2 << 30;
+pub const PASS_SPOOL_FACTOR = 2;
+const PASS_BUFFER_BYTES = 8 << 20;
 const SLICE_SPOOL_BUFFER = 64 << 10;
 
 const SPOOL_BUFFER = 128 << 10;
@@ -318,6 +321,7 @@ const Tuning = struct {
     capacity: usize = SLICE_CAPACITY,
     slice_bytes: u64 = SLICE_BYTES,
     pass_slices: usize = PASS_SLICES,
+    pass_bytes: u64 = PASS_BYTES,
     spool_buffer: usize = SLICE_SPOOL_BUFFER,
     divide_bins: usize = DIVIDE_BINS,
     group_forms: usize = GROUP_FORMS,
@@ -822,9 +826,10 @@ pub const Space = struct {
             var first: usize = 0;
             while (first < self.slices.items.len) {
                 const end = self.passEnd(first);
+                const buffer = self.passBuffer(end - first - 1);
                 for (self.slices.items[first + 1 .. end]) |slice| {
                     const bytes = arenaBytes(slice.spans, slice.residues);
-                    if (bytes > self.tuning.spool_buffer) self.plan_counts.scratch_bytes += bytes;
+                    if (bytes > buffer) self.plan_counts.scratch_bytes += bytes;
                 }
                 self.plan_counts.passes += 1;
                 first = end;
@@ -837,7 +842,7 @@ pub const Space = struct {
     fn passEnd(self: *const Space, first: usize) usize {
         if (self.slices.items[first].sorted) return first + 1;
         const last = @min(first + self.tuning.pass_slices, self.slices.items.len);
-        const budget = @as(u64, self.tuning.pass_slices - 1) * self.tuning.slice_bytes;
+        const budget = self.passBudget();
         var spooled: u64 = 0;
         var end = first + 1;
         while (end < last) : (end += 1) {
@@ -847,6 +852,14 @@ pub const Space = struct {
             if (spooled > budget) break;
         }
         return end;
+    }
+
+    fn passBudget(self: *const Space) u64 {
+        return @max(self.tuning.pass_bytes, PASS_SPOOL_FACTOR * (spoolWritten(self.proteins.?) + spoolWritten(self.identifiers.?)));
+    }
+
+    fn passBuffer(self: *const Space, spooled: usize) usize {
+        return @min(self.tuning.spool_buffer, PASS_BUFFER_BYTES / @max(spooled, 1));
     }
 
     fn crowded(self: *const Space, spans: u64, residues: u64) bool {
@@ -1094,7 +1107,7 @@ pub const Iterator = struct {
     arena: std.ArrayList(u8),
     slice_of: []u32,
     read_buffer: []u8,
-    spools: std.ArrayList(?spill.Log) = .empty,
+    regions: ?spill.Regions = null,
     pass_first: usize = 0,
     pass_end: usize = 0,
     holders: std.ArrayList(Holder) = .empty,
@@ -1140,8 +1153,7 @@ pub const Iterator = struct {
         self.arena.deinit(allocator);
         allocator.free(self.slice_of);
         allocator.free(self.read_buffer);
-        self.clearSpools();
-        self.spools.deinit(allocator);
+        self.clearRegions();
         self.holders.deinit(allocator);
         self.identifiers.deinit(allocator);
         self.expander.deinit();
@@ -1344,7 +1356,7 @@ pub const Iterator = struct {
         switch (self.space.layout) {
             .store => try self.collect(slice),
             .arena => {
-                if (index >= self.pass_end) try self.distribute(index) else try self.readSpool(index);
+                if (index >= self.pass_end) try self.distribute(index) else try self.readRegion(index);
                 try self.layArena(slice);
                 if (self.mode == .entries) try self.nameRecords();
             },
@@ -1360,9 +1372,9 @@ pub const Iterator = struct {
         return .{ .input = found.input, .ordinal = found.ordinal, .identifier = self.identifiers.items[found.start..][0..found.len], .role = found.role };
     }
 
-    fn clearSpools(self: *Iterator) void {
-        for (self.spools.items) |*slot| if (slot.*) |*spool| spool.deinit();
-        self.spools.clearRetainingCapacity();
+    fn clearRegions(self: *Iterator) void {
+        if (self.regions) |*regions| regions.deinit();
+        self.regions = null;
     }
 
     fn collect(self: *Iterator, slice: Slice) !void {
@@ -1407,9 +1419,11 @@ pub const Iterator = struct {
         const allocator = space.allocator;
         const slices = space.slices.items;
         const end = space.passEnd(first);
-        self.clearSpools();
-        try self.spools.ensureTotalCapacity(allocator, end - first - 1);
-        for (first + 1..end) |_| self.spools.appendAssumeCapacity(try spill.Log.init(allocator, space.scratch, space.tuning.spool_buffer));
+        self.clearRegions();
+        const sizes = try allocator.alloc(u64, end - first - 1);
+        defer allocator.free(sizes);
+        for (sizes, slices[first + 1 .. end]) |*size, slice| size.* = arenaBytes(slice.spans, slice.residues);
+        self.regions = try spill.Regions.init(allocator, space.scratch, sizes, space.passBuffer(sizes.len));
         self.pass_first = first;
         self.pass_end = end;
         var at = end;
@@ -1440,17 +1454,16 @@ pub const Iterator = struct {
             };
             try spans.forEach(&distributor);
         }
-        for (self.spools.items) |*slot| try slot.*.?.finish();
+        if (!try self.regions.?.finish()) return error.PlanMismatch;
     }
 
-    fn readSpool(self: *Iterator, index: usize) !void {
-        const slot = &self.spools.items[index - self.pass_first - 1];
-        const len: usize = @intCast(slot.*.?.len);
+    fn readRegion(self: *Iterator, index: usize) !void {
+        const regions = &self.regions.?;
+        const region = index - self.pass_first - 1;
+        const len: usize = @intCast(regions.len(region));
         if (len > self.arena.capacity) return error.PlanMismatch;
         self.arena.items.len = len;
-        try slot.*.?.read(self.arena.items);
-        slot.*.?.deinit();
-        slot.* = null;
+        try regions.read(region, self.arena.items);
     }
 
     fn layArena(self: *Iterator, slice: Slice) !void {
@@ -1960,7 +1973,7 @@ pub const Iterator = struct {
         const space = self.space;
         const slice = space.slices.items[index];
         self.items.items.len = 0;
-        self.clearSpools();
+        self.clearRegions();
         self.pass_first = index;
         self.pass_end = index + 1;
         self.group_id = self.next_id;
@@ -2660,14 +2673,15 @@ const Distributor = struct {
             arena.items.len += len;
             break :blk arena.items[arena.items.len - len ..];
         } else blk: {
-            const log = &iterator.spools.items[at - iterator.pass_first - 1].?;
-            if (len > log.buffer.len) {
+            const regions = &iterator.regions.?;
+            const region = at - iterator.pass_first - 1;
+            if (len > regions.buffer_bytes) {
                 var header: [HEADER_BYTES]u8 = undefined;
                 writeHeader(&header, base, self.record, @intCast(start), @intCast(residues.len), ends, self.role, missed);
-                try log.append(&header);
-                return log.append(residues);
+                try regions.append(region, &header);
+                return regions.append(region, residues);
             }
-            break :blk try log.writable(len);
+            break :blk try regions.writable(region, len);
         };
         writeHeader(out[0..HEADER_BYTES], base, self.record, @intCast(start), @intCast(residues.len), ends, self.role, missed);
         @memcpy(out[HEADER_BYTES..], residues);
@@ -3405,8 +3419,9 @@ fn sortItems(items: []Item, order: ItemOrder) void {
     }
 }
 
-fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
+fn sortPeptides(items: []Item, order: ItemOrder, from: usize) void {
     if (items.len <= 32) return sortSameKey(items, order, 32);
+    const depth = from + sharedResidues(items, order.residues, from);
     var tails: [27 * 2]u32 = undefined;
     spill.distribute(Item, items, &tails, struct {
         order: ItemOrder,
@@ -3422,6 +3437,20 @@ fn sortPeptides(items: []Item, order: ItemOrder, depth: usize) void {
         }
         start = end;
     }
+}
+
+fn sharedResidues(items: []const Item, store: []const u8, depth: usize) usize {
+    const first = items[0];
+    if (first.len <= depth) return 0;
+    const head = store[first.offset + depth ..][0 .. first.len - depth];
+    var shared = head.len;
+    for (items[1..]) |item| {
+        if (item.len <= depth) return 0;
+        const rest = store[item.offset + depth ..][0..@min(shared, item.len - depth)];
+        shared = std.mem.indexOfDiff(u8, head[0..shared], rest) orelse shared;
+        if (shared == 0) return 0;
+    }
+    return shared;
 }
 
 fn sortSameKey(items: []Item, order: ItemOrder, budget: usize) void {
@@ -5642,6 +5671,42 @@ test "[unit] - [search space]: occurrences of one key sort as by comparison" {
     }
 }
 
+test "[property] - [search space]: occurrences of one key, many copies of peptides sharing long prefixes, sort through the radix as by comparison" {
+    var prng = std.Random.DefaultPrng.init(0x5aed);
+    const random = prng.random();
+    var store: [400 * 40]u8 = undefined;
+    var items: [400]Item = undefined;
+    for (0..60) |_| {
+        var stem: [32]u8 = undefined;
+        const stem_len = 4 + random.uintLessThan(usize, stem.len - 3);
+        for (stem[0..stem_len]) |*letter| letter.* = "ACDEGILK"[random.uintLessThan(usize, 8)];
+        var peptides: [5][40]u8 = undefined;
+        var lengths: [5]usize = undefined;
+        for (&peptides, &lengths) |*peptide, *len| {
+            const kept = if (random.uintLessThan(usize, 4) == 0) 4 + random.uintLessThan(usize, stem_len - 3) else stem_len;
+            const tail = random.uintLessThan(usize, 7);
+            @memcpy(peptide[0..kept], stem[0..kept]);
+            for (peptide[kept..][0..tail]) |*letter| letter.* = "IL"[random.uintLessThan(usize, 2)];
+            len.* = kept + tail;
+        }
+        const count = 33 + random.uintLessThan(usize, items.len - 32);
+        var at: usize = 0;
+        for (items[0..count]) |*item| {
+            const pick = random.uintLessThan(usize, peptides.len);
+            const residues = peptides[pick][0..lengths[pick]];
+            @memcpy(store[at..][0..residues.len], residues);
+            item.* = .{ .key = itemKey(5, .target, residues[0..4]), .offset = @intCast(at), .len = @intCast(residues.len), .ends = 0 };
+            at += residues.len;
+        }
+        random.shuffle(Item, items[0..count]);
+        const order = ItemOrder{ .residues = store[0..at], .layout = .store };
+        var expected = items;
+        spill.introsort(Item, expected[0..count], order);
+        sortItems(items[0..count], order);
+        for (expected[0..count], items[0..count]) |want, got| try std.testing.expectEqual(want.offset, got.offset);
+    }
+}
+
 test "[property] - [search space]: a decoy's sort prefix is the prefix of its residues" {
     var prng = std.Random.DefaultPrng.init(0x9f1e);
     const random = prng.random();
@@ -6085,7 +6150,8 @@ test "[property] - [search space]: one exact peptide mass past a slice, sorted o
         .{ .layout = .arena, .slice_bytes = 40 * 40 },
         .{ .slice_bytes = 40 * 40 },
         .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = 2, .spool_buffer = 64 },
-        .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = 3, .spool_buffer = 64 },
+        .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_bytes = 40 * 40, .spool_buffer = 64 },
+        .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = 3, .pass_bytes = 2 * 40 * 40, .spool_buffer = 64 },
         .{ .capacity = 10 },
         .{ .layout = .arena, .capacity = 10 },
         .{ .layout = .arena, .capacity = 10, .sort_bytes = 1024, .spool_buffer = 64, .group_forms = 1 },
@@ -6157,20 +6223,22 @@ test "[property] - [search space]: occurrences that compare the same give the sa
     try std.testing.expect(reused > 0);
 }
 
-test "[property] - [search space]: a pass spools at most its slices' bytes less one, a crowded mass's own slice counted at its size" {
+test "[property] - [search space]: a pass spools at most the larger of its byte budget and twice the spooled proteins, a crowded mass's own slice counted at its size" {
     const allocator = std.testing.allocator;
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none }, null);
     const text = ">r\n" ++ "A" ** 64 ++ "\n";
-    for ([_]usize{ 2, 3 }) |pass_slices| {
+    for ([_]u64{ 0, 40 * 40, 2 * 40 * 40 }) |pass_bytes| {
         var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer scratch.deinit();
-        var built = try Space.initTuned(allocator, &settings, &scratch, .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_slices = pass_slices });
+        var built = try Space.initTuned(allocator, &settings, &scratch, .{ .layout = .arena, .slice_bytes = 40 * 40, .pass_bytes = pass_bytes });
         defer built.deinit();
         var source = std.Io.Reader.fixed(text);
         var reader = fasta.Reader.init(allocator, &source, 0, .strict);
         defer reader.deinit();
         try built.add(&reader, .target);
         const counts = try built.plan();
+        const budget = @max(pass_bytes, PASS_SPOOL_FACTOR * (spoolWritten(built.proteins.?) + spoolWritten(built.identifiers.?)));
+        try std.testing.expectEqual(budget, built.passBudget());
         const slices = built.slices.items;
         var first: usize = 0;
         var passes: usize = 0;
@@ -6179,11 +6247,11 @@ test "[property] - [search space]: a pass spools at most its slices' bytes less 
             try std.testing.expect(end > first);
             var spooled: u64 = 0;
             for (slices[first + 1 .. end]) |slice| spooled += arenaBytes(slice.spans, slice.residues);
-            try std.testing.expect(spooled <= (pass_slices - 1) * 40 * 40);
+            try std.testing.expect(spooled <= budget);
             first = end;
         }
         try std.testing.expectEqual(counts.passes, passes);
-        try std.testing.expect(passes > (slices.len + pass_slices - 1) / pass_slices);
+        try std.testing.expect(passes > 1);
     }
 }
 
