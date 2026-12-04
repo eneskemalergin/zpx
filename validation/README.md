@@ -6,10 +6,12 @@ The long and heavy checks of zpx: whole proteomes, every way a job can run, inje
 
 ```bash
 bench/lib/corpus/make.sh all          # the real inputs, shared with the benchmarks
-validation/run.sh                     # every stage on the human proteome and the shapes
-validation/run.sh --full              # adds whole Swiss-Prot
+validation/run.sh                     # the quick run, after a larger change
+validation/run.sh --full              # every stage on whole proteomes, before a release
 validation/run.sh determinism faults  # some stages
 ```
+
+The quick run, without `--full`, leaves out the fuzz and rules stages and runs the others on the synthetic shapes below, with the human proteome only for the faults: each fault ends its job at once, and a job writes scratch only when its input outgrows memory. `--full` runs every stage and adds the human proteome and whole Swiss-Prot to each. A stage named on the command line runs in either mode.
 
 The run builds zpx from the checkout twice, into a directory of its own, so it never checks a stale binary:
 
@@ -24,7 +26,7 @@ The run needs Zig 0.16.0 on `PATH`, GNU `time` at `/usr/bin/time`, `jq`, and Lin
 
 ## Debug stages
 
-The stages that loop over the inputs also run on four synthetic shapes of the corpus (`bench/lib/shapes/make.sh`), at 1 MB, and at 10 MB in the memory stage: proteins of titin's length, low-complexity repeats whose peptides crowd a few masses, 30-residue proteins by the hundred thousand, and ambiguity codes.
+The stages that loop over the inputs run on four synthetic shapes of the corpus (`bench/lib/shapes/make.sh`), at 1 MB, and at 10 MB in the memory stage: proteins of titin's length, low-complexity repeats whose peptides crowd a few masses, 30-residue proteins by the hundred thousand, and ambiguity codes.
 
 - **determinism**: each job's output, byte for byte, equals that of a second run, of a run with `--in-memory` when the job spills, and of a run reading standard input when the job takes it; for `zpx space --format mzpithos`, the output is the file it writes. The runs go at the same time and are compared through pipes, so nothing is stored, sorted, or hashed; a run that writes nothing fails, since two empty outputs prove nothing. Every run must also leave stderr empty, which is where the allocator reports a leak. A failed job leaves before that report, so the leak check covers the runs that succeed.
 - **edges**: every job on every file of the edge set, which a benchmark suite's `check` mode writes to `bench/data/edges`: FASTA that is empty, malformed, oddly laid out, or holds bytes a reader must refuse. No job may crash or trap on any of them. It succeeds with stderr empty, so nothing leaked, or refuses with status 1 or 2 and a diagnostic that starts with `zpx:`, which must not hold bytes the allocator writes over freed memory; and no run leaves scratch behind.
@@ -44,6 +46,6 @@ The stages that loop over the inputs also run on four synthetic shapes of the co
 ZIG=/path/to/zig-0.16.0/zig validation/check.sh
 ```
 
-`check.sh` is the check of every change, a few minutes long: formatting, the Debug and ReleaseFast tests, that ReleaseSmall is rejected, the stripped ReleaseFast build, and the built executable's behavior on the fixtures in `tests/data` for every command, the formats of `digest`, its diagnostics, and its exit statuses. It takes no arguments and builds from the checkout.
+`check.sh` is the check before a push, or after a larger change, a few minutes long: formatting, the Debug and ReleaseFast tests, that ReleaseSmall is rejected, the stripped ReleaseFast build, and the built executable's behavior on the fixtures in `tests/data` for every command, the formats of `digest`, its diagnostics, and its exit statuses. It takes no arguments and builds from the checkout.
 
 The jobs every stage of `run.sh` runs are the `CASES` of [run.sh](run.sh): digestion as rows, FASTA, counts, and peptidoforms, in a mass window, under `--ambiguity reject`, and with a rule that cuts before its residue; each decoy method, entrapment, and the peptide overlap with its report; the database check alone and with its peptide section; and the search space of [definition.json](definition.json), and a semi-specific one.

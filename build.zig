@@ -5,7 +5,9 @@
 //! builds the Unimod generator, and `zig build unimod` regenerates `src/unimod.zig` with it.
 //! ReleaseSmall is refused. The package (`build.zig.zon`) ships the library and its tests: `src`,
 //! `tests`, the build files, and the notices; the examples and tools stay in the repository, so
-//! `zig build test` runs in a fetched copy.
+//! `zig build test` runs in a fetched copy. `-Dsuite=NAME` limits `zig build test` to the suite
+//! `tests/test_NAME.zig`, or with `src` to the tests inside `src/`; give it more than once for several.
+//! The binaries are those of the whole step, so a narrow run builds nothing the whole one would not.
 
 const std = @import("std");
 
@@ -20,6 +22,11 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_step = b.step("test", "Run every module's tests and the suites under tests/");
+    const chosen = b.option([]const []const u8, "suite", "Run only this suite of tests/ (test_NAME.zig), or src for the tests in src/; repeatable") orelse &.{};
+    for (chosen) |name| {
+        if (!std.mem.eql(u8, name, "src") and !isSuite(name)) std.debug.panic("unknown suite '{s}'; one of src, {s}", .{ name, SUITE_NAMES });
+    }
+    const runs_src = runsSuite(chosen, "src");
 
     const package_module = b.addModule("zpx", .{
         .root_source_file = b.path("src/root.zig"),
@@ -29,12 +36,12 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
     package_module.addOptions("build_options", build_options);
-    addTests(b, test_step, package_module);
+    if (runs_src) addTests(b, test_step, package_module);
 
     const executable_module = commandLine(b, package_module, target, optimize);
     executable_module.strip = optimize == .ReleaseFast;
     b.installArtifact(b.addExecutable(.{ .name = "zpx", .root_module = executable_module }));
-    addTests(b, test_step, commandLine(b, package_module, target, optimize));
+    if (runs_src) addTests(b, test_step, commandLine(b, package_module, target, optimize));
 
     const fuzz_options = b.addOptions();
     fuzz_options.addOption(usize, "rounds", b.option(usize, "fuzz-rounds", "Mutations each fuzz target runs (default 2000)") orelse 2000);
@@ -49,6 +56,7 @@ pub fn build(b: *std.Build) void {
     command_module.addImport("main", main_module);
 
     for (SUITES) |suite| {
+        if (!runsSuite(chosen, suite["test_".len..])) continue;
         const module = b.createModule(.{ .root_source_file = b.path(b.fmt("tests/{s}.zig", .{suite})), .target = target, .optimize = optimize });
         module.addImport("zpx", package_module);
         module.addImport("main", main_module);
@@ -98,6 +106,28 @@ fn commandLine(b: *std.Build, package_module: *std.Build.Module, target: std.Bui
     const module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize });
     module.addImport("zpx", package_module);
     return module;
+}
+
+const SUITE_NAMES = blk: {
+    var names: []const u8 = "";
+    for (SUITES, 0..) |suite, i| names = names ++ (if (i == 0) "" else ", ") ++ suite["test_".len..];
+    break :blk names;
+};
+
+fn isSuite(name: []const u8) bool {
+    for (SUITES) |suite| {
+        if (std.mem.eql(u8, suite["test_".len..], name)) return true;
+    }
+    return false;
+}
+
+/// Whether `zig build test` runs the suite `name`: every suite when none was chosen.
+fn runsSuite(chosen: []const []const u8, name: []const u8) bool {
+    if (chosen.len == 0) return true;
+    for (chosen) |c| {
+        if (std.mem.eql(u8, c, name)) return true;
+    }
+    return false;
 }
 
 fn addTests(b: *std.Build, step: *std.Build.Step, module: *std.Build.Module) void {

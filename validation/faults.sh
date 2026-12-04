@@ -26,7 +26,7 @@ stage_faults() { faults_of "$DEBUG"; }
 faults_of() { # binary
     local zpx="$1" name status left
     local -A arguments=()
-    input "${TIERS[0]}" || return 0
+    input "$FAULT_TIER" || return 0
     for name in "${CASES[@]}"; do arguments[${name%%|*}]="${name##*|}"; done
 
     # The scratch disk fills: a file-size limit of 64 KiB, with its signal

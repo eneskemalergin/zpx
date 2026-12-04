@@ -9,10 +9,13 @@
 # faults, fuzz, oracle, and rules. The ReleaseFast build, the one that ships, runs the
 # stages release and memory, and only when no Debug stage of the run has failed.
 #
-# STAGE is one of those eight; the default is all of them, in that order.
-# Without --full the inputs are the human proteome; --full adds whole Swiss-Prot.
-# The fuzz targets run 100,000 mutations each, at most 15 minutes in all. The
-# inputs are the benchmark corpus (bench/lib/corpus/make.sh all), read from
+# STAGE is one of those eight, run in that order. Without --full the run is the
+# quick one, for a larger change: the stages other than fuzz and rules, on the
+# four synthetic shapes, with the human proteome only for the faults. --full,
+# before a release, runs all eight stages and adds the human proteome and whole
+# Swiss-Prot to every stage. A stage named on the command line runs in either
+# mode. The fuzz targets run 100,000 mutations each, at most 15 minutes in all.
+# The inputs are the benchmark corpus (bench/lib/corpus/make.sh all), read from
 # VALIDATION_DATA, by default bench/data. VALIDATION_JOBS (default 4) is the
 # most checks and compiler jobs running at once.
 #
@@ -27,6 +30,9 @@ REPO="$(dirname -- "$HERE")"
 DATA="${VALIDATION_DATA:-$REPO/bench/data}"
 JOBS="${VALIDATION_JOBS:-4}"
 STAGES_ALL=(determinism edges faults fuzz oracle rules release memory)
+# The stages of the quick run: fuzz repeats the test step's fuzzing at length,
+# and rules needs the peers of tools/.
+STAGES_QUICK=(determinism edges faults oracle release memory)
 # The stages of the build that ships, which wait for the Debug stages.
 STAGES_RELEASE=" release memory "
 
@@ -43,10 +49,17 @@ while (($# > 0)); do
     esac
     shift
 done
-((${#stages[@]} > 0)) || stages=("${STAGES_ALL[@]}")
+if ((${#stages[@]} == 0)); then
+    if $full; then stages=("${STAGES_ALL[@]}"); else stages=("${STAGES_QUICK[@]}"); fi
+fi
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { printf 'error: VALIDATION_JOBS must be a positive count\n' >&2; exit 2; }
 
-if $full; then TIERS=(human swissprot); else TIERS=(human); fi
+# The real proteomes the stages loop over: none in the quick run. The faults
+# take FAULT_TIER in both: each of its cases ends at the first fault, so the
+# size costs little, and a job writes scratch only when its input outgrows the
+# memory it holds, which no 1 MB input does.
+if $full; then TIERS=(human swissprot); else TIERS=(); fi
+FAULT_TIER=human
 # The synthetic shapes of the corpus (bench/lib/shapes/make.sh): proteins of
 # titin's length, low-complexity repeats whose peptides crowd a few masses,
 # 30-residue proteins, and ambiguity codes. Every stage that loops over the
@@ -55,7 +68,7 @@ if $full; then TIERS=(human swissprot); else TIERS=(human); fi
 # 1 MB tier, and the memory stage, where size is the point, its 10 MB tier.
 SHAPES=(titin repeats short ambiguous)
 SHAPE_TIER=tiny
-INPUTS=("${TIERS[@]}" "${SHAPES[@]}")
+INPUTS=(${TIERS[@]+"${TIERS[@]}"} "${SHAPES[@]}")
 
 # Every file the run writes goes under WORK. Each case gets a directory there
 # with zpx's scratch parent inside it, so a scratch directory a job leaves
