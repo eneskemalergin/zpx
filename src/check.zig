@@ -520,6 +520,11 @@ test "[property] - [check census]: the census of a record past 2^32 - 1 residues
     }
 }
 
+test "[edge] - [check]: a record's location holds its offset in 48 bits, and an offset past them is refused" {
+    try std.testing.expectEqual(std.math.maxInt(u64), try Hashed.locationOf(std.math.maxInt(u16), (1 << 48) - 1));
+    try std.testing.expectError(error.OffsetTooLarge, Hashed.locationOf(0, 1 << 48));
+}
+
 fn naiveDuplicates(items: []const []const u8) u64 {
     var duplicates: u64 = 0;
     for (items, 0..) |item, index| {

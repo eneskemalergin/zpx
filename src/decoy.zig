@@ -1666,6 +1666,14 @@ test "[property] - [entrapment]: the Bloom filter's size changes no protein and 
     try std.testing.expect(counts[0].pieces_reshuffled > 0);
 }
 
+test "[edge] - [entrapment]: the Bloom filter's bits are twice the target side's bytes, rounded up to a power of two, between 2^19 and 2^27" {
+    try std.testing.expectEqual(@as(usize, 1 << 19), Entrapper.bloomBits(0));
+    try std.testing.expectEqual(@as(usize, 1 << 21), Entrapper.bloomBits(1 << 20));
+    try std.testing.expectEqual(@as(usize, 1 << 27), Entrapper.bloomBits(1 << 26));
+    try std.testing.expectEqual(@as(usize, 1 << 27), Entrapper.bloomBits(1 << 40));
+    try std.testing.expectEqual(@as(usize, 1 << 27), Entrapper.bloomBits(std.math.maxInt(u64)));
+}
+
 test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies differ" {
     const allocator = std.testing.allocator;
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);

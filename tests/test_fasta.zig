@@ -83,6 +83,20 @@ test "[unit] - [protein reader]: records and logged issues carry the reader's in
     try std.testing.expectEqual(@as(u32, 0), strict.count());
 }
 
+test "[edge] - [protein reader]: lenient numbering counts records with an empty identifier or an empty sequence" {
+    var log: fasta.IssueLog = .{};
+    var input = std.Io.Reader.fixed(">a\n>\nK\n>c\n\n>d\nR\n");
+    var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .{ .lenient = &log });
+    defer reader.deinit();
+    for ([_][2][]const u8{ .{ "a", "" }, .{ "", "K" }, .{ "c", "" }, .{ "d", "R" } }, 0..) |expected, number| {
+        const record = (try reader.next()).?;
+        try std.testing.expectEqual(number, record.number);
+        try std.testing.expectEqualStrings(expected[0], record.identifier);
+        try std.testing.expectEqualStrings(expected[1], record.sequence);
+    }
+    try std.testing.expect((try reader.next()) == null);
+}
+
 test "[edge] - [protein reader]: a byte-order mark at the start is skipped in both modes, and only there" {
     const plain = ">a desc\nACDK\n>b\nRR\n";
     var log: fasta.IssueLog = .{};
@@ -148,6 +162,14 @@ test "[failure] - [protein reader]: a control byte in a description is refused s
         try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_description_byte, .input = 2, .line = 1, .column = 5, .byte = byte }, log.first[0]);
         try std.testing.expectEqual(@as(usize, 1), log.total());
     }
+}
+
+test "[failure] - [protein reader]: refuses a DEL byte in an identifier at the byte's own column" {
+    var input = std.Io.Reader.fixed(">a\x7fb desc\nAK\n");
+    var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
+    defer reader.deinit();
+    try std.testing.expectError(error.InvalidIdentifierByte, reader.next());
+    try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 3, .byte = 0x7f }, reader.failedAt().?);
 }
 
 test "[failure] - [protein reader]: a control byte anywhere in a long description is found where it is" {
@@ -411,7 +433,23 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
         try std.testing.expectEqual(issues.items.len, log.total());
         try std.testing.expectEqual(@min(issues.items.len, fasta.IssueLog.CAPACITY), log.len);
         try std.testing.expectEqualSlices(fasta.Issue, issues.items[0..log.len], log.first[0..log.len]);
+        var tally = std.enums.EnumArray(fasta.IssueKind, usize).initFill(0);
+        for (issues.items) |issue| tally.getPtr(issue.kind).* += 1;
+        for (std.enums.values(fasta.IssueKind)) |kind| try std.testing.expectEqual(tally.get(kind), log.counts.get(kind));
     }
+}
+
+test "[edge] - [protein reader]: lenient logging keeps the first 100 issues and counts all 150" {
+    var log: fasta.IssueLog = .{};
+    var input = std.Io.Reader.fixed(">a\n" ++ "*" ** 150 ++ "\n");
+    var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .{ .lenient = &log });
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("", (try reader.next()).?.sequence);
+    try std.testing.expect((try reader.next()) == null);
+    try std.testing.expectEqual(@as(usize, 150), log.total());
+    try std.testing.expectEqual(@as(usize, fasta.IssueLog.CAPACITY), log.len);
+    try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 0, .line = 2, .column = 1, .byte = '*' }, log.first[0]);
+    try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 0, .line = 2, .column = 100, .byte = '*' }, log.first[fasta.IssueLog.CAPACITY - 1]);
 }
 
 fn readPathWithAllocator(allocator: std.mem.Allocator, path: []const u8) !void {
@@ -462,6 +500,13 @@ test "[failure] - [protein reader]: refuses a record past the 2^32 - 1 records o
     defer reader.deinit();
     reader.restart(std.math.maxInt(u32), 0);
     try std.testing.expectError(error.TooManyRecords, reader.next());
+
+    var last_input = std.Io.Reader.fixed(">first\nAK\n>second\nR\n");
+    var last = fasta.Reader.init(std.testing.allocator, &last_input, 0, .strict);
+    defer last.deinit();
+    last.restart(std.math.maxInt(u32) - 1, 0);
+    try std.testing.expectEqual(@as(u32, 4294967294), (try last.next()).?.number);
+    try std.testing.expectError(error.TooManyRecords, last.next());
 }
 
 test "[edge] - [protein reader]: preserves sequence bytes across line and buffer boundaries" {

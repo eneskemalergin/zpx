@@ -445,7 +445,9 @@ test "[unit] - [mass]: decimal daltons parse exactly" {
     try std.testing.expectEqual(@as(Mass, 0), try parseDaltons("0"));
     try std.testing.expectEqual(@as(Delta, -18_010_565_000), try parseSignedDaltons("-18.010565"));
     try std.testing.expectEqual(@as(Delta, 15_994_915_000), try parseSignedDaltons("+15.994915"));
-    for ([_][]const u8{ "", ".", "1.", ".5", "-", "1.0000000001", "1e3", "12a", "1.2.3", "-1", "18446744073709551616" }) |bad| {
+    try std.testing.expectEqual(@as(Mass, 1_500_000_000), try parseDaltons("+1.5"));
+    try std.testing.expectEqual(@as(Delta, std.math.maxInt(Delta)), try parseSignedDaltons("9223372036.854775807"));
+    for ([_][]const u8{ "", ".", "1.", ".5", "-", "-0", "1.0000000001", "1e3", "12a", "1.2.3", "-1", "18446744073709551616" }) |bad| {
         try std.testing.expectError(error.InvalidMass, parseDaltons(bad));
     }
     try std.testing.expectError(error.InvalidMass, parseSignedDaltons("9223372036.854775808"));
@@ -474,6 +476,8 @@ test "[unit] - [mass]: compositions sum exactly and round halves away from zero"
         .{ &.{ .{ .element = .H, .count = 1 }, .{ .element = .O, .count = 3 }, .{ .element = .P, .count = 1 } }, 79_966_330_887 },
         .{ &.{ .{ .element = .H, .count = -2 }, .{ .element = .O, .count = -1 } }, -18_010_564_683 },
         .{ &.{ .{ .element = .@"13C", .count = 7 }, .{ .element = .@"15N", .count = 2 }, .{ .element = .C, .count = 8 }, .{ .element = .H, .count = 25 }, .{ .element = .N, .count = 1 }, .{ .element = .O, .count = 3 } }, 304_207_145_303 },
+        .{ &.{ .{ .element = .H, .count = -3 }, .{ .element = .C, .count = -3 }, .{ .element = .O, .count = 2 }, .{ .element = .P, .count = 1 } }, 23_940_116_141 },
+        .{ &.{ .{ .element = .H, .count = 3 }, .{ .element = .C, .count = 3 }, .{ .element = .O, .count = -2 }, .{ .element = .P, .count = -1 } }, -23_940_116_141 },
     };
     for (cases) |case| try std.testing.expectEqual(case[1], try deltaOf(case[0]));
     try std.testing.expectError(error.InvalidComposition, deltaOf(&.{}));
@@ -506,6 +510,12 @@ test "[edge] - [mass]: a formula of any number of terms resolves, each atom summ
     try std.testing.expectEqual(@as(Delta, 2_400_000_000_000), try formulaDelta(carbons));
     try std.testing.expectEqual(try formulaDelta("C200"), try formulaDelta(carbons));
     try std.testing.expectEqual(try formulaDelta("C2H3NO"), try formulaDelta("C H C H H N O" ++ " C C-1" ** 80));
+}
+
+test "[edge] - [mass]: a formula's delta stops at the i64 range, and one carbon past it is refused" {
+    try std.testing.expectEqual(@as(Delta, 9_223_372_032_000_000_000), try formulaDelta("C768614336"));
+    try std.testing.expectError(error.InvalidComposition, formulaDelta("C768614337"));
+    try std.testing.expectError(error.InvalidComposition, formulaDelta("C2147483647"));
 }
 
 test "[unit] - [mass]: signed daltons keep nine decimals" {

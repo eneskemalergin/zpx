@@ -313,10 +313,11 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             expected_forms += kept;
             expected_occurrences += @intFromBool(kept > 0);
         }
-        const got = rowsOf(try digestJob(allocator, path, &set, .forms));
+        const raw = try digestJob(allocator, path, &set, .forms);
+        const got = rowsOf(raw);
         const header = "record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n";
         if (expected_forms == 0) {
-            try std.testing.expectEqualStrings("", got);
+            try std.testing.expectEqualStrings("", raw);
         } else {
             try std.testing.expect(std.mem.startsWith(u8, got, header));
             try std.testing.expectEqualStrings(expected.written(), got[header.len..]);
@@ -444,6 +445,18 @@ test "[integration] - [mods job]: the table, an explanation, and a mass lookup" 
         "1\tAcetyl\t42.010564683\t42.010565\tH2C2O\tT,Protein-N-term,S,C,N-term,K,Y,H,R\n" ++
         "2\tAmidated\t-0.984015583\t-0.984016\tHNO-1\tC-term,Protein-C-term\n"));
     try std.testing.expectEqual(@as(usize, 1561), std.mem.count(u8, list, "\n"));
+    var previous: u16 = 0;
+    var listed = std.mem.splitScalar(u8, list, '\n');
+    _ = listed.next();
+    var first_row = true;
+    while (listed.next()) |row| {
+        if (row.len == 0) continue;
+        var fields = std.mem.splitScalar(u8, row, '\t');
+        const accession = try std.fmt.parseInt(u16, fields.next().?, 10);
+        if (!first_row) try std.testing.expect(previous < accession);
+        previous = accession;
+        first_row = false;
+    }
 
     const explained = try explainText(allocator, "[TMTpro]@K,N-term^1");
     defer allocator.free(explained);
@@ -460,6 +473,9 @@ test "[integration] - [mods job]: the table, an explanation, and a mass lookup" 
         \\within_unimod_sites: true
         \\
     , explained);
+    const outside = try explainText(allocator, "[Oxidation]@G");
+    defer allocator.free(outside);
+    try std.testing.expect(std.mem.endsWith(u8, outside, "positions: G\nwithin_unimod_sites: false\n"));
     const custom = try explainText(allocator, "-18.010565");
     defer allocator.free(custom);
     try std.testing.expectEqualStrings("term: -18.010565\ndelta: -18.010565000\n", custom);
@@ -470,6 +486,9 @@ test "[integration] - [mods job]: the table, an explanation, and a mass lookup" 
     const pairs = try matchesOf(allocator, "95.961245506", 0, true);
     defer allocator.free(pairs);
     try std.testing.expect(std.mem.indexOf(u8, pairs, "0.000000000\t95.961245506\t21+35\tPhospho+Oxidation\n") != null);
+    const self_pair = try matchesOf(allocator, "31.989829238", 0, true);
+    defer allocator.free(self_pair);
+    try std.testing.expect(std.mem.indexOf(u8, self_pair, "0.000000000\t31.989829238\t35+35\tOxidation+Oxidation\n") != null);
     const none = try matchesOf(allocator, "100000", mods.DEFAULT_TOLERANCE, false);
     defer allocator.free(none);
     try std.testing.expectEqualStrings("error\tdelta\taccessions\tnames\n", none);

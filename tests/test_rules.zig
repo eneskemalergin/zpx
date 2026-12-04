@@ -863,6 +863,11 @@ test "[failure] - [custom rule file]: identifies nested fields and array element
             .message = "required field",
         },
         .{
+            .body = "\"accept\":[{\"before\":[{\"include\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZA\"}]}]}",
+            .field = "accept[0].before[0].include",
+            .message = "expected at most 26 uppercase A-Z bytes",
+        },
+        .{
             .body = "\"accept\":[{\"before\":[null]}]}",
             .field = "accept[0].before[0]",
             .message = "expected a residue string or an include/exclude object",
@@ -941,6 +946,45 @@ test "[failure] - [custom rule file]: identifies nested fields and array element
         try std.testing.expect(diagnostic.cause == null);
         try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, null));
     }
+}
+
+test "[failure] - [custom rule file]: a repeated key refuses the document with DuplicateField" {
+    const documents = [_][]const u8{
+        \\{"schema":"zpx.rule.v1","name":"twice","name":"again","kind":"pockets","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","direction":"after","cut":"K"}
+        ,
+        \\{"schema":"zpx.rule.v1","name":"nested","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal","accept":[{"before":["K"],"before":["R"]}]}
+    };
+    for (documents) |document| {
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, &diagnostic));
+        try std.testing.expectEqual(error.DuplicateField, diagnostic.cause orelse return error.MissingCause);
+        try std.testing.expect(diagnostic.position != null);
+    }
+}
+
+test "[failure] - [custom rule file]: refuses a schema, alphabet, boundary, or name outside its accepted form, naming the field" {
+    const head = "{\"schema\":\"zpx.rule.v1\",\"name\":\"own\",";
+    const tail = "\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"K\"}";
+    const name_message = "expected 1 through 128 bytes without ASCII whitespace or control bytes";
+    const cases = [_]struct { document: []const u8, field: []const u8, message: []const u8 }{
+        .{ .document = "{\"schema\":\"zpx.rule.v2\",\"name\":\"own\"," ++ tail, .field = "schema", .message = "expected zpx.rule.v1" },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"own\",\"kind\":\"pockets\",\"alphabet\":\"ACDEFGHIKLMNPQRSTVWY\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"K\"}", .field = "alphabet", .message = "expected ABCDEFGHIJKLMNOPQRSTUVWXYZ" },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"own\",\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"terminal\",\"direction\":\"after\",\"cut\":\"K\"}", .field = "boundary", .message = "expected internal" },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"a b\"," ++ tail, .field = "name", .message = name_message },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"a\\tb\"," ++ tail, .field = "name", .message = name_message },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"a\\u0001b\"," ++ tail, .field = "name", .message = name_message },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"a\x7fb\"," ++ tail, .field = "name", .message = name_message },
+    };
+    for (cases) |case| {
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, case.document, &diagnostic));
+        try std.testing.expectEqualStrings(case.field, diagnostic.field.?.slice());
+        try std.testing.expectEqualStrings(case.message, diagnostic.message.?);
+        try oracle.expectFieldPosition(case.document, &diagnostic);
+    }
+    var accepted = try rules.compile(std.testing.allocator, head ++ tail, null);
+    defer accepted.deinit();
+    try std.testing.expectEqualStrings("own", accepted.label);
 }
 
 test "[edge] - [custom rule file]: enforces alternative, pattern, width, and name limits" {
@@ -1121,6 +1165,15 @@ test "[integration] - [rule catalog]: fixed context and no-cleavage rules preser
 
     count = findSites(proline.rule, "AKPAPHRXAP", &sites);
     try std.testing.expectEqualSlices(usize, &.{ 3, 8 }, sites[0..count]);
+}
+
+test "[edge] - [site boundaries]: start at 0 and end at the length, and an empty sequence gives 0 and 0" {
+    const trypsin = try rules.resolve("trypsin");
+    const finder = rules.SiteFinder.init(trypsin.rule);
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 5 }, try finder.boundaries(std.testing.allocator, &found, "AKRPK"));
+    try std.testing.expectEqualSlices(usize, &.{ 0, 0 }, try finder.boundaries(std.testing.allocator, &found, ""));
 }
 
 test "[unit] - [trypsin rules]: positive branches and exception precedence are distinct" {

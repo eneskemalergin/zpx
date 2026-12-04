@@ -443,6 +443,9 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
                 const r = @as(f64, @floatFromInt(naive_il[2].items.items.len - shared)) / @as(f64, @floatFromInt(known_il.items.items.len));
                 try std.testing.expectApproxEqAbs(r, found.entrapment_ratio.?.value, 1e-12);
             }
+        } else {
+            try std.testing.expect(found.entrapment_known_il == null);
+            try std.testing.expect(found.entrapment_ratio == null);
         }
         try std.testing.expectEqual(name_count - names.items.items.len, duplicates.identifiers);
         try std.testing.expectEqual(name_count - sequences.items.items.len, duplicates.sequences);
@@ -478,6 +481,24 @@ test "[edge] - [decoy overlap]: a group under I = L larger than the peptide tabl
     }
     try std.testing.expectEqualDeep(results[0], results[1]);
     try std.testing.expect(results[0].collisions_il > 0);
+}
+
+test "[edge] - [decoy overlap]: an ambiguity reject leaves a record's peptides out of the occurrences and keeps the record in duplicates" {
+    const allocator = std.testing.allocator;
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 0, .ambiguity = .reject }, null);
+    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer spill_area.deinit();
+    var analysis = overlap.Analysis.init(allocator, &set, &spill_area, .{ .duplicates = true });
+    defer analysis.deinit();
+    try analysis.add(.target, "", "P1", "AKAAK");
+    try analysis.add(.target, "", "P2", "AKXAK");
+    try analysis.add(.target, "", "P2", "AKXAK");
+    const found = try analysis.finish();
+    try std.testing.expectEqual(@as(u64, 2), found.occurrences.target);
+    try std.testing.expectEqual(@as(u64, 2), found.distinct.target);
+    const duplicates = try analysis.finishDuplicates();
+    try std.testing.expectEqual(@as(u64, 1), duplicates.identifiers);
+    try std.testing.expectEqual(@as(u64, 1), duplicates.sequences);
 }
 
 const JobRun = struct {
@@ -595,6 +616,24 @@ test "[integration] - [decoy job]: roles decide decoys and where records are cou
     const decoys = try runRole(input, .decoy, .{}, .interleaved, &buffer);
     try std.testing.expectEqualStrings(">rev_C1 keratin\nAKR\n>rev_D0\nKA\n", decoys.output);
     try std.testing.expectEqual(decoy.RoleCounts{ .records = 2, .residues = 5, .decoys = 2 }, decoys.counts.read.get(.decoy));
+
+    const contaminant_entrapment = try runRole(input, .contaminant, .{ .tagged = .pass, .entrapment = .{ .copies = 1, .rule = try rules.resolve("trypsin") } }, .interleaved, &buffer);
+    try std.testing.expectEqualStrings(contaminants.output, contaminant_entrapment.output);
+    try std.testing.expect(std.mem.indexOf(u8, contaminant_entrapment.output, "entrap_") == null);
+}
+
+test "[edge] - [decoy job]: a rule with no cleavage sites reverses each record whole for every method that takes one" {
+    var buffer: [512]u8 = undefined;
+    const no_cleavage = try rules.resolve("no-cleavage");
+    const methods = [_]decoy.Method{
+        .{ .reverse = .{} },
+        .{ .@"reverse-switch" = no_cleavage },
+        .{ .@"pseudo-reverse" = no_cleavage },
+    };
+    for (methods) |method| {
+        const reversed = try runJob(">P1\nMKWVTFISLLK\n", .{ .method = method }, .@"decoys-only", &buffer);
+        try std.testing.expectEqualStrings(">rev_P1\nKLLSIFTVWKM\n", reversed.output);
+    }
 }
 
 test "[failure] - [decoy job]: refuses more inputs or copies than the report holds, and a method and entrapment that disagree but not ones that agree" {
@@ -684,11 +723,11 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
     try std.testing.expect(found);
 }
 
-test "[unit] - [decoy job]: rejects unusable tags, naming each, and rules without one cleavage side" {
+test "[unit] - [decoy job]: accepts a 64-byte tag, rejects unusable tags naming each, and rejects rules without one cleavage side" {
     var buffer: [64]u8 = undefined;
     const trypsin = try rules.resolve("trypsin");
     var path: [std.fs.max_path_bytes]u8 = undefined;
-    for ([_][]const u8{ "", "rev ", "a\tb", "x\x01" }) |tag| {
+    for ([_][]const u8{ "", "rev ", "a\tb", "x\x01", "x" ** (decoy.MAX_TAG_LEN + 1) }) |tag| {
         var failure: Failure = .{};
         try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .tag = tag }, .interleaved, &buffer, &path, &failure));
         try std.testing.expectEqualStrings(tag, failure.value.?);
@@ -697,6 +736,10 @@ test "[unit] - [decoy job]: rejects unusable tags, naming each, and rules withou
         try std.testing.expectEqualStrings(tag, failure.value.?);
     }
     try std.testing.expectError(error.RuleWithoutCleavageSide, runJob(">P1\nAK\n", .{ .method = .{ .@"pseudo-reverse" = try rules.resolve("formic-acid") } }, .interleaved, &buffer));
+
+    var long_buffer: [128]u8 = undefined;
+    const accepted = try runJob(">P1\nAK\n", .{ .tag = "t" ** decoy.MAX_TAG_LEN }, .@"decoys-only", &long_buffer);
+    try std.testing.expectEqualStrings(">" ++ "t" ** decoy.MAX_TAG_LEN ++ "P1\nKA\n", accepted.output);
 }
 
 fn runCommand(args: []const []const u8, buffer: []u8, failure: *Failure) ![]const u8 {
@@ -810,6 +853,67 @@ test "[integration] - [decoy job]: writes the report next to the records" {
     const report = report_out.written();
     try std.testing.expect(std.mem.indexOf(u8, report, "\"method\": \"shuffle\",\n    \"rule\": null,\n    \"seed\": 0,") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"target\": {\n      \"records\": 5,\n      \"residues\": 115,\n      \"decoys\": 5\n    },") != null);
+
+    var entrapment_data: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer entrapment_data.deinit();
+    var entrapment_report: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer entrapment_report.deinit();
+    _ = try runFiles(&.{.{ .path = FIXTURE_PATH, .role = .target }}, .{ .entrapment = .{ .copies = 1, .rule = try rules.resolve("trypsin") } }, null, null, &entrapment_report.writer, &entrapment_data.writer);
+    const entrapped = entrapment_report.written();
+    try std.testing.expect(std.mem.indexOf(u8, entrapped, "    \"rule\": \"trypsin\",\n    \"seed\": 0,\n") != null);
+    const from = std.mem.indexOf(u8, entrapped, "    \"entrapment_copies\"").?;
+    try std.testing.expectEqualStrings(
+        \\    "entrapment_copies": 1,
+        \\    "entrapment_tag": "entrap_",
+        \\    "overlap": null
+        \\  },
+        \\  "roles": {
+        \\    "target": {
+        \\      "records": 5,
+        \\      "residues": 115,
+        \\      "decoys": 5
+        \\    },
+        \\    "contaminant": {
+        \\      "records": 0,
+        \\      "residues": 0,
+        \\      "decoys": 0
+        \\    },
+        \\    "entrapment": {
+        \\      "records": 0,
+        \\      "residues": 0,
+        \\      "decoys": 0
+        \\    },
+        \\    "generated_entrapment": {
+        \\      "records": 5,
+        \\      "residues": 115,
+        \\      "decoys": 5
+        \\    },
+        \\    "decoy": {
+        \\      "records": 0,
+        \\      "residues": 0,
+        \\      "decoys": 0
+        \\    }
+        \\  },
+        \\  "tagged_records": 0,
+        \\  "entrapment": {
+        \\    "pieces": 17,
+        \\    "pieces_reshuffled": 1,
+        \\    "pieces_kept": 1
+        \\  },
+        \\  "peptides": null,
+        \\  "duplicates": null
+        \\}
+        \\
+    , entrapped[from..]);
+}
+
+test "[edge] - [decoy job]: a tag that is not UTF-8 is written into the report as a JSON string of byte escapes" {
+    var data: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer data.deinit();
+    var report_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer report_out.deinit();
+    _ = try runFiles(&.{.{ .path = FIXTURE_PATH, .role = .target }}, .{ .tag = "\xff" }, null, null, &report_out.writer, &data.writer);
+    try std.testing.expect(std.mem.indexOf(u8, report_out.written(), "    \"tag\": \"\\\\xff\",\n") != null);
 }
 
 fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {

@@ -614,6 +614,36 @@ test "[failure] - [overlap]: a part's peptides counted with any allocation faili
             try counter.visitPart(part, bytes);
         }
     }.run, .{ &entries, keys });
+    var counter: Counter = .{ .allocator = std.testing.allocator, .occurrences = .initFill(0) };
+    defer counter.deinit();
+    try counter.visitPart(&entries, keys);
+    try std.testing.expectEqual(@as(usize, 2), counter.distinct.get(.target));
+    try std.testing.expectEqual(@as(usize, 1), counter.distinct.get(.decoy));
+    try std.testing.expectEqual(@as(usize, 0), counter.distinct.get(.contaminant));
+    try std.testing.expectEqual(@as(usize, 2), counter.target_side);
+    try std.testing.expectEqual(@as(usize, 1), counter.decoys);
+    try std.testing.expectEqual(@as(usize, 0), counter.collisions_exact);
+    try std.testing.expectEqual(@as(usize, 2), counter.parts.count());
+    const target: u8 = 1 << @intFromEnum(fasta.Role.target);
+    try std.testing.expectEqual(target | DECOY, counter.parts.get("PEPTLDEK").?);
+    try std.testing.expectEqual(target, counter.parts.get("SAMPLERK").?);
+}
+
+test "[edge] - [overlap]: a record number at 2^40 is refused with OffsetTooLarge, and the one before it is read" {
+    const rules = @import("rules.zig");
+    const definition = @import("definition.zig");
+    var set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    defer set.deinit();
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var analysis = Analysis.init(std.testing.allocator, &set, &scratch, .{});
+    defer analysis.deinit();
+    analysis.records = 1 << 40;
+    try std.testing.expectError(error.OffsetTooLarge, analysis.add(.target, "", "a", "MKR"));
+    try std.testing.expectEqual(@as(u64, 1 << 40), analysis.records);
+    analysis.records = (1 << 40) - 1;
+    try analysis.add(.target, "", "a", "MKR");
+    try std.testing.expectEqual(@as(u64, 1 << 40), analysis.records);
 }
 
 test "[failure] - [overlap]: duplicates finished with any allocation failing free their examples" {

@@ -542,6 +542,7 @@ test "[unit] - [failures]: every code has a row, no error two, and each fault it
     try std.testing.expectEqual(@as(u8, 1), exitStatus(Code.@"limit.tags".fault()));
     try std.testing.expectEqual(@as(u8, 2), exitStatus(Code.@"settings.choice".fault()));
     try std.testing.expectEqual(@as(u8, 2), exitStatus(Code.@"usage.stdin".fault()));
+    try std.testing.expectEqual(@as(u8, 1), exitStatus(Code.@"internal.field".fault()));
     try std.testing.expectEqual(@as(?Description, null), describe(error.MissingExecutableArgument));
 }
 
@@ -564,6 +565,18 @@ test "[unit] - [failures]: a failure writes one line, where, its fault, what, an
         .{ .failure = .{ .cause = error.ConnectionResetByPeer }, .err = error.WriteFailed, .line = "zpx: system error: cannot write the output: connection reset by peer [system.write]\n" },
         .{ .failure = .{}, .err = error.PlanMismatch, .line = "zpx: internal error: the search space build differs from its plan [internal.plan-mismatch]\n  hint: this is a zpx bug; please report it with `zpx --version` and the command\n" },
         .{ .failure = .{}, .err = error.MissingExecutableArgument, .line = "zpx: internal error: MissingExecutableArgument [internal.undescribed]\n  hint: this is a zpx bug; please report it with `zpx --version` and the command\n" },
+        .{ .failure = .{ .path = "db.fa" }, .err = error.InputChangedDuringCheck, .line = "zpx: db.fa: input error: the file changed between check's two reads [input.changed]\n  hint: do not write to an input while check runs\n" },
+        .{ .failure = .{ .path = "long.fa", .record = 4 }, .err = error.PeptideTooLong, .line = "zpx: long.fa: input error: record 5 holds a peptide longer than 65,534 residues [input.peptide-length]\n  hint: bound the peptide length, such as --length 7:50\n" },
+        .{ .failure = .{ .path = "big.fa" }, .err = error.TooManyRecords, .line = "zpx: big.fa: limit error: more than 4,294,967,295 records [limit.records]\n" },
+        .{ .failure = .{}, .err = error.SpaceTooLarge, .line = "zpx: limit error: the space holds more than 4,294,967,295 proteins [limit.space-size]\n" },
+        .{ .failure = .{}, .err = error.SortRecordTooLarge, .line = "zpx: limit error: a sort record past 4 GiB [limit.sort-record]\n" },
+        .{ .failure = .{ .path = "in.fa" }, .err = error.OffsetTooLarge, .line = "zpx: in.fa: limit error: a record offset or number too large to hold [limit.offset]\n" },
+        .{ .failure = .{}, .err = error.CounterOverflow, .line = "zpx: limit error: a count passed 2^64 - 1 [limit.count]\n" },
+        .{ .failure = .{}, .err = error.ModificationTextTooLong, .line = "zpx: limit error: the declarations hold more than 4,096 bytes of text [limit.modifications]\n" },
+        .{ .failure = .{}, .err = error.DeltaTooLarge, .line = "zpx: settings error: a mass delta lies within 576,460,752 Da of zero [settings.modification]\n" },
+        .{ .failure = .{}, .err = error.OutOfMemory, .line = "zpx: system error: out of memory [system.memory]\n" },
+        .{ .failure = .{}, .err = error.InvalidField, .line = "zpx: internal error: a table field held a tab or control byte [internal.field]\n  hint: this is a zpx bug; please report it with `zpx --version` and the command\n" },
+        .{ .failure = .{}, .err = error.AlreadyPlanned, .line = "zpx: internal error: the library was called out of order [internal.call-order]\n  hint: this is a zpx bug; please report it with `zpx --version` and the command\n" },
     };
     for (cases) |case| {
         var writer = std.Io.Writer.fixed(&buffer);

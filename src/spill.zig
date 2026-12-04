@@ -2362,7 +2362,7 @@ test "[property] - [spill]: a log reads back its bytes whole, written in pieces 
             try reader.interface().readSliceAll(&out);
             try std.testing.expectEqualSlices(u8, &bytes, &out);
         }
-        try std.testing.expectEqual(buffer_bytes == 64, scratch.written == bytes.len);
+        try std.testing.expectEqual(@as(u64, if (buffer_bytes == 64) bytes.len else 0), scratch.written);
     };
 }
 
@@ -2452,6 +2452,7 @@ test "[property] - [spill]: regions read back their bytes whole, filled in any o
             }
         }
         try std.testing.expectEqual(spilled, scratch.written);
+        try std.testing.expectEqual(@as(usize, if (buffer_bytes == 64) 1 else 0), scratch.files.items.len + scratch.memory_runs.items.len);
     };
 }
 
@@ -2653,6 +2654,8 @@ test "[failure] - [spill]: a failure names the scratch directory it made, after 
         const entry = (try entries.next(std.testing.io)).?;
         try std.testing.expectEqual(made.len, entry.name.len);
         @memcpy(&made, entry.name);
+        try std.testing.expectEqualStrings("zpx-", made[0..4]);
+        for (made[4..]) |byte| try std.testing.expect(std.ascii.isDigit(byte) or (byte >= 'a' and byte <= 'f'));
         scratch.describe(&failure);
     }
     var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
@@ -2787,5 +2790,68 @@ test "[property] - [spill]: a tally merges each key's states in the order added,
                 if (budget == 1 << 14 and round > 0) try std.testing.expect(tally.splits > 0);
             }
         }
+    }
+}
+
+fn constantHash(key: []const u8) u64 {
+    _ = key;
+    return 0x5eed;
+}
+
+const ExactCheck = struct {
+    expected: *std.AutoHashMap(u32, TallyCheck.Expected),
+    seen: *std.AutoHashMap(u32, void),
+    calls: usize = 0,
+
+    fn visit(self: *ExactCheck, entries: []const Tally(OrderState, constantHash).Entry, keys: []const u8, whole: bool) Error!void {
+        std.debug.assert(!whole);
+        self.calls += 1;
+        for (entries) |entry| {
+            const key = entry.key(keys);
+            std.debug.assert(entry.hash == constantHash(key));
+            const id = std.mem.readInt(u32, key[0..4], .big);
+            const want = self.expected.get(id) orelse @panic("a key never added");
+            std.debug.assert(entry.state.ordered and entry.state.first == want.first and entry.state.last == want.last and entry.state.count == want.count);
+            const fresh = try self.seen.getOrPut(id);
+            std.debug.assert(!fresh.found_existing);
+        }
+    }
+};
+
+test "[property] - [spill]: a tally whose keys all share one full hash hands out each key once, in parts that are not whole, merged as a naive tally merges" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+
+    var prng = std.Random.DefaultPrng.init(0x5a3e);
+    const random = prng.random();
+    var key_bytes: [2000][4]u8 = undefined;
+    var expected = std.AutoHashMap(u32, TallyCheck.Expected).init(allocator);
+    defer expected.deinit();
+    for (&key_bytes, 0..) |*key, number| {
+        const id = random.uintLessThan(u32, 700);
+        std.mem.writeInt(u32, key, id, .big);
+        const got = try expected.getOrPut(id);
+        if (got.found_existing) {
+            got.value_ptr.last = @intCast(number);
+            got.value_ptr.count += 1;
+        } else got.value_ptr.* = .{ .first = @intCast(number), .last = @intCast(number), .count = 1 };
+    }
+    for ([_]Place{ .{ .disk = parent }, .memory }) |place| {
+        var scratch = Scratch.init(allocator, io, place);
+        defer scratch.deinit();
+        var tally = Tally(OrderState, constantHash).init(allocator, &scratch, 1 << 14);
+        defer tally.deinit();
+        for (key_bytes, 0..) |key, number| try tally.add(&key, .{ .first = @intCast(number), .last = @intCast(number), .count = 1 });
+        var seen = std.AutoHashMap(u32, void).init(allocator);
+        defer seen.deinit();
+        var check = ExactCheck{ .expected = &expected, .seen = &seen };
+        try tally.finish(&check, ExactCheck.visit);
+        try std.testing.expectEqual(expected.count(), seen.count());
+        try std.testing.expect(tally.splits > 0);
+        try std.testing.expect(check.calls > 1);
     }
 }

@@ -1863,8 +1863,21 @@ test "[unit] - [unimod]: records are found by name, ignoring case, and by access
         const record: Record = @enumFromInt(index);
         try std.testing.expectEqual(record, byName(record.name()).?);
     }
+    for (0..UNIMOD_LEN) |first| {
+        for (first + 1..UNIMOD_LEN) |second| {
+            const a: Record = @enumFromInt(first);
+            const b: Record = @enumFromInt(second);
+            try std.testing.expect(!std.ascii.eqlIgnoreCase(a.name(), b.name()));
+        }
+    }
     for (UNIMOD_ACCESSIONS[1..], UNIMOD_ACCESSIONS[0 .. UNIMOD_LEN - 1]) |current, previous| try std.testing.expect(previous < current);
     try std.testing.expectEqual(@as(usize, 1560), UNIMOD_LEN);
+}
+
+test "[unit] - [unimod]: the record site lists hold 2826 sites in all" {
+    var sites: usize = 0;
+    for (0..UNIMOD_LEN) |index| sites += @as(Record, @enumFromInt(index)).sites().len;
+    try std.testing.expectEqual(@as(usize, 2826), sites);
 }
 
 test "[failure] - [unimod]: a tolerance past 2^63 - 1 nDa searches as that tolerance" {
@@ -2012,6 +2025,10 @@ test "[edge] - [plans]: a modification's delta is refused past a sixteenth of th
     try std.testing.expectError(error.DeltaTooLarge, plan.add(.fixed, try std.fmt.bufPrint(&text, "[-{d}]@C", .{largest + 1})));
     var formula: [64]u8 = undefined;
     try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, try std.fmt.bufPrint(&formula, "[Formula:C{d}]@S", .{largest / 12 + 1})));
+    var nanodalton = Plan{};
+    try nanodalton.add(.variable, "[+576460752.303423487]@M");
+    var past = Plan{};
+    try std.testing.expectError(error.DeltaTooLarge, past.add(.variable, "[+576460752.303423488]@M"));
 }
 
 test "[edge] - [plans]: declarations past the plan's text are refused as text, not as a count" {
@@ -2139,6 +2156,12 @@ test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications
     var terminal = Plan{};
     try terminal.add(.fixed, "[-200]@N-term:G");
     try std.testing.expectEqualStrings("[-200]@N-term:G", terminal.residueWithoutMass().?);
+    var both_ends = Plan{};
+    try std.testing.expectError(error.ConflictingFixedModifications, both_ends.add(.fixed, "[-40]@N-term:G,C-term:G"));
+    var ends = Plan{};
+    try ends.add(.fixed, "[-40]@N-term:G");
+    try std.testing.expectError(error.RepeatedModification, ends.add(.fixed, "[-40]@C-term:G"));
+    try std.testing.expectError(error.ConflictingFixedModifications, ends.add(.fixed, "[-41]@C-term:G"));
 }
 
 test "[unit] - [declarations]: forms have a mass unless the modifications can take it all away" {
@@ -2177,6 +2200,10 @@ test "[unit] - [unimod]: sites cover the positions Unimod lists, and the narrowe
     try std.testing.expect(siteCovers(pyro, .{ .position = .n_term, .residue = 'Q' }));
     try std.testing.expect(siteCovers(pyro, .{ .position = .protein_n_term, .residue = 'Q' }));
     try std.testing.expect(!siteCovers(pyro, .{ .position = .anywhere, .residue = 'Q' }));
+    try std.testing.expect(!covers(.{ .position = .protein_n_term }, .{ .position = .n_term }));
+    try std.testing.expect(!covers(.{ .position = .protein_c_term }, .{ .position = .c_term }));
+    try std.testing.expect(!covers(.{ .position = .protein_n_term, .residue = 'G' }, .{ .position = .n_term, .residue = 'G' }));
+    try std.testing.expect(!covers(.{ .position = .protein_c_term, .residue = 'G' }, .{ .position = .c_term, .residue = 'G' }));
 
     var plan = Plan{};
     try plan.add(.fixed, "[Carbamidomethyl]@C");
@@ -2220,6 +2247,33 @@ test "[unit] - [unimod]: a terminal group Unimod lists at position Anywhere is a
     const biotin_c = byAccession(811).?;
     try std.testing.expect(siteCovers(biotin_c, .{ .position = .c_term }));
     try std.testing.expect(siteCovers(biotin_c, .{ .position = .protein_c_term }));
+}
+
+test "[unit] - [unimod]: a record that lists one terminus writes it there and covers no other end" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const methyl = byAccession(298).?;
+    try writeSites(methyl, &writer);
+    try std.testing.expectEqualStrings("C-term,D,E,K,R", writer.buffered());
+    try std.testing.expect(siteCovers(methyl, .{ .position = .c_term }));
+    try std.testing.expect(!siteCovers(methyl, .{ .position = .n_term }));
+    try std.testing.expect(!siteCovers(methyl, .{ .position = .protein_n_term }));
+
+    writer = std.Io.Writer.fixed(&buffer);
+    const biotin_h = byAccession(1252).?;
+    try writeSites(biotin_h, &writer);
+    try std.testing.expectEqualStrings("N-term", writer.buffered());
+    try std.testing.expect(siteCovers(biotin_h, .{ .position = .n_term }));
+    try std.testing.expect(!siteCovers(biotin_h, .{ .position = .c_term }));
+    try std.testing.expect(!siteCovers(biotin_h, .{ .position = .protein_c_term }));
+
+    writer = std.Io.Writer.fixed(&buffer);
+    const methyl_13c = byAccession(2140).?;
+    try writeSites(methyl_13c, &writer);
+    try std.testing.expectEqualStrings("K,N-term", writer.buffered());
+    try std.testing.expect(siteCovers(methyl_13c, .{ .position = .n_term }));
+    try std.testing.expect(!siteCovers(methyl_13c, .{ .position = .c_term }));
+    try std.testing.expect(!siteCovers(methyl_13c, .{ .position = .protein_c_term }));
 }
 
 test "[edge] - [placements]: counting within a window includes forms exactly at its bounds" {

@@ -1994,11 +1994,21 @@ test "[unit] - [profile listing]: one row per profile, its sources split into th
     _ = lines.next();
     var seen = [_]bool{false} ** SOURCES.len;
     var rows: usize = 0;
+    var pockets: usize = 0;
+    var contexts: usize = 0;
+    var no_cleavage: usize = 0;
+    var evidence_total: usize = 0;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         rows += 1;
         var fields = std.mem.splitScalar(u8, line, '\t');
         const profile = try resolve(fields.next().?);
+        switch (profile.rule) {
+            .pockets => pockets += 1,
+            .context => contexts += 1,
+            .no_cleavage => no_cleavage += 1,
+        }
+        evidence_total += profile.evidence.len;
         try std.testing.expectEqualStrings(@tagName(profile.rule), fields.next().?);
         try std.testing.expectEqualStrings(profile.summary.?, fields.next().?);
         var named: usize = 0;
@@ -2017,6 +2027,11 @@ test "[unit] - [profile listing]: one row per profile, its sources split into th
         try std.testing.expect(fields.next() == null);
     }
     try std.testing.expectEqual(@as(usize, 73), rows);
+    try std.testing.expectEqual(@as(usize, 39), pockets);
+    try std.testing.expectEqual(@as(usize, 33), contexts);
+    try std.testing.expectEqual(@as(usize, 1), no_cleavage);
+    try std.testing.expectEqual(@as(usize, 7), SOURCES.len);
+    try std.testing.expectEqual(@as(usize, 87), evidence_total);
     for (seen) |found| try std.testing.expect(found);
 }
 
@@ -2063,6 +2078,10 @@ test "[unit] - [profile inspection]: a definition's settings follow, with its de
     writer = std.Io.Writer.fixed(&buffer);
     try writeExplanation(&writer, trypsin, &stated);
     try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "  ambiguity: skip\n  decoys: none, collisions flag\n  identity: exact\n"));
+    const none = try definition.init(.{ .rule = trypsin, .specificity = .none }, null);
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeExplanation(&writer, trypsin, &none);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "settings:\n  specificity: none\n  missed: not applied\n") != null);
 }
 
 test "[unit] - [profile inspection]: a flag rule explains with no summary and the project's record alone" {

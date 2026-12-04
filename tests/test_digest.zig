@@ -105,10 +105,16 @@ test "[integration] - [digest]: emits ordered coordinates and borrowed peptides"
 test "[failure] - [digest]: span output refuses modifications it cannot write, and applies fixed ones" {
     const variable = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
     const fixed = [_]definition.Declaration{.{ .kind = .fixed, .text = "[Carbamidomethyl]@C" }};
+    const terminal = [_]definition.Declaration{.{ .kind = .fixed, .text = "[Carbamidomethyl]@N-term" }};
+    const restricted = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+100]@N-term:K" }};
     const heavy = mass.Window{ .min = 350 * mass.PER_DALTON };
     const cases = [_]struct { modifications: []const definition.Declaration, max_variable: ?usize = null, mass: ?mass.Window, format: digest.Format, result: anyerror!usize }{
         .{ .modifications = &variable, .max_variable = 1, .mass = heavy, .format = .tsv, .result = error.ModificationsNeedForms },
         .{ .modifications = &variable, .max_variable = 1, .mass = heavy, .format = .fasta, .result = error.ModificationsNeedForms },
+        .{ .modifications = &terminal, .mass = heavy, .format = .tsv, .result = error.ModificationsNeedForms },
+        .{ .modifications = &terminal, .mass = heavy, .format = .fasta, .result = error.ModificationsNeedForms },
+        .{ .modifications = &restricted, .mass = heavy, .format = .tsv, .result = error.ModificationsNeedForms },
+        .{ .modifications = &restricted, .mass = heavy, .format = .fasta, .result = error.ModificationsNeedForms },
         .{ .modifications = &fixed, .mass = null, .format = .tsv, .result = error.FixedModsWithoutMass },
         .{ .modifications = &fixed, .mass = heavy, .format = .tsv, .result = 1 },
         .{ .modifications = &fixed, .mass = heavy, .format = .count, .result = 1 },
@@ -147,6 +153,48 @@ test "[integration] - [digest]: count mode matches occurrence totals without row
         "records=2\tresidues=5\tsites=2\toccurrences=3\n",
         writer.buffered(),
     );
+}
+
+test "[edge] - [digest]: without a mass window, residues with no mass are written and never skipped" {
+    var source = std.Io.Reader.fixed(">p\nAXKAK\n");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
+    defer reader.deinit();
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const stats = try digest.runReader(std.testing.allocator, &reader, &set, .tsv, &writer);
+    try std.testing.expectEqual(digest.Summary{ .records = 1, .residues = 5, .sites = 1, .occurrences = 2 }, stats);
+    try std.testing.expectEqualStrings(
+        "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
+            "0\tp\t0\t3\t0\tAXK\n" ++
+            "0\tp\t3\t5\t0\tAK\n",
+        rowsOf(writer.buffered()),
+    );
+
+    var counted: [128]u8 = undefined;
+    var counted_writer = std.Io.Writer.fixed(&counted);
+    var source_again = std.Io.Reader.fixed(">p\nAXKAK\n");
+    var again = fasta.Reader.init(std.testing.allocator, &source_again, 0, .strict);
+    defer again.deinit();
+    _ = try digest.runReader(std.testing.allocator, &again, &set, .count, &counted_writer);
+    try std.testing.expectEqualStrings("records=1\tresidues=5\tsites=1\toccurrences=2\n", counted_writer.buffered());
+
+    var spans = digest.Spans.init(std.testing.allocator, &set, .all);
+    defer spans.deinit();
+    try spans.prepare("AXKAK");
+    try std.testing.expectEqual(@as(u64, 0), spans.skipped());
+}
+
+test "[integration] - [digest]: under reject, the count line counts a rejected record in records and residues" {
+    var source = std.Io.Reader.fixed(">rejected\nAXK\n>kept\nAAK\n");
+    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
+    defer reader.deinit();
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .ambiguity = .reject }, null);
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const stats = try digest.runReader(std.testing.allocator, &reader, &set, .count, &writer);
+    try std.testing.expectEqual(digest.Summary{ .records = 2, .residues = 6, .sites = 0, .occurrences = 1, .rejected = 1 }, stats);
+    try std.testing.expectEqualStrings("records=2\tresidues=6\tsites=0\toccurrences=1\trejected=1\n", writer.buffered());
 }
 
 test "[integration] - [no-cleavage]: emits records without allocating site scratch" {
@@ -371,7 +419,7 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
     ;
     const mass_message = "expected a non-negative number of daltons with at most nine decimal places";
     const schema_message = "expected zpx.definition.v3 or zpx.definition.v2";
-    const cases = [_]struct { document: []const u8, field: ?[]const u8, message: ?[]const u8 }{
+    const cases = [_]struct { document: []const u8, field: ?[]const u8, message: ?[]const u8, cause: ?definition.SyntaxError = null }{
         .{ .document = "[]", .field = "$", .message = "expected an object" },
         .{ .document = "{}", .field = "schema", .message = "required field" },
         .{ .document = "{\"schema\":\"zpx.rule.v1\"}", .field = "schema", .message = schema_message },
@@ -408,6 +456,8 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
         .{ .document = prefix ++ "\"decoys\":{\"method\":1}}", .field = "decoys.method", .message = "expected enzyme-reverse, both-ends-reverse, or none" },
         .{ .document = prefix ++ "\"decoys\":{\"collisions\":\"drop\"}}", .field = "decoys.collisions", .message = "expected flag" },
         .{ .document = prefix ++ "\"decoys\":{\"seed\":1}}", .field = "decoys.seed", .message = "unknown field" },
+        .{ .document = prefix ++ "\"ambiguity\":\"keep\"}", .field = "ambiguity", .message = "expected skip or reject" },
+        .{ .document = prefix ++ "\"missed\":1,\"missed\":2}", .field = null, .message = null, .cause = error.DuplicateField },
         .{ .document = prefix ++ "\"identity\":\"IL\"}", .field = "identity", .message = "expected exact, il, or null" },
         .{ .document = prefix ++ "\"identity\":true}", .field = "identity", .message = "expected exact, il, or null" },
         .{ .document = "{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",\"decoys\":{}}", .field = "decoys", .message = "unknown field" },
@@ -424,7 +474,7 @@ test "[failure] - [definition file]: reports the field path of each invalid docu
             try std.testing.expectEqualStrings(case.message.?, detail.message orelse return error.MissingMessage);
             try oracle.expectFieldPosition(case.document, &detail);
         } else {
-            try std.testing.expect(detail.cause != null);
+            try std.testing.expectEqual(case.cause orelse return error.MissingCause, detail.cause orelse return error.MissingCause);
         }
     }
 
@@ -618,6 +668,16 @@ test "[unit] - [definition]: the canonical text writes every field, and reads ba
     );
     const open = try definition.init(.{ .rule = try rules.resolve("trypsin"), .mass = .{ .min = 350 * mass.PER_DALTON } }, null);
     try std.testing.expect(std.mem.indexOf(u8, try canonicalText(allocator, &open), "\"mass\":{\"min\":350.000000000,\"max\":null},") != null);
+
+    const pair = [_]definition.Declaration{ .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" }, .{ .kind = .fixed, .text = "[Acetyl]@Protein-N-term" } };
+    const reversed = [_]definition.Declaration{ pair[1], pair[0] };
+    const ordered = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &pair }, null);
+    const flipped = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &reversed }, null);
+    const ordered_text = try canonicalText(allocator, &ordered);
+    const flipped_text = try canonicalText(allocator, &flipped);
+    try std.testing.expect(std.mem.indexOf(u8, ordered_text, "\"fixed\":[\"[Carbamidomethyl]@C\",\"[Acetyl]@Protein-N-term\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flipped_text, "\"fixed\":[\"[Acetyl]@Protein-N-term\",\"[Carbamidomethyl]@C\"]") != null);
+    try std.testing.expect(!std.mem.eql(u8, ordered_text, flipped_text));
 
     const context = try definition.parse(allocator,
         \\{"schema":"zpx.definition.v3","missed":1,
@@ -959,7 +1019,11 @@ test "[edge] - [digest job]: peptidoforms leave out a span past 65,534 residues 
     defer allocator.free(protein);
     @memset(protein, 'A');
     protein[66_000] = 'M';
-    const text = try std.mem.concat(allocator, u8, &.{ ">short\nMK\n>long\n", protein, "\n" });
+    const exact = try allocator.alloc(u8, mods.MAX_PEPTIDE_LEN);
+    defer allocator.free(exact);
+    @memset(exact, 'A');
+    exact[mods.MAX_PEPTIDE_LEN / 2] = 'M';
+    const text = try std.mem.concat(allocator, u8, &.{ ">short\nMK\n>long\n", protein, "\n>exact\n", exact, "\n" });
     defer allocator.free(text);
     try directory.dir.writeFile(io, .{ .sub_path = "long.fa", .data = text });
     const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
@@ -972,17 +1036,22 @@ test "[edge] - [digest job]: peptidoforms leave out a span past 65,534 residues 
     var counted_writer = std.Io.Writer.fixed(&counted);
     var failure: Failure = .{};
     _ = try digest.run(allocator, io, .{ .input = path, .definition = &modified, .format = .count }, &counted_writer, &failure);
-    try std.testing.expectEqualStrings("records=2\tresidues=70002\tsites=0\toccurrences=1\tskipped=0\tpeptidoforms=2\tmodifiable=1\tmost_forms=2\n", counted_writer.buffered());
+    try std.testing.expectEqualStrings("records=3\tresidues=135536\tsites=0\toccurrences=2\tskipped=0\tpeptidoforms=4\tmodifiable=2\tmost_forms=2\n", counted_writer.buffered());
     const bounded = try definition.init(.{ .rule = try rules.resolve("trypsin"), .length = .{ .min = 1, .max = mods.MAX_PEPTIDE_LEN + 1 }, .modifications = &variable, .max_variable = 1 }, null);
     for ([_]digest.Format{ .forms, .count }) |format| {
         var discard: std.Io.Writer.Discarding = .init(&.{});
         try std.testing.expectError(error.LengthAboveLimit, digest.run(allocator, io, .{ .input = path, .definition = &bounded, .format = format }, &discard.writer, &failure));
     }
+    const at_limit = try definition.init(.{ .rule = try rules.resolve("trypsin"), .length = .{ .min = 1, .max = mods.MAX_PEPTIDE_LEN }, .modifications = &variable, .max_variable = 1 }, null);
+    var at_limit_counted: [128]u8 = undefined;
+    var at_limit_writer = std.Io.Writer.fixed(&at_limit_counted);
+    _ = try digest.run(allocator, io, .{ .input = path, .definition = &at_limit, .format = .count }, &at_limit_writer, &failure);
+    try std.testing.expectEqualStrings("records=3\tresidues=135536\tsites=0\toccurrences=2\tskipped=0\tpeptidoforms=4\tmodifiable=2\tmost_forms=2\n", at_limit_writer.buffered());
     const plain = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
     var buffer: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     _ = try digest.run(allocator, io, .{ .input = path, .definition = &plain, .format = .count }, &writer, &failure);
-    try std.testing.expectEqualStrings("records=2\tresidues=70002\tsites=0\toccurrences=2\n", writer.buffered());
+    try std.testing.expectEqualStrings("records=3\tresidues=135536\tsites=0\toccurrences=3\n", writer.buffered());
 }
 
 test "[integration] - [digest job]: the call reads its input as the reader call does, refuses what the definition cannot write, and names where it stopped" {
@@ -1013,7 +1082,7 @@ test "[integration] - [digest job]: the call reads its input as the reader call 
     try std.testing.expect(failure.cause != null);
 }
 
-test "[failure] - [digest job]: a protein whose mass sum overflows names its record" {
+test "[failure] - [digest job]: a protein whose mass sum overflows names its record only under a mass window" {
     const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+500000000]@W" }};
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &heavy, .mass = .{ .min = mass.PER_DALTON } }, null);
     var buffer: [512]u8 = undefined;
@@ -1022,6 +1091,12 @@ test "[failure] - [digest job]: a protein whose mass sum overflows names its rec
     try std.testing.expectError(error.ProteinTooHeavy, digest.run(std.testing.allocator, std.testing.io, .{ .input = "tests/data/mass-overflow.fa", .definition = &set }, &writer, &failure));
     try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", failure.path.?);
     try std.testing.expectEqual(@as(?u64, 1), failure.record);
+
+    const unweighed = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &heavy }, null);
+    var counted: [128]u8 = undefined;
+    var counted_writer = std.Io.Writer.fixed(&counted);
+    _ = try digest.run(std.testing.allocator, std.testing.io, .{ .input = "tests/data/mass-overflow.fa", .definition = &unweighed, .format = .count }, &counted_writer, &failure);
+    try std.testing.expectEqualStrings("records=2\tresidues=48\tsites=0\toccurrences=2\n", counted_writer.buffered());
 }
 
 test "[integration] - [digest]: propagates a read failure after a complete record" {
