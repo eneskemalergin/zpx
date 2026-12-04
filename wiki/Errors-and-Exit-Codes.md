@@ -710,7 +710,7 @@ These are failures inside zpx, status 1: a check the program makes on itself, or
 
 ```console
 $ zpx --version
-0.2.0-dev
+0.2.0
 ```
 
 ### `internal.plan-mismatch`

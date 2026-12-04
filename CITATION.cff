@@ -3,7 +3,8 @@ message: "If you use zpx in your work, please cite it."
 title: "zpx: Exactly Defined Peptide Sets from Protein FASTA"
 type: software
 abstract: "zpx is a streaming Zig library and command line that turns protein FASTA into exactly defined peptide sets: digestion with named and custom enzyme rules, fixed and variable modifications with exact neutral masses, target-decoy databases, database checks, and the target-decoy search space for proteomics search engines. It runs in memory set by constants, whatever the input, and the same input and settings always give the same bytes."
-version: 0.2.0-dev
+version: 0.2.0
+date-released: 2026-12-04
 authors:
   - family-names: "Ergin"
     given-names: "Enes K."

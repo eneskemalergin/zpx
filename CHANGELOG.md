@@ -6,6 +6,8 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-04
+
 The first public release of zpx, a streaming Zig library and command line that turns protein FASTA into exactly defined peptide sets. Every job's memory is set by constants, except that it grows with the longest protein, and `space` with a peptide mass that occurs very often; the same input and settings always give the same bytes.
 
 ### Added
@@ -21,3 +23,6 @@ The first public release of zpx, a streaming Zig library and command line that t
 - **Library**: the same jobs as the `zpx` Zig package module, with example programs under `examples/`.
 - **Bounded buffers**: a job whose answer spans the whole database groups and sorts on scratch disk in buffers of fixed size; `--in-memory` keeps that data in memory instead.
 - **Errors**: every failure prints one line, `zpx: [WHERE: ]FAULT error: WHAT [CODE]`, naming the file and position or the option at fault, whose fault it is, and a code a script can read, then a hint line where the fix is known; the exit status follows the fault. A library caller gets the same line from `failure.Failure.write`.
+
+[Unreleased]: https://github.com/eneskemalergin/zpx/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/eneskemalergin/zpx/releases/tag/v0.2.0

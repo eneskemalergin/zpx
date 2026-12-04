@@ -127,7 +127,7 @@ Every tool on one CPU and the same inputs, timed only where its output passed th
 
 ## Status
 
-Early development. The commands, their output, and the API may still change; nothing is promised until a release. Mapping a list of peptides back to their proteins may come in a later version.
+Early development. The commands, their output, and the API may still change; nothing is promised before 1.0. Mapping a list of peptides back to their proteins may come in a later version.
 
 zpx stops at the neutral peptide and its mass. It does not read spectra, score matches, estimate FDR, or infer proteins. [Limits](https://github.com/eneskemalergin/zpx/wiki/Limits) has the bounds on what it accepts.
 
