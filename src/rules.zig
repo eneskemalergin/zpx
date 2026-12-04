@@ -1309,7 +1309,7 @@ pub fn writeExplanation(writer: *std.Io.Writer, profile: Profile, settings: ?*co
         try writer.print("    selector: {s}\n", .{evidence.selector});
         try writer.print("    revision: {s}\n", .{evidence.revision});
         try writer.print("    expression: {s}\n", .{evidence.expression});
-        try writer.print("    note: {s}\n", .{evidence.note});
+        try writer.print("    note:{s}{s}\n", .{ if (evidence.note.len > 0) " " else "", evidence.note });
     }
     if (settings) |set| try writeSettings(writer, set);
 }

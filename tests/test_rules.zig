@@ -721,7 +721,8 @@ test "[integration] - [profile inspection]: emits only rule source fields" {
                 continue;
             }
             try std.testing.expect(std.mem.startsWith(u8, line, "    "));
-            const end = std.mem.indexOf(u8, line, ": ") orelse return error.TestUnexpectedResult;
+            const end = std.mem.indexOfScalar(u8, line, ':') orelse return error.TestUnexpectedResult;
+            try std.testing.expect(end + 1 == line.len or line[end + 1] == ' ');
             const key = line[4..end];
             var allowed = false;
             for ([_][]const u8{ "class", "relation", "source", "selector", "revision", "expression", "note" }) |field| {
@@ -1635,6 +1636,15 @@ test "[unit] - [profile listing]: one row per profile, its sources split into th
     for (seen) |found| try std.testing.expect(found);
 }
 
+test "[property] - [profile inspection]: no line of any catalog profile's explanation ends in a space" {
+    var buffer: [16 * 1024]u8 = undefined;
+    for (rules.catalogIds()) |name| {
+        var writer = std.Io.Writer.fixed(&buffer);
+        try rules.writeExplanation(&writer, try rules.resolve(name), null);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), " \n") == null);
+    }
+}
+
 test "[unit] - [profile inspection]: a catalog profile explains with its summary, rule, and every source record" {
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -1659,7 +1669,7 @@ test "[unit] - [profile inspection]: a catalog profile explains with its summary
             "    selector: project:trypsin_p\n" ++
             "    revision: zpx\n" ++
             "    expression: cut after KR\n" ++
-            "    note: \n" ++
+            "    note:\n" ++
             "  [1]\n",
     ));
     try std.testing.expectEqual(profile.evidence.len, std.mem.count(u8, text, "    class: "));
