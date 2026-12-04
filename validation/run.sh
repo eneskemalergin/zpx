@@ -49,8 +49,8 @@ done
 if $full; then TIERS=(human swissprot); else TIERS=(human); fi
 # The synthetic shapes of the corpus (bench/lib/shapes/make.sh): proteins of
 # titin's length, low-complexity repeats whose peptides crowd a few masses,
-# 30-residue proteins, and ambiguity codes. Every stage that runs on the real
-# tiers runs on them too; whatever holds for a proteome must hold for them. What
+# 30-residue proteins, and ambiguity codes. Every stage that loops over the
+# inputs runs on them too; whatever holds for a proteome must hold for them. What
 # makes a shape hostile does not grow with its size, so the stages take its
 # 1 MB tier, and the memory stage, where size is the point, its 10 MB tier.
 SHAPES=(titin repeats short ambiguous)
@@ -142,9 +142,7 @@ run_file() { # binary arg...
 # Builds zpx in one mode into WORK/MODE and prints the binary's path.
 build_mode() { # Debug|ReleaseFast
     local prefix="$WORK/$1"
-    if [[ ! -x "$prefix/bin/zpx" ]]; then
-        (cd -- "$REPO" && zig build "-Doptimize=$1" -p "$prefix" "-j$JOBS") >"$WORK/build.$1.log" 2>&1 || return 1
-    fi
+    (cd -- "$REPO" && zig build "-Doptimize=$1" -p "$prefix" "-j$JOBS") >"$WORK/build.$1.log" 2>&1 || return 1
     printf '%s\n' "$prefix/bin/zpx"
 }
 
@@ -201,7 +199,7 @@ same_output() {
     for n in "${!VARIANT_NAMES[@]}"; do pipes+=("$CASE_WORK/base.$n"); done
     set +e
     # tee -p keeps feeding the other comparisons after one has seen a difference and left.
-    "${@:2}" 2>"$CASE_WORK/err.base" | tee -p -- "${pipes[@]}" | wc -c >"$CASE_WORK/bytes.base"
+    "${@:2}" </dev/null 2>"$CASE_WORK/err.base" | tee -p -- "${pipes[@]}" | wc -c >"$CASE_WORK/bytes.base"
     base_status="${PIPESTATUS[0]}"
     set -e
     for n in "${!VARIANT_NAMES[@]}"; do
@@ -213,8 +211,8 @@ same_output() {
         ((base_status == 0)) || detail="the base exits $base_status: $(head -c 200 -- "$CASE_WORK/err.base")"
         # Two empty outputs are equal and prove nothing: every case writes something.
         [[ -n "$detail" || "$(cat -- "$CASE_WORK/bytes.base")" != 0 ]] || detail="the base writes nothing"
-        [[ -n "$detail" || "$status" == 0 ]] || detail="exits $status: $(head -c 200 -- "$CASE_WORK/err.$n")"
         [[ -n "$detail" || "$differ" == 0 ]] || detail="its output differs from the base's"
+        [[ -n "$detail" || "$status" == 0 ]] || detail="exits $status: $(head -c 200 -- "$CASE_WORK/err.$n")"
         [[ -n "$detail" || ! -s "$CASE_WORK/err.$n" ]] || detail="writes to stderr: $(head -c 200 -- "$CASE_WORK/err.$n")"
         [[ -n "$detail" || ! -s "$CASE_WORK/err.base" ]] || detail="the base writes to stderr: $(head -c 200 -- "$CASE_WORK/err.base")"
         if [[ -z "$detail" ]]; then report pass "$label ${VARIANT_NAMES[n]}"; else report fail "$label ${VARIANT_NAMES[n]}" "$detail"; fi
@@ -224,14 +222,16 @@ same_output() {
 }
 
 cleanup() {
-    local mode
+    local mode status=$?
     for mode in Debug ReleaseFast; do
-        [[ -d "$WORK/$mode" ]] || continue
-        rm -f -- "$WORK/$mode/bin"/* "$WORK/build.$mode.log"
-        rmdir -- "$WORK/$mode/bin" "$WORK/$mode" 2>/dev/null || true
+        [[ -d "${WORK:?}/$mode" ]] || continue
+        rm -f -- "${WORK:?}/$mode/bin"/*
+        rmdir -- "${WORK:?}/$mode/bin" "${WORK:?}/$mode" 2>/dev/null || true
     done
-    rm -f -- "$WORK/oracle" "$WORK/build.oracle.log"
-    rmdir -- "$WORK" 2>/dev/null || printf 'note: files were left under %s\n' "$WORK" >&2
+    rm -f -- "${WORK:?}/oracle"
+    # A run that fails keeps its build logs, which its messages name.
+    if ((status == 0)); then rm -f -- "${WORK:?}/build.Debug.log" "${WORK:?}/build.ReleaseFast.log" "${WORK:?}/build.oracle.log"; fi
+    rmdir -- "${WORK:?}" 2>/dev/null || printf 'note: files were left under %s\n' "$WORK" >&2
 }
 trap cleanup EXIT
 
@@ -248,7 +248,8 @@ for STAGE in "${STAGES_ALL[@]}"; do
     source "$HERE/$STAGE.sh"
 done
 debug_failed=false
-for STAGE in "${stages[@]}"; do
+for STAGE in "${STAGES_ALL[@]}"; do
+    [[ " ${stages[*]} " == *" $STAGE "* ]] || continue
     if [[ "$STAGES_RELEASE" == *" $STAGE "* ]]; then
         if $debug_failed; then report skip "every check" "a Debug stage failed"; continue; fi
         "stage_$STAGE"

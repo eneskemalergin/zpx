@@ -24,6 +24,7 @@ pub const spill = @import("spill.zig");
 
 // --- Tests ---
 
-test "[integration] - [package]: every module the root lists resolves in the package" {
+test "[integration] - [package]: every module the root lists, and the row writer they share, resolves in the package" {
     std.testing.refAllDecls(@This());
+    _ = @import("tsv.zig");
 }

@@ -663,13 +663,17 @@ test "[failure] - [overlap]: duplicates finished with any allocation failing fre
     }.run, .{});
 }
 
-test "[failure] - [overlap]: a count reads back as written, and a run of continuation bytes stops at the bytes a 64-bit count takes" {
+test "[property] - [overlap]: a count reads back as written, from one byte to the full 64 bits" {
     var bytes: [Count.MAX_COUNT_BYTES + 2]u8 = undefined;
     for ([_]u64{ 0, 1, 127, 128, 300, 1 << 35, std.math.maxInt(u64) }) |records| {
         const count = Count{ .records = records };
         count.encode(&bytes);
         try std.testing.expectEqual(records, Count.decode(bytes[0..count.encodedLen()]).records);
     }
+}
+
+test "[edge] - [overlap]: a run of continuation bytes stops at the bytes a 64-bit count takes" {
+    var bytes: [Count.MAX_COUNT_BYTES + 2]u8 = undefined;
     @memset(&bytes, 0xff);
     try std.testing.expectEqual(std.math.maxInt(u64), Count.decode(&bytes).records);
 }
@@ -688,6 +692,18 @@ test "[property] - [identity]: a peptide's hash is the standard Wyhash of its fo
     }
 }
 
+const Pair = struct { a: []const u8, b: []const u8 };
+
+fn randomPair(random: std.Random, alphabet: []const u8, a: []u8, b: []u8) Pair {
+    const a_len = random.uintAtMost(usize, a.len);
+    const b_len = random.uintAtMost(usize, b.len);
+    for (a[0..a_len]) |*letter| letter.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+    for (b[0..b_len], 0..) |*letter, at| {
+        letter.* = if (at < a_len and random.uintLessThan(u8, 8) != 0) a[at] else alphabet[random.uintLessThan(usize, alphabet.len)];
+    }
+    return .{ .a = a[0..a_len], .b = b[0..b_len] };
+}
+
 test "[property] - [identity]: the folded order is the order of the residues with I read as L" {
     var prng = std.Random.DefaultPrng.init(0x1d3);
     const random = prng.random();
@@ -696,15 +712,10 @@ test "[property] - [identity]: the folded order is the order of the residues wit
     var folded_a: [24]u8 = undefined;
     var folded_b: [24]u8 = undefined;
     for (0..20_000) |_| {
-        const a_len = random.uintAtMost(usize, a.len);
-        const b_len = random.uintAtMost(usize, b.len);
-        for (a[0..a_len]) |*letter| letter.* = "IILLAKY"[random.uintLessThan(usize, 7)];
-        for (b[0..b_len], 0..) |*letter, at| {
-            letter.* = if (at < a_len and random.uintLessThan(u8, 8) != 0) a[at] else "IILLAKY"[random.uintLessThan(usize, 7)];
-        }
-        for (a[0..a_len], folded_a[0..a_len]) |letter, *into| into.* = fasta.foldLetter(letter);
-        for (b[0..b_len], folded_b[0..b_len]) |letter, *into| into.* = fasta.foldLetter(letter);
-        try std.testing.expectEqual(std.mem.order(u8, folded_a[0..a_len], folded_b[0..b_len]), orderFolded(a[0..a_len], b[0..b_len]));
+        const pair = randomPair(random, "IILLAKY", &a, &b);
+        for (pair.a, folded_a[0..pair.a.len]) |letter, *into| into.* = fasta.foldLetter(letter);
+        for (pair.b, folded_b[0..pair.b.len]) |letter, *into| into.* = fasta.foldLetter(letter);
+        try std.testing.expectEqual(std.mem.order(u8, folded_a[0..pair.a.len], folded_b[0..pair.b.len]), orderFolded(pair.a, pair.b));
     }
 }
 
@@ -731,14 +742,9 @@ test "[property] - [identity]: the one-pass order is the folded order, then the 
     var a: [24]u8 = undefined;
     var b: [24]u8 = undefined;
     for (0..20_000) |_| {
-        const a_len = random.uintAtMost(usize, a.len);
-        const b_len = random.uintAtMost(usize, b.len);
-        for (a[0..a_len]) |*letter| letter.* = "ILKA"[random.uintLessThan(usize, 4)];
-        for (b[0..b_len], 0..) |*letter, at| {
-            letter.* = if (at < a_len and random.uintLessThan(u8, 8) != 0) a[at] else "ILKA"[random.uintLessThan(usize, 4)];
-        }
-        const folded = orderFolded(a[0..a_len], b[0..b_len]);
-        const expected = if (folded != .eq) folded else std.mem.order(u8, a[0..a_len], b[0..b_len]);
-        try std.testing.expectEqual(expected, orderFoldedThenBytes(a[0..a_len], b[0..b_len]));
+        const pair = randomPair(random, "ILKA", &a, &b);
+        const folded = orderFolded(pair.a, pair.b);
+        const expected = if (folded != .eq) folded else std.mem.order(u8, pair.a, pair.b);
+        try std.testing.expectEqual(expected, orderFoldedThenBytes(pair.a, pair.b));
     }
 }

@@ -23,8 +23,8 @@
 //! - `space` writes the line of `zpx space --format count` with Carbamidomethyl fixed on C and
 //!   Oxidation variable on M: distinct target peptidoforms, one enzyme-reverse decoy each, and
 //!   the decoys whose residues equal a target's, I read as L under `il`.
-//! - `check` writes records, residues, each letter's count, and the records repeating an
-//!   earlier record's identifier or sequence, as one JSON object.
+//! - `check` writes records, residues, each letter's count, the records repeating an
+//!   earlier identifier, and the records repeating an earlier sequence, as one JSON object.
 //! - `overlap` writes the `peptides` section of `zpx decoy --overlap` for the targets and their
 //!   reversed proteins, as one JSON object.
 //!

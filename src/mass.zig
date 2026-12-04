@@ -358,38 +358,41 @@ const RESIDUE_COMPOSITIONS = [_]struct { u8, []const Atoms }{
 
 // --- Tests ---
 
-test "[unit] - [mass]: the proton and the 13C step are their published values in nanodaltons" {
-    try std.testing.expectEqual(@as(Mass, 1_007_276_467), PROTON);
+test "[unit] - [mass]: the 13C step is its published value in nanodaltons" {
     try std.testing.expectEqual(@as(Mass, 1_003_354_835), C13_STEP);
 }
 
-test "[unit] - [mass]: residues and water equal their AME2020 sums rounded to nanodaltons" {
-    const expected = [_]struct { u8, Mass }{
-        .{ 'G', 57_021_463_719 },  .{ 'A', 71_037_113_783 },  .{ 'S', 87_032_028_402 },  .{ 'P', 97_052_763_847 },
-        .{ 'V', 99_068_413_911 },  .{ 'T', 101_047_678_466 }, .{ 'C', 103_009_184_957 }, .{ 'L', 113_084_063_974 },
-        .{ 'I', 113_084_063_974 }, .{ 'N', 114_042_927_438 }, .{ 'D', 115_026_943_022 }, .{ 'Q', 128_058_577_502 },
-        .{ 'K', 128_094_963_011 }, .{ 'E', 129_042_593_085 }, .{ 'M', 131_040_485_084 }, .{ 'H', 137_058_911_855 },
-        .{ 'F', 147_068_413_911 }, .{ 'U', 150_953_635_544 }, .{ 'R', 156_101_111_019 }, .{ 'Y', 163_063_328_530 },
-        .{ 'W', 186_079_312_947 }, .{ 'O', 237_147_726_857 },
+test "[unit] - [mass]: residues and water equal their AME2020 sums in nanodaltons, within the older element table's bounds" {
+    const expected = [_]struct { u8, Mass, f64 }{
+        .{ 'G', 57_021_463_719, 57.02146372057 },
+        .{ 'A', 71_037_113_783, 71.03711378471 },
+        .{ 'S', 87_032_028_402, 87.03202840427 },
+        .{ 'P', 97_052_763_847, 97.05276384885 },
+        .{ 'V', 99_068_413_911, 99.06841391299 },
+        .{ 'T', 101_047_678_466, 101.04767846841 },
+        .{ 'C', 103_009_184_957, 103.00918478471 },
+        .{ 'L', 113_084_063_974, 113.08406397713 },
+        .{ 'I', 113_084_063_974, 113.08406397713 },
+        .{ 'N', 114_042_927_438, 114.04292744114 },
+        .{ 'D', 115_026_943_022, 115.02694302383 },
+        .{ 'Q', 128_058_577_502, 128.05857750528 },
+        .{ 'K', 128_094_963_011, 128.094963014 },
+        .{ 'E', 129_042_593_085, 129.04259308797 },
+        .{ 'M', 131_040_485_084, 131.04048491299 },
+        .{ 'H', 137_058_911_855, 137.05891185845 },
+        .{ 'F', 147_068_413_911, 147.06841391299 },
+        .{ 'U', 150_953_635_544, 150.95363508471 },
+        .{ 'R', 156_101_111_019, 156.1011110236 },
+        .{ 'Y', 163_063_328_530, 163.06332853255 },
+        .{ 'W', 186_079_312_947, 186.07931294986 },
+        .{ 'O', 237_147_726_857, 237.14772686285 },
     };
     const table = Residues.standard();
     for (expected) |entry| try std.testing.expectEqual(entry[1], table.of(entry[0]));
     try std.testing.expectEqual(@as(Mass, 18_010_564_683), WATER);
     for ('A'..'Z' + 1) |letter| try std.testing.expectEqual(std.mem.indexOfScalar(u8, "BJXZ", @intCast(letter)) != null, table.of(@intCast(letter)) == 0);
-}
-
-test "[unit] - [mass]: residues stay within 6 nanodaltons of Pyteomics' older element table, apart from those holding S or Se (C, M, U)" {
-    const pyteomics = [_]struct { u8, f64 }{
-        .{ 'G', 57.02146372057 },  .{ 'A', 71.03711378471 },  .{ 'S', 87.03202840427 },  .{ 'P', 97.05276384885 },
-        .{ 'V', 99.06841391299 },  .{ 'T', 101.04767846841 }, .{ 'C', 103.00918478471 }, .{ 'L', 113.08406397713 },
-        .{ 'I', 113.08406397713 }, .{ 'N', 114.04292744114 }, .{ 'D', 115.02694302383 }, .{ 'Q', 128.05857750528 },
-        .{ 'K', 128.094963014 },   .{ 'E', 129.04259308797 }, .{ 'M', 131.04048491299 }, .{ 'H', 137.05891185845 },
-        .{ 'F', 147.06841391299 }, .{ 'U', 150.95363508471 }, .{ 'R', 156.1011110236 },  .{ 'Y', 163.06332853255 },
-        .{ 'W', 186.07931294986 }, .{ 'O', 237.14772686285 },
-    };
-    const table = Residues.standard();
-    for (pyteomics) |entry| {
-        const theirs: i64 = @round(entry[1] * 1e9);
+    for (expected) |entry| {
+        const theirs: i64 = @round(entry[2] * 1e9);
         const bound: u64 = switch (entry[0]) {
             'C', 'M' => 200,
             'U' => 600,
@@ -447,6 +450,9 @@ test "[unit] - [mass]: decimal daltons parse exactly" {
     try std.testing.expectEqual(@as(Delta, 15_994_915_000), try parseSignedDaltons("+15.994915"));
     try std.testing.expectEqual(@as(Mass, 1_500_000_000), try parseDaltons("+1.5"));
     try std.testing.expectEqual(@as(Delta, std.math.maxInt(Delta)), try parseSignedDaltons("9223372036.854775807"));
+}
+
+test "[failure] - [mass]: malformed daltons are refused as InvalidMass" {
     for ([_][]const u8{ "", ".", "1.", ".5", "-", "-0", "1.0000000001", "1e3", "12a", "1.2.3", "-1", "18446744073709551616" }) |bad| {
         try std.testing.expectError(error.InvalidMass, parseDaltons(bad));
     }
@@ -501,6 +507,9 @@ test "[unit] - [mass]: formulas follow ProForma's rules, isotopes included" {
         .{ "C1C1H3N1O1", 57_021_463_719 },
     };
     for (cases) |case| try std.testing.expectEqual(case[1], try formulaDelta(case[0]));
+}
+
+test "[failure] - [mass]: a malformed formula is refused as InvalidComposition" {
     const bad = [_][]const u8{ "", " ", "c2", "C0", "C-0", "Xx", "[13C2", "[C2]", "[14C]", "[13]", "C2 3", "C+2", "CO-", "Hg2 [2H", "Cl-", "[13C2]]" };
     for (bad) |text| try std.testing.expectError(error.InvalidComposition, formulaDelta(text));
 }

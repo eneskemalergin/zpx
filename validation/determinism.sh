@@ -1,10 +1,10 @@
 # Determinism, in the Debug build: the same input and settings give the same
 # bytes, however the job runs. Each case's output is compared with that of a
-# second run, of a run that keeps its scratch in memory, and of a run that
-# reads the input from standard input; a `file` case compares the files it
-# writes. Every run must also leave stderr empty,
-# which is where the Debug build's allocator reports, at exit, each allocation
-# the job did not free.
+# second run, of a run that keeps its scratch in memory when the case spills,
+# and of a run that reads the input from standard input when the case takes
+# it. A `file` case compares the files it writes. Every run must also leave
+# stderr empty, which is where the Debug build's allocator reports, at exit,
+# each allocation the job did not free.
 stage_determinism() {
     local tier spec name traits args
     local -a base run

@@ -287,7 +287,7 @@ const Spread = struct {
     holder: RecordView,
 };
 
-pub const Peptide = struct {
+const Peptide = struct {
     residues: []const u8,
     mass: u64,
     side: fasta.Side,
@@ -1047,7 +1047,7 @@ pub const Space = struct {
         return .{ .built = rows.built, .identity = try file.finish(rows.built, self.inputs) };
     }
 
-    pub fn peptides(self: *Space) !Iterator {
+    fn peptides(self: *Space) !Iterator {
         var found = try self.iterator();
         found.mode = .peptides;
         return found;
@@ -1188,7 +1188,7 @@ pub const Iterator = struct {
         }
     }
 
-    pub fn nextPeptide(self: *Iterator) !?Peptide {
+    fn nextPeptide(self: *Iterator) !?Peptide {
         std.debug.assert(self.mode == .peptides);
         while (true) {
             if (self.crowded != null) {
@@ -5590,7 +5590,15 @@ test "[unit] - [search space]: mass bins tile every peptide mass in order" {
     }
 }
 
-test "[unit] - [search space]: occurrences of one key sort as by comparison" {
+fn sortByComparison(items: []Item, order: ItemOrder) void {
+    std.mem.sort(Item, items, order, struct {
+        fn lessThan(o: ItemOrder, a: Item, b: Item) bool {
+            return o.lessThan(&a, &b);
+        }
+    }.lessThan);
+}
+
+test "[property] - [search space]: occurrences of one key sort as by comparison" {
     const peptides = [_][]const u8{ "PEPTIDEK", "PEPTLDEK", "PEPTIDEI", "PEPTLDEL", "PEPTIDE", "PEPTIDEKA" };
     var store: [6 * 9 * 8]u8 = undefined;
     var items: [6 * 8]Item = undefined;
@@ -5606,7 +5614,7 @@ test "[unit] - [search space]: occurrences of one key sort as by comparison" {
     random.shuffle(Item, &items);
     const order = ItemOrder{ .residues = &store, .layout = .store };
     var expected = items;
-    spill.introsort(Item, &expected, order);
+    sortByComparison(&expected, order);
     for ([_]usize{ 32, 1, 0 }) |budget| {
         var actual = items;
         sortSameKey(&actual, order, budget);
@@ -5644,7 +5652,7 @@ test "[property] - [search space]: occurrences of one key, many copies of peptid
         random.shuffle(Item, items[0..count]);
         const order = ItemOrder{ .residues = store[0..at], .layout = .store };
         var expected = items;
-        spill.introsort(Item, expected[0..count], order);
+        sortByComparison(expected[0..count], order);
         sortItems(items[0..count], order);
         for (expected[0..count], items[0..count]) |want, got| try std.testing.expectEqual(want.offset, got.offset);
     }
@@ -5665,7 +5673,7 @@ test "[property] - [search space]: a decoy's sort prefix is the prefix of its re
     }
 }
 
-test "[unit] - [search space]: placement keys order as placements, and mirroring reverses the kept residues' marks" {
+test "[property] - [search space]: placement keys order as placements, and mirroring reverses the kept residues' marks" {
     var prng = std.Random.DefaultPrng.init(0x9ace);
     const random = prng.random();
     var placements: [64]mods.Placement = undefined;
@@ -5706,7 +5714,7 @@ test "[unit] - [search space]: placement keys order as placements, and mirroring
     }
 }
 
-test "[unit] - [search space]: packed keys decode to their placements and mirror as placements do" {
+test "[property] - [search space]: packed keys decode to their placements and mirror as placements do" {
     var prng = std.Random.DefaultPrng.init(0xdec0);
     const random = prng.random();
     for (0..20000) |_| {
@@ -5844,7 +5852,15 @@ fn expectTuningsAgree(settings: *const Definition, test_inputs: []const TestInpu
     };
 }
 
-test "[property] - [search space]: every slice size, pass size, and layout gives the same entries" {
+fn appendRandomRecords(allocator: std.mem.Allocator, random: std.Random, text: *std.ArrayList(u8), input: usize, records: usize, alphabet: []const u8) !void {
+    for (0..records) |record| {
+        try text.print(allocator, ">i{d}r{d}\n", .{ input, record });
+        for (0..20 + random.uintLessThan(usize, 30)) |_| try text.append(allocator, alphabet[random.uintLessThan(usize, alphabet.len)]);
+        try text.append(allocator, '\n');
+    }
+}
+
+test "[property] - [search space]: every slice size, pass size, and layout gives the same listings and file bytes" {
     var prng = std.Random.DefaultPrng.init(0x51ce);
     const random = prng.random();
     const plan = [_]definition.Declaration{
@@ -5872,11 +5888,7 @@ test "[property] - [search space]: every slice size, pass size, and layout gives
         var texts: [2]std.ArrayList(u8) = .{ .empty, .empty };
         defer for (&texts) |*text| text.deinit(std.testing.allocator);
         for (&texts, 0..) |*text, input| {
-            for (0..3 + random.uintLessThan(usize, 4)) |record| {
-                try text.print(std.testing.allocator, ">i{d}r{d}\n", .{ input, record });
-                for (0..20 + random.uintLessThan(usize, 30)) |_| try text.append(std.testing.allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
-                try text.append(std.testing.allocator, '\n');
-            }
+            try appendRandomRecords(std.testing.allocator, random, text, input, 3 + random.uintLessThan(usize, 4), "MSTYKRPCAGLIE");
         }
         const test_inputs = [_]TestInput{ .{ .role = .target, .text = texts[0].items }, .{ .role = .contaminant, .text = texts[1].items } };
         const settings = try definition.init(.{
@@ -5902,7 +5914,7 @@ test "[unit] - [space file]: record starts keep their low words and the records 
     try std.testing.expectEqual(@as(usize, 4), starts.rises.items.len);
 }
 
-test "[property] - [space file]: a wide file reads back as the narrow file of the same space, row by row" {
+test "[property] - [space file]: a wide file reads back as the narrow file of the same space, row by row, and each refuses the other's kind" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x3b1d);
     const random = prng.random();
@@ -5915,11 +5927,7 @@ test "[property] - [space file]: a wide file reads back as the narrow file of th
         var texts: [2]std.ArrayList(u8) = .{ .empty, .empty };
         defer for (&texts) |*text| text.deinit(allocator);
         for (&texts, 0..) |*text, input| {
-            for (0..3 + random.uintLessThan(usize, 4)) |record_index| {
-                try text.print(allocator, ">i{d}r{d}\n", .{ input, record_index });
-                for (0..20 + random.uintLessThan(usize, 30)) |_| try text.append(allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
-                try text.append(allocator, '\n');
-            }
+            try appendRandomRecords(allocator, random, text, input, 3 + random.uintLessThan(usize, 4), "MSTYKRPCAGLIE");
             if (trial % 3 == 0) {
                 const len = @min(texts[0].items.len, 60);
                 try text.ensureUnusedCapacity(allocator, len);
@@ -6016,11 +6024,7 @@ test "[property] - [search space]: groups past the forms memory holds, built aga
         var texts: [2]std.ArrayList(u8) = .{ .empty, .empty };
         defer for (&texts) |*text| text.deinit(std.testing.allocator);
         for (&texts, 0..) |*text, input| {
-            for (0..2 + random.uintLessThan(usize, 3)) |record| {
-                try text.print(std.testing.allocator, ">i{d}r{d}\n", .{ input, record });
-                for (0..20 + random.uintLessThan(usize, 30)) |_| try text.append(std.testing.allocator, "MSTYKRQNCAGLIE"[random.uintLessThan(usize, 14)]);
-                try text.append(std.testing.allocator, '\n');
-            }
+            try appendRandomRecords(std.testing.allocator, random, text, input, 2 + random.uintLessThan(usize, 3), "MSTYKRQNCAGLIE");
         }
         const decoy_input = trial % 3 == 2;
         const test_inputs = [_]TestInput{ .{ .role = .target, .text = texts[0].items }, .{ .role = if (decoy_input) .decoy else .contaminant, .text = texts[1].items } };
@@ -6066,6 +6070,15 @@ test "[property] - [search space]: peptides past 70 kDa, in wide bins divided in
         .{ .layout = .arena, .capacity = 7, .pass_slices = 3 },
         .{ .layout = .arena, .slice_bytes = 3000, .spool_buffer = 256 },
     });
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var built = try Space.initTuned(std.testing.allocator, &settings, &scratch, .{ .capacity = 7 });
+    defer built.deinit();
+    try addText(&built, std.testing.allocator, text.items, .target);
+    _ = try built.plan();
+    var divided: usize = 0;
+    for (built.slices.items) |slice| divided += @intFromBool(!slice.whole);
+    try std.testing.expect(divided > 0);
 }
 
 test "[property] - [search space]: one exact peptide mass past a slice, sorted on scratch or held whole, gives the same entries" {
@@ -6125,6 +6138,7 @@ test "[property] - [search space]: occurrences that compare the same give the sa
             reused += 1;
             try std.testing.expectEqual(fresh.records, cached.records);
             try std.testing.expectEqual(fresh.first, cached.first);
+            try std.testing.expectEqual(fresh.sources, cached.sources);
             try std.testing.expectEqual(fresh.holder.input, cached.holder.input);
             try std.testing.expectEqual(fresh.holder.ordinal, cached.holder.ordinal);
             try std.testing.expectEqualStrings(fresh.holder.identifier, cached.holder.identifier);
@@ -6135,7 +6149,7 @@ test "[property] - [search space]: occurrences that compare the same give the sa
     try std.testing.expect(reused > 0);
 }
 
-test "[property] - [search space]: a pass spools at most the larger of its byte budget and twice the spooled proteins, a crowded mass's own slice counted at its size" {
+test "[property] - [search space]: a pass spools at most the larger of its byte budget and twice the spooled proteins" {
     const allocator = std.testing.allocator;
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none }, null);
     const text = ">r\n" ++ "A" ** 64 ++ "\n";
@@ -6232,57 +6246,6 @@ test "[failure] - [search space]: a plan and build failing at any allocation fre
         try std.testing.checkAllAllocationFailures(std.testing.allocator, planCrowded, .{layout});
         try std.testing.checkAllAllocationFailures(std.testing.allocator, buildCrowdedMass, .{layout});
         try std.testing.checkAllAllocationFailures(std.testing.allocator, buildLargeGroups, .{layout});
-    }
-}
-
-test "[failure] - [search space]: a definition stating its decoys outside the validator is checked before its space" {
-    var set = try definition.init(.{ .rule = try rules.resolve("formic-acid") }, null);
-    set.decoys = .{};
-    set.identity = .il;
-    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
-    defer scratch.deinit();
-    try std.testing.expectError(error.RuleWithoutCleavageSide, Space.init(std.testing.allocator, &set, &scratch));
-}
-
-test "[property] - [search space]: a peptidoform renders the same into a slice as a mark at a time" {
-    const allocator = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x7e47);
-    const random = prng.random();
-    const plan = [_]definition.Declaration{
-        .{ .kind = .variable, .text = "[Oxidation]@M" },
-        .{ .kind = .variable, .text = "[Phospho]@S,T,Y" },
-        .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" },
-        .{ .kind = .variable, .text = "[Acetyl]@Protein-N-term" },
-        .{ .kind = .variable, .text = "[Amidated]@C-term" },
-        .{ .kind = .fixed, .text = "[+0.984]@N-term" },
-    };
-    const plan_limit = 3;
-    for (0..6) |_| {
-        var text: std.ArrayList(u8) = .empty;
-        defer text.deinit(allocator);
-        for (0..4) |record| {
-            try text.print(allocator, ">r{d}\n", .{record});
-            for (0..20 + random.uintLessThan(usize, 40)) |_| try text.append(allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
-            try text.append(allocator, '\n');
-        }
-        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
-        defer scratch.deinit();
-        const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .specificity = .semi, .missed = 1, .modifications = &plan, .max_variable = plan_limit }, null);
-        var built = try Space.init(allocator, &settings, &scratch);
-        defer built.deinit();
-        try addText(&built, allocator, text.items, .target);
-        var entries = try built.iterator();
-        defer entries.deinit();
-        var rendered: std.ArrayList(u8) = .empty;
-        defer rendered.deinit(allocator);
-        while (try entries.next()) |entry| {
-            try rendered.resize(allocator, mods.peptidoformBound(built.modifications, entry.residues.len));
-            const len = mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, rendered.items);
-            var marked: std.Io.Writer.Allocating = .init(allocator);
-            defer marked.deinit();
-            try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, &marked.writer);
-            try std.testing.expectEqualStrings(marked.written(), rendered.items[0..len]);
-        }
     }
 }
 
@@ -6388,6 +6351,7 @@ test "[property] - [space file]: form bins in any order equal one binning at the
         const low = random.uintLessThan(u64, 1 << 40);
         var masses: [300]u64 = undefined;
         for (&masses) |*value| value.* = low + random.uintLessThan(u64, @as(u64, 1) << spread_bits);
+        random.shuffle(u64, &masses);
         for (masses, 0..) |value, at| try bins.add(std.testing.allocator, value, 1, at % 7 + 1);
         var least: u64 = std.math.maxInt(u64);
         var most: u64 = 0;

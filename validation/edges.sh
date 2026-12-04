@@ -3,10 +3,10 @@
 # that is empty, malformed, oddly laid out, or holds bytes a reader must
 # refuse. On none may a job crash or trap. It either succeeds, `check` also
 # with status 3 for malformed records, and then leaves stderr empty, so
-# nothing leaked; or it refuses with status 1 or 2, one diagnostic, and no
-# leak report. A diagnostic holding the bytes the Debug allocator writes over
-# freed memory (0xaa) read something already freed. No run may leave its
-# scratch directory behind.
+# nothing leaked; or it refuses with status 1 or 2, a diagnostic that starts
+# with zpx:, and no leak report. A diagnostic holding the bytes the Debug
+# allocator writes over freed memory (0xaa) read something already freed. No
+# run may leave its scratch directory behind.
 edge_verdict() { # job status
     local first
     first="$(head -n 1 -- "$CASE_WORK/err")"

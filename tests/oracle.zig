@@ -1,8 +1,11 @@
 //! Plain oracles the suites compare the product with: the cleavage sites of a sequence, bond by
 //! bond, and the peptidoforms of a peptide, slot by slot, with their ProForma text and masses.
-//! They read the values a rule and a modification plan hold (residue sets, declarations, the
-//! residue masses) and share no product code beyond them: no site finder, no placer, no
-//! renderer, and no mass kernel. A mass is the plain sum of its residues, water, and deltas.
+//! They read the values a rule and a modification plan hold (residue sets, residue masses) and
+//! share no product code beyond them: no site finder, no placer, no renderer, and no mass kernel.
+//! A modification's text, delta, sites, and cap are inputs the caller states, so the oracle never
+//! parses a declaration. A mass is the plain sum of its residues, water, and deltas. `forms`
+//! allocates its results from the allocator given, and nothing is freed one by one, so pass an
+//! arena.
 //! A document position is checked on the bytes alone: a field error's position must sit on the
 //! quoted key its path ends with, or on a value for an index; none is given only when the key is
 //! nowhere in the document or the path was cut short.
@@ -72,7 +75,13 @@ pub fn setHas(set: fasta.Set, byte: u8) bool {
 
 pub const Form = struct { text: []const u8, mass: i128, key: []const u32 };
 
-fn matches(target: mods.Site, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
+pub const Position = enum { anywhere, n_term, c_term, protein_n_term, protein_c_term };
+
+pub const Target = struct { residue: ?u8 = null, position: Position };
+
+pub const Declaration = struct { text: []const u8, delta: mass.Delta, sites: []const Target, cap: ?u8 = null };
+
+fn matches(target: Target, slot: usize, peptide: []const u8, protein_n: bool, protein_c: bool) bool {
     const len = peptide.len;
     if (slot == 0) return target.residue == null and (target.position == .n_term or (target.position == .protein_n_term and protein_n));
     if (slot == len + 1) return target.residue == null and (target.position == .c_term or (target.position == .protein_c_term and protein_c));
@@ -89,8 +98,8 @@ fn matches(target: mods.Site, slot: usize, peptide: []const u8, protein_n: bool,
 pub fn forms(
     allocator: std.mem.Allocator,
     residues: *const mass.Residues,
-    fixed: []const mods.Declaration,
-    variable: []const mods.Declaration,
+    fixed: []const Declaration,
+    variable: []const Declaration,
     limit: usize,
     peptide: []const u8,
     protein_n: bool,
@@ -103,12 +112,12 @@ pub fn forms(
         fixed_at[slot] = null;
         options[slot] = .empty;
         for (fixed, 0..) |declaration, id| {
-            for (declaration.sites()) |target| {
+            for (declaration.sites) |target| {
                 if (matches(target, slot, peptide, protein_n, protein_c)) fixed_at[slot] = id;
             }
         }
         for (variable, 0..) |declaration, id| {
-            for (declaration.sites()) |target| {
+            for (declaration.sites) |target| {
                 if (matches(target, slot, peptide, protein_n, protein_c)) {
                     try options[slot].append(allocator, id);
                     break;
@@ -145,8 +154,8 @@ fn enumerate(
     allocator: std.mem.Allocator,
     result: *std.ArrayList(Form),
     residues: *const mass.Residues,
-    fixed: []const mods.Declaration,
-    variable: []const mods.Declaration,
+    fixed: []const Declaration,
+    variable: []const Declaration,
     limit: usize,
     peptide: []const u8,
     fixed_at: []const ?usize,
@@ -162,12 +171,12 @@ fn enumerate(
         for (peptide) |letter| total += residues.of(letter);
         for (0..choice.len) |at| {
             const term: ?[]const u8 = if (choice[at]) |id| blk: {
-                total += variable[id].term.delta;
+                total += variable[id].delta;
                 try key.append(allocator, @intCast(at * 64 + id));
-                break :blk variable[id].term.text;
+                break :blk variable[id].text;
             } else if (fixed_at[at]) |id| blk: {
-                total += fixed[id].term.delta;
-                break :blk fixed[id].term.text;
+                total += fixed[id].delta;
+                break :blk fixed[id].text;
             } else null;
             if (at == 0) {
                 if (term) |t| try text.print(allocator, "[{s}]-", .{t});
@@ -197,7 +206,7 @@ pub fn expectFieldPosition(document: []const u8, diagnostic: *const definition.D
     const path = field.slice();
     const at = diagnostic.position orelse {
         if (field.truncated or std.mem.eql(u8, path, "$")) return std.testing.expect(field.truncated);
-        if (std.mem.endsWith(u8, path, "]") and path[path.len - 2] != '"') return;
+        if (std.mem.endsWith(u8, path, "]") and path[path.len - 2] != '"') return error.IndexWithoutPosition;
         var quoted: [160]u8 = undefined;
         const key = try quotedKey(path, &quoted);
         var from: usize = 0;

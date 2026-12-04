@@ -354,14 +354,14 @@ fn sameEnd(position: Position) [2]Position {
 
 pub const DeclarationError = TermError || error{ RepeatedPosition, InvalidCap };
 
-pub const Declaration = struct {
+const Declaration = struct {
     term: Term,
     positions: []const u8,
     site_buffer: [MAX_SITES]Site = undefined,
     site_count: u8 = 0,
     cap: ?u8 = null,
 
-    pub fn sites(self: *const Declaration) []const Site {
+    fn sites(self: *const Declaration) []const Site {
         return self.site_buffer[0..self.site_count];
     }
 
@@ -374,7 +374,7 @@ pub const Declaration = struct {
     }
 };
 
-pub fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
+fn parseDeclaration(text: []const u8) DeclarationError!Declaration {
     if (text.len < 4 or text[0] != '[') return error.InvalidModification;
     var depth: usize = 0;
     const close = for (text, 0..) |byte, index| {
@@ -1853,7 +1853,7 @@ test "[property] - [unimod]: every record's AME2020 delta differs from Unimod's 
     try std.testing.expectEqual(@as(Delta, -17_026_549_100), byName("Gln->pyro-Glu").?.delta());
 }
 
-test "[unit] - [unimod]: records are found by name, ignoring case, and by accession" {
+test "[unit] - [unimod]: names are unique ignoring case, accessions ascend, and each record is found by name and by accession" {
     try std.testing.expectEqual(@as(u16, 35), byName("Oxidation").?.accession());
     try std.testing.expectEqual(@as(u16, 35), byName("oxidation").?.accession());
     try std.testing.expectEqualStrings("Phospho", byAccession(21).?.name());
@@ -1871,7 +1871,6 @@ test "[unit] - [unimod]: records are found by name, ignoring case, and by access
         }
     }
     for (UNIMOD_ACCESSIONS[1..], UNIMOD_ACCESSIONS[0 .. UNIMOD_LEN - 1]) |current, previous| try std.testing.expect(previous < current);
-    try std.testing.expectEqual(@as(usize, 1560), UNIMOD_LEN);
 }
 
 test "[unit] - [unimod]: the record site lists hold 2826 sites in all" {
@@ -1880,105 +1879,19 @@ test "[unit] - [unimod]: the record site lists hold 2826 sites in all" {
     try std.testing.expectEqual(@as(usize, 2826), sites);
 }
 
-test "[failure] - [unimod]: a tolerance past 2^63 - 1 nDa searches as that tolerance" {
-    for ([_]Delta{ std.math.minInt(Delta), 0, std.math.maxInt(Delta) }) |target| {
-        var found = try MassMatches.find(std.testing.allocator, target, std.math.maxInt(u64), true);
-        defer found.deinit(std.testing.allocator);
-        var capped = try MassMatches.find(std.testing.allocator, target, std.math.maxInt(Delta), true);
-        defer capped.deinit(std.testing.allocator);
-        try std.testing.expectEqual(capped.matches.items.len, found.matches.items.len);
-        for (found.matches.items) |match| {
-            const sum = @as(i128, match.first.delta()) + (if (match.second) |s| s.delta() else 0);
-            try std.testing.expectEqual(sum - target, match.error_nda);
-        }
-    }
-}
-
-test "[property] - [unimod]: mass matches equal a scan of every record and every pair" {
-    const allocator = std.testing.allocator;
-    var seed: u64 = 7;
-    for (0..40) |trial| {
-        seed = seed *% 6364136223846793005 +% 1442695040888963407;
-        const a = (seed >> 11) % UNIMOD_LEN;
-        const b = (seed >> 29) % UNIMOD_LEN;
-        const target: Delta = switch (trial % 3) {
-            0 => UNIMOD_DELTAS[a] + @as(Delta, @intCast((seed >> 50) % 2000)) - 1000,
-            1 => UNIMOD_DELTAS[a] + UNIMOD_DELTAS[b],
-            else => @as(Delta, @intCast((seed >> 20) % 400_000_000_000)) - 100_000_000_000,
-        };
-        const tolerance: u64 = (seed >> 40) % 20_000_000;
-        var found = try MassMatches.find(allocator, target, tolerance, true);
-        defer found.deinit(allocator);
-        var expected: usize = 0;
-        for (0..UNIMOD_LEN) |i| {
-            if (@abs(@as(i128, UNIMOD_DELTAS[i]) - target) <= tolerance) expected += 1;
-            for (i..UNIMOD_LEN) |j| {
-                if (@abs(@as(i128, UNIMOD_DELTAS[i]) + UNIMOD_DELTAS[j] - target) <= tolerance) expected += 1;
-            }
-        }
-        try std.testing.expectEqual(expected, found.matches.items.len);
-        for (found.matches.items, 0..) |match, at| {
-            const sum = @as(i128, match.first.delta()) + (if (match.second) |s| s.delta() else 0);
-            try std.testing.expectEqual(sum - target, match.error_nda);
-            if (at > 0) try std.testing.expect(@abs(found.matches.items[at - 1].error_nda) <= @abs(match.error_nda));
-        }
-    }
-    var both = try MassMatches.find(allocator, 95_961_245_506, 1000, true);
-    defer both.deinit(allocator);
-    var named = false;
-    for (both.matches.items) |match| {
-        if (match.second) |second| {
-            if (match.first.accession() == 21 and second.accession() == 35) named = true;
-        }
-    }
-    try std.testing.expect(named);
-}
-
-test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failures" {
+test "[unit] - [declarations]: a declaration lists the sites it names, in the order written" {
     const oxidation = try parseDeclaration("[Oxidation]@M");
-    try std.testing.expectEqualStrings("Oxidation", oxidation.term.text);
-    try std.testing.expectEqual(@as(u16, 35), oxidation.term.record.?.accession());
-    try std.testing.expectEqual(null, oxidation.cap);
-    const capped = try parseDeclaration("[Phospho]@S,T,Y^2");
-    try std.testing.expectEqual(@as(?u8, 2), capped.cap);
-    try std.testing.expectEqual(@as(usize, 3), capped.sites().len);
-    try std.testing.expectEqual(@as(?u8, 5), (try parseDeclaration("[Oxidation]@M^5")).cap);
     try std.testing.expectEqualSlices(Site, &.{.{ .position = .anywhere, .residue = 'M' }}, oxidation.sites());
-
+    const capped = try parseDeclaration("[Phospho]@S,T,Y^2");
+    try std.testing.expectEqual(@as(usize, 3), capped.sites().len);
     const tmt = try parseDeclaration("[UNIMOD:2016]@K,N-term");
-    try std.testing.expectEqual(@as(Delta, 304_207_145_303), tmt.term.delta);
     try std.testing.expectEqual(Site{ .position = .n_term }, tmt.sites()[1]);
-
     const pyro = try parseDeclaration("[U:Gln->pyro-Glu]@N-term:Q");
     try std.testing.expectEqual(Site{ .position = .n_term, .residue = 'Q' }, pyro.sites()[0]);
     const acetyl = try parseDeclaration("[Acetyl]@Protein-N-term,Protein-C-term:K");
     try std.testing.expectEqual(Site{ .position = .protein_n_term }, acetyl.sites()[0]);
     try std.testing.expectEqual(Site{ .position = .protein_c_term, .residue = 'K' }, acetyl.sites()[1]);
-
-    try std.testing.expectEqual(@as(Delta, 57_021_463_719), (try parseDeclaration("[Formula:C2H3NO]@C")).term.delta);
-    try std.testing.expectEqual(@as(Delta, 18_025_433_739), (try parseDeclaration("[Formula:[13C2][12C-2]H2N]@K")).term.delta);
-    try std.testing.expectEqual(@as(Delta, -18_010_565_000), (try parseDeclaration("[-18.010565]@C-term")).term.delta);
-    try std.testing.expectEqualStrings("Xlink:DTSSP[88]", (try parseDeclaration("[Xlink:DTSSP[88]]@K")).term.text);
-
-    const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:99999]@M" };
-    for (unknown) |text| try std.testing.expectError(error.UnknownModification, parseDeclaration(text));
-    const invalid = [_][]const u8{
-        "",                  "Oxidation@M",        "[Oxidation]",     "[Oxidation]@",       "[Oxidation]M",
-        "[Oxidation]@m",     "[Oxidation]@X",      "[Oxidation]@B",   "[Oxidation]@MM",     "[+1.2.3]@M",
-        "[Oxidation]@M,",    "[]@M",               "[+1e3]@M",        "[Oxidation]@n-term", "[Acetyl]@N-term:",
-        "[Acetyl]@N-term:X", "[Acetyl]@Protein-N", "[Oxidation@M",    "[[Oxidation]@M",     "[+]@M",
-        "[+.5]@M",           "[Oxidation]@M^",     "[Oxidation]@M^x", "[Oxidation]@M^+1",   "[Oxidation]@^1",
-        "[Oxidation]@M^1^1", "[Oxidation]@M^0_2",  "[+1.]@M",
-    };
-    for (invalid) |text| try std.testing.expectError(error.InvalidModification, parseDeclaration(text));
-    for ([_][]const u8{ "[UNIMOD:x]@M", "[UNIMOD:3_5]@M", "[UNIMOD:+35]@M", "[UNIMOD:]@M" }) |text| try std.testing.expectError(error.InvalidAccession, parseDeclaration(text));
-    try std.testing.expectError(error.InvalidComposition, parseDeclaration("[Formula:Xx]@M"));
-    for ([_][]const u8{ "[Oxidation]@M,M", "[Acetyl]@N-term,K,N-term" }) |text| try std.testing.expectError(error.RepeatedPosition, parseDeclaration(text));
-    for ([_][]const u8{ "[Oxidation]@M^0", "[Oxidation]@M^6", "[Oxidation]@M^255" }) |text| try std.testing.expectError(error.InvalidCap, parseDeclaration(text));
-    for ([_][]const u8{ "[+1.0000000001]@M", "[-0.0000000000]@M" }) |text| try std.testing.expectError(error.InvalidDelta, parseDeclaration(text));
-    for ([_][]const u8{ "[+576460753]@M", "[-9999999999]@M", "[+99999999999999999999.5]@M" }) |text| try std.testing.expectError(error.DeltaTooLarge, parseDeclaration(text));
 }
-
 test "[edge] - [declarations]: one declaration lists every position the grammar allows, each once" {
     var buffer: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -1999,171 +1912,6 @@ test "[edge] - [declarations]: one declaration lists every position the grammar 
     try std.testing.expectError(error.RepeatedPosition, parseDeclaration(try std.fmt.bufPrint(&repeated, "{s},Protein-C-term:Y", .{every})));
 }
 
-test "[failure] - [counting]: the prefix-sum counter is made only for plans it counts exactly" {
-    var plain = Plan{};
-    try plain.add(.variable, "[Oxidation]@M^2");
-    try plain.finish(2, false);
-    try std.testing.expect(Counter.init(std.testing.allocator, &plain, 1) != null);
-    var capped = Plan{};
-    try capped.add(.variable, "[Oxidation]@M^1");
-    try capped.finish(2, false);
-    try std.testing.expect(Counter.init(std.testing.allocator, &capped, 1) == null);
-    var light = Plan{};
-    try light.add(.variable, "[-500]@N-term");
-    try light.finish(1, false);
-    try std.testing.expect(Counter.init(std.testing.allocator, &light, 1) == null);
-    try std.testing.expect(Counter.init(std.testing.allocator, &light, 10) != null);
-}
-
-test "[edge] - [plans]: a modification's delta is refused past a sixteenth of the delta range, so no placement's sum overflows" {
-    var plan = Plan{};
-    var text: [64]u8 = undefined;
-    const largest = MAX_DELTA / mass.PER_DALTON;
-    try plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@M", .{largest}));
-    try plan.add(.variable, try std.fmt.bufPrint(&text, "[-{d}]@W", .{largest}));
-    try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@S", .{largest + 1})));
-    try std.testing.expectError(error.DeltaTooLarge, plan.add(.fixed, try std.fmt.bufPrint(&text, "[-{d}]@C", .{largest + 1})));
-    var formula: [64]u8 = undefined;
-    try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, try std.fmt.bufPrint(&formula, "[Formula:C{d}]@S", .{largest / 12 + 1})));
-    var nanodalton = Plan{};
-    try nanodalton.add(.variable, "[+576460752.303423487]@M");
-    var past = Plan{};
-    try std.testing.expectError(error.DeltaTooLarge, past.add(.variable, "[+576460752.303423488]@M"));
-}
-
-test "[edge] - [plans]: declarations past the plan's text are refused as text, not as a count" {
-    var plan = Plan{};
-    var text: [600]u8 = undefined;
-    var added: usize = 0;
-    while (true) : (added += 1) {
-        var fill: std.Io.Writer = .fixed(&text);
-        try fill.print("[Formula:C{d}", .{added + 1});
-        for (0..120) |_| try fill.writeAll("H1");
-        try fill.writeAll("]@S");
-        plan.add(.variable, fill.buffered()) catch |err| {
-            try std.testing.expectEqual(error.ModificationTextTooLong, err);
-            break;
-        };
-    }
-    try std.testing.expect(added < MAX_DECLARATIONS);
-    try std.testing.expectEqual(@as(u8, @intCast(added)), plan.variable_count);
-}
-
-test "[unit] - [plans]: queries give each id's term, delta, cap, and record" {
-    var plan = Plan{};
-    try plan.add(.fixed, "[Carbamidomethyl]@C");
-    try plan.add(.fixed, "[TMT6plex]@N-term");
-    try plan.add(.variable, "[Oxidation]@M^1");
-    try plan.add(.variable, "[Acetyl]@Protein-N-term,K");
-    try plan.finish(2, false);
-    const oxidation = plan.modification(.variable(0));
-    try std.testing.expectEqualStrings("Oxidation", oxidation.term);
-    try std.testing.expectEqual(byName("Oxidation").?.delta(), oxidation.delta);
-    try std.testing.expectEqual(@as(?u8, 1), oxidation.cap);
-    try std.testing.expectEqual(byName("Oxidation").?, oxidation.record.?);
-    try std.testing.expectEqualStrings("TMT6plex", plan.modification(.fixed(1)).term);
-    try std.testing.expectEqual(null, plan.modification(.fixed(0)).cap);
-    const ends = plan.usesProteinEnds();
-    try std.testing.expect(ends.n and !ends.c);
-    var amidated = Plan{};
-    try amidated.add(.variable, "[Amidated]@Protein-C-term:K");
-    try amidated.finish(1, false);
-    try std.testing.expect(!amidated.usesProteinEnds().n and amidated.usesProteinEnds().c);
-}
-
-test "[failure] - [placements]: a visitor's error leaves the next walk's caps intact" {
-    var plan = Plan{};
-    try plan.add(.variable, "[Oxidation]@M^1");
-    try plan.add(.variable, "[Phospho]@S");
-    try plan.finish(2, false);
-    var placer = Placer.init(std.testing.allocator, &plan);
-    defer placer.deinit();
-    try placer.prepare("MMSS");
-    try placer.select(.{ .start = 0, .end = 4, .protein_n = true, .protein_c = true });
-    const Stop = struct {
-        left: usize,
-        pub fn form(self: *@This(), _: *Placer, _: Delta) error{Stop}!void {
-            if (self.left == 0) return error.Stop;
-            self.left -= 1;
-        }
-    };
-    var stop = Stop{ .left = 2 };
-    try std.testing.expectError(error.Stop, placer.forEach(&stop));
-    const Count = struct {
-        forms: usize = 0,
-        pub fn form(self: *@This(), _: *Placer, _: Delta) error{}!void {
-            self.forms += 1;
-        }
-    };
-    var counted = Count{};
-    try placer.forEach(&counted);
-    try std.testing.expectEqual(10, counted.forms);
-}
-
-test "[failure] - [plans]: one modification is declared once per kind, under any name and on any positions" {
-    var plan = Plan{};
-    try plan.add(.variable, "[Oxidation]@M^1");
-    for ([_][]const u8{ "[UNIMOD:35]@M", "[Oxidation]@N-term:M^1", "[Oxidation]@W^1", "[U:oxidation]@W" }) |text| {
-        try std.testing.expectError(error.RepeatedModification, plan.add(.variable, text));
-    }
-    try plan.add(.variable, "[Acetyl]@N-term");
-    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Acetyl]@Protein-N-term"));
-    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Acetyl]@C-term"));
-    try plan.add(.variable, "[+15.994915]@M");
-    try plan.add(.variable, "[Formula:O]@M");
-    try plan.add(.fixed, "[Carbamidomethyl]@C");
-    try plan.add(.variable, "[Carbamidomethyl]@N-term");
-    try std.testing.expectError(error.RepeatedModification, plan.add(.fixed, "[UNIMOD:4]@K"));
-    try std.testing.expectEqual(@as(u8, 5), plan.variable_count);
-}
-
-test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications are refused" {
-    var plan = Plan{};
-    try plan.add(.fixed, "[Carbamidomethyl]@C");
-    try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Formula:C2H3NO]@C"));
-    try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Acetyl]@N-term:C"));
-    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Carbamidomethyl]@C"));
-    try std.testing.expectError(error.CappedFixedModification, plan.add(.fixed, "[Oxidation]@M^1"));
-    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[UNIMOD:4]@C"));
-    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Carbamidomethyl]@C-term:C"));
-    try plan.add(.variable, "[Oxidation]@C,M");
-    try plan.add(.fixed, "[TMT6plex]@N-term");
-    try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Acetyl]@Protein-N-term"));
-    try plan.add(.variable, "[Acetyl]@Protein-N-term^1");
-    try std.testing.expectError(error.InvalidVariableLimit, plan.setMaxVariable(6));
-    try std.testing.expectEqual(@as(u8, 2), plan.fixed_count);
-    try std.testing.expectEqual(@as(u8, 2), plan.variable_count);
-    try plan.setMaxVariable(1);
-    try std.testing.expect(!plan.capped);
-    try plan.setMaxVariable(2);
-    try std.testing.expect(plan.capped);
-    try std.testing.expect(!plan.onlyResidueFixed());
-    var residue_only = Plan{};
-    try residue_only.add(.fixed, "[Carbamidomethyl]@C");
-    try std.testing.expect(residue_only.onlyResidueFixed());
-    var heavy = Plan{};
-    try heavy.add(.fixed, "[-100]@G");
-    try std.testing.expectError(error.ResidueWithoutMass, heavy.checkResidues());
-    try std.testing.expectEqualStrings("[-100]@G", heavy.residueWithoutMass().?);
-    try std.testing.expectError(error.ResidueWithoutMass, heavy.residueMasses());
-    var to_zero = Plan{};
-    try to_zero.add(.fixed, "[-57.021463719]@G");
-    try std.testing.expectError(error.ResidueWithoutMass, to_zero.checkResidues());
-    var to_one = Plan{};
-    try to_one.add(.fixed, "[-57.021463718]@G");
-    try to_one.checkResidues();
-    try std.testing.expectEqual(@as(mass.Mass, 1), (try to_one.residueMasses()).of('G'));
-    var terminal = Plan{};
-    try terminal.add(.fixed, "[-200]@N-term:G");
-    try std.testing.expectEqualStrings("[-200]@N-term:G", terminal.residueWithoutMass().?);
-    var both_ends = Plan{};
-    try std.testing.expectError(error.ConflictingFixedModifications, both_ends.add(.fixed, "[-40]@N-term:G,C-term:G"));
-    var ends = Plan{};
-    try ends.add(.fixed, "[-40]@N-term:G");
-    try std.testing.expectError(error.RepeatedModification, ends.add(.fixed, "[-40]@C-term:G"));
-    try std.testing.expectError(error.ConflictingFixedModifications, ends.add(.fixed, "[-41]@C-term:G"));
-}
-
 test "[unit] - [declarations]: forms have a mass unless the modifications can take it all away" {
     const cases = [_]struct { declarations: []const struct { Kind, []const u8 }, max_variable: u8, min_len: usize, has_mass: bool }{
         .{ .declarations = &.{.{ .variable, "[Oxidation]@M" }}, .max_variable = 3, .min_len = 1, .has_mass = true },
@@ -2181,7 +1929,7 @@ test "[unit] - [declarations]: forms have a mass unless the modifications can ta
     }
 }
 
-test "[unit] - [unimod]: sites cover the positions Unimod lists, and the narrower ones within them" {
+test "[unit] - [unimod]: site coverage follows the listed positions, and a plan flags a site Unimod does not list" {
     const oxidation = byName("Oxidation").?;
     try std.testing.expect(siteCovers(oxidation, .{ .position = .anywhere, .residue = 'M' }));
     try std.testing.expect(siteCovers(oxidation, .{ .position = .n_term, .residue = 'M' }));
@@ -2239,7 +1987,7 @@ test "[unit] - [unimod]: formulas and sites are written so they parse back" {
     try std.testing.expectEqualStrings("N-term:Q", writer.buffered());
 }
 
-test "[unit] - [unimod]: a terminal group Unimod lists at position Anywhere is at any terminus" {
+test "[unit] - [unimod]: a terminal group listed at any position covers both termini on its side" {
     const biotin_n = byAccession(1251).?;
     try std.testing.expect(siteCovers(biotin_n, .{ .position = .n_term }));
     try std.testing.expect(siteCovers(biotin_n, .{ .position = .protein_n_term }));
@@ -2276,23 +2024,6 @@ test "[unit] - [unimod]: a record that lists one terminus writes it there and co
     try std.testing.expect(!siteCovers(methyl_13c, .{ .position = .protein_c_term }));
 }
 
-test "[edge] - [placements]: counting within a window includes forms exactly at its bounds" {
-    var plan = Plan{};
-    try plan.add(.variable, "[Oxidation]@M");
-    try plan.setMaxVariable(1);
-    var placer = Placer.init(std.testing.allocator, &plan);
-    defer placer.deinit();
-    try placer.prepare("MK");
-    try placer.select(.{ .start = 0, .end = 2, .protein_n = true, .protein_c = true });
-    const base = mass.WATER + mass.Residues.standard().of('M') + mass.Residues.standard().of('K');
-    const oxidized = base + @as(mass.Mass, @intCast(byName("Oxidation").?.delta()));
-    try std.testing.expectEqual(@as(u64, 1), placer.countWithin(base, oxidized, oxidized + 1));
-    try std.testing.expectEqual(@as(u64, 1), placer.countWithin(base, base - 1, base));
-    try std.testing.expectEqual(@as(u64, 2), placer.countWithin(base, base, oxidized));
-    try std.testing.expectEqual(@as(u64, 0), placer.countWithin(base, oxidized + 1, oxidized + 2));
-    try std.testing.expectEqual(@as(u64, 0), placer.countWithin(base, 0, base - 1));
-}
-
 fn countByChoices(placer: *const Placer) u64 {
     std.debug.assert(!placer.plan.capped);
     var ways: [MAX_VARIABLE_LIMIT + 1]u64 = @splat(0);
@@ -2308,7 +2039,7 @@ fn countByChoices(placer: *const Placer) u64 {
     return total;
 }
 
-test "[property] - [placements]: spans longer than the u64 path count the same in u128" {
+test "[property] - [placements]: a span of up to 6000 residues counts the same by prefix sums as by choices" {
     const allocator = std.testing.allocator;
     const plans = [_][]const []const u8{
         &.{"[Oxidation]@M"},
@@ -2438,14 +2169,3 @@ const SpreadVisitor = struct {
         for (self.masses.keys(), self.masses.values()) |key, forms| try std.testing.expectEqual(forms, other.masses.get(key) orelse return error.TestUnexpectedResult);
     }
 };
-
-test "[unit] - [mods job]: the default tolerance is 0.01 Da, inclusive" {
-    try std.testing.expectEqual(try mass.parseDaltons("0.01"), DEFAULT_TOLERANCE);
-    const oxidation = byName("Oxidation").?.delta();
-    for ([_]mass.Delta{ 0, 1 }, [_]bool{ true, false }) |beyond, found| {
-        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
-        defer output.deinit();
-        try writeMatches(std.testing.allocator, &output.writer, oxidation + DEFAULT_TOLERANCE + beyond, DEFAULT_TOLERANCE, false);
-        try std.testing.expectEqual(found, std.mem.indexOf(u8, output.written(), "\t35\tOxidation\n") != null);
-    }
-}

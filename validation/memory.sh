@@ -1,6 +1,6 @@
 # Memory, in the ReleaseFast build: each job's peak resident memory stays within what its --help states,
 # on every input. The limit is the same for the human proteome and for whole
-# Swiss-Prot, 21 times as large: a job that grows with its input fails here.
+# Swiss-Prot: a job that grows with its input fails here.
 stage_memory() {
     local tier spec name limit args status peak SHAPE_TIER=xsmall
     [[ -x /usr/bin/time ]] || { report skip "peak memory" "needs GNU time at /usr/bin/time"; return 0; }
@@ -21,11 +21,13 @@ stage_memory() {
         for spec in "${CASES[@]}"; do
             IFS='|' read -r name _ limit _ <<<"$spec"
             status="$(cat -- "$CASE_WORK/status.$name")"
-            peak="$(tail -n 1 -- "$CASE_WORK/peak.$name")"
             if [[ "$status" != 0 ]]; then
                 report fail "$tier $name" "exits $status: $(head -c 200 -- "$CASE_WORK/err.$name")"
-            elif ((peak > limit * 1024)); then
-                report fail "$tier $name" "peak $((peak / 1024)) MiB is over its $limit MiB"
+                continue
+            fi
+            peak="$(tail -n 1 -- "$CASE_WORK/peak.$name")"
+            if ((peak > limit * 1024)); then
+                report fail "$tier $name" "peak $(awk -v k="$peak" 'BEGIN { printf "%.1f", k / 1024 }') MiB is over its $limit MiB"
             else
                 report pass "$tier $name" "peak $(awk -v k="$peak" 'BEGIN { printf "%.1f", k / 1024 }') of $limit MiB"
             fi

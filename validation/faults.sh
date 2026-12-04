@@ -52,17 +52,26 @@ faults_of() { # binary
     [[ -z "$left" ]] || report fail "space-file, output disk full" "left $left"
     case_done
 
-    # The scratch parent is missing, then not writable.
+    # The scratch parent is missing, then not writable. Root writes to a read-only
+    # directory, so the second case is a skip for root.
     case_begin
     case_argv "${arguments[space]}" "$INPUT"
     status=0
     TMPDIR="$CASE_WORK/absent" "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err" || status=$?
     fault_verdict "space, scratch parent missing" 1 "$(scratch_failure "$(literal "$CASE_WORK/absent")" "cannot make a scratch directory" "no such file")" "$status"
-    chmod 555 -- "$TMPDIR"
-    status=0
-    "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err" || status=$?
-    chmod 755 -- "$TMPDIR"
-    fault_verdict "space, scratch parent read-only" 1 "$(scratch_failure "$(literal "$TMPDIR")" "cannot make a scratch directory" "permission denied")" "$status"
+    if ((EUID == 0)); then
+        report skip "space, scratch parent read-only" "root writes to a read-only directory"
+    else
+        status=0
+        # The subshell restores the directory's mode however it exits.
+        (
+            trap 'chmod 755 -- "$TMPDIR"' EXIT
+            trap 'exit 130' HUP INT TERM
+            chmod 555 -- "$TMPDIR"
+            "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err"
+        ) || status=$?
+        fault_verdict "space, scratch parent read-only" 1 "$(scratch_failure "$(literal "$TMPDIR")" "cannot make a scratch directory" "permission denied")" "$status"
+    fi
     case_done
 
     # The reader of the output leaves after its first 64 KiB.

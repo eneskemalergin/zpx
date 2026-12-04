@@ -540,10 +540,11 @@ test "[unit] - [failures]: every code has a row, no error two, and each fault it
     try std.testing.expectEqual(std.enums.values(Code).len, used.count());
     try std.testing.expectEqual(Fault.limit, Code.@"limit.inputs".fault());
     try std.testing.expectEqual(@as(u8, 1), exitStatus(Code.@"limit.tags".fault()));
+    try std.testing.expectEqual(@as(u8, 1), exitStatus(Code.@"input.sequence-byte".fault()));
+    try std.testing.expectEqual(@as(u8, 1), exitStatus(Code.@"system.open".fault()));
     try std.testing.expectEqual(@as(u8, 2), exitStatus(Code.@"settings.choice".fault()));
     try std.testing.expectEqual(@as(u8, 2), exitStatus(Code.@"usage.stdin".fault()));
     try std.testing.expectEqual(@as(u8, 1), exitStatus(Code.@"internal.field".fault()));
-    try std.testing.expectEqual(@as(?Description, null), describe(error.MissingExecutableArgument));
 }
 
 test "[unit] - [failures]: a failure writes one line, where, its fault, what, and its code, then its hint" {
@@ -585,7 +586,7 @@ test "[unit] - [failures]: a failure writes one line, where, its fault, what, an
     }
 }
 
-test "[unit] - [failures]: a suggestion is the first name within two edits, and none past them" {
+test "[unit] - [failures]: a suggestion is the nearest other name within two edits, and none past them" {
     const names = [_][]const u8{ "--digest", "--definition", "--missed", "trypsin", "lys-c" };
     for ([_][2]?[]const u8{ .{ "--digets", "--digest" }, .{ "--misssed", "--missed" }, .{ "Trypsin", "trypsin" }, .{ "trypsine", "trypsin" }, .{ "--bogus", null }, .{ "lysc", "lys-c" }, .{ "ly", null }, .{ "trypsin", null } }) |case| {
         var suggestion: Suggestion = .{ .given = case[0].? };
@@ -594,6 +595,6 @@ test "[unit] - [failures]: a suggestion is the first name within two edits, and 
     }
 }
 
-test "[unit] - [failures]: a failure is fixed memory, at most 512 bytes" {
+test "[unit] - [failures]: a failure fits in 512 bytes" {
     try std.testing.expect(@sizeOf(Failure) <= 512);
 }

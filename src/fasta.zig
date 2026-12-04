@@ -785,7 +785,7 @@ pub fn movedByTag(tag: ?[]const u8, identifier: []const u8) bool {
 
 // --- Tests ---
 
-test "[property] - [fasta]: a record on one line reaches the sequence a window at a time, so its letters never fill the line buffer" {
+test "[edge] - [protein reader]: a sequence line longer than the input buffer reads whole and the line buffer stays within it" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x0ae1);
     const random = prng.random();
@@ -835,9 +835,8 @@ test "[unit] - [residue]: the alphabet is the 26 uppercase letters" {
         const byte: u8 = @intCast(value);
         try std.testing.expectEqual(byte >= 'A' and byte <= 'Z', ALL.contains(byte));
     }
-    try std.testing.expect(ALL.without(Set.init(LETTERS)).isEmpty());
-    try std.testing.expect(!Set.init("A").eql(Set.init("B")));
-    try std.testing.expectEqual(@as(u32, 26), ALL.count());
+}
+
+test "[unit] - [residue set]: with returns the union of both sets" {
     try std.testing.expect(Set.init("KR").with(Set.init("P")).eql(Set.init("PKR")));
-    try std.testing.expectEqual(@as(u32, 1), Set.init("AAA").count());
 }

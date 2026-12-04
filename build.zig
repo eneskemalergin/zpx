@@ -44,12 +44,17 @@ pub fn build(b: *std.Build) void {
     const oracle_module = b.createModule(.{ .root_source_file = b.path("tests/oracle.zig"), .target = target, .optimize = optimize });
     oracle_module.addImport("zpx", package_module);
 
+    const main_module = commandLine(b, package_module, target, optimize);
+    const command_module = b.createModule(.{ .root_source_file = b.path("tests/command.zig"), .target = target, .optimize = optimize });
+    command_module.addImport("main", main_module);
+
     for (SUITES) |suite| {
         const module = b.createModule(.{ .root_source_file = b.path(b.fmt("tests/{s}.zig", .{suite})), .target = target, .optimize = optimize });
         module.addImport("zpx", package_module);
-        module.addImport("main", commandLine(b, package_module, target, optimize));
+        module.addImport("main", main_module);
         module.addImport("fuzz", fuzz_module);
         module.addImport("oracle", oracle_module);
+        module.addImport("command", command_module);
         addTests(b, test_step, module);
     }
 

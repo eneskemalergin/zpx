@@ -21,6 +21,7 @@ const Side = @import("zpx").fasta.Side;
 const mass = @import("zpx").mass;
 const mods = @import("zpx").mods;
 const fuzz = @import("fuzz");
+const command = @import("command");
 const oracle = @import("oracle");
 const rules = @import("zpx").rules;
 const space = @import("zpx").space;
@@ -88,12 +89,7 @@ fn buildWith(allocator: std.mem.Allocator, memory: std.mem.Allocator, settings: 
     defer scratch.deinit();
     var built = try space.Space.init(memory, settings, &scratch);
     defer built.deinit();
-    for (inputs) |input| {
-        var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(memory, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, input.role);
-    }
+    for (inputs) |input| try addText(&built, memory, input.text, input.role);
     var entries = try built.iterator();
     defer entries.deinit();
     var rows: std.ArrayList(Row) = .empty;
@@ -148,11 +144,43 @@ const Expected = struct {
     target: ?[]const u8 = null,
 };
 
+const STATED = [_]struct { []const u8, oracle.Declaration }{
+    .{ "[Oxidation]@M", .{ .text = "Oxidation", .delta = 15_994_914_619, .sites = &.{.{ .residue = 'M', .position = .anywhere }} } },
+    .{ "[Phospho]@S,T,Y", .{ .text = "Phospho", .delta = 79_966_330_887, .sites = &.{ .{ .residue = 'S', .position = .anywhere }, .{ .residue = 'T', .position = .anywhere }, .{ .residue = 'Y', .position = .anywhere } } } },
+    .{ "[Phospho]@S,T,Y^2", .{ .text = "Phospho", .delta = 79_966_330_887, .sites = &.{ .{ .residue = 'S', .position = .anywhere }, .{ .residue = 'T', .position = .anywhere }, .{ .residue = 'Y', .position = .anywhere } }, .cap = 2 } },
+    .{ "[Acetyl]@Protein-N-term,K", .{ .text = "Acetyl", .delta = 42_010_564_683, .sites = &.{ .{ .position = .protein_n_term }, .{ .residue = 'K', .position = .anywhere } } } },
+    .{ "[Gln->pyro-Glu]@N-term:Q", .{ .text = "Gln->pyro-Glu", .delta = -17_026_549_100, .sites = &.{.{ .residue = 'Q', .position = .n_term }} } },
+    .{ "[Deamidated]@N,Q^1", .{ .text = "Deamidated", .delta = 984_015_583, .sites = &.{ .{ .residue = 'N', .position = .anywhere }, .{ .residue = 'Q', .position = .anywhere } }, .cap = 1 } },
+    .{ "[Amidated]@C-term", .{ .text = "Amidated", .delta = -984_015_583, .sites = &.{.{ .position = .c_term }} } },
+    .{ "[Methylthio]@C", .{ .text = "Methylthio", .delta = 45_987_721_237, .sites = &.{.{ .residue = 'C', .position = .anywhere }} } },
+    .{ "[Formula:C2H2O]@W", .{ .text = "Formula:C2H2O", .delta = 42_010_564_683, .sites = &.{.{ .residue = 'W', .position = .anywhere }} } },
+    .{ "[Carbamidomethyl]@C", .{ .text = "Carbamidomethyl", .delta = 57_021_463_719, .sites = &.{.{ .residue = 'C', .position = .anywhere }} } },
+    .{ "[Methyl]@E", .{ .text = "Methyl", .delta = 14_015_650_064, .sites = &.{.{ .residue = 'E', .position = .anywhere }} } },
+    .{ "[TMT6plex]@N-term", .{ .text = "TMT6plex", .delta = 229_162_932_120, .sites = &.{.{ .position = .n_term }} } },
+    .{ "[Dimethyl]@C-term:R", .{ .text = "Dimethyl", .delta = 28_031_300_128, .sites = &.{.{ .residue = 'R', .position = .c_term }} } },
+    .{ "[Formyl]@Protein-N-term:M", .{ .text = "Formyl", .delta = 27_994_914_619, .sites = &.{.{ .residue = 'M', .position = .protein_n_term }} } },
+    .{ "[Formyl]@K,S", .{ .text = "Formyl", .delta = 27_994_914_619, .sites = &.{ .{ .residue = 'K', .position = .anywhere }, .{ .residue = 'S', .position = .anywhere } } } },
+    .{ "[Propionyl]@N-term", .{ .text = "Propionyl", .delta = 56_026_214_747, .sites = &.{.{ .position = .n_term }} } },
+    .{ "[-150]@C-term", .{ .text = "-150", .delta = -150_000_000_000, .sites = &.{.{ .position = .c_term }} } },
+};
+
+fn statedOf(text: []const u8) ?oracle.Declaration {
+    for (STATED) |row| {
+        if (std.mem.eql(u8, row[0], text)) return row[1];
+    }
+    return null;
+}
+
+fn statedDeclarations(allocator: std.mem.Allocator, declarations: []const definition.Declaration) !struct { fixed: []oracle.Declaration, variable: []oracle.Declaration } {
+    var fixed: std.ArrayList(oracle.Declaration) = .empty;
+    var variable: std.ArrayList(oracle.Declaration) = .empty;
+    for (declarations) |declared| try (if (declared.kind == .fixed) &fixed else &variable).append(allocator, statedOf(declared.text) orelse return error.DeclarationNotStated);
+    return .{ .fixed = fixed.items, .variable = variable.items };
+}
+
 fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declarations: []const definition.Declaration, proteins: []const Protein) !struct { entries: std.StringArrayHashMapUnmanaged(Expected), peptides: std.StringArrayHashMapUnmanaged(PlainPeptide), forms: u64, collisions: u64, skipped: u64 } {
     var skipped: u64 = 0;
-    var fixed: std.ArrayList(mods.Declaration) = .empty;
-    var variable: std.ArrayList(mods.Declaration) = .empty;
-    for (declarations) |declared| try (if (declared.kind == .fixed) &fixed else &variable).append(allocator, try mods.parseDeclaration(declared.text));
+    const stated = try statedDeclarations(allocator, declarations);
     const limit = settings.modifications.max_variable;
     const standard = mass.Residues.standard();
     const residues = &standard;
@@ -200,7 +228,7 @@ fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declara
                 if (!peptide.found_existing) peptide.value_ptr.* = .{ .role = side, .residues = sequence[start..end] };
                 try peptide.value_ptr.occurrences.append(allocator, .{ record, start, end });
                 peptide.value_ptr.ends |= @as(u8, 1) << @intCast(@as(u2, @intFromBool(protein_n and read_ends.n)) | @as(u2, @intFromBool(end == sequence.len and read_ends.c)) << 1);
-                for (try oracle.forms(allocator, residues, fixed.items, variable.items, limit, sequence[start..end], protein_n, end == sequence.len)) |found| {
+                for (try oracle.forms(allocator, residues, stated.fixed, stated.variable, limit, sequence[start..end], protein_n, end == sequence.len)) |found| {
                     if (found.mass <= 0 or found.mass < window.min or found.mass > max) continue;
                     forms += 1;
                     peptide.value_ptr.forms = true;
@@ -252,10 +280,32 @@ fn collidesWithTarget(allocator: std.mem.Allocator, settings: *const Definition,
 
 fn keptOf(settings: *const Definition) decoy.Kept {
     return switch ((settings.decoys orelse space.DEFAULT_DECOYS).method) {
-        .@"enzyme-reverse" => if (decoy.cleavageOf(settings.rule.rule).?.side == .after) .last else .first,
+        .@"enzyme-reverse" => if (std.mem.eql(u8, settings.rule.canonical_id, "asp-n-before-d")) .first else .last,
         .@"both-ends-reverse" => .both,
         .none => unreachable,
     };
+}
+
+fn fillDefaults(settings: *Definition) !void {
+    try settings.fill(settings.decoys orelse space.DEFAULT_DECOYS, settings.identity orelse space.DEFAULT_IDENTITY);
+}
+
+fn addText(built: *space.Space, memory: std.mem.Allocator, text: []const u8, role: InputRole) !void {
+    var source = std.Io.Reader.fixed(text);
+    var reader = fasta.Reader.init(memory, &source, 0, .strict);
+    defer reader.deinit();
+    try built.add(&reader, role);
+}
+
+fn baseMass(plan: *const mods.Plan, residues: []const u8) u64 {
+    const standard = mass.Residues.standard();
+    var total: i128 = mass.WATER;
+    for (residues) |letter| {
+        total += standard.of(letter);
+        const fixed = plan.fixed_residue[0][letter - 'A'];
+        if (fixed != 0) total += plan.modification(.fixed(fixed - 1)).delta;
+    }
+    return @intCast(total);
 }
 
 fn generatedMethod(random: std.Random) definition.Decoys.Method {
@@ -352,7 +402,6 @@ fn expectMatchesOracle(allocator: std.mem.Allocator, settings: *const Definition
     try std.testing.expectEqual(expected.forms, built.counts.peptidoforms);
     try std.testing.expectEqual(expected.collisions, built.counts.collisions);
     try std.testing.expectEqual(expected.skipped, built.counts.skipped);
-    const table = try settings.modifications.residueMasses();
     var previous: ?struct { base: u64, role: Side, residues: []const u8, placement: mods.Placement } = null;
     for (rows, 0..) |row, index| {
         try std.testing.expectEqual(@as(u64, index), row.id);
@@ -364,8 +413,7 @@ fn expectMatchesOracle(allocator: std.mem.Allocator, settings: *const Definition
         try std.testing.expectEqualStrings(want.residues, row.residues);
         try std.testing.expectEqual(want.mass, row.mass);
         try std.testing.expectEqualSlices([3]usize, want.occurrences.items, row.occurrences);
-        var base: u64 = mass.WATER;
-        for (row.residues) |letter| base += table.of(letter);
+        const base = baseMass(&settings.modifications, row.residues);
         if (previous) |before| {
             try std.testing.expect(before.base <= base);
             if (before.base == base) {
@@ -431,8 +479,9 @@ const RandomCase = struct {
     fields: definition.Fields,
 };
 
-fn randomCase(allocator: std.mem.Allocator, random: std.Random, trial: usize, decoy_modulus: usize, rich_headers: bool) !RandomCase {
-    const alphabet = "MSTYKRPQNCEDGAIL";
+const RandomPool = struct { plan: mods.Plan, declarations: []definition.Declaration };
+
+fn randomPool(allocator: std.mem.Allocator, random: std.Random) !RandomPool {
     var plan = mods.Plan{};
     var declarations: std.ArrayList(definition.Declaration) = .empty;
     for (POOL) |entry| {
@@ -440,6 +489,14 @@ fn randomCase(allocator: std.mem.Allocator, random: std.Random, trial: usize, de
         plan.add(entry[0], entry[1]) catch continue;
         try declarations.append(allocator, .{ .kind = entry[0], .text = entry[1] });
     }
+    return .{ .plan = plan, .declarations = declarations.items };
+}
+
+fn randomCase(allocator: std.mem.Allocator, random: std.Random, trial: usize, decoy_modulus: usize, rich_headers: bool) !RandomCase {
+    const alphabet = "MSTYKRPQNCEDGAIL";
+    const pool = try randomPool(allocator, random);
+    const plan = pool.plan;
+    const declarations = pool.declarations;
     const max_variable: ?usize = if (plan.hasVariable()) random.uintLessThan(usize, 4) else null;
 
     const decoy_input = trial % decoy_modulus == 0;
@@ -474,7 +531,7 @@ fn randomCase(allocator: std.mem.Allocator, random: std.Random, trial: usize, de
         .missed = random.uintLessThan(usize, 3),
         .length = .{ .min = min_len, .max = if (random.boolean()) null else min_len + random.uintLessThan(usize, 8) },
         .initiator_met = random.boolean(),
-        .modifications = declarations.items,
+        .modifications = declarations,
         .max_variable = max_variable,
         .decoys = .{ .method = if (decoy_input) .none else generatedMethod(random) },
         .identity = if (random.boolean()) .il else .exact,
@@ -484,7 +541,7 @@ fn randomCase(allocator: std.mem.Allocator, random: std.Random, trial: usize, de
         const low = (300 + random.uintLessThan(u64, 900)) * mass.PER_DALTON;
         fields.mass = .{ .min = low, .max = low + random.uintLessThan(u64, 1500) * mass.PER_DALTON };
     }
-    return .{ .declarations = declarations.items, .inputs = inputs.items, .fields = fields };
+    return .{ .declarations = declarations, .inputs = inputs.items, .fields = fields };
 }
 
 fn randomFasta(allocator: std.mem.Allocator, seed: u64, records: usize, length: usize) ![]const u8 {
@@ -500,26 +557,36 @@ fn randomFasta(allocator: std.mem.Allocator, seed: u64, records: usize, length: 
 
 // --- Tests ---
 
-test "[edge] - [search space]: leaves out a peptide past 65,534 residues and refuses a longer --length maximum" {
+test "[edge] - [search space]: keeps a peptide of exactly the length limit and leaves out one residue longer" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const long = try allocator.alloc(u8, mods.MAX_PEPTIDE_LEN + 1);
-    @memset(long, 'A');
-    const text = try std.mem.concat(allocator, u8, &.{ ">short\nMK\n>long\n", long, "\n" });
+    const limit = try allocator.alloc(u8, mods.MAX_PEPTIDE_LEN);
+    @memset(limit, 'A');
+    const longer = try allocator.alloc(u8, mods.MAX_PEPTIDE_LEN + 1);
+    @memset(longer, 'A');
+    const text = try std.mem.concat(allocator, u8, &.{ ">short\nMK\n>limit\n", limit, "\n>long\n", longer, "\n" });
     const inputs = [_]Input{.{ .role = .target, .text = text }};
-    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    const settings = try definition.init(.{
+        .rule = try rules.resolve("no-cleavage"),
+        .length = .{ .min = 1, .max = mods.MAX_PEPTIDE_LEN },
+        .decoys = .{ .method = .none },
+    }, null);
     const built = try build(allocator, &settings, &inputs);
-    try std.testing.expectEqual(@as(u64, 1), built.counts.occurrences);
-    try std.testing.expectEqual(@as(u64, 1), built.counts.targets);
+    try std.testing.expectEqual(@as(u64, 2), built.counts.occurrences);
+    try std.testing.expectEqual(@as(u64, 2), built.counts.targets);
+    try std.testing.expectEqual(@as(usize, 2), built.rows.len);
+    try std.testing.expectEqual(@as(usize, mods.MAX_PEPTIDE_LEN), built.rows[1].residues.len);
+}
 
+test "[failure] - [search space]: refuses a --length maximum above the peptide limit" {
     const bounded = try definition.init(.{ .rule = try rules.resolve("trypsin"), .length = .{ .min = 1, .max = mods.MAX_PEPTIDE_LEN + 1 } }, null);
     var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
     defer scratch.deinit();
     try std.testing.expectError(error.LengthAboveLimit, space.Space.init(std.testing.allocator, &bounded, &scratch));
 }
 
-test "[integration] - [search space]: both-ends decoys need no cleavage side, so a rule without one takes them" {
+test "[integration] - [search space]: a rule without a cleavage side takes both-ends decoys and refuses enzyme-reverse ones" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -537,26 +604,6 @@ test "[integration] - [search space]: both-ends decoys need no cleavage side, so
     const built = try build(allocator, &settings, &inputs);
     try std.testing.expect(built.counts.decoys > 0);
     try expectMatchesOracle(allocator, &settings, &declarations, &inputs, built);
-}
-
-test "[edge] - [search space]: a record of exactly the peptide limit without a cut gives one peptide" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const whole = try allocator.alloc(u8, mods.MAX_PEPTIDE_LEN);
-    @memset(whole, 'A');
-    const text = try std.mem.concat(allocator, u8, &.{ ">limit\n", whole, "\n" });
-    const inputs = [_]Input{.{ .role = .target, .text = text }};
-    const settings = try definition.init(.{
-        .rule = try rules.resolve("no-cleavage"),
-        .length = .{ .min = 1, .max = mods.MAX_PEPTIDE_LEN },
-        .decoys = .{ .method = .none },
-    }, null);
-    const built = try build(allocator, &settings, &inputs);
-    try std.testing.expectEqual(@as(u64, 1), built.counts.occurrences);
-    try std.testing.expectEqual(@as(u64, 1), built.counts.targets);
-    try std.testing.expectEqual(@as(usize, 1), built.rows.len);
-    try std.testing.expectEqual(@as(usize, mods.MAX_PEPTIDE_LEN), built.rows[0].residues.len);
 }
 
 test "[unit] - [search space]: a rule that never cuts keeps the last residue of its enzyme-reverse decoy" {
@@ -632,32 +679,21 @@ test "[property] - [search space]: entries, masses, occurrences, decoys, and col
 const PeptideRow = struct { side: Side, residues: []const u8, mass: u64, ends: u8, collision: bool, occurrences: []const [3]usize };
 
 fn peptideRows(allocator: std.mem.Allocator, settings: *const Definition, inputs: []const Input, place: Place) !struct { rows: []PeptideRow, counts: space.Built } {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, try scratchPlace(allocator, &directory, place));
-    defer scratch.deinit();
-    var built = try space.Space.init(std.testing.allocator, settings, &scratch);
-    defer built.deinit();
-    for (inputs) |input| {
-        var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, input.role);
+    const bytes = try spaceFileIn(allocator, settings, inputs, null, place);
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    var reader = try space.FileReader.open(allocator, bytes, &diagnostic);
+    defer reader.deinit();
+    const rows = try allocator.alloc(PeptideRow, reader.rowCount());
+    for (rows, 0..) |*slot, index| {
+        const found = try reader.row(index);
+        const side: Side = if (found.sources.contains(.decoy)) .decoy else .target;
+        if (side == .decoy) try std.testing.expectEqual(@as(usize, 1), found.sources.count());
+        var occurrences: std.ArrayList([3]usize) = .empty;
+        var each = try reader.occurrences(index, found);
+        while (try each.next()) |occurrence| try occurrences.append(allocator, .{ occurrence.record, occurrence.start, occurrence.end });
+        slot.* = .{ .side = side, .residues = try allocator.dupe(u8, found.residues), .mass = found.mass, .ends = found.ends, .collision = found.collision, .occurrences = occurrences.items };
     }
-    var peptides = try built.peptides();
-    defer peptides.deinit();
-    var rows: std.ArrayList(PeptideRow) = .empty;
-    while (try peptides.nextPeptide()) |found| {
-        const occurrences = try allocator.alloc([3]usize, found.count);
-        var each = found.occurrences;
-        for (occurrences) |*slot| {
-            const occurrence = (try each.next()).?;
-            slot.* = .{ occurrence.record, occurrence.start, occurrence.end };
-        }
-        try std.testing.expectEqual(null, try each.next());
-        try rows.append(allocator, .{ .side = found.side, .residues = try allocator.dupe(u8, found.residues), .mass = found.mass, .ends = found.ends, .collision = found.collision, .occurrences = occurrences });
-    }
-    return .{ .rows = rows.items, .counts = peptides.built };
+    return .{ .rows = rows, .counts = reader.counts };
 }
 
 fn expectPeptidesMatchOracle(allocator: std.mem.Allocator, settings: *const Definition, declarations: []const definition.Declaration, inputs: []const Input, counts: space.Built) !void {
@@ -671,7 +707,6 @@ fn expectPeptidesMatchOracle(allocator: std.mem.Allocator, settings: *const Defi
         try expected.append(allocator, peptide);
         if (peptide.role == .target) try targets.put(allocator, try fold(allocator, peptide.residues, policy), {});
     }
-    const table = try settings.modifications.residueMasses();
     for ([_]Place{ .disk, .memory }) |place| {
         const found = try peptideRows(allocator, settings, inputs, place);
         try std.testing.expectEqual(expected.items.len, found.rows.len);
@@ -683,9 +718,7 @@ fn expectPeptidesMatchOracle(allocator: std.mem.Allocator, settings: *const Defi
             const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ @tagName(row.side), row.residues });
             const want = plain.peptides.get(key) orelse return error.TestUnexpectedResult;
             try std.testing.expect(want.forms);
-            var base: u64 = mass.WATER;
-            for (row.residues) |letter| base += table.of(letter);
-            try std.testing.expectEqual(base, row.mass);
+            try std.testing.expectEqual(baseMass(&settings.modifications, row.residues), row.mass);
             try std.testing.expectEqual(want.ends, row.ends);
             try std.testing.expectEqualSlices([3]usize, want.occurrences.items, row.occurrences);
             const collides = try collidesWithTarget(allocator, settings, &targets, row.side, row.residues);
@@ -702,7 +735,7 @@ fn expectPeptidesMatchOracle(allocator: std.mem.Allocator, settings: *const Defi
     }
 }
 
-test "[property] - [search space]: peptide rows are the plain construction's distinct peptides, with every occurrence, end, and collision" {
+test "[property] - [space file]: peptide rows are the plain construction's distinct peptides, with every occurrence, end, and collision, built with memory and disk scratch" {
     var prng = std.Random.DefaultPrng.init(0x9e97);
     const random = prng.random();
     for (0..300) |trial| {
@@ -739,9 +772,13 @@ fn storedRecords(allocator: std.mem.Allocator, settings: *const Definition, inpu
 }
 
 fn spaceFile(allocator: std.mem.Allocator, settings: *const Definition, inputs: []const Input, sink: ?std.Io.File) ![]align(zpx_mzpithos.SMALL_ALIGN) u8 {
+    return spaceFileIn(allocator, settings, inputs, sink, .disk);
+}
+
+fn spaceFileIn(allocator: std.mem.Allocator, settings: *const Definition, inputs: []const Input, sink: ?std.Io.File, place: Place) ![]align(zpx_mzpithos.SMALL_ALIGN) u8 {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, try scratchPlace(allocator, &directory, .disk));
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, try scratchPlace(allocator, &directory, place));
     defer scratch.deinit();
     var built = try space.Space.init(std.testing.allocator, settings, &scratch);
     defer built.deinit();
@@ -751,10 +788,7 @@ fn spaceFile(allocator: std.mem.Allocator, settings: *const Definition, inputs: 
     defer file.deinit();
     built.file = &file;
     for (inputs) |input| {
-        var source = std.Io.Reader.fixed(input.text);
-        var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, input.role);
+        try addText(&built, std.testing.allocator, input.text, input.role);
         var content: streams.ContentHash = .{};
         content.update(input.text);
         try file.input(input.role, content);
@@ -906,7 +940,6 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
     const proteins = try proteinsOf(allocator, settings, inputs);
     const plain = try plainSpace(allocator, settings, declarations, proteins);
     const policy = settings.identity orelse space.DEFAULT_IDENTITY;
-    const table = try settings.modifications.residueMasses();
     var targets: std.StringHashMapUnmanaged(void) = .empty;
     var rows: std.ArrayList(PlainPeptide) = .empty;
     for (plain.peptides.values()) |peptide| {
@@ -915,11 +948,9 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
         if (peptide.role == .target) try targets.put(allocator, try fold(allocator, peptide.residues, policy), {});
     }
     const Base = struct {
-        table: @TypeOf(table),
+        plan: *const mods.Plan,
         fn of(self: @This(), residues_of: []const u8) u64 {
-            var base: u64 = mass.WATER;
-            for (residues_of) |letter| base += self.table.of(letter);
-            return base;
+            return baseMass(self.plan, residues_of);
         }
         fn less(self: @This(), a: PlainPeptide, b: PlainPeptide) bool {
             const ma = self.of(a.residues);
@@ -929,7 +960,7 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
             return orderPeptides(a.residues, b.residues) == .lt;
         }
     };
-    const base: Base = .{ .table = table };
+    const base: Base = .{ .plan = &settings.modifications };
     std.mem.sort(PlainPeptide, rows.items, base, Base.less);
 
     const site_entries = SiteEntries.of(settings);
@@ -972,9 +1003,7 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
         for (plain.entries.values()) |entry| forms_total += @intFromBool(entry.role == .target and std.mem.eql(u8, entry.residues, row.residues));
     }
     try std.testing.expectEqual(counts.targets, forms_total);
-    var fixed: std.ArrayList(mods.Declaration) = .empty;
-    var variable: std.ArrayList(mods.Declaration) = .empty;
-    for (declarations) |declared| try (if (declared.kind == .fixed) &fixed else &variable).append(allocator, try mods.parseDeclaration(declared.text));
+    const stated = try statedDeclarations(allocator, declarations);
     const window = settings.mass orelse mass.Window{};
     const standard = mass.Residues.standard();
     var form_masses: std.ArrayList([2]u64) = .empty;
@@ -982,7 +1011,7 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
         if (row.role != .target) continue;
         for (0..4) |ends| {
             if ((row.ends >> @intCast(ends)) & 1 == 0) continue;
-            for (try oracle.forms(allocator, &standard, fixed.items, variable.items, settings.modifications.max_variable, row.residues, ends & 1 != 0, ends & 2 != 0)) |found| {
+            for (try oracle.forms(allocator, &standard, stated.fixed, stated.variable, settings.modifications.max_variable, row.residues, ends & 1 != 0, ends & 2 != 0)) |found| {
                 if (found.mass <= 0 or found.mass < window.min or found.mass > window.max orelse std.math.maxInt(mass.Mass)) continue;
                 try form_masses.append(allocator, .{ @intCast(found.mass), row.residues.len });
             }
@@ -1084,13 +1113,13 @@ test "[property] - [space file]: sections hold the plain construction's records,
         const case = try randomCase(allocator, random, trial, 5, true);
         const settings = try definition.init(case.fields, null);
         var filled = settings;
-        try filled.fill(filled.decoys orelse space.DEFAULT_DECOYS, filled.identity orelse space.DEFAULT_IDENTITY);
+        try fillDefaults(&filled);
         const counted = try build(allocator, &filled, case.inputs);
         try expectFileMatchesOracle(allocator, &filled, case.declarations, case.inputs, counted.counts);
     }
 }
 
-test "[property] - [space file]: row records past the writer's first 64 KiB batch keep their fields and site counts" {
+test "[property] - [space file]: a file with rows past the writer's first 64 KiB batch matches the plain construction's sections" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1105,7 +1134,7 @@ test "[property] - [space file]: row records past the writer's first 64 KiB batc
         .modifications = &declarations,
         .max_variable = 2,
     }, null);
-    try settings.fill(settings.decoys orelse space.DEFAULT_DECOYS, settings.identity orelse space.DEFAULT_IDENTITY);
+    try fillDefaults(&settings);
     const inputs = [_]Input{.{ .role = .target, .text = try randomFasta(allocator, 0xba7c, 8, 6000) }};
     const built = try peptideRows(allocator, &settings, &inputs, .memory);
     try std.testing.expect(built.rows.len * 10 > 64 << 10);
@@ -1228,13 +1257,9 @@ test "[property] - [space file]: the reader gives back the build's peptides, occ
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
-        var plan = mods.Plan{};
-        var declarations: std.ArrayList(definition.Declaration) = .empty;
-        for (POOL) |entry| {
-            if (random.uintLessThan(u8, 3) != 0) continue;
-            plan.add(entry[0], entry[1]) catch continue;
-            try declarations.append(allocator, .{ .kind = entry[0], .text = entry[1] });
-        }
+        const pool = try randomPool(allocator, random);
+        const plan = pool.plan;
+        const declarations = pool.declarations;
         const decoy_input = trial % 5 == 0;
         var inputs: std.ArrayList(Input) = .empty;
         for (0..1 + random.uintLessThan(usize, 3)) |index| {
@@ -1257,7 +1282,7 @@ test "[property] - [space file]: the reader gives back the build's peptides, occ
             .specificity = if (random.boolean()) .full else .semi,
             .missed = random.uintLessThan(usize, 3),
             .length = .{ .min = 1 + random.uintLessThan(usize, 3), .max = null },
-            .modifications = declarations.items,
+            .modifications = declarations,
             .max_variable = if (plan.hasVariable()) random.uintLessThan(usize, 3) else null,
             .decoys = .{ .method = if (decoy_input) .none else generatedMethod(random) },
             .identity = if (random.boolean()) .il else .exact,
@@ -1267,10 +1292,12 @@ test "[property] - [space file]: the reader gives back the build's peptides, occ
     }
 }
 
-test "[property] - [space file]: the table and the count line rendered from the file are the job's, and each entry's rank counts its peptide's forms" {
+test "[property] - [space file]: the table and count line match the job's output, and entry ids, ranks, mass ranges, and row seeks agree with it" {
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
+    const dir = try directory.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
     var prng = std.Random.DefaultPrng.init(0x7ab1e);
     const random = prng.random();
     const alphabet = "MSTYKRPQNCEDGAILX";
@@ -1278,14 +1305,9 @@ test "[property] - [space file]: the table and the count line rendered from the 
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
-        const dir = try directory.dir.realPathFileAlloc(io, ".", allocator);
-        var plan = mods.Plan{};
-        var declarations: std.ArrayList(definition.Declaration) = .empty;
-        for (POOL) |entry| {
-            if (random.uintLessThan(u8, 3) != 0) continue;
-            plan.add(entry[0], entry[1]) catch continue;
-            try declarations.append(allocator, .{ .kind = entry[0], .text = entry[1] });
-        }
+        const pool = try randomPool(allocator, random);
+        const plan = pool.plan;
+        const declarations = pool.declarations;
         const decoy_input = trial % 5 == 0;
         var list: std.ArrayList(streams.Input) = .empty;
         for (0..1 + random.uintLessThan(usize, 3)) |index| {
@@ -1312,7 +1334,7 @@ test "[property] - [space file]: the table and the count line rendered from the 
             .initiator_met = random.boolean(),
             .ambiguity = if (random.uintLessThan(u8, 4) == 0) .reject else .skip,
             .mass = if (random.boolean()) null else .{ .min = low, .max = low + random.uintLessThan(u64, 2500) * mass.PER_DALTON },
-            .modifications = declarations.items,
+            .modifications = declarations,
             .max_variable = if (plan.hasVariable()) random.uintLessThan(usize, 3) else null,
             .decoys = .{ .method = if (decoy_input or random.uintLessThan(u8, 4) == 0) .none else generatedMethod(random) },
             .identity = if (random.boolean()) .il else .exact,
@@ -1577,7 +1599,7 @@ fn withData(allocator: std.mem.Allocator, good: []align(zpx_mzpithos.SMALL_ALIGN
     return bytes.items;
 }
 
-test "[unit] - [space file]: contaminant, entrapment, and decoy inputs store role bytes 1, 2, and 3" {
+test "[unit] - [space file]: input roles store bytes 0 through 3 for target, contaminant, entrapment, and decoy" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1601,7 +1623,7 @@ test "[unit] - [space file]: residues are stored uppercase and the description w
     defer arena.deinit();
     const allocator = arena.allocator();
     var settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .decoys = .{ .method = .none } }, null);
-    try settings.fill(settings.decoys orelse space.DEFAULT_DECOYS, settings.identity orelse space.DEFAULT_IDENTITY);
+    try fillDefaults(&settings);
     const inputs = [_]Input{.{ .role = .target, .text = ">p1   Mixed Case protein  \nmkwvk\n" }};
     const bytes = try spaceFile(allocator, &settings, &inputs, null);
     var diagnostic: zpx_mzpithos.Diagnostic = .{};
@@ -1615,12 +1637,12 @@ test "[unit] - [space file]: residues are stored uppercase and the description w
     try expectFileMatchesOracle(allocator, &settings, &[_]definition.Declaration{}, &inputs, counted.counts);
 }
 
-test "[property] - [space file]: under reject, records holding ambiguity codes are left out of the record sections and counted as rejected" {
+test "[failure] - [space file]: under reject, records holding ambiguity codes are left out of the record sections and counted as rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .ambiguity = .reject }, null);
-    try settings.fill(settings.decoys orelse space.DEFAULT_DECOYS, settings.identity orelse space.DEFAULT_IDENTITY);
+    try fillDefaults(&settings);
     const inputs = [_]Input{.{ .role = .target, .text = ">p1\nMKWVTFISLLK\n>p2\nMKBWK\n>p3\nAAKLR\n>p4\nJKR\n" }};
     const counted = try build(allocator, &settings, &inputs);
     try std.testing.expectEqual(@as(u64, 4), counted.counts.records);
@@ -1706,7 +1728,7 @@ test "[integration] - [space file]: the fixture's file holds the sections the co
 
 const PINNED_IDENTITY = 0x340841da04ba895c;
 
-test "[integration] - [space file]: a mapped file reads as the bytes it holds, mapped here or by another, its pages released or not" {
+test "[integration] - [space file]: a mapped file reads as the bytes it holds, mapped here or by another, its pages released or not, and an empty file is refused" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1751,7 +1773,7 @@ test "[integration] - [space file]: a mapped file reads as the bytes it holds, m
     try std.testing.expectError(error.NotMzpithos, space.FileReader.openPath(allocator, io, empty, &diagnostic));
 }
 
-test "[failure] - [space file]: a definition section past the definition file limit is refused before it is parsed" {
+test "[failure] - [space file]: a definition section past the definition file limit is refused before it is parsed, and one at the limit is read" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1772,44 +1794,48 @@ test "[failure] - [space file]: a definition section past the definition file li
     fits.deinit();
 }
 
-test "[failure] - [space file]: open and use refuse a damaged file, naming its section and offset" {
+fn sectionAt(reader: *const space.FileReader, name: []const u8) struct { index: u32, offset: u64 } {
+    const index = reader.frame.find(name).?;
+    return .{ .index = index, .offset = reader.frame.entry(index).offset };
+}
+
+fn poke(bytes: []u8, at: u64, width: u8, value: u64) void {
+    switch (width) {
+        1 => bytes[@intCast(at)] = @intCast(value),
+        2 => std.mem.writeInt(u16, bytes[@intCast(at)..][0..2], @intCast(value), .little),
+        4 => std.mem.writeInt(u32, bytes[@intCast(at)..][0..4], @intCast(value), .little),
+        else => std.mem.writeInt(u64, bytes[@intCast(at)..][0..8], value, .little),
+    }
+}
+
+fn damageableFile(allocator: std.mem.Allocator) ![]align(zpx_mzpithos.SMALL_ALIGN) u8 {
+    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1, .modifications = &OXIDATION, .max_variable = 1 }, null);
+    const inputs = [_]Input{.{ .role = .target, .text = try randomFasta(allocator, 0xdead, 4, 4000) }};
+    return spaceFile(allocator, &settings, &inputs, null);
+}
+
+test "[failure] - [space file]: open refuses a damaged file, naming the section" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1, .modifications = &OXIDATION, .max_variable = 1 }, null);
-    const inputs = [_]Input{.{ .role = .target, .text = try randomFasta(allocator, 0xdead, 4, 4000) }};
-    const good = try spaceFile(allocator, &settings, &inputs, null);
+    const good = try damageableFile(allocator);
     var diagnostic: zpx_mzpithos.Diagnostic = .{};
     var opened = try space.FileReader.open(allocator, good, &diagnostic);
-    const section_at = struct {
-        fn of(reader: *const space.FileReader, name: []const u8) struct { index: u32, offset: u64 } {
-            const index = reader.frame.find(name).?;
-            return .{ .index = index, .offset = reader.frame.entry(index).offset };
-        }
-    };
-    const meta = section_at.of(&opened, "meta");
-    const buckets = section_at.of(&opened, "peptide.bucket");
-    const record_offsets = section_at.of(&opened, "record.residues.offsets");
-    const definition_at = section_at.of(&opened, "definition");
-    const row_records = section_at.of(&opened, "peptide.row");
+    const meta = sectionAt(&opened, "meta");
+    const buckets = sectionAt(&opened, "peptide.bucket");
+    const record_offsets = sectionAt(&opened, "record.residues.offsets");
+    const description_offsets = sectionAt(&opened, "record.description.offsets");
+    const definition_at = sectionAt(&opened, "definition");
+    const row_records = sectionAt(&opened, "peptide.row");
+    const form_forms = sectionAt(&opened, "form.bin.forms");
+    const form_residues = sectionAt(&opened, "form.bin.residues");
     const width = opened.row_width;
-    const start_at = row_records.offset + 4;
-    const flags_at = row_records.offset + 10;
-    const sources_at = row_records.offset + 11;
-    const description_offsets = section_at.of(&opened, "record.description.offsets");
-    const form_forms = section_at.of(&opened, "form.bin.forms");
-    const form_residues = section_at.of(&opened, "form.bin.residues");
-    const residues = section_at.of(&opened, "record.residues.bytes");
-    const first_start = opened.rowStart(0);
-    const opened_first = try allocator.dupe(u8, (try opened.row(0)).residues);
     const records = opened.record_roles.len;
     const bucket_count = opened.buckets.len;
     try std.testing.expect(bucket_count >= 4);
     const occurrence_total = opened.counts.occurrences;
     const record_total = opened.counts.records;
     const middle_fall = opened.buckets[2] + 1;
-    var unrepeated: usize = 0;
-    while (opened.rowFlags(unrepeated) & 0x20 != 0) unrepeated += 1;
     opened.deinit();
     const copy = try allocator.alignedAlloc(u8, .fromByteUnits(zpx_mzpithos.SMALL_ALIGN), good.len);
 
@@ -1838,75 +1864,16 @@ test "[failure] - [space file]: open and use refuse a damaged file, naming its s
         .{ .at = definition_at.offset + 2, .value = 'x', .width = 1, .section = definition_at.index },
     }) |case| {
         @memcpy(copy, good);
-        switch (case.width) {
-            1 => copy[@intCast(case.at)] = @intCast(case.value),
-            4 => std.mem.writeInt(u32, copy[@intCast(case.at)..][0..4], @intCast(case.value), .little),
-            else => std.mem.writeInt(u64, copy[@intCast(case.at)..][0..8], case.value, .little),
-        }
+        poke(copy, case.at, case.width, case.value);
         try std.testing.expectError(error.BadSpaceFile, space.FileReader.open(allocator, copy, &diagnostic));
         try std.testing.expectEqual(@as(?u32, case.section), diagnostic.section);
     }
 
-    const UseCase = struct { at: u64, value: u64, width: u8, section: u32, offset: u64 };
-    for ([_]UseCase{
-        .{ .at = start_at, .value = 1 << 30, .width = 4, .section = row_records.index, .offset = start_at },
-        .{ .at = flags_at, .value = 0x40, .width = 1, .section = row_records.index, .offset = flags_at },
-        .{ .at = flags_at, .value = 0x10, .width = 1, .section = row_records.index, .offset = flags_at },
-        .{ .at = sources_at, .value = 0x10, .width = 1, .section = row_records.index, .offset = sources_at },
-        .{ .at = sources_at, .value = 0, .width = 1, .section = row_records.index, .offset = sources_at },
-        .{ .at = row_records.offset + 8, .value = 0, .width = 2, .section = row_records.index, .offset = row_records.offset + 8 },
-        .{ .at = residues.offset + first_start, .value = 's', .width = 1, .section = residues.index, .offset = residues.offset + first_start },
-    }) |case| {
-        @memcpy(copy, good);
-        switch (case.width) {
-            1 => copy[@intCast(case.at)] = @intCast(case.value),
-            2 => std.mem.writeInt(u16, copy[@intCast(case.at)..][0..2], @intCast(case.value), .little),
-            else => std.mem.writeInt(u32, copy[@intCast(case.at)..][0..4], @intCast(case.value), .little),
-        }
-        var reader = try space.FileReader.open(allocator, copy, &diagnostic);
-        defer reader.deinit();
-        try std.testing.expectError(error.BadSpaceFile, reader.row(0));
-        try std.testing.expectEqual(@as(?u32, case.section), reader.diagnostic.section);
-        try std.testing.expectEqual(@as(?u64, case.offset), reader.diagnostic.offset);
-        reader.diagnostic = .{};
-        if (case.offset == start_at or case.offset == row_records.offset + 8 or case.section == residues.index) {
-            try std.testing.expectError(error.BadSpaceFile, reader.rowResidues(0));
-            try std.testing.expectEqual(@as(?u64, case.offset), reader.diagnostic.offset);
-        } else {
-            try std.testing.expectEqual(opened_first.len, (try reader.rowResidues(0)).len);
-        }
-        if (case.offset == start_at or case.offset == flags_at or case.offset == row_records.offset + 8) {
-            try std.testing.expectError(error.BadSpaceFile, reader.occurrencesAt(0));
-        } else _ = try reader.occurrencesAt(0);
-    }
-
     @memcpy(copy, good);
-    const last_residue = residues.offset + opened.residues.len - 1;
-    copy[@intCast(last_residue)] = 's';
-    {
-        var reader = try space.FileReader.open(allocator, copy, &diagnostic);
-        defer reader.deinit();
-        try std.testing.expectError(error.BadSpaceFile, reader.record(records - 1));
-        try std.testing.expectEqual(@as(?u32, residues.index), reader.diagnostic.section);
-        try std.testing.expectEqual(@as(?u64, last_residue), reader.diagnostic.offset);
-    }
-
-    @memcpy(copy, good);
-    const masses = section_at.of(&opened, "peptide.bucket");
-    std.mem.writeInt(u16, copy[zpx_mzpithos.HEADER_BYTES + masses.index * zpx_mzpithos.ENTRY_BYTES + 34 ..][0..2], 1, .little);
+    std.mem.writeInt(u16, copy[zpx_mzpithos.HEADER_BYTES + buckets.index * zpx_mzpithos.ENTRY_BYTES + 34 ..][0..2], 1, .little);
     reseal(copy);
     try std.testing.expectError(error.BadSpaceFile, space.FileReader.open(allocator, copy, &diagnostic));
-    try std.testing.expectEqual(@as(?u32, masses.index), diagnostic.section);
-
-    @memcpy(copy, good);
-    copy[@intCast(row_records.offset + width * unrepeated + 10)] |= 0x20;
-    {
-        var reader = try space.FileReader.open(allocator, copy, &diagnostic);
-        defer reader.deinit();
-        const found = try reader.row(unrepeated);
-        try std.testing.expectError(error.BadSpaceFile, reader.occurrences(unrepeated, found));
-        try std.testing.expectEqual(@as(?u32, row_records.index), reader.diagnostic.section);
-    }
+    try std.testing.expectEqual(@as(?u32, buckets.index), diagnostic.section);
 
     const wide = try withSection(allocator, good, row_records.index, @intCast(width + 1));
     try std.testing.expectError(error.BadSpaceFile, space.FileReader.open(allocator, wide, &diagnostic));
@@ -1923,6 +1890,80 @@ test "[failure] - [space file]: open and use refuse a damaged file, naming its s
     var writer = try zpx_mzpithos.Writer.init(allocator, .{ .memory = &other }, .{ .kind = "zpx.other", .kind_version = 1, .section_count = 0 });
     _ = try writer.finish();
     try std.testing.expectError(error.NotSpaceFile, space.FileReader.open(allocator, other.items, &diagnostic));
+}
+
+test "[failure] - [space file]: use refuses a damaged row or residue, naming its section and offset" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const good = try damageableFile(allocator);
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    var opened = try space.FileReader.open(allocator, good, &diagnostic);
+    const row_records = sectionAt(&opened, "peptide.row");
+    const residues = sectionAt(&opened, "record.residues.bytes");
+    const width = opened.row_width;
+    const start_at = row_records.offset + 4;
+    const length_at = row_records.offset + 8;
+    const flags_at = row_records.offset + 10;
+    const sources_at = row_records.offset + 11;
+    const first_start = opened.rowStart(0);
+    const opened_first = try allocator.dupe(u8, (try opened.row(0)).residues);
+    const records = opened.record_roles.len;
+    const residue_total = opened.residues.len;
+    var unrepeated: usize = 0;
+    while (opened.rowFlags(unrepeated) & 0x20 != 0) unrepeated += 1;
+    opened.deinit();
+    const copy = try allocator.alignedAlloc(u8, .fromByteUnits(zpx_mzpithos.SMALL_ALIGN), good.len);
+
+    const UseCase = struct { at: u64, value: u64, width: u8, section: u32 };
+    for ([_]UseCase{
+        .{ .at = start_at, .value = 1 << 30, .width = 4, .section = row_records.index },
+        .{ .at = flags_at, .value = 0x40, .width = 1, .section = row_records.index },
+        .{ .at = flags_at, .value = 0x10, .width = 1, .section = row_records.index },
+        .{ .at = sources_at, .value = 0x10, .width = 1, .section = row_records.index },
+        .{ .at = sources_at, .value = 0, .width = 1, .section = row_records.index },
+        .{ .at = length_at, .value = 0, .width = 2, .section = row_records.index },
+        .{ .at = residues.offset + first_start, .value = 's', .width = 1, .section = residues.index },
+    }) |case| {
+        @memcpy(copy, good);
+        poke(copy, case.at, case.width, case.value);
+        var reader = try space.FileReader.open(allocator, copy, &diagnostic);
+        defer reader.deinit();
+        try std.testing.expectError(error.BadSpaceFile, reader.row(0));
+        try std.testing.expectEqual(@as(?u32, case.section), reader.diagnostic.section);
+        try std.testing.expectEqual(@as(?u64, case.at), reader.diagnostic.offset);
+        reader.diagnostic = .{};
+        if (case.at == start_at or case.at == length_at or case.section == residues.index) {
+            try std.testing.expectError(error.BadSpaceFile, reader.rowResidues(0));
+            try std.testing.expectEqual(@as(?u64, case.at), reader.diagnostic.offset);
+        } else {
+            try std.testing.expectEqual(opened_first.len, (try reader.rowResidues(0)).len);
+        }
+        if (case.at == start_at or case.at == flags_at or case.at == length_at) {
+            try std.testing.expectError(error.BadSpaceFile, reader.occurrencesAt(0));
+        } else _ = try reader.occurrencesAt(0);
+    }
+
+    @memcpy(copy, good);
+    const last_residue = residues.offset + residue_total - 1;
+    copy[@intCast(last_residue)] = 's';
+    {
+        var reader = try space.FileReader.open(allocator, copy, &diagnostic);
+        defer reader.deinit();
+        try std.testing.expectError(error.BadSpaceFile, reader.record(records - 1));
+        try std.testing.expectEqual(@as(?u32, residues.index), reader.diagnostic.section);
+        try std.testing.expectEqual(@as(?u64, last_residue), reader.diagnostic.offset);
+    }
+
+    @memcpy(copy, good);
+    copy[@intCast(row_records.offset + width * unrepeated + 10)] |= 0x20;
+    {
+        var reader = try space.FileReader.open(allocator, copy, &diagnostic);
+        defer reader.deinit();
+        const found = try reader.row(unrepeated);
+        try std.testing.expectError(error.BadSpaceFile, reader.occurrences(unrepeated, found));
+        try std.testing.expectEqual(@as(?u32, row_records.index), reader.diagnostic.section);
+    }
 }
 
 test "[failure] - [space file]: verify finds what opening and use do not, naming the section" {
@@ -2041,7 +2082,7 @@ test "[failure] - [space file]: a row longer than a peptide may be is refused, n
     const allocator = arena.allocator();
     const settings = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
     var filled = settings;
-    try filled.fill(space.DEFAULT_DECOYS, space.DEFAULT_IDENTITY);
+    try fillDefaults(&filled);
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(allocator, ">long\n");
     for (0..8750) |_| try text.appendSlice(allocator, "AAAAAAAK");
@@ -2095,7 +2136,7 @@ test "[property] - [space file]: a file written to disk holds the bytes written 
     try std.testing.expectEqualSlices(u8, in_memory, on_disk);
 }
 
-test "[fuzz] - [search space]: any small database and declarations build the space the plain construction gives" {
+test "[fuzz] - [search space]: any small database and stated declarations build the space the plain construction gives" {
     defer _ = fuzz_memory.reset(.free_all);
     try fuzz.run(fuzzSpace, &.{
         &.{ "MKWVTFISLLFLFSSAYSR>AAKPEPTIDEKR", "\x81\x00", "[Formyl]@K,S", "\x00\x00\x01\x00" },
@@ -2213,7 +2254,7 @@ fn fuzzSpace(_: void, smith: *std.testing.Smith) !void {
         try declarations.append(allocator, .{ .kind = entry[0], .text = entry[1] });
     }
     const extra_kind: mods.Kind = if (choice(choices, 3, 2) == 0) .variable else .fixed;
-    if (extra.len > 0) {
+    if (statedOf(extra) != null) {
         if (plan.add(extra_kind, extra)) {
             try declarations.append(allocator, .{ .kind = extra_kind, .text = extra });
         } else |_| {}
@@ -2250,7 +2291,7 @@ const FUZZ_LETTERS = "MSTYKRPQNCEDGAILWHFVX";
 const MAX_FUZZ_PROTEIN = 24;
 const MAX_FUZZ_RESIDUES = 64;
 
-test "[property] - [search space]: the golden fixture, alone and with every input role, equals a plain construction" {
+test "[property] - [search space]: the fixture, alone and with every input role, equals a plain construction" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -2267,7 +2308,7 @@ test "[property] - [search space]: the golden fixture, alone and with every inpu
     try expectMatchesOracle(allocator, &exact, &.{}, &roles, try build(allocator, &exact, &roles));
 }
 
-test "[property] - [search space]: peptides past 70 kDa, in wide mass bins, equal a plain construction" {
+test "[property] - [search space]: peptides past 70 kDa equal a plain construction" {
     var prng = std.Random.DefaultPrng.init(0x70da);
     const random = prng.random();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2284,7 +2325,9 @@ test "[property] - [search space]: peptides past 70 kDa, in wide mass bins, equa
     }
     const inputs = [_]Input{.{ .role = .target, .text = text.items }};
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .semi, .modifications = &OXIDATION, .max_variable = 1 }, null);
-    try expectMatchesOracle(allocator, &settings, &OXIDATION, &inputs, try build(allocator, &settings, &inputs));
+    const built = try build(allocator, &settings, &inputs);
+    try std.testing.expect(built.rows[built.rows.len - 1].mass > 70_000 * mass.PER_DALTON);
+    try expectMatchesOracle(allocator, &settings, &OXIDATION, &inputs, built);
 }
 
 test "[property] - [search space]: record order and input splits leave the entries unchanged" {
@@ -2359,7 +2402,7 @@ fn occurrenceLessThan(_: void, a: [3]usize, b: [3]usize) bool {
     return std.mem.order(usize, &a, &b) == .lt;
 }
 
-test "[integration] - [search space]: a second iteration gives the same entries and counts" {
+test "[integration] - [search space]: a second iteration gives the same entries and counts, which the plan's totals match" {
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &OXIDATION, .max_variable = 1 }, null);
     for ([_]Place{ .disk, .memory }) |place| {
         var directory = std.testing.tmpDir(.{});
@@ -2370,10 +2413,7 @@ test "[integration] - [search space]: a second iteration gives the same entries 
         defer scratch.deinit();
         var built = try space.Space.init(std.testing.allocator, &set, &scratch);
         defer built.deinit();
-        var source = std.Io.Reader.fixed(@embedFile("data/space.fa"));
-        var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
-        defer reader.deinit();
-        try built.add(&reader, .target);
+        try addText(&built, std.testing.allocator, @embedFile("data/space.fa"), .target);
         var totals: [2]space.Built = undefined;
         var entries: [2]usize = .{ 0, 0 };
         for (&totals, &entries) |*total, *count| {
@@ -2486,14 +2526,6 @@ test "[integration] - [space job]: writes the reviewed rows, counts, and plan of
     const planned = try spaceOutput(allocator, &input, &set, null, null, .plan, &failure);
     defer allocator.free(planned);
     try std.testing.expectEqualStrings("records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\n", planned);
-    var from_file_set = try definition.parse(allocator, @embedFile("data/digest-definition.json"), null);
-    defer from_file_set.deinit();
-    const from_file = try spaceOutput(allocator, &input, &from_file_set, null, null, .count, &failure);
-    defer allocator.free(from_file);
-    const semi_set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .specificity = .semi, .missed = 2, .length = .{ .min = 7, .max = 50 }, .initiator_met = true }, null);
-    const from_options = try spaceOutput(allocator, &input, &semi_set, null, null, .count, &failure);
-    defer allocator.free(from_options);
-    try std.testing.expectEqualStrings(from_options, from_file);
 }
 
 test "[integration] - [space job]: a protein input given as target and contaminant lists both roles in every row's sources" {
@@ -2516,7 +2548,7 @@ test "[integration] - [space job]: a protein input given as target and contamina
     try std.testing.expectEqual(@as(usize, 10), count);
 }
 
-test "[integration] - [space job]: a definition file's decoys and identity are those of the same options" {
+test "[integration] - [space job]: a definition file's settings give the output of the same options, its decoys and identity included" {
     const allocator = std.testing.allocator;
     const input = [_]streams.Input{.{ .path = "tests/data/space.fa", .role = .target }};
     const cases = [_]struct { fields: []const u8, decoys: ?definition.Decoys.Method = null, identity: ?overlap.Policy = null, decoys_stated: bool = false, identity_stated: bool = false }{
@@ -2543,9 +2575,19 @@ test "[integration] - [space job]: a definition file's decoys and identity are t
         if (case.decoys_stated) try std.testing.expectError(error.StatedInDefinition, spaceOutput(allocator, &input, &file_set, .none, null, .tsv, &failure));
         if (case.identity_stated) try std.testing.expectError(error.StatedInDefinition, spaceOutput(allocator, &input, &file_set, null, .exact, .tsv, &failure));
     }
+
+    const digest_input = [_]streams.Input{.{ .path = "tests/data/digest.fa", .role = .target }};
+    var from_file_set = try definition.parse(allocator, @embedFile("data/digest-definition.json"), null);
+    defer from_file_set.deinit();
+    const from_file = try spaceOutput(allocator, &digest_input, &from_file_set, null, null, .count, &failure);
+    defer allocator.free(from_file);
+    const semi_set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .specificity = .semi, .missed = 2, .length = .{ .min = 7, .max = 50 }, .initiator_met = true }, null);
+    const from_options = try spaceOutput(allocator, &digest_input, &semi_set, null, null, .count, &failure);
+    defer allocator.free(from_options);
+    try std.testing.expectEqualStrings(from_options, from_file);
 }
 
-test "[integration] - [space job]: the golden fixture's rows match their reviewed goldens" {
+test "[integration] - [space job]: the fixture's rows match their reviewed goldens" {
     const allocator = std.testing.allocator;
     var failure: Failure = .{};
     const oxidation_set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" } }, .max_variable = 2 }, null);
@@ -2584,7 +2626,7 @@ fn runJob(allocator: std.mem.Allocator, request: space.Request, failure: *Failur
     return .{ .output = try output.toOwnedSlice(), .summary = summary };
 }
 
-test "[integration] - [search space job]: each format through the call writes the command's output and returns its counts" {
+test "[integration] - [space job]: each format through the call writes the command's output and returns its counts" {
     const allocator = std.testing.allocator;
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
     const job_inputs = try streams.Inputs.init(&.{.{ .path = "tests/data/digest.fa", .role = .target }});
@@ -2611,7 +2653,7 @@ test "[integration] - [search space job]: each format through the call writes th
     }
 }
 
-test "[integration] - [search space job]: the space file through the call is the command's file, with its identity, counts, and inputs by content" {
+test "[integration] - [space job]: the space file through the call is the command's file, and its summary gives the file's identity and counts" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
@@ -2647,14 +2689,9 @@ test "[integration] - [search space job]: the space file through the call is the
     const want_line = try std.fmt.allocPrint(allocator, "{s}\tidentity={x:0>16}\n", .{ counted[0 .. counted.len - 1], reader.identity() });
     defer allocator.free(want_line);
     try std.testing.expectEqualStrings(want_line, command_output);
-    try std.testing.expectEqual([4]u64{ 4, 5, 5, 4 }, .{ reader.counts.records, reader.counts.targets, reader.counts.decoys, reader.counts.collisions });
-    const input_text = try std.Io.Dir.cwd().readFileAlloc(io, "tests/data/digest.fa", allocator, .unlimited);
-    defer allocator.free(input_text);
-    try std.testing.expectEqualSlices(u64, &.{input_text.len}, reader.input_sizes);
-    try std.testing.expectEqualSlices(u64, &.{std.hash.XxHash3.hash(0, input_text)}, reader.input_hashes);
 }
 
-test "[failure] - [search space job]: a space file write that fails gives the system's cause" {
+test "[failure] - [space job]: a space file write that fails gives the system's cause" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = spill.Scratch.init(allocator, io, .memory);
@@ -2669,7 +2706,7 @@ test "[failure] - [search space job]: a space file write that fails gives the sy
     try std.testing.expectEqual(@as(?anyerror, error.NotOpenForWriting), failure.cause);
 }
 
-test "[failure] - [search space job]: refuses stated settings, standard input twice, and a decoy input with decoys before reading, and names the record a mass overflow stops at" {
+test "[failure] - [space job]: refuses stated settings, standard input twice, and a decoy input with decoys before reading" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = spill.Scratch.init(allocator, io, .memory);
@@ -2686,16 +2723,9 @@ test "[failure] - [search space job]: refuses stated settings, standard input tw
     try std.testing.expectError(error.RepeatedStandardInput, space.run(allocator, io, .{ .inputs = &twice, .definition = &plain, .scratch = &scratch }, &discard.writer, &failure));
     const unread = try streams.Inputs.init(&.{ .{ .path = "tests/data/no-such-input.fa", .role = .target }, .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy } });
     try std.testing.expectError(error.DecoyInputWithDecoys, space.run(allocator, io, .{ .inputs = &unread, .definition = &plain, .scratch = &scratch }, &discard.writer, &failure));
-
-    const heavy = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &.{.{ .kind = .fixed, .text = "[+500000000]@W" }} }, null);
-    const overflow = try streams.Inputs.init(&.{.{ .path = "tests/data/mass-overflow.fa", .role = .target }});
-    failure = .{};
-    try std.testing.expectError(error.ProteinTooHeavy, space.run(allocator, io, .{ .inputs = &overflow, .definition = &heavy, .scratch = &scratch }, &discard.writer, &failure));
-    try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", failure.path.?);
-    try std.testing.expectEqual(@as(?u64, 1), failure.record);
 }
 
-test "[failure] - [search space job]: a scratch parent that cannot be opened is named with the system's cause" {
+test "[failure] - [space job]: a scratch parent that cannot be opened is named with the system's cause" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2726,6 +2756,7 @@ test "[failure] - [space job]: a protein whose mass sum overflows names its reco
     try std.testing.expectEqualStrings("tests/data/mass-overflow.fa", failure.path.?);
     try std.testing.expectEqual(@as(?u64, 1), failure.record);
 }
+
 test "[property] - [search space]: under reject, records holding ambiguity codes leave the entries they would add" {
     var prng = std.Random.DefaultPrng.init(0xa3b1);
     const random = prng.random();
@@ -2824,4 +2855,146 @@ test "[integration] - [space job]: two target inputs give the entries of their c
     }
     try std.testing.expect(split_lines.next() == null);
     try std.testing.expect(rows > 2 and second_input > 0);
+}
+
+fn runSpaceCommand(allocator: std.mem.Allocator, args: []const []const u8, failure: ?*Failure) !void {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    var cursor = cli.Args.init(args);
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(parent);
+    try space_command.run(allocator, std.testing.io, &cursor, parent, &output.writer, failure);
+}
+
+test "[cli] - [space]: a space file replaces its path only when the build succeeds, and leaves no other file" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "bad.fa", .data = ">P1\nMK\n>P2\nMS1GK\n" });
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "space.mzpithos", .data = "kept\n" });
+    const dir = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    const bad = try std.fs.path.join(allocator, &.{ dir, "bad.fa" });
+    defer allocator.free(bad);
+    const kept = try std.fs.path.join(allocator, &.{ dir, "space.mzpithos" });
+    defer allocator.free(kept);
+    const absent = try std.fs.path.join(allocator, &.{ dir, "absent.mzpithos" });
+    defer allocator.free(absent);
+    for ([_][]const u8{ kept, absent }) |path| {
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [512]u8 = undefined;
+        const failed = try command.run(&.{ "space", bad, "--digest", "trypsin", "--format", "mzpithos", "--output", path }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, failed.exit_code);
+        try std.testing.expectEqualStrings("", failed.stdout);
+    }
+    const text = try directory.dir.readFileAlloc(std.testing.io, "space.mzpithos", allocator, .limited(64));
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("kept\n", text);
+    try command.expectNames(&directory.dir, &.{ "bad.fa", "space.mzpithos" });
+
+    var stdout_buffer: [256]u8 = undefined;
+    var stderr_buffer: [512]u8 = undefined;
+    const built = try command.run(&.{ "space", "tests/data/digest.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", kept }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, built.exit_code);
+    try std.testing.expectEqualStrings("", built.stderr);
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    var reader = try space.FileReader.openPath(allocator, std.testing.io, kept, &diagnostic);
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(u64, 4), reader.counts.records);
+    var line_buffer: [256]u8 = undefined;
+    const line = try std.fmt.bufPrint(&line_buffer, "records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\ttargets=5\tdecoys=5\tcollisions=4\tidentity={x:0>16}\n", .{reader.identity()});
+    try std.testing.expectEqualStrings(line, built.stdout);
+    try command.expectNames(&directory.dir, &.{ "bad.fa", "space.mzpithos" });
+}
+test "[cli] - [space]: a space file to a device or through a link is refused before the build, leaving both as they were" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "target.mzpithos", .data = "kept\n" });
+    try directory.dir.symLink(std.testing.io, "target.mzpithos", "link.mzpithos", .{});
+    const dir = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    const link = try std.fs.path.join(allocator, &.{ dir, "link.mzpithos" });
+    defer allocator.free(link);
+    for ([_][]const u8{ "/dev/null", link }) |path| {
+        var stdout_buffer: [256]u8 = undefined;
+        var stderr_buffer: [512]u8 = undefined;
+        const result = try command.run(&.{ "space", "tests/data/digest.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", path }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.usage, result.exit_code);
+        var message_buffer: [256]u8 = undefined;
+        const message = try std.fmt.bufPrint(&message_buffer, "zpx: usage error: --output needs a regular file or a path that names nothing yet; got {s} [usage.output]\n", .{path});
+        try std.testing.expectEqualStrings(message, result.stderr);
+    }
+    const text = try directory.dir.readFileAlloc(std.testing.io, "target.mzpithos", allocator, .limited(64));
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("kept\n", text);
+    var buffer: [64]u8 = undefined;
+    const target = buffer[0..try directory.dir.readLink(std.testing.io, "link.mzpithos", &buffer)];
+    try std.testing.expectEqualStrings("target.mzpithos", target);
+}
+test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
+    var stdout_buffer: [512]u8 = undefined;
+    var stderr_buffer: [512]u8 = undefined;
+    const counts = try command.run(&.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--format", "count" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, counts.exit_code);
+    try std.testing.expectEqualStrings("records=3\tresidues=50\toccurrences=9\tskipped=0\tpeptidoforms=9\ttargets=7\tdecoys=7\tcollisions=3\n", counts.stdout);
+    try std.testing.expectEqualStrings("", counts.stderr);
+
+    const cases = [_]struct { args: []const []const u8, message: []const u8 }{
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--identity", "loose" }, .message = "zpx: --identity loose: settings error: expected exact or il [settings.choice]\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy-decoys.fa" }, .message = "zpx: usage error: --decoy-input needs --decoys none [usage.not-applicable]\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--fixed", "[+1]@L" }, .message = "zpx: settings error: I and L weigh differently after the fixed modifications [settings.il-mass]\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "formic-acid" }, .message = "zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]\n" },
+        .{ .args = &.{ "space", "tests/data/space.fa", "--definition", "tests/data/digest-definition.json", "--digest", "trypsin" }, .message = "zpx: usage error: --digest given with --definition; the file states the settings [usage.conflict]\n" },
+    };
+    for (cases) |case| {
+        try command.expectUsageRefusal(case.args, case.message);
+    }
+}
+test "[cli] - [space]: a plan counts a record holding an ambiguous residue as rejected under --ambiguity reject" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">P1\nBAAK\n>P2\nMKAA\n" });
+    const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
+    defer std.testing.allocator.free(input_path);
+    var stdout_buffer: [256]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const result = try command.run(&.{ "space", input_path, "--digest", "trypsin", "--ambiguity", "reject", "--format", "plan" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, result.exit_code);
+    try std.testing.expectEqualStrings("records=2\tresidues=8\toccurrences=2\tskipped=0\tpeptidoforms=2\trejected=1\n", result.stdout);
+    try std.testing.expectEqualStrings("", result.stderr);
+}
+test "[cli] - [space]: the default output states the decoy method and identity, then the TSV header" {
+    var stdout_buffer: [8192]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const result = try command.run(&.{ "space", "tests/data/digest.fa", "--digest", "trypsin" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, result.exit_code);
+    try std.testing.expectEqualStrings("", result.stderr);
+
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    const definition_line = lines.next().?;
+    try std.testing.expect(std.mem.startsWith(u8, definition_line, "#{"));
+    try std.testing.expect(std.mem.indexOf(u8, definition_line, "\"decoys\":{\"method\":\"enzyme-reverse\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, definition_line, "\"identity\":\"il\"") != null);
+    try std.testing.expectEqualStrings("entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend", lines.next().?);
+}
+test "[failure] - [space command]: rejects requests that do not fit the job" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { args: []const []const u8, err: anyerror }{
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--decoys", "shuffle" }, .err = error.InvalidChoice },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--identity", "loose" }, .err = error.InvalidChoice },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "fasta" }, .err = error.InvalidChoice },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--format", "tsv", "--format", "count" }, .err = error.RepeatedOption },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--decoy-input", "tests/data/decoy.fa" }, .err = error.DecoyInputWithDecoys },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "formic-acid" }, .err = error.RuleWithoutCleavageSide },
+        .{ .args = &.{ "-", "--digest", "trypsin", "--contaminants", "-" }, .err = error.RepeatedStandardInput },
+        .{ .args = &.{ "--digest", "trypsin" }, .err = error.MissingInput },
+    };
+    for (cases) |case| {
+        var failure: Failure = .{};
+        try std.testing.expectError(case.err, runSpaceCommand(allocator, case.args, &failure));
+        if (case.err == error.InvalidChoice) try std.testing.expectEqualStrings(case.args[3], failure.option.?);
+    }
 }

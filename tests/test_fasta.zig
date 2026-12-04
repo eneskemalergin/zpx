@@ -5,7 +5,9 @@ const std = @import("std");
 
 const fasta = @import("zpx").fasta;
 const streams = @import("zpx").streams;
+const cli = @import("main").cli;
 const fuzz = @import("fuzz");
+const command = @import("command");
 
 // --- Tests ---
 
@@ -172,7 +174,7 @@ test "[failure] - [protein reader]: refuses a DEL byte in an identifier at the b
     try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 3, .byte = 0x7f }, reader.failedAt().?);
 }
 
-test "[failure] - [protein reader]: a control byte anywhere in a long description is found where it is" {
+test "[failure] - [protein reader]: a control byte anywhere in a long description is found where it is, and a long description without one reads whole" {
     var text: [90]u8 = undefined;
     for ([_]u8{ 0x01, 0x1f, 0x7f }) |byte| {
         for (0..80) |position| {
@@ -219,7 +221,7 @@ test "[edge] - [protein reader]: returns no records for empty input" {
     try std.testing.expect((try fasta_reader.next()) == null);
 }
 
-test "[property] - [protein reader]: random line layouts read like a direct parse" {
+test "[property] - [protein reader]: random line layouts read back as the generated sequence" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xfa57a);
     const random = prng.random();
@@ -439,7 +441,7 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
     }
 }
 
-test "[edge] - [protein reader]: lenient logging keeps the first 100 issues and counts all 150" {
+test "[edge] - [protein reader]: lenient logging keeps the first IssueLog.CAPACITY issues and counts all 150" {
     var log: fasta.IssueLog = .{};
     var input = std.Io.Reader.fixed(">a\n" ++ "*" ** 150 ++ "\n");
     var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .{ .lenient = &log });
@@ -449,7 +451,7 @@ test "[edge] - [protein reader]: lenient logging keeps the first 100 issues and 
     try std.testing.expectEqual(@as(usize, 150), log.total());
     try std.testing.expectEqual(@as(usize, fasta.IssueLog.CAPACITY), log.len);
     try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 0, .line = 2, .column = 1, .byte = '*' }, log.first[0]);
-    try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 0, .line = 2, .column = 100, .byte = '*' }, log.first[fasta.IssueLog.CAPACITY - 1]);
+    try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 0, .line = 2, .column = fasta.IssueLog.CAPACITY, .byte = '*' }, log.first[fasta.IssueLog.CAPACITY - 1]);
 }
 
 fn readPathWithAllocator(allocator: std.mem.Allocator, path: []const u8) !void {
@@ -586,7 +588,6 @@ test "[edge] - [protein reader]: preserves long headers across buffers and subse
                     try std.testing.expectEqualStrings(expected.sequence, record.sequence);
                 }
                 try std.testing.expect((try fasta_reader.next()) == null);
-                try std.testing.expect((try fasta_reader.next()) == null);
             }
         }
     }
@@ -601,7 +602,7 @@ test "[property] - [protein reader]: accepts exactly the alphabet, in either cas
         var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
         defer reader.deinit();
         const upper = std.ascii.toUpper(byte);
-        if (fasta.ALL.contains(upper)) {
+        if (upper >= 'A' and upper <= 'Z') {
             const record = (try reader.next()) orelse return error.MissingRecord;
             try std.testing.expectEqualStrings(&.{ 'A', upper, 'A' }, record.sequence);
         } else {
@@ -675,5 +676,42 @@ fn readEverything(allocator: std.mem.Allocator, source: *std.Io.Reader, log: ?*f
         } orelse return outcome;
         for (record.sequence) |byte| try std.testing.expect(byte >= 'A' and byte <= 'Z');
         try outcome.records.print(allocator, "{d}@{d}:{s}{d}:{s}{d}:{s}", .{ record.number, record.offset, record.identifier, record.description.len, record.description, record.sequence.len, record.sequence });
+    }
+}
+
+test "[cli] - [protein reader]: names each input error with its line and column, and a missing input with its path" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = "" });
+    const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
+    defer std.testing.allocator.free(input_path);
+
+    const cases = [_]struct { input: []const u8, line: []const u8 }{
+        .{ .input = "\n \tAC\n", .line = ":2:3: input error: sequence before the first header [input.sequence-before-header]\n" },
+        .{ .input = ">id\r\n \tAc* \r\n", .line = ":2:5: input error: byte '*' is not a residue, in record 1 (id) [input.sequence-byte]\n" },
+        .{ .input = ">bad\x7f\nA\n", .line = ":1:5: input error: identifier byte 0x7f, in record 1 (bad\\x7f) [input.identifier-byte]\n" },
+        .{ .input = "\n> \t\n", .line = ":2:4: input error: record 1 has an empty identifier [input.empty-identifier]\n" },
+        .{ .input = ">first\r\nAK\r\n>next\r\nAT\x00\r\n", .line = ":4:3: input error: byte 0x00 is not a residue, in record 2 (next) [input.sequence-byte]\n" },
+        .{ .input = ">id\nA\xc3", .line = ":2:2: input error: byte 0xc3 is not a residue, in record 1 (id) [input.sequence-byte]\n" },
+    };
+    var stdout_buffer: [256]u8 = undefined;
+    var stderr_buffer: [1024]u8 = undefined;
+    var expected_buffer: [1024]u8 = undefined;
+    for (cases) |case| {
+        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = case.input });
+        const result = try command.run(&.{ "digest", input_path, "--digest", "trypsin", "--format", "count" }, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        const expected = try std.fmt.bufPrint(&expected_buffer, "zpx: {s}{s}", .{ input_path, case.line });
+        try std.testing.expectEqualStrings(expected, result.stderr);
+    }
+
+    try directory.dir.deleteFile(std.testing.io, "input.fa");
+    for ([_][]const []const u8{ &.{ "digest", input_path, "--digest", "trypsin" }, &.{ "rules", "--explain", "--rule-file", input_path } }) |args| {
+        const result = try command.run(args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        const expected = try std.fmt.bufPrint(&expected_buffer, "zpx: {s}: system error: cannot open: no such file [system.open]\n", .{input_path});
+        try std.testing.expectEqualStrings(expected, result.stderr);
     }
 }

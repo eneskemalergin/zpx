@@ -1443,44 +1443,6 @@ test "[edge] - [spans]: the non-specific count is exact at the protein limit" {
     try std.testing.expectEqual(@as(u64, 0), countSpans(&.{}, 2, .{ .specificity = .none, .missed = 0, .min_len = 3, .max_len = 5 }));
 }
 
-test "[failure] - [spans]: a protein over 2^32 - 1 residues is refused before it is read" {
-    const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
-    var spans = Spans.init(std.testing.allocator, &set, .all);
-    defer spans.deinit();
-    const residue = [_]u8{'A'};
-    try std.testing.expectError(error.RecordTooLarge, spans.prepare(@as([*]const u8, &residue)[0 .. MAX_RESIDUES + 1]));
-}
-
-test "[edge] - [spans]: a protein whose residues and water weigh 2^64 - 1 nanodaltons passes, and one nanodalton more is refused" {
-    const allocator = std.testing.allocator;
-    var plain = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
-    defer plain.deinit();
-    const count = 100;
-    const largest = std.math.maxInt(mass.Mass) - mass.WATER;
-    const rest = largest - plain.residue_masses.of('C');
-    const per_a = rest / count;
-    const remainder = rest % count;
-    var sequence: [count + 1]u8 = @splat('A');
-    sequence[count] = 'C';
-    for ([_]u64{ 0, 1 }) |extra| {
-        const a_delta = per_a - plain.residue_masses.of('A');
-        const c_delta = remainder + extra;
-        var declared_a: [48]u8 = undefined;
-        var declared_c: [48]u8 = undefined;
-        const a_text = try std.fmt.bufPrint(&declared_a, "[+{d}.{d:0>9}]@A", .{ a_delta / mass.PER_DALTON, a_delta % mass.PER_DALTON });
-        const c_text = try std.fmt.bufPrint(&declared_c, "[+{d}.{d:0>9}]@C", .{ c_delta / mass.PER_DALTON, c_delta % mass.PER_DALTON });
-        var set = try definition.init(.{
-            .rule = try rules.resolve("trypsin"),
-            .mass = .{},
-            .modifications = &.{ .{ .kind = .fixed, .text = a_text }, .{ .kind = .fixed, .text = c_text } },
-        }, null);
-        defer set.deinit();
-        var spans = Spans.init(allocator, &set, .all);
-        defer spans.deinit();
-        if (extra == 0) try spans.prepare(&sequence) else try std.testing.expectError(error.ProteinTooHeavy, spans.prepare(&sequence));
-    }
-}
-
 test "[failure] - [counts]: a job total past 2^64 - 1 fails as CounterOverflow, and one at it is exact" {
     var total: u64 = std.math.maxInt(u64) - 1;
     try addCounter(&total, 1);

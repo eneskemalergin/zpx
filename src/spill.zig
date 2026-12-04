@@ -2045,12 +2045,13 @@ test "[property] - [radix sort]: radixSpread sorts as a stable comparison sort d
     }
 }
 
-test "[unit] - [introsort]: sorts any input, duplicates and runs included" {
-    const Order = struct {
-        fn lessThan(_: @This(), a: *const u32, b: *const u32) bool {
-            return a.* < b.*;
-        }
-    };
+const AscendingU32 = struct {
+    fn lessThan(_: @This(), a: *const u32, b: *const u32) bool {
+        return a.* < b.*;
+    }
+};
+
+test "[property] - [introsort]: sorts any input, duplicates and runs included" {
     var prng = std.Random.DefaultPrng.init(0x5017);
     const random = prng.random();
     var values: [3000]u32 = undefined;
@@ -2066,15 +2067,19 @@ test "[unit] - [introsort]: sorts any input, duplicates and runs included" {
         };
         @memcpy(expected[0..len], values[0..len]);
         std.sort.pdq(u32, expected[0..len], {}, std.sort.asc(u32));
-        introsort(u32, values[0..len], Order{});
+        introsort(u32, values[0..len], AscendingU32{});
         try std.testing.expectEqualSlices(u32, expected[0..len], values[0..len]);
     }
-    for (values[0..64], 0..) |*value, index| value.* = @intCast(64 - index);
-    introsortDepth(u32, values[0..64], Order{}, 0);
-    for (values[0..64], 1..) |value, want| try std.testing.expectEqual(@as(u32, @intCast(want)), value);
 }
 
-test "[failure] - [spill]: a sort and a spool in memory failing at any allocation free what they made" {
+test "[edge] - [introsort]: with its depth budget spent, still sorts a reversed run" {
+    var values: [64]u32 = undefined;
+    for (&values, 0..) |*value, index| value.* = @intCast(64 - index);
+    introsortDepth(u32, &values, AscendingU32{}, 0);
+    for (values, 1..) |value, want| try std.testing.expectEqual(@as(u32, @intCast(want)), value);
+}
+
+test "[failure] - [sorter]: a sort and a spool in memory failing at any allocation free what they made" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sortInMemory, .{});
 }
 
@@ -2082,7 +2087,7 @@ fn upToZero(key: []const u8) usize {
     return std.mem.indexOfScalar(u8, key, 0) orelse key.len;
 }
 
-test "[property] - [spill]: records come out by key, then value, at every buffer size and fan-in, on disk and in memory, and read twice alike" {
+test "[property] - [sorter]: records come out by key, then value, at every buffer size and fan-in, on disk and in memory, and read twice alike" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2141,7 +2146,7 @@ test "[property] - [spill]: records come out by key, then value, at every buffer
     }
 }
 
-test "[unit] - [spill]: a buffer past the small sort, its last record a key that ends where a tied run's next word starts, sorts by key" {
+test "[edge] - [sorter]: a buffer past the small sort, its last record a key that ends where a tied run's next word starts, sorts by key" {
     const allocator = std.testing.allocator;
     var scratch = Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
@@ -2165,7 +2170,7 @@ test "[unit] - [spill]: a buffer past the small sort, its last record a key that
     try std.testing.expectEqual(Sorter.SMALL_SORT, seen);
 }
 
-test "[property] - [spill]: pairs come out by key, equal keys in the order added, at every chunk size and fan-in, on disk and in memory" {
+test "[property] - [pair sorter]: pairs come out by key, equal keys in the order added, at every chunk size and fan-in, on disk and in memory, and the buffer within its capacity" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2208,7 +2213,7 @@ test "[property] - [spill]: pairs come out by key, equal keys in the order added
     }
 }
 
-test "[unit] - [spill]: pairs that fit one chunk make no directory, and spilled pairs remove theirs" {
+test "[unit] - [pair sorter]: pairs that fit one chunk make no directory, and spilled pairs remove theirs" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2226,6 +2231,7 @@ test "[unit] - [spill]: pairs that fit one chunk make no directory, and spilled 
         try std.testing.expectEqual(@as(u64, 1), (try reader.next()).?.key);
         try std.testing.expect(scratch.dir == null);
     }
+    var name: @FieldType(Scratch, "name") = undefined;
     {
         var scratch = Scratch.init(allocator, io, .{ .disk = parent });
         defer scratch.deinit();
@@ -2233,21 +2239,17 @@ test "[unit] - [spill]: pairs that fit one chunk make no directory, and spilled 
         defer sorter.deinit();
         sorter.capacity = 10;
         for (0..100) |index| try sorter.add(.{ .key = 100 - index, .value = index });
-        var count: usize = 0;
         {
             var reader = try sorter.finish();
             defer reader.deinit();
+            var count: usize = 0;
             while (try reader.next()) |_| count += 1;
+            try std.testing.expectEqual(@as(usize, 100), count);
         }
-        try std.testing.expectEqual(@as(usize, 100), count);
         try std.testing.expect(scratch.dir != null and scratch.written == 100 * @sizeOf(Pair));
-        const name = scratch.name;
-        sorter.deinit();
-        sorter = .init(allocator, &scratch);
-        scratch.deinit();
-        scratch = .init(allocator, io, .memory);
-        try std.testing.expectError(error.FileNotFound, directory.dir.openDir(io, &name, .{}));
+        name = scratch.name;
     }
+    try std.testing.expectError(error.FileNotFound, directory.dir.openDir(io, &name, .{}));
 }
 
 fn pairsInMemory(allocator: std.mem.Allocator) !void {
@@ -2263,11 +2265,11 @@ fn pairsInMemory(allocator: std.mem.Allocator) !void {
     while (try reader.next()) |_| {}
 }
 
-test "[failure] - [spill]: a pair sort in memory failing at any allocation frees what it made" {
+test "[failure] - [pair sorter]: a pair sort in memory failing at any allocation frees what it made" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, pairsInMemory, .{});
 }
 
-test "[property] - [spill]: a spool reads back its records in order, twice and from any record's offset, on disk and in memory" {
+test "[property] - [spool]: a spool reads back its records in order, twice and from any record's offset, on disk and in memory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2309,9 +2311,8 @@ test "[property] - [spill]: a spool reads back its records in order, twice and f
             }
             try std.testing.expectEqual(null, try reader.next());
         }
-        for (0..50) |_| {
-            const first = random.uintLessThan(usize, records.len);
-            var reader = try spool.reader(offsets[first], &buffer);
+        for (offsets, 0..) |offset, first| {
+            var reader = try spool.reader(offset, &buffer);
             defer reader.deinit();
             for (records[first..@min(first + 3, records.len)]) |record| {
                 const found = (try reader.next()).?;
@@ -2326,7 +2327,7 @@ test "[property] - [spill]: a spool reads back its records in order, twice and f
     };
 }
 
-test "[property] - [spill]: a log reads back its bytes whole, written in pieces or past its buffer, on disk and in memory" {
+test "[property] - [log]: a log reads back its bytes whole, written in pieces or past its buffer, on disk and in memory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2366,7 +2367,7 @@ test "[property] - [spill]: a log reads back its bytes whole, written in pieces 
     };
 }
 
-test "[property] - [spill]: a log's reader reads its bytes from any offset, kept in its buffer or spilled, on disk and in memory" {
+test "[property] - [log reader]: a log's reader reads its bytes from any offset, kept in its buffer or spilled, on disk and in memory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2393,8 +2394,7 @@ test "[property] - [spill]: a log's reader reads its bytes from any offset, kept
             var buffer: [128]u8 = undefined;
             var reader = try log.reader(&buffer);
             defer reader.deinit();
-            for (0..50) |_| {
-                const offset = random.uintAtMost(usize, bytes.len);
+            for (0..bytes.len + 1) |offset| {
                 try reader.seekTo(offset);
                 try std.testing.expectEqual(@as(u64, offset), reader.logicalPos());
                 const want = @min(bytes.len - offset, 300);
@@ -2406,7 +2406,7 @@ test "[property] - [spill]: a log's reader reads its bytes from any offset, kept
     }
 }
 
-test "[property] - [spill]: regions read back their bytes whole, filled in any order in pieces or past their buffers, on disk and in memory" {
+test "[property] - [regions]: regions read back their bytes whole, filled in any order in pieces or past their buffers, on disk and in memory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2456,7 +2456,7 @@ test "[property] - [spill]: regions read back their bytes whole, filled in any o
     };
 }
 
-test "[unit] - [spill]: regions given more bytes than their size fail at finish, their neighbours intact" {
+test "[failure] - [regions]: regions given more bytes than their size fail at finish, their neighbours intact" {
     const allocator = std.testing.allocator;
     const sizes = [_]u64{ 10, 100, 100 };
     for (0..sizes.len) |over| for ([_]bool{ false, true }) |whole| {
@@ -2489,7 +2489,7 @@ test "[unit] - [spill]: regions given more bytes than their size fail at finish,
     };
 }
 
-test "[unit] - [spill]: 256 spools written in turn each read back their own records, holding only their write buffers on disk" {
+test "[unit] - [spool]: 256 spools written in turn each read back their own records, and memory stays flat as later records are added" {
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
@@ -2530,7 +2530,7 @@ test "[unit] - [spill]: 256 spools written in turn each read back their own reco
     }
 }
 
-test "[unit] - [spill]: groups hand out the records of one compared key, passing over a group left unread" {
+test "[edge] - [groups]: hand out the records of one compared key, passing over a group left partly read" {
     const allocator = std.testing.allocator;
     var scratch = Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
@@ -2562,7 +2562,7 @@ test "[unit] - [spill]: groups hand out the records of one compared key, passing
     try std.testing.expect(!try groups.nextGroup());
 }
 
-test "[edge] - [spill]: a length past 32 bits is refused whether its bytes are buffered or not" {
+test "[edge] - [record length]: reads lengths up to 32 bits and refuses longer ones, buffered or not" {
     const cases = [_]struct { bytes: [5]u8, value: ?u32 }{
         .{ .bytes = .{ 0xff, 0xff, 0xff, 0xff, 0x0f }, .value = std.math.maxInt(u32) },
         .{ .bytes = .{ 0xff, 0xff, 0xff, 0xff, 0x10 }, .value = null },
@@ -2580,7 +2580,7 @@ test "[edge] - [spill]: a length past 32 bits is refused whether its bytes are b
     };
 }
 
-test "[unit] - [spill]: records that fit one buffer make no directory, and a spilled sort removes its directory" {
+test "[unit] - [sorter]: records that fit one buffer make no directory, and a spilled sort removes its directory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2588,38 +2588,47 @@ test "[unit] - [spill]: records that fit one buffer make no directory, and a spi
     const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(parent);
 
-    var scratch = Scratch.init(allocator, io, .{ .disk = parent });
-    var sorter = Sorter.init(allocator, &scratch);
-    for (0..100) |index| {
-        var key: [8]u8 = undefined;
-        std.mem.writeInt(u64, &key, 99 - index, .big);
-        try sorter.add(&.{&key}, &.{});
-    }
-    var sorted = try sorter.finish();
-    var reader = try sorted.reader();
-    var previous: u64 = 0;
-    while (try reader.next()) |found| {
-        const key = std.mem.readInt(u64, found.key[0..8], .big);
-        try std.testing.expect(key >= previous);
-        previous = key;
-    }
-    reader.deinit();
-    sorted.deinit();
-    try std.testing.expectEqual(null, scratch.dir);
-    try std.testing.expectEqual(0, scratch.written);
+    var name: @FieldType(Scratch, "name") = undefined;
+    {
+        var scratch = Scratch.init(allocator, io, .{ .disk = parent });
+        defer scratch.deinit();
+        var sorter = Sorter.init(allocator, &scratch);
+        defer sorter.deinit();
+        for (0..100) |index| {
+            var key: [8]u8 = undefined;
+            std.mem.writeInt(u64, &key, 99 - index, .big);
+            try sorter.add(&.{&key}, &.{});
+        }
+        {
+            var sorted = try sorter.finish();
+            defer sorted.deinit();
+            var reader = try sorted.reader();
+            defer reader.deinit();
+            var previous: u64 = 0;
+            var count: usize = 0;
+            while (try reader.next()) |found| : (count += 1) {
+                const key = std.mem.readInt(u64, found.key[0..8], .big);
+                try std.testing.expect(key >= previous);
+                previous = key;
+            }
+            try std.testing.expectEqual(@as(usize, 100), count);
+        }
+        try std.testing.expectEqual(null, scratch.dir);
+        try std.testing.expectEqual(0, scratch.written);
 
-    sorter.capacity = 1;
-    for (0..10) |_| try sorter.add(&.{"key"}, &.{"value"});
-    var spilled = try sorter.finish();
-    try std.testing.expect(scratch.written > 0);
-    spilled.deinit();
-    const name = scratch.name;
-    sorter.deinit();
-    scratch.deinit();
+        sorter.capacity = 1;
+        for (0..10) |_| try sorter.add(&.{"key"}, &.{"value"});
+        {
+            var spilled = try sorter.finish();
+            defer spilled.deinit();
+            try std.testing.expect(scratch.written > 0);
+        }
+        name = scratch.name;
+    }
     try std.testing.expectError(error.FileNotFound, directory.dir.openDir(io, &name, .{}));
 }
 
-test "[failure] - [spill]: an unusable scratch parent fails with its path and cause" {
+test "[failure] - [scratch]: an unusable scratch parent fails with its path and cause" {
     var scratch = Scratch.init(std.testing.allocator, std.testing.io, .{ .disk = "/nonexistent/zpx-scratch-parent" });
     defer scratch.deinit();
     var sorter = Sorter.init(std.testing.allocator, &scratch);
@@ -2634,7 +2643,7 @@ test "[failure] - [spill]: an unusable scratch parent fails with its path and ca
     try std.testing.expectEqual(error.FileNotFound, failure.cause.?);
 }
 
-test "[failure] - [spill]: a failure names the scratch directory it made, after the scratch is gone" {
+test "[failure] - [scratch]: a failure names the scratch directory it made, after the scratch is gone" {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{ .iterate = true });
     defer directory.cleanup();
@@ -2709,25 +2718,31 @@ const TallyCheck = struct {
     seen: *std.StringHashMap(void),
     calls: *std.AutoHashMap(u64, usize),
     call: usize = 0,
+    ok: bool = true,
 
     fn visit(self: *TallyCheck, entries: []const Tally(OrderState, firstTwoHash).Entry, keys: []const u8, whole: bool) Error!void {
-        std.debug.assert(whole);
+        self.ok = self.ok and whole;
         self.call += 1;
         for (entries) |entry| {
             const key = entry.key(keys);
-            std.debug.assert(entry.hash == entries[0].hash);
-            const want = self.expected.get(key) orelse @panic("a key never added");
-            std.debug.assert(entry.state.ordered and entry.state.first == want.first and entry.state.last == want.last and entry.state.count == want.count);
-            std.debug.assert(entry.hash == firstTwoHash(key));
+            self.ok = self.ok and entry.hash == entries[0].hash;
+            const want = self.expected.get(key) orelse {
+                self.ok = false;
+                continue;
+            };
+            self.ok = self.ok and entry.state.ordered and entry.state.first == want.first and entry.state.last == want.last and entry.state.count == want.count;
+            self.ok = self.ok and entry.hash == firstTwoHash(key);
             const got = try self.calls.getOrPut(entry.hash);
-            if (got.found_existing) std.debug.assert(got.value_ptr.* == self.call) else got.value_ptr.* = self.call;
+            if (got.found_existing) {
+                self.ok = self.ok and got.value_ptr.* == self.call;
+            } else got.value_ptr.* = self.call;
             const fresh = try self.seen.getOrPut(self.expected.getKey(key).?);
-            std.debug.assert(!fresh.found_existing);
+            self.ok = self.ok and !fresh.found_existing;
         }
     }
 };
 
-test "[property] - [spill]: a tally merges each key's states in the order added, at every budget, on disk and in memory, handing out keys of one hash together" {
+test "[property] - [tally]: a tally merges each key's states in the order added, at every budget, on disk and in memory, handing out keys of one hash together" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2785,8 +2800,10 @@ test "[property] - [spill]: a tally merges each key's states in the order added,
                 defer calls.deinit();
                 var check = TallyCheck{ .expected = &expected, .seen = &seen, .calls = &calls };
                 try tally.finish(&check, TallyCheck.visit);
+                try std.testing.expect(check.ok);
                 try std.testing.expectEqual(expected.count(), seen.count());
-                if (2 * key_bytes.items.len + 128 * key_ends.items.len < budget) try std.testing.expect(tally.top == null);
+                const estimate = 2 * key_bytes.items.len + 128 * key_ends.items.len;
+                if (estimate < budget) try std.testing.expect(tally.top == null);
                 if (budget == 1 << 14 and round > 0) try std.testing.expect(tally.splits > 0);
             }
         }
@@ -2802,23 +2819,27 @@ const ExactCheck = struct {
     expected: *std.AutoHashMap(u32, TallyCheck.Expected),
     seen: *std.AutoHashMap(u32, void),
     calls: usize = 0,
+    ok: bool = true,
 
     fn visit(self: *ExactCheck, entries: []const Tally(OrderState, constantHash).Entry, keys: []const u8, whole: bool) Error!void {
-        std.debug.assert(!whole);
+        self.ok = self.ok and !whole;
         self.calls += 1;
         for (entries) |entry| {
             const key = entry.key(keys);
-            std.debug.assert(entry.hash == constantHash(key));
+            self.ok = self.ok and entry.hash == constantHash(key);
             const id = std.mem.readInt(u32, key[0..4], .big);
-            const want = self.expected.get(id) orelse @panic("a key never added");
-            std.debug.assert(entry.state.ordered and entry.state.first == want.first and entry.state.last == want.last and entry.state.count == want.count);
+            const want = self.expected.get(id) orelse {
+                self.ok = false;
+                continue;
+            };
+            self.ok = self.ok and entry.state.ordered and entry.state.first == want.first and entry.state.last == want.last and entry.state.count == want.count;
             const fresh = try self.seen.getOrPut(id);
-            std.debug.assert(!fresh.found_existing);
+            self.ok = self.ok and !fresh.found_existing;
         }
     }
 };
 
-test "[property] - [spill]: a tally whose keys all share one full hash hands out each key once, in parts that are not whole, merged as a naive tally merges" {
+test "[property] - [tally]: a tally whose keys all share one full hash hands out each key once, in parts that are not whole, merged as a naive tally merges" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2850,6 +2871,7 @@ test "[property] - [spill]: a tally whose keys all share one full hash hands out
         defer seen.deinit();
         var check = ExactCheck{ .expected = &expected, .seen = &seen };
         try tally.finish(&check, ExactCheck.visit);
+        try std.testing.expect(check.ok);
         try std.testing.expectEqual(expected.count(), seen.count());
         try std.testing.expect(tally.splits > 0);
         try std.testing.expect(check.calls > 1);

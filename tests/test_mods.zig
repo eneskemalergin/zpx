@@ -1,6 +1,8 @@
 //! Tests modified digestion end to end through `digest.run`: the forms and count formats against an
-//! enumeration written from the declarations alone (`oracle.zig`), the definition file's
-//! modification fields, and one run of `zpx digest` that matches the library call and a reviewed golden.
+//! enumeration written from hand-stated declarations (`oracle.zig`), the definition file's
+//! modification fields, and one run of `zpx digest` that matches the library call and a reviewed
+//! golden. It also holds the public modification API: declarations, plans, placements, counts,
+//! peptidoform rendering, and the Unimod table.
 
 const std = @import("std");
 
@@ -8,12 +10,17 @@ const mods = @import("zpx").mods;
 const cli = @import("main").cli;
 const definition = @import("zpx").definition;
 const digest = @import("zpx").digest;
+const fasta = @import("zpx").fasta;
 const fuzz = @import("fuzz");
+const command = @import("command");
 const Failure = @import("zpx").failure.Failure;
 const mass = @import("zpx").mass;
 const digest_command = @import("main").digest_command;
+const mods_command = @import("main").mods_command;
 const oracle = @import("oracle");
 const rules = @import("zpx").rules;
+const space = @import("zpx").space;
+const spill = @import("zpx").spill;
 
 fn rowsOf(output: []const u8) []const u8 {
     if (output.len == 0 or output[0] != '#') return output;
@@ -36,6 +43,13 @@ fn digestJob(allocator: std.mem.Allocator, input: []const u8, set: *const defini
     return output.toOwnedSlice();
 }
 
+fn addText(built: *space.Space, allocator: std.mem.Allocator, text: []const u8, role: fasta.Role) !void {
+    var source = std.Io.Reader.fixed(text);
+    var reader = fasta.Reader.init(allocator, &source, 0, .strict);
+    defer reader.deinit();
+    try built.add(&reader, role);
+}
+
 const Recorder = struct {
     allocator: std.mem.Allocator,
     base: mass.Mass,
@@ -50,49 +64,68 @@ const Recorder = struct {
     }
 };
 
+const Row = struct { kind: mods.Kind, source: []const u8, declaration: oracle.Declaration };
+
+const PLACEMENT_POOL = [_]Row{
+    .{ .kind = .variable, .source = "[Oxidation]@M", .declaration = .{ .text = "Oxidation", .delta = 15_994_914_619, .sites = &.{.{ .residue = 'M', .position = .anywhere }} } },
+    .{ .kind = .variable, .source = "[Phospho]@S,T,Y^2", .declaration = .{ .text = "Phospho", .delta = 79_966_330_887, .sites = &.{ .{ .residue = 'S', .position = .anywhere }, .{ .residue = 'T', .position = .anywhere }, .{ .residue = 'Y', .position = .anywhere } }, .cap = 2 } },
+    .{ .kind = .variable, .source = "[Acetyl]@Protein-N-term,K", .declaration = .{ .text = "Acetyl", .delta = 42_010_564_683, .sites = &.{ .{ .position = .protein_n_term }, .{ .residue = 'K', .position = .anywhere } } } },
+    .{ .kind = .variable, .source = "[Gln->pyro-Glu]@N-term:Q", .declaration = .{ .text = "Gln->pyro-Glu", .delta = -17_026_549_100, .sites = &.{.{ .residue = 'Q', .position = .n_term }} } },
+    .{ .kind = .variable, .source = "[Deamidated]@N,Q^1", .declaration = .{ .text = "Deamidated", .delta = 984_015_583, .sites = &.{ .{ .residue = 'N', .position = .anywhere }, .{ .residue = 'Q', .position = .anywhere } }, .cap = 1 } },
+    .{ .kind = .variable, .source = "[Amidated]@C-term", .declaration = .{ .text = "Amidated", .delta = -984_015_583, .sites = &.{.{ .position = .c_term }} } },
+    .{ .kind = .variable, .source = "[Methyl]@Protein-C-term:K,C-term,E", .declaration = .{ .text = "Methyl", .delta = 14_015_650_064, .sites = &.{ .{ .residue = 'K', .position = .protein_c_term }, .{ .position = .c_term }, .{ .residue = 'E', .position = .anywhere } } } },
+    .{ .kind = .variable, .source = "[Formyl]@K,S", .declaration = .{ .text = "Formyl", .delta = 27_994_914_619, .sites = &.{ .{ .residue = 'K', .position = .anywhere }, .{ .residue = 'S', .position = .anywhere } } } },
+    .{ .kind = .variable, .source = "[Methylthio]@C", .declaration = .{ .text = "Methylthio", .delta = 45_987_721_237, .sites = &.{.{ .residue = 'C', .position = .anywhere }} } },
+    .{ .kind = .variable, .source = "[Propionyl]@N-term", .declaration = .{ .text = "Propionyl", .delta = 56_026_214_747, .sites = &.{.{ .position = .n_term }} } },
+    .{ .kind = .fixed, .source = "[Carbamidomethyl]@C", .declaration = .{ .text = "Carbamidomethyl", .delta = 57_021_463_719, .sites = &.{.{ .residue = 'C', .position = .anywhere }} } },
+    .{ .kind = .fixed, .source = "[TMT6plex]@N-term", .declaration = .{ .text = "TMT6plex", .delta = 229_162_932_120, .sites = &.{.{ .position = .n_term }} } },
+    .{ .kind = .fixed, .source = "[Formula:H-1N-1O]@Protein-C-term", .declaration = .{ .text = "Formula:H-1N-1O", .delta = 984_015_583, .sites = &.{.{ .position = .protein_c_term }} } },
+    .{ .kind = .fixed, .source = "[Dimethyl]@C-term:R", .declaration = .{ .text = "Dimethyl", .delta = 28_031_300_128, .sites = &.{.{ .residue = 'R', .position = .c_term }} } },
+};
+
+const DIGEST_POOL = [_]Row{
+    .{ .kind = .variable, .source = "[Oxidation]@M", .declaration = .{ .text = "Oxidation", .delta = 15_994_914_619, .sites = &.{.{ .residue = 'M', .position = .anywhere }} } },
+    .{ .kind = .variable, .source = "[Phospho]@S,T,Y^2", .declaration = .{ .text = "Phospho", .delta = 79_966_330_887, .sites = &.{ .{ .residue = 'S', .position = .anywhere }, .{ .residue = 'T', .position = .anywhere }, .{ .residue = 'Y', .position = .anywhere } }, .cap = 2 } },
+    .{ .kind = .variable, .source = "[Acetyl]@Protein-N-term", .declaration = .{ .text = "Acetyl", .delta = 42_010_564_683, .sites = &.{.{ .position = .protein_n_term }} } },
+    .{ .kind = .variable, .source = "[Gln->pyro-Glu]@N-term:Q", .declaration = .{ .text = "Gln->pyro-Glu", .delta = -17_026_549_100, .sites = &.{.{ .residue = 'Q', .position = .n_term }} } },
+    .{ .kind = .variable, .source = "[Deamidated]@N,Q^1", .declaration = .{ .text = "Deamidated", .delta = 984_015_583, .sites = &.{ .{ .residue = 'N', .position = .anywhere }, .{ .residue = 'Q', .position = .anywhere } }, .cap = 1 } },
+    .{ .kind = .variable, .source = "[Amidated]@Protein-C-term", .declaration = .{ .text = "Amidated", .delta = -984_015_583, .sites = &.{.{ .position = .protein_c_term }} } },
+    .{ .kind = .variable, .source = "[Formyl]@K,S", .declaration = .{ .text = "Formyl", .delta = 27_994_914_619, .sites = &.{ .{ .residue = 'K', .position = .anywhere }, .{ .residue = 'S', .position = .anywhere } } } },
+    .{ .kind = .variable, .source = "[Propionyl]@K", .declaration = .{ .text = "Propionyl", .delta = 56_026_214_747, .sites = &.{.{ .residue = 'K', .position = .anywhere }} } },
+    .{ .kind = .variable, .source = "[-150]@C-term", .declaration = .{ .text = "-150", .delta = -150_000_000_000, .sites = &.{.{ .position = .c_term }} } },
+    .{ .kind = .fixed, .source = "[Carbamidomethyl]@C", .declaration = .{ .text = "Carbamidomethyl", .delta = 57_021_463_719, .sites = &.{.{ .residue = 'C', .position = .anywhere }} } },
+    .{ .kind = .fixed, .source = "[TMT6plex]@K,N-term", .declaration = .{ .text = "TMT6plex", .delta = 229_162_932_120, .sites = &.{ .{ .residue = 'K', .position = .anywhere }, .{ .position = .n_term } } } },
+    .{ .kind = .fixed, .source = "[Formula:C2H2O]@Protein-N-term:M", .declaration = .{ .text = "Formula:C2H2O", .delta = 42_010_564_683, .sites = &.{.{ .residue = 'M', .position = .protein_n_term }} } },
+    .{ .kind = .fixed, .source = "[Dimethyl]@N-term:Q,C-term,C-term:R", .declaration = .{ .text = "Dimethyl", .delta = 28_031_300_128, .sites = &.{ .{ .residue = 'Q', .position = .n_term }, .{ .position = .c_term }, .{ .residue = 'R', .position = .c_term } } } },
+};
+
 // --- Tests ---
 
-test "[property] - [placements]: forms, placements, their order, masses, and counts equal a per-slot enumeration" {
+test "[property] - [placements]: forms, placements, masses, and counts equal a per-slot enumeration, and prefix counts check plans that keep their mass" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const pool = [_]struct { mods.Kind, []const u8 }{
-        .{ .variable, "[Oxidation]@M" },
-        .{ .variable, "[Phospho]@S,T,Y^2" },
-        .{ .variable, "[Acetyl]@Protein-N-term,K" },
-        .{ .variable, "[Gln->pyro-Glu]@N-term:Q" },
-        .{ .variable, "[Deamidated]@N,Q^1" },
-        .{ .variable, "[Amidated]@C-term" },
-        .{ .variable, "[Methyl]@Protein-C-term:K,C-term,E" },
-        .{ .variable, "[Formyl]@K,S" },
-        .{ .variable, "[Methylthio]@C" },
-        .{ .variable, "[Propionyl]@N-term" },
-        .{ .fixed, "[Carbamidomethyl]@C" },
-        .{ .fixed, "[TMT6plex]@N-term" },
-        .{ .fixed, "[Formula:H-1N-1O]@Protein-C-term" },
-        .{ .fixed, "[Dimethyl]@C-term:R" },
-    };
+    const standard = mass.Residues.standard();
     var seed: u64 = 0x9e3779b97f4a7c15;
     var trials: usize = 0;
     while (trials < 3000) : (trials += 1) {
         defer _ = arena.reset(.retain_capacity);
         seed = seed *% 6364136223846793005 +% 1442695040888963407;
         var plan = mods.Plan{};
-        var fixed: std.ArrayList(mods.Declaration) = .empty;
-        var variable: std.ArrayList(mods.Declaration) = .empty;
-        for (pool, 0..) |entry, index| {
+        var fixed: std.ArrayList(oracle.Declaration) = .empty;
+        var variable: std.ArrayList(oracle.Declaration) = .empty;
+        for (PLACEMENT_POOL, 0..) |entry, index| {
             if ((seed >> @intCast(index * 3 % 61)) & 1 == 0) continue;
-            plan.add(entry[0], entry[1]) catch continue;
-            const declaration = try mods.parseDeclaration(entry[1]);
-            switch (entry[0]) {
-                .fixed => try fixed.append(allocator, declaration),
-                .variable => try variable.append(allocator, declaration),
+            plan.add(entry.kind, entry.source) catch continue;
+            switch (entry.kind) {
+                .fixed => try fixed.append(allocator, entry.declaration),
+                .variable => try variable.append(allocator, entry.declaration),
             }
         }
         try plan.finish(if (plan.hasVariable()) (seed >> 40) % 6 else null, false);
         var ends_fixed = false;
         for (fixed.items) |declaration| {
-            for (declaration.sites()) |site| ends_fixed = ends_fixed or site.position != .anywhere;
+            for (declaration.sites) |site| ends_fixed = ends_fixed or site.position != .anywhere;
         }
         const alphabet = "MSTYKQNCEPRGA";
         var protein: [12]u8 = undefined;
@@ -123,9 +156,12 @@ test "[property] - [placements]: forms, placements, their order, masses, and cou
                     try std.testing.expectEqual(a.mass, b.mass);
                     try std.testing.expectEqual(.eq, mods.Placement.order(&pa, &pb));
                 }
-                const expected = try oracle.forms(allocator, &mass.Residues.standard(), fixed.items, variable.items, plan.max_variable, peptide, span.protein_n, span.protein_c);
+                const expected = try oracle.forms(allocator, &standard, fixed.items, variable.items, plan.max_variable, peptide, span.protein_n, span.protein_c);
                 try std.testing.expectEqual(expected.len, recorder.forms.items.len);
-                if (mods.Counter.init(allocator, &plan, 1)) |prefix_sums| {
+                const prefix = mods.Counter.init(allocator, &plan, 1);
+                if (plan.capped) {
+                    try std.testing.expect(prefix == null);
+                } else if (prefix) |prefix_sums| {
                     var counter = prefix_sums;
                     try counter.prepare(protein[0..protein_len]);
                     try std.testing.expectEqual(@as(u64, expected.len), (try counter.countSpan(span)).peptidoforms);
@@ -153,7 +189,7 @@ test "[property] - [placements]: forms, placements, their order, masses, and cou
     }
 }
 
-test "[edge] - [placements]: a count past 2^64 fails with counter overflow, one below it is exact, and a longer span is refused" {
+test "[failure] - [placements]: a count past 2^64 fails with counter overflow, one below it is exact, and a longer span is refused" {
     const allocator = std.testing.allocator;
     const choices = [_][]const u8{ "[+1]@A", "[+2]@A", "[+3]@A", "[+4]@A", "[+5]@A" };
     const protein = try allocator.alloc(u8, 100_000);
@@ -216,22 +252,8 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
     const allocator = arena.allocator();
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
+    const standard = mass.Residues.standard();
 
-    const pool = [_]struct { mods.Kind, []const u8 }{
-        .{ .variable, "[Oxidation]@M" },
-        .{ .variable, "[Phospho]@S,T,Y^2" },
-        .{ .variable, "[Acetyl]@Protein-N-term" },
-        .{ .variable, "[Gln->pyro-Glu]@N-term:Q" },
-        .{ .variable, "[Deamidated]@N,Q^1" },
-        .{ .variable, "[Amidated]@Protein-C-term" },
-        .{ .variable, "[Formyl]@K,S" },
-        .{ .variable, "[Propionyl]@K" },
-        .{ .variable, "[-150]@C-term" },
-        .{ .fixed, "[Carbamidomethyl]@C" },
-        .{ .fixed, "[TMT6plex]@K,N-term" },
-        .{ .fixed, "[Formula:C2H2O]@Protein-N-term:M" },
-        .{ .fixed, "[Dimethyl]@N-term:Q,C-term,C-term:R" },
-    };
     var prng = std.Random.DefaultPrng.init(17);
     const random = prng.random();
     for (0..60) |_| {
@@ -252,14 +274,14 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
 
         var declarations: std.ArrayList(definition.Declaration) = .empty;
         const initiator = random.boolean();
-        var fixed: std.ArrayList(mods.Declaration) = .empty;
-        var variable: std.ArrayList(mods.Declaration) = .empty;
+        var fixed: std.ArrayList(oracle.Declaration) = .empty;
+        var variable: std.ArrayList(oracle.Declaration) = .empty;
         var plan = mods.Plan{};
-        for (pool) |entry| {
+        for (DIGEST_POOL) |entry| {
             if (random.uintLessThan(u8, 3) == 0) continue;
-            plan.add(entry[0], entry[1]) catch continue;
-            try declarations.append(allocator, .{ .kind = entry[0], .text = entry[1] });
-            try (if (entry[0] == .fixed) &fixed else &variable).append(allocator, try mods.parseDeclaration(entry[1]));
+            plan.add(entry.kind, entry.source) catch continue;
+            try declarations.append(allocator, .{ .kind = entry.kind, .text = entry.source });
+            try (if (entry.kind == .fixed) &fixed else &variable).append(allocator, entry.declaration);
         }
         const limit = random.uintLessThan(usize, 6);
         const max_variable: ?usize = if (variable.items.len > 0) limit else null;
@@ -301,7 +323,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             const peptide = sequence[start..end];
             if (std.mem.indexOfScalar(u8, peptide, 'X') != null) continue;
             const protein_n = start == 0 or (initiator and start == 1 and sequence[0] == 'M');
-            const forms = try oracle.forms(allocator, &mass.Residues.standard(), fixed.items, variable.items, plan.max_variable, peptide, protein_n, end == sequence.len);
+            const forms = try oracle.forms(allocator, &standard, fixed.items, variable.items, plan.max_variable, peptide, protein_n, end == sequence.len);
             var kept: usize = 0;
             for (forms) |form| {
                 if (form.mass <= 0 or form.mass < window.min or (window.max != null and form.mass > window.max.?)) continue;
@@ -329,6 +351,8 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             try std.testing.expect(std.mem.indexOf(u8, count_line, occurrences_field) != null);
             const peptidoforms = try std.fmt.allocPrint(allocator, "\tpeptidoforms={d}\t", .{expected_forms});
             try std.testing.expect(std.mem.indexOf(u8, count_line, peptidoforms) != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, count_line, "\tpeptidoforms=") == null);
         }
     }
 }
@@ -368,7 +392,7 @@ test "[integration] - [forms]: a definition file declares the same modifications
     try std.testing.expect(from_file.len > 0);
 }
 
-test "[failure] - [forms]: a definition file names the field of each invalid modification" {
+test "[failure] - [definition file]: a definition file names the field of each invalid modification" {
     const prefix = "{\"schema\":\"zpx.definition.v2\",\"rule\":\"trypsin\",";
     const cases = [_]struct { document: []const u8, field: []const u8, message: []const u8 }{
         .{ .document = prefix ++ "\"fixed\":\"[Carbamidomethyl]@C\"}", .field = "fixed", .message = "expected an array of [TERM]@POSITIONS strings" },
@@ -397,7 +421,7 @@ test "[failure] - [forms]: a definition file names the field of each invalid mod
     }
 }
 
-test "[integration] - [forms]: the fixture's peptidoforms and counts equal their reviewed goldens" {
+test "[integration] - [forms]: the fixture's peptidoforms equal their reviewed golden and the library run" {
     const forms = try runCommand(std.testing.allocator, &.{
         "tests/data/mods.fa", "--digest",            "trypsin",                 "--missed",      "1",
         "--fixed",            "[Carbamidomethyl]@C", "--variable",              "[Oxidation]@M", "--variable",
@@ -435,7 +459,7 @@ fn matchesOf(allocator: std.mem.Allocator, delta: []const u8, tolerance: mass.Ma
     return output.toOwnedSlice();
 }
 
-test "[integration] - [mods job]: the table, an explanation, and a mass lookup" {
+test "[unit] - [mods table]: lists records in accession order with their deltas and sites" {
     const allocator = std.testing.allocator;
     var table: std.Io.Writer.Allocating = .init(allocator);
     defer table.deinit();
@@ -457,7 +481,10 @@ test "[integration] - [mods job]: the table, an explanation, and a mass lookup" 
         previous = accession;
         first_row = false;
     }
+}
 
+test "[unit] - [mods explanation]: states a declaration's term, delta, positions, cap, and whether Unimod lists its sites" {
+    const allocator = std.testing.allocator;
     const explained = try explainText(allocator, "[TMTpro]@K,N-term^1");
     defer allocator.free(explained);
     try std.testing.expectEqualStrings(
@@ -479,7 +506,10 @@ test "[integration] - [mods job]: the table, an explanation, and a mass lookup" 
     const custom = try explainText(allocator, "-18.010565");
     defer allocator.free(custom);
     try std.testing.expectEqualStrings("term: -18.010565\ndelta: -18.010565000\n", custom);
+}
 
+test "[unit] - [mass lookup]: matches a delta to single records and to pairs within the tolerance" {
+    const allocator = std.testing.allocator;
     const single = try matchesOf(allocator, "79.966331", try mass.parseDaltons("0.000001"), false);
     defer allocator.free(single);
     try std.testing.expectEqualStrings("error\tdelta\taccessions\tnames\n-0.000000113\t79.966330887\t21\tPhospho\n", single);
@@ -494,7 +524,7 @@ test "[integration] - [mods job]: the table, an explanation, and a mass lookup" 
     try std.testing.expectEqualStrings("error\tdelta\taccessions\tnames\n", none);
 }
 
-test "[fuzz] - [declarations]: any text is a declaration placed as the reference places it, or a named refusal" {
+test "[fuzz] - [declarations]: any text is accepted or refused, and each span's placements count what the counter counts when it is exact" {
     try fuzz.run(fuzzDeclarations, &.{
         &.{ "[Carbamidomethyl]@C", "[Oxidation]@M", "MCKMCR" },
         &.{ "[Formula:H-1N-1O]@Protein-C-term", "[Phospho]@S,T,Y^2", "STYKSPR" },
@@ -504,46 +534,480 @@ test "[fuzz] - [declarations]: any text is a declaration placed as the reference
 
 const MAX_FUZZ_PROTEIN = 12;
 
+const Counted = struct {
+    forms: u64 = 0,
+
+    pub fn form(self: *Counted, _: *mods.Placer, _: mass.Delta) error{}!void {
+        self.forms += 1;
+    }
+};
+
 fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var plan = mods.Plan{};
-    var fixed: std.ArrayList(mods.Declaration) = .empty;
-    var variable: std.ArrayList(mods.Declaration) = .empty;
     var texts: [2][fuzz.MAX_PART]u8 = undefined;
     for ([_]mods.Kind{ .fixed, .variable }, &texts) |kind, *buffer| {
         const text = buffer[0..smith.slice(buffer)];
-        const declaration = mods.parseDeclaration(text) catch |err| switch (err) {
-            error.InvalidModification, error.InvalidAccession, error.InvalidComposition, error.UnknownModification, error.InvalidDelta, error.DeltaTooLarge, error.RepeatedPosition, error.InvalidCap => continue,
-        };
-        plan.add(kind, text) catch |err| switch (err) {
-            error.InvalidModification, error.InvalidAccession, error.UnknownModification, error.InvalidDelta, error.RepeatedPosition, error.InvalidCap => return error.TestUnexpectedResult,
-            else => continue,
-        };
-        try (if (kind == .fixed) &fixed else &variable).append(allocator, declaration);
+        plan.add(kind, text) catch continue;
     }
     plan.finish(if (plan.hasVariable()) 2 else null, false) catch return;
 
     var letters: [MAX_FUZZ_PROTEIN]u8 = undefined;
     const protein = letters[0..smith.slice(&letters)];
     for (protein) |*letter| letter.* = "ACDEFGHIKLMNPQRSTVWY"[letter.* % 20];
+    var counter = mods.Counter.init(allocator, &plan, 1);
+    if (counter) |*exact| try exact.prepare(protein);
     var placer = mods.Placer.init(allocator, &plan);
+    defer placer.deinit();
     try placer.prepare(protein);
     for (0..protein.len) |start| {
         for (start + 1..protein.len + 1) |end| {
             const span = mods.ProteinSpan{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein.len };
             try placer.select(span);
-            var base: mass.Mass = mass.WATER;
-            for (protein[start..end]) |letter| base += (try plan.residueMasses()).of(letter);
-            var recorder = Recorder{ .allocator = allocator, .base = base };
-            try placer.forEach(&recorder);
-            const expected = try oracle.forms(allocator, &mass.Residues.standard(), fixed.items, variable.items, plan.max_variable, protein[start..end], span.protein_n, span.protein_c);
-            try std.testing.expectEqual(expected.len, recorder.forms.items.len);
-            for (expected, recorder.forms.items) |want, got| {
-                try std.testing.expectEqualStrings(want.text, got.text);
-                try std.testing.expectEqual(want.mass, got.mass);
+            var counted = Counted{};
+            try placer.forEach(&counted);
+            if (counter) |*exact| try std.testing.expectEqual(@as(u64, counted.forms), (try exact.countSpan(span)).peptidoforms);
+        }
+    }
+}
+
+test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failures" {
+    {
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[Oxidation]@M");
+        const oxidation = plan.modification(mods.Id.variable(0));
+        try std.testing.expectEqualStrings("Oxidation", oxidation.term);
+        try std.testing.expectEqual(@as(u16, 35), oxidation.record.?.accession());
+        try std.testing.expectEqual(null, oxidation.cap);
+    }
+    {
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[Phospho]@S,T,Y^2");
+        try std.testing.expectEqual(@as(?u8, 2), plan.modification(mods.Id.variable(0)).cap);
+    }
+    {
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[Oxidation]@M^5");
+        try std.testing.expectEqual(@as(?u8, 5), plan.modification(mods.Id.variable(0)).cap);
+    }
+    {
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[UNIMOD:2016]@K,N-term");
+        try std.testing.expectEqual(@as(mass.Delta, 304_207_145_303), plan.modification(mods.Id.variable(0)).delta);
+    }
+    {
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[Formula:C2H3NO]@C");
+        try std.testing.expectEqual(@as(mass.Delta, 57_021_463_719), plan.modification(mods.Id.variable(0)).delta);
+    }
+    {
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[Formula:[13C2][12C-2]H2N]@K");
+        try std.testing.expectEqual(@as(mass.Delta, 18_025_433_739), plan.modification(mods.Id.variable(0)).delta);
+    }
+    {
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[-18.010565]@C-term");
+        try std.testing.expectEqual(@as(mass.Delta, -18_010_565_000), plan.modification(mods.Id.variable(0)).delta);
+    }
+    {
+        var plan = mods.Plan{};
+        try plan.add(.variable, "[Xlink:DTSSP[88]]@K");
+        try std.testing.expectEqualStrings("Xlink:DTSSP[88]", plan.modification(mods.Id.variable(0)).term);
+    }
+
+    const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:99999]@M" };
+    for (unknown) |text| {
+        var plan = mods.Plan{};
+        try std.testing.expectError(error.UnknownModification, plan.add(.variable, text));
+    }
+    const invalid = [_][]const u8{
+        "",                  "Oxidation@M",        "[Oxidation]",     "[Oxidation]@",       "[Oxidation]M",
+        "[Oxidation]@m",     "[Oxidation]@X",      "[Oxidation]@B",   "[Oxidation]@MM",     "[+1.2.3]@M",
+        "[Oxidation]@M,",    "[]@M",               "[+1e3]@M",        "[Oxidation]@n-term", "[Acetyl]@N-term:",
+        "[Acetyl]@N-term:X", "[Acetyl]@Protein-N", "[Oxidation@M",    "[[Oxidation]@M",     "[+]@M",
+        "[+.5]@M",           "[Oxidation]@M^",     "[Oxidation]@M^x", "[Oxidation]@M^+1",   "[Oxidation]@^1",
+        "[Oxidation]@M^1^1", "[Oxidation]@M^0_2",  "[+1.]@M",
+    };
+    for (invalid) |text| {
+        var plan = mods.Plan{};
+        try std.testing.expectError(error.InvalidModification, plan.add(.variable, text));
+    }
+    for ([_][]const u8{ "[UNIMOD:x]@M", "[UNIMOD:3_5]@M", "[UNIMOD:+35]@M", "[UNIMOD:]@M" }) |text| {
+        var plan = mods.Plan{};
+        try std.testing.expectError(error.InvalidAccession, plan.add(.variable, text));
+    }
+    {
+        var plan = mods.Plan{};
+        try std.testing.expectError(error.InvalidComposition, plan.add(.variable, "[Formula:Xx]@M"));
+    }
+    for ([_][]const u8{ "[Oxidation]@M,M", "[Acetyl]@N-term,K,N-term" }) |text| {
+        var plan = mods.Plan{};
+        try std.testing.expectError(error.RepeatedPosition, plan.add(.variable, text));
+    }
+    for ([_][]const u8{ "[Oxidation]@M^0", "[Oxidation]@M^6", "[Oxidation]@M^255" }) |text| {
+        var plan = mods.Plan{};
+        try std.testing.expectError(error.InvalidCap, plan.add(.variable, text));
+    }
+    for ([_][]const u8{ "[+1.0000000001]@M", "[-0.0000000000]@M" }) |text| {
+        var plan = mods.Plan{};
+        try std.testing.expectError(error.InvalidDelta, plan.add(.variable, text));
+    }
+    for ([_][]const u8{ "[+576460753]@M", "[-9999999999]@M", "[+99999999999999999999.5]@M" }) |text| {
+        var plan = mods.Plan{};
+        try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, text));
+    }
+}
+
+test "[property] - [unimod]: mass matches equal a scan of every record and every pair" {
+    const allocator = std.testing.allocator;
+    var records: std.ArrayList(mods.Record) = .empty;
+    defer records.deinit(allocator);
+    for (0..std.math.maxInt(u16) + 1) |accession| {
+        if (mods.byAccession(@intCast(accession))) |record| try records.append(allocator, record);
+    }
+    var seed: u64 = 7;
+    for (0..40) |trial| {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const a = (seed >> 11) % records.items.len;
+        const b = (seed >> 29) % records.items.len;
+        const target: mass.Delta = switch (trial % 3) {
+            0 => records.items[a].delta() + @as(mass.Delta, @intCast((seed >> 50) % 2000)) - 1000,
+            1 => records.items[a].delta() + records.items[b].delta(),
+            else => @as(mass.Delta, @intCast((seed >> 20) % 400_000_000_000)) - 100_000_000_000,
+        };
+        const tolerance: u64 = (seed >> 40) % 20_000_000;
+        var found = try mods.MassMatches.find(allocator, target, tolerance, true);
+        defer found.deinit(allocator);
+        var expected: usize = 0;
+        for (records.items, 0..) |first, i| {
+            if (@abs(@as(i128, first.delta()) - target) <= tolerance) expected += 1;
+            for (records.items[i..]) |second| {
+                if (@abs(@as(i128, first.delta()) + second.delta() - target) <= tolerance) expected += 1;
             }
         }
+        try std.testing.expectEqual(expected, found.matches.items.len);
+        for (found.matches.items, 0..) |match, at| {
+            const sum = @as(i128, match.first.delta()) + (if (match.second) |s| s.delta() else 0);
+            try std.testing.expectEqual(sum - target, match.error_nda);
+            if (at > 0) try std.testing.expect(@abs(found.matches.items[at - 1].error_nda) <= @abs(match.error_nda));
+        }
+    }
+    var both = try mods.MassMatches.find(allocator, 95_961_245_506, 1000, true);
+    defer both.deinit(allocator);
+    var named = false;
+    for (both.matches.items) |match| {
+        if (match.second) |second| {
+            if (match.first.accession() == 21 and second.accession() == 35) named = true;
+        }
+    }
+    try std.testing.expect(named);
+}
+
+test "[edge] - [unimod]: a tolerance past 2^63 - 1 nDa searches as that tolerance" {
+    for ([_]mass.Delta{ std.math.minInt(mass.Delta), 0, std.math.maxInt(mass.Delta) }) |target| {
+        var found = try mods.MassMatches.find(std.testing.allocator, target, std.math.maxInt(u64), true);
+        defer found.deinit(std.testing.allocator);
+        var capped = try mods.MassMatches.find(std.testing.allocator, target, std.math.maxInt(mass.Delta), true);
+        defer capped.deinit(std.testing.allocator);
+        try std.testing.expectEqual(capped.matches.items.len, found.matches.items.len);
+        for (found.matches.items) |match| {
+            const sum = @as(i128, match.first.delta()) + (if (match.second) |s| s.delta() else 0);
+            try std.testing.expectEqual(sum - target, match.error_nda);
+        }
+    }
+}
+
+test "[edge] - [plans]: a modification's delta is refused past a sixteenth of the delta range, so no placement's sum overflows" {
+    const largest = (std.math.maxInt(mass.Delta) / 16) / mass.PER_DALTON;
+    var plan = mods.Plan{};
+    var text: [64]u8 = undefined;
+    try plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@M", .{largest}));
+    try plan.add(.variable, try std.fmt.bufPrint(&text, "[-{d}]@W", .{largest}));
+    try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@S", .{largest + 1})));
+    try std.testing.expectError(error.DeltaTooLarge, plan.add(.fixed, try std.fmt.bufPrint(&text, "[-{d}]@C", .{largest + 1})));
+    var formula: [64]u8 = undefined;
+    try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, try std.fmt.bufPrint(&formula, "[Formula:C{d}]@S", .{largest / 12 + 1})));
+    var nanodalton = mods.Plan{};
+    try nanodalton.add(.variable, "[+576460752.303423487]@M");
+    var past = mods.Plan{};
+    try std.testing.expectError(error.DeltaTooLarge, past.add(.variable, "[+576460752.303423488]@M"));
+}
+
+test "[failure] - [counting]: the prefix-sum counter is made only for plans it counts exactly" {
+    var plain = mods.Plan{};
+    try plain.add(.variable, "[Oxidation]@M^2");
+    try plain.finish(2, false);
+    try std.testing.expect(mods.Counter.init(std.testing.allocator, &plain, 1) != null);
+    var capped = mods.Plan{};
+    try capped.add(.variable, "[Oxidation]@M^1");
+    try capped.finish(2, false);
+    try std.testing.expect(mods.Counter.init(std.testing.allocator, &capped, 1) == null);
+    var light = mods.Plan{};
+    try light.add(.variable, "[-500]@N-term");
+    try light.finish(1, false);
+    try std.testing.expect(mods.Counter.init(std.testing.allocator, &light, 1) == null);
+    try std.testing.expect(mods.Counter.init(std.testing.allocator, &light, 10) != null);
+}
+
+test "[edge] - [plans]: declarations past the plan's text are refused as text, not as a count" {
+    var plan = mods.Plan{};
+    var text: [600]u8 = undefined;
+    var added: usize = 0;
+    while (true) : (added += 1) {
+        var fill: std.Io.Writer = .fixed(&text);
+        try fill.print("[Formula:C{d}", .{added + 1});
+        for (0..120) |_| try fill.writeAll("H1");
+        try fill.writeAll("]@S");
+        plan.add(.variable, fill.buffered()) catch |err| {
+            try std.testing.expectEqual(error.ModificationTextTooLong, err);
+            break;
+        };
+    }
+    try std.testing.expect(added < mods.MAX_DECLARATIONS);
+    try std.testing.expectEqual(@as(u8, @intCast(added)), plan.variable_count);
+}
+
+test "[unit] - [plans]: queries give each id's term, delta, cap, and record" {
+    var plan = mods.Plan{};
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.add(.fixed, "[TMT6plex]@N-term");
+    try plan.add(.variable, "[Oxidation]@M^1");
+    try plan.add(.variable, "[Acetyl]@Protein-N-term,K");
+    try plan.finish(2, false);
+    const oxidation = plan.modification(.variable(0));
+    try std.testing.expectEqualStrings("Oxidation", oxidation.term);
+    try std.testing.expectEqual(mods.byName("Oxidation").?.delta(), oxidation.delta);
+    try std.testing.expectEqual(@as(?u8, 1), oxidation.cap);
+    try std.testing.expectEqual(mods.byName("Oxidation").?, oxidation.record.?);
+    try std.testing.expectEqualStrings("TMT6plex", plan.modification(.fixed(1)).term);
+    try std.testing.expectEqual(null, plan.modification(.fixed(0)).cap);
+    const ends = plan.usesProteinEnds();
+    try std.testing.expect(ends.n and !ends.c);
+    var amidated = mods.Plan{};
+    try amidated.add(.variable, "[Amidated]@Protein-C-term:K");
+    try amidated.finish(1, false);
+    try std.testing.expect(!amidated.usesProteinEnds().n and amidated.usesProteinEnds().c);
+}
+
+test "[failure] - [placements]: a visitor's error leaves the next walk's caps intact" {
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@M^1");
+    try plan.add(.variable, "[Phospho]@S");
+    try plan.finish(2, false);
+    var placer = mods.Placer.init(std.testing.allocator, &plan);
+    defer placer.deinit();
+    try placer.prepare("MMSS");
+    try placer.select(.{ .start = 0, .end = 4, .protein_n = true, .protein_c = true });
+    const Stop = struct {
+        left: usize,
+        pub fn form(self: *@This(), _: *mods.Placer, _: mass.Delta) error{Stop}!void {
+            if (self.left == 0) return error.Stop;
+            self.left -= 1;
+        }
+    };
+    var stop = Stop{ .left = 2 };
+    try std.testing.expectError(error.Stop, placer.forEach(&stop));
+    const Count = struct {
+        forms: usize = 0,
+        pub fn form(self: *@This(), _: *mods.Placer, _: mass.Delta) error{}!void {
+            self.forms += 1;
+        }
+    };
+    var counted = Count{};
+    try placer.forEach(&counted);
+    try std.testing.expectEqual(10, counted.forms);
+}
+
+test "[failure] - [plans]: one modification is declared once per kind, under any name and on any positions" {
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@M^1");
+    for ([_][]const u8{ "[UNIMOD:35]@M", "[Oxidation]@N-term:M^1", "[Oxidation]@W^1", "[U:oxidation]@W" }) |text| {
+        try std.testing.expectError(error.RepeatedModification, plan.add(.variable, text));
+    }
+    try plan.add(.variable, "[Acetyl]@N-term");
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Acetyl]@Protein-N-term"));
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Acetyl]@C-term"));
+    try plan.add(.variable, "[+15.994915]@M");
+    try plan.add(.variable, "[Formula:O]@M");
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.add(.variable, "[Carbamidomethyl]@N-term");
+    try std.testing.expectError(error.RepeatedModification, plan.add(.fixed, "[UNIMOD:4]@K"));
+    try std.testing.expectEqual(@as(u8, 5), plan.variable_count);
+}
+
+test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications are refused" {
+    var plan = mods.Plan{};
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Formula:C2H3NO]@C"));
+    try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Acetyl]@N-term:C"));
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Carbamidomethyl]@C"));
+    try std.testing.expectError(error.CappedFixedModification, plan.add(.fixed, "[Oxidation]@M^1"));
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[UNIMOD:4]@C"));
+    try std.testing.expectError(error.RepeatedModification, plan.add(.variable, "[Carbamidomethyl]@C-term:C"));
+    try plan.add(.variable, "[Oxidation]@C,M");
+    try plan.add(.fixed, "[TMT6plex]@N-term");
+    try std.testing.expectError(error.ConflictingFixedModifications, plan.add(.fixed, "[Acetyl]@Protein-N-term"));
+    try plan.add(.variable, "[Acetyl]@Protein-N-term^1");
+    try std.testing.expectEqual(@as(u8, 2), plan.fixed_count);
+    try std.testing.expectEqual(@as(u8, 2), plan.variable_count);
+    try std.testing.expect(!plan.onlyResidueFixed());
+    var residue_only = mods.Plan{};
+    try residue_only.add(.fixed, "[Carbamidomethyl]@C");
+    try std.testing.expect(residue_only.onlyResidueFixed());
+    var heavy = mods.Plan{};
+    try heavy.add(.fixed, "[-100]@G");
+    try std.testing.expectError(error.ResidueWithoutMass, heavy.checkResidues());
+    try std.testing.expectEqualStrings("[-100]@G", heavy.residueWithoutMass().?);
+    try std.testing.expectError(error.ResidueWithoutMass, heavy.residueMasses());
+    var to_zero = mods.Plan{};
+    try to_zero.add(.fixed, "[-57.021463719]@G");
+    try std.testing.expectError(error.ResidueWithoutMass, to_zero.checkResidues());
+    var to_one = mods.Plan{};
+    try to_one.add(.fixed, "[-57.021463718]@G");
+    try to_one.checkResidues();
+    try std.testing.expectEqual(@as(mass.Mass, 1), (try to_one.residueMasses()).of('G'));
+    var terminal = mods.Plan{};
+    try terminal.add(.fixed, "[-200]@N-term:G");
+    try std.testing.expectEqualStrings("[-200]@N-term:G", terminal.residueWithoutMass().?);
+    var both_ends = mods.Plan{};
+    try std.testing.expectError(error.ConflictingFixedModifications, both_ends.add(.fixed, "[-40]@N-term:G,C-term:G"));
+    var ends = mods.Plan{};
+    try ends.add(.fixed, "[-40]@N-term:G");
+    try std.testing.expectError(error.RepeatedModification, ends.add(.fixed, "[-40]@C-term:G"));
+    try std.testing.expectError(error.ConflictingFixedModifications, ends.add(.fixed, "[-41]@C-term:G"));
+}
+
+test "[edge] - [plans]: a variable limit caps the plan only while a declared cap is below it, and the limit stays in range" {
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@C,M");
+    try plan.add(.variable, "[Acetyl]@Protein-N-term^1");
+    try std.testing.expectError(error.InvalidVariableLimit, plan.finish(6, false));
+    try plan.finish(1, false);
+    try std.testing.expect(!plan.capped);
+    var wider = mods.Plan{};
+    try wider.add(.variable, "[Oxidation]@C,M");
+    try wider.add(.variable, "[Acetyl]@Protein-N-term^1");
+    try wider.finish(2, false);
+    try std.testing.expect(wider.capped);
+}
+
+test "[unit] - [unimod]: sites cover the positions Unimod lists, and a plan flags a site Unimod does not list" {
+    var plan = mods.Plan{};
+    try plan.add(.fixed, "[Carbamidomethyl]@C");
+    try plan.add(.variable, "[Formula:O]@P");
+    try plan.add(.variable, "[Phospho]@S,T,Y");
+    try std.testing.expectEqual(@as(?[]const u8, null), plan.outsideUnimodSites());
+    try plan.add(.variable, "[Oxidation]@G");
+    try std.testing.expectEqualStrings("[Oxidation]@G", plan.outsideUnimodSites().?);
+}
+
+test "[edge] - [placements]: counting within a window includes forms exactly at its bounds" {
+    var plan = mods.Plan{};
+    try plan.add(.variable, "[Oxidation]@M");
+    try plan.finish(1, false);
+    var placer = mods.Placer.init(std.testing.allocator, &plan);
+    defer placer.deinit();
+    try placer.prepare("MK");
+    try placer.select(.{ .start = 0, .end = 2, .protein_n = true, .protein_c = true });
+    const base = mass.WATER + mass.Residues.standard().of('M') + mass.Residues.standard().of('K');
+    const oxidized = base + @as(mass.Mass, @intCast(mods.byName("Oxidation").?.delta()));
+    try std.testing.expectEqual(@as(u64, 1), try placer.countWithin(base, oxidized, oxidized + 1));
+    try std.testing.expectEqual(@as(u64, 1), try placer.countWithin(base, base - 1, base));
+    try std.testing.expectEqual(@as(u64, 2), try placer.countWithin(base, base, oxidized));
+    try std.testing.expectEqual(@as(u64, 0), try placer.countWithin(base, oxidized + 1, oxidized + 2));
+    try std.testing.expectEqual(@as(u64, 0), try placer.countWithin(base, 0, base - 1));
+}
+
+test "[unit] - [mods job]: the default tolerance is 0.01 Da, inclusive" {
+    try std.testing.expectEqual(try mass.parseDaltons("0.01"), mods.DEFAULT_TOLERANCE);
+    const oxidation = mods.byName("Oxidation").?.delta();
+    for ([_]mass.Delta{ 0, 1 }, [_]bool{ true, false }) |beyond, found| {
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        try mods.writeMatches(std.testing.allocator, &output.writer, oxidation + mods.DEFAULT_TOLERANCE + beyond, mods.DEFAULT_TOLERANCE, false);
+        try std.testing.expectEqual(found, std.mem.indexOf(u8, output.written(), "\t35\tOxidation\n") != null);
+    }
+}
+
+test "[property] - [peptidoform]: renders into a slice the bytes it writes to a writer" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7e47);
+    const random = prng.random();
+    const plan = [_]definition.Declaration{
+        .{ .kind = .variable, .text = "[Oxidation]@M" },
+        .{ .kind = .variable, .text = "[Phospho]@S,T,Y" },
+        .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" },
+        .{ .kind = .variable, .text = "[Acetyl]@Protein-N-term" },
+        .{ .kind = .variable, .text = "[Amidated]@C-term" },
+        .{ .kind = .fixed, .text = "[+0.984]@N-term" },
+    };
+    const plan_limit = 3;
+    for (0..6) |_| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        for (0..4) |record| {
+            try text.print(allocator, ">r{d}\n", .{record});
+            for (0..20 + random.uintLessThan(usize, 40)) |_| try text.append(allocator, "MSTYKRPCAGLIE"[random.uintLessThan(usize, 13)]);
+            try text.append(allocator, '\n');
+        }
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .specificity = .semi, .missed = 1, .modifications = &plan, .max_variable = plan_limit }, null);
+        var built = try space.Space.init(allocator, &settings, &scratch);
+        defer built.deinit();
+        try addText(&built, allocator, text.items, .target);
+        var entries = try built.iterator();
+        defer entries.deinit();
+        var rendered: std.ArrayList(u8) = .empty;
+        defer rendered.deinit(allocator);
+        while (try entries.next()) |entry| {
+            try rendered.resize(allocator, mods.peptidoformBound(built.modifications, entry.residues.len));
+            const len = mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, rendered.items);
+            var marked: std.Io.Writer.Allocating = .init(allocator);
+            defer marked.deinit();
+            try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, &marked.writer);
+            try std.testing.expectEqualStrings(marked.written(), rendered.items[0..len]);
+        }
+    }
+}
+
+test "[cli] - [mods]: explains a modification, and reports usage errors with status 2" {
+    var stdout_buffer: [1024]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    const explained = try command.run(&.{ "mods", "--explain", "UNIMOD:21" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, explained.exit_code);
+    try std.testing.expect(std.mem.startsWith(u8, explained.stdout, "term: UNIMOD:21\naccession: 21\nname: Phospho\ndelta: 79.966330887\n"));
+    try std.testing.expectEqualStrings("", explained.stderr);
+    const cases = [_]struct { args: []const []const u8, message: []const u8 }{
+        .{ .args = &.{ "mods", "--mass", "1", "--combinations", "3" }, .message = "zpx: --combinations 3: settings error: expected 1 or 2 [settings.choice]\n" },
+        .{ .args = &.{ "mods", "--explain", "Oxidised" }, .message = "zpx: --explain Oxidised: settings error: no Unimod record has this name [settings.unknown-modification]\n" },
+    };
+    for (cases) |case| {
+        try command.expectUsageRefusal(case.args, case.message);
+    }
+}
+test "[failure] - [mods command]: rejects missing, conflicting, and invalid requests" {
+    const cases = [_]struct { args: []const []const u8, err: anyerror }{
+        .{ .args = &.{}, .err = error.MissingMode },
+        .{ .args = &.{ "--list", "--mass", "1" }, .err = error.ConflictingModes },
+        .{ .args = &.{ "--list", "--tolerance", "1" }, .err = error.MassOptionsWithoutMass },
+        .{ .args = &.{ "--mass", "1e3" }, .err = error.InvalidDaltons },
+        .{ .args = &.{ "--mass", "1", "--tolerance", "-1" }, .err = error.InvalidDaltons },
+        .{ .args = &.{ "--mass", "1", "--combinations", "3" }, .err = error.InvalidChoice },
+        .{ .args = &.{ "--mass", "1", "--combinations", "1", "--combinations", "2" }, .err = error.RepeatedOption },
+        .{ .args = &.{ "--explain", "Oxidised" }, .err = error.UnknownModification },
+        .{ .args = &.{ "--explain", "[Oxidation]@Z" }, .err = error.InvalidModification },
+        .{ .args = &.{"--explain"}, .err = error.MissingOptionValue },
+        .{ .args = &.{ "--list", "extra" }, .err = error.UnexpectedArgument },
+        .{ .args = &.{"--unknown"}, .err = error.UnknownOption },
+    };
+    for (cases) |case| {
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        var cursor = cli.Args.init(case.args);
+        try std.testing.expectError(case.err, mods_command.run(std.testing.allocator, std.testing.io, &cursor, &output.writer, null));
     }
 }

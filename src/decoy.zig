@@ -1270,32 +1270,6 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Recor
 
 // --- Tests ---
 
-test "[property] - [peptide decoys]: a decoy peptide's residues follow its position map at every length" {
-    const last = [_]usize{ 3, 2, 1, 0, 4 };
-    for (last, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.last, index, 5));
-    const first = [_]usize{ 0, 4, 3, 2, 1 };
-    for (first, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.first, index, 5));
-    const both = [_]usize{ 0, 3, 2, 1, 4 };
-    for (both, 0..) |want, index| try std.testing.expectEqual(want, peptideReverse(.both, index, 5));
-    var prng = std.Random.DefaultPrng.init(0x7e9e);
-    const random = prng.random();
-    var peptide: [80]u8 = undefined;
-    var out: [80]u8 = undefined;
-    for (1..peptide.len + 1) |len| {
-        for (peptide[0..len]) |*residue| residue.* = 'A' + random.uintLessThan(u8, 26);
-        for ([_]Kept{ .last, .first, .both }) |kept| {
-            peptideDecoy(out[0..len], peptide[0..len], kept);
-            var seen: [80]bool = @splat(false);
-            for (peptide[0..len], 0..) |residue, index| {
-                const to = peptideReverse(kept, index, len);
-                try std.testing.expect(to < len and !seen[to]);
-                seen[to] = true;
-                try std.testing.expectEqual(residue, out[to]);
-            }
-        }
-    }
-}
-
 test "[unit] - [random]: SplitMix64 and xoshiro256** equal their reference outputs" {
     try std.testing.expectEqual(@as(u64, 0xe220a8397b1dcdaf), mix(0));
     try std.testing.expectEqual(@as(u64, 0x6e789e6aa1b965f4), mix(GOLDEN_GAMMA));
@@ -1311,74 +1285,6 @@ test "[unit] - [random]: SplitMix64 and xoshiro256** equal their reference outpu
     try std.testing.expectEqual(Generator{ .s0 = 0xe220a8397b1dcdaf, .s1 = 0x6e789e6aa1b965f4, .s2 = 0x06c45d188009454f, .s3 = 0xf88bb8a8724c81ec }, seeded);
 }
 
-test "[unit] - [random]: bounded draws are the high word of the product, redrawn below the threshold" {
-    for ([_]u64{ 1, 2, 3, 7, 26, 1000, (1 << 63) + 1, std.math.maxInt(u64) }) |bound| {
-        var generator = Generator.init(bound);
-        var reference = generator;
-        for (0..2000) |_| {
-            const threshold = (0 -% bound) % bound;
-            const expected = while (true) {
-                const product = @as(u128, reference.next()) * bound;
-                if (@as(u64, @truncate(product)) >= threshold) break @as(u64, @intCast(product >> 64));
-            };
-            try std.testing.expectEqual(expected, generator.below(bound));
-        }
-    }
-}
-
-test "[unit] - [random]: content seeds read each part's length and padded words" {
-    var h = mix(7);
-    h = mix(h ^ 2);
-    h = mix(h ^ std.mem.readInt(u64, "P1\x00\x00\x00\x00\x00\x00", .little));
-    h = mix(h ^ 9);
-    h = mix(h ^ std.mem.readInt(u64, "MKVLAAGI", .little));
-    h = mix(h ^ std.mem.readInt(u64, "L\x00\x00\x00\x00\x00\x00\x00", .little));
-    try std.testing.expectEqual(h, contentSeed(7, &.{ "P1", "MKVLAAGIL" }));
-
-    try std.testing.expect(contentSeed(7, &.{ "P1", "MKV" }) != contentSeed(7, &.{ "P1M", "KV" }));
-    try std.testing.expect(contentSeed(7, &.{ "P1", "MKV" }) != contentSeed(8, &.{ "P1", "MKV" }));
-    try std.testing.expect(contentSeed(7, &.{ "A", "" }) != contentSeed(7, &.{"A"}));
-}
-
-test "[unit] - [transform]: reverse keeps the initiator only when asked and present" {
-    var out: [8]u8 = undefined;
-    reverse(&out, "MKWVTFIS", false);
-    try std.testing.expectEqualStrings("SIFTVWKM", &out);
-    reverse(&out, "MKWVTFIS", true);
-    try std.testing.expectEqualStrings("MSIFTVWK", &out);
-    reverse(&out, "AKWVTFIS", true);
-    try std.testing.expectEqualStrings("SIFTVWKA", &out);
-    reverse(out[0..0], "", true);
-}
-
-test "[unit] - [transform]: reverse-switch moves cleavage residues to their rule's side" {
-    var out: [10]u8 = undefined;
-    const kr = Cut.init(fasta.Set.init("KR"));
-    reverseSwitch(&out, "AAKCCRDDEK", &kr, .after);
-    try std.testing.expectEqualStrings("KEDRDCKCAA", &out);
-
-    const d = Cut.init(fasta.Set.init("D"));
-    reverseSwitch(out[0..8], "DAACDEEG", &d, .before);
-    try std.testing.expectEqualStrings("GEECDAAD", out[0..8]);
-}
-
-test "[unit] - [transform]: pseudo-reverse keeps each site's residue and reverses protein-end segments whole" {
-    var out: [12]u8 = undefined;
-    pseudoReverse(&out, "PEPTIDEKAAAR", &.{ 0, 8, 12 }, .after);
-    try std.testing.expectEqualStrings("EDITPEPKRAAA", &out);
-    pseudoReverse(&out, "DPEPTIDEDAAA", &.{ 0, 8, 12 }, .before);
-    try std.testing.expectEqualStrings("EDITPEPDDAAA", &out);
-}
-
-test "[unit] - [transform]: shuffle draws Fisher-Yates swaps from the end" {
-    var out: [5]u8 = undefined;
-    shuffle(&out, "ACDEF", false, 3);
-    var reference = Generator.init(3);
-    var expected = "ACDEF".*;
-    for ([_]usize{ 4, 3, 2, 1 }) |i| std.mem.swap(u8, &expected[i], &expected[reference.below(i + 1)]);
-    try std.testing.expectEqualStrings(&expected, &out);
-}
-
 test "[unit] - [decoy job]: the report names the rule entrapment generation uses" {
     var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
     defer scratch.deinit();
@@ -1387,8 +1293,7 @@ test "[unit] - [decoy job]: the report names the rule entrapment generation uses
     const listed = try streams.Inputs.init(&.{.{ .path = "in.fa", .role = .target }});
     const settings: Options = .{ .entrapment = .{ .copies = 1, .rule = try rules.resolve("trypsin"), .seed = 9 } };
     try writeReport(&writer, .{ .inputs = &listed, .settings = settings, .scratch = &scratch }, .{});
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"rule\": \"trypsin\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"seed\": 9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "    \"rule\": \"trypsin\",\n    \"seed\": 9,\n") != null);
 }
 
 test "[unit] - [decoy job]: the report names every setting and count" {
@@ -1465,10 +1370,10 @@ test "[unit] - [decoy job]: the report names every setting and count" {
     , writer.buffered());
 }
 
-fn testSites(finder: rules.SiteFinder, sequence: []const u8, out: []usize) usize {
+fn testSites(finder: rules.SiteFinder, sequence: []const u8, out: []usize) !usize {
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(std.testing.allocator);
-    const boundaries = finder.boundaries(std.testing.allocator, &found, sequence) catch @panic("out of memory");
+    const boundaries = try finder.boundaries(std.testing.allocator, &found, sequence);
     const sites = boundaries[1 .. boundaries.len - 1];
     @memcpy(out[0..sites.len], sites);
     return sites.len;
@@ -1503,12 +1408,11 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *Generator) !void {
     const finder = rules.SiteFinder.init(rule);
     var sequences: [80][400]u8 = undefined;
     var lens: [80]usize = undefined;
-    for (&sequences, &lens, 0..) |*protein, *len, number| {
+    for (&sequences, &lens) |*protein, *len| {
         len.* = @intCast(generator.below(protein.len + 1));
         const alphabet = alphabets[@intCast(generator.below(alphabets.len))];
         for (protein[0..len.*]) |*byte| byte.* = alphabet[@intCast(generator.below(alphabet.len))];
         try entrapper.addTargetSide(protein[0..len.*]);
-        _ = number;
     }
     for (&sequences, lens, 0..) |*protein, len, number| {
         try entrapper.addTarget(.{ .input = 0, .number = @intCast(number), .identifier = "P1", .description = "", .sequence = protein[0..len] });
@@ -1519,8 +1423,8 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *Generator) !void {
         const record = fasta.Record{ .input = 0, .number = @intCast(number), .identifier = "P1", .description = "", .sequence = sequence[0..len] };
         const made = try entrapper.make(record, 1);
         try std.testing.expectEqual(len, made.len);
-        const a = if (len == 0) 0 else testSites(finder, sequence[0..len], &target_sites);
-        const b = if (len == 0) 0 else testSites(finder, made, &entrapment_sites);
+        const a = if (len == 0) 0 else try testSites(finder, sequence[0..len], &target_sites);
+        const b = if (len == 0) 0 else try testSites(finder, made, &entrapment_sites);
         try std.testing.expectEqualSlices(usize, target_sites[0..a], entrapment_sites[0..b]);
         var start: usize = 0;
         for (0..a + 1) |index| {
@@ -1582,8 +1486,8 @@ test "[regression] - [entrapment]: a rule file with more than 128 residue sets s
     const finder = rules.SiteFinder.init(owned.rule);
     var target_sites: [target.len]usize = undefined;
     var made_sites: [target.len]usize = undefined;
-    const target_count = testSites(finder, target, &target_sites);
-    try std.testing.expectEqualSlices(usize, target_sites[0..target_count], made_sites[0..testSites(finder, made, &made_sites)]);
+    const target_count = try testSites(finder, target, &target_sites);
+    try std.testing.expectEqualSlices(usize, target_sites[0..target_count], made_sites[0..try testSites(finder, made, &made_sites)]);
     var target_letters: [26]u32 = @splat(0);
     var made_letters: [26]u32 = @splat(0);
     for (target) |byte| target_letters[byte - 'A'] += 1;
@@ -1613,7 +1517,7 @@ test "[unit] - [entrapment]: a piece whose every arrangement is a target piece s
     try std.testing.expectEqual(EntrapmentCounts{ .pieces = 2, .pieces_reshuffled = 2, .pieces_kept = 2 }, entrapper.counts);
 }
 
-test "[failure] - [entrapment]: refuses work out of order: the target side after the targets, a target after finishing, a protein before a pass" {
+test "[failure] - [entrapment]: refuses a protein before begin, a target side after entrapment, a target after finish, and a copy out of order" {
     const allocator = std.testing.allocator;
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
@@ -1669,12 +1573,13 @@ test "[property] - [entrapment]: the Bloom filter's size changes no protein and 
 test "[edge] - [entrapment]: the Bloom filter's bits are twice the target side's bytes, rounded up to a power of two, between 2^19 and 2^27" {
     try std.testing.expectEqual(@as(usize, 1 << 19), Entrapper.bloomBits(0));
     try std.testing.expectEqual(@as(usize, 1 << 21), Entrapper.bloomBits(1 << 20));
+    try std.testing.expectEqual(@as(usize, 1 << 23), Entrapper.bloomBits(3 << 20));
     try std.testing.expectEqual(@as(usize, 1 << 27), Entrapper.bloomBits(1 << 26));
     try std.testing.expectEqual(@as(usize, 1 << 27), Entrapper.bloomBits(1 << 40));
     try std.testing.expectEqual(@as(usize, 1 << 27), Entrapper.bloomBits(std.math.maxInt(u64)));
 }
 
-test "[unit] - [entrapment]: pieces never equal a target-side piece, and copies differ" {
+test "[unit] - [entrapment]: a piece avoids target-side pieces, copies differ, and a new pass repeats them" {
     const allocator = std.testing.allocator;
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
@@ -1723,7 +1628,7 @@ fn referenceEntrapment(rule: rules.Rule, seed: u64, target_side: *const std.Stri
     var sites: [200]usize = undefined;
     var positions: [200]u32 = undefined;
     const sequence = record.sequence;
-    const site_count = if (sequence.len == 0) 0 else testSites(finder, sequence, &sites);
+    const site_count = if (sequence.len == 0) 0 else try testSites(finder, sequence, &sites);
     sites[site_count] = sequence.len;
     const copy_part = [_]u8{copy};
     const protein_seed = contentSeed(seed, &.{ "entrapment", &copy_part, record.identifier, sequence });
@@ -1777,7 +1682,7 @@ test "[property] - [entrapment]: every generated protein and count equals the se
                 for (sequence[0..len]) |*byte| byte.* = "AAGGLIK"[@intCast(generator.below(7))];
                 try file.writer.print(">{c}{d}\n{s}\n", .{ "TE"[which], number, sequence[0..len] });
                 var sites: [60]usize = undefined;
-                const count = if (len == 0) 0 else testSites(finder, sequence[0..len], &sites);
+                const count = if (len == 0) 0 else try testSites(finder, sequence[0..len], &sites);
                 sites[count] = len;
                 var start: usize = 0;
                 for (sites[0 .. count + @intFromBool(len > 0)]) |end| {

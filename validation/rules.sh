@@ -1,11 +1,11 @@
-# Rules, in the Debug build: every catalog profile against the sources its
-# evidence names. For each source rule, the expression the catalog records must
-# be the source's own, and zpx's cleavage sites must be the sites that
-# expression gives, on every sequence of one, two, and three letters and on the
-# contexts the rules distinguish. The sources are Pyteomics' and OpenMS's rule
-# tables, Bioconductor's cleaver, and a saved answer of Expasy's PeptideCutter.
-# Each needs its peer installed (tools/install.sh); without it the comparison
-# is a reported skip.
+# Rules, in the Debug build: the rules the catalog takes from Pyteomics,
+# OpenMS, and Bioconductor's cleaver. For each source rule, the expression the
+# catalog records must be the source's own, and zpx's cleavage sites must be
+# the sites that expression gives, on every sequence of one, two, and three
+# letters and on the contexts the rules distinguish. Trypsin is also checked
+# against a saved answer of Expasy's PeptideCutter on one sequence. Each source
+# needs its peer installed (tools/install.sh); without it the comparison is a
+# reported skip.
 
 # The sequences: the empty one, every sequence of 1 to 3 letters, the contexts
 # the rules single out, each context with every letter at every position, and
@@ -68,15 +68,16 @@ rule_source() { # label catalog-source key prefix peer-command...
 }
 
 stage_rules() {
-    local enzymes cleaver profile sequence sites
+    local enzymes openms_dir cleaver profile sequence sites
     local -a python=("$REPO/tools/venv/bin/python")
     case_begin
     rule_sequences >"$CASE_WORK/sequences"
     awk '{ print ">s" NR - 1; print }' "$CASE_WORK/sequences" >"$CASE_WORK/sequences.fa"
     # Every evidence entry of every profile: profile, source, selector, expression.
     : >"$CASE_WORK/evidence"
-    for profile in $("$DEBUG" rules --list | awk -F'\t' 'NR > 1 { print $1 }'); do
-        "$DEBUG" rules --explain "$profile" | awk -v profile="$profile" '
+    "$DEBUG" rules --list >"$CASE_WORK/profiles" 2>>"$CASE_WORK/err" || report fail "rules --list" "exits non-zero"
+    while IFS= read -r profile; do
+        "$DEBUG" rules --explain "$profile" </dev/null 2>>"$CASE_WORK/err" | awk -v profile="$profile" '
             function flush() { if (source != "") print profile "\t" source "\t" selector "\t" expression; source = "" }
             /^evidence:$/ { inside = 1; next }
             !inside { next }
@@ -84,15 +85,16 @@ stage_rules() {
             /^    source: / { source = substr($0, 13) }
             /^    selector: / { selector = substr($0, 15) }
             /^    expression: / { expression = substr($0, 17) }
-            END { flush() }' >>"$CASE_WORK/evidence"
-    done
+            END { flush() }' >>"$CASE_WORK/evidence" || report fail "rules --explain $profile" "exits non-zero"
+    done < <(awk -F'\t' 'NR > 1 { print $1 }' "$CASE_WORK/profiles")
 
     if [[ -x "${python[0]}" ]]; then
         python+=(-I -B "$REPO/tools/adapters/python/rules.py" "$CASE_WORK/selectors" "$CASE_WORK/sequences")
         rule_source "Pyteomics expasy_rules" "Pyteomics expasy_rules" expasy pyteomics: "${python[@]}"
         rule_source "Pyteomics psims_rules" "Pyteomics psims_rules" psims "" "${python[@]}"
-        enzymes="$(find "$REPO/tools/src" -maxdepth 5 -path '*/share/OpenMS/CHEMISTRY/Enzymes.xml' 2>/dev/null | sort | tail -n 1)"
-        if [[ -n "$enzymes" ]]; then
+        openms_dir="$(sed -n 's/^OPENMS_DIR=//p' "$REPO/tools/versions.sh")"
+        enzymes="$REPO/tools/src/$openms_dir/share/OpenMS/CHEMISTRY/Enzymes.xml"
+        if [[ -f "$enzymes" ]]; then
             rule_source "OpenMS Enzymes.xml" "OpenMS Enzymes.xml" openms "" "${python[@]}" "$enzymes"
         else
             report skip "OpenMS Enzymes.xml" "no OpenMS source under tools/src; run tools/install.sh openms"
@@ -102,7 +104,7 @@ stage_rules() {
     fi
 
     # cleaver's R sources at the pinned version. It is run once, for its own
-    # 40 rules: R is the slowest peer here.
+    # rules: R is the slowest peer here.
     cleaver="$REPO/tools/src/cleaver-$(sed -n 's/^CLEAVER_VERSION=//p' "$REPO/tools/versions.sh")/R"
     if [[ -d "$cleaver" ]] && command -v Rscript >/dev/null; then
         rule_source "Bioconductor cleaver" "Bioconductor cleaver" cleaver cleaver: \

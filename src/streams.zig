@@ -322,13 +322,28 @@ test "[unit] - [inputs]: inputs keep reading order by role, each role in the ord
     const expected = [_][]const u8{ "human.fa", "crap.fa", "more.fa", "-", "decoys.fa" };
     for (expected, list.items()) |path, input| try std.testing.expectEqualStrings(path, input.path);
     try std.testing.expectEqual(@as(usize, 1), list.standardInputCount());
-    for (list.len..MAX_INPUTS) |_| try list.add(.{ .path = "x.fa", .role = .target });
+}
+
+test "[failure] - [inputs]: refuses an input past MAX_INPUTS, from add and from init" {
+    var list: Inputs = .{};
+    for (0..MAX_INPUTS) |_| try list.add(.{ .path = "x.fa", .role = .target });
     try std.testing.expectError(error.TooManyInputs, list.add(.{ .path = "x.fa", .role = .target }));
     const many = [_]Input{.{ .path = "x.fa", .role = .target }} ** (MAX_INPUTS + 1);
     try std.testing.expectError(error.TooManyInputs, Inputs.init(&many));
 }
 
-test "[property] - [inputs]: a digested input reads the records a plain one does and hashes every byte it holds" {
+fn proteinText(allocator: std.mem.Allocator, random: std.Random, records: usize) !std.ArrayList(u8) {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(allocator);
+    for (0..records) |index| {
+        try text.print(allocator, ">p{d} protein {d}\n", .{ index, random.int(u16) });
+        for (0..random.uintLessThan(usize, 90)) |_| try text.append(allocator, "ACDEFGHIKLMNPQRSTVWY"[random.uintLessThan(usize, 20)]);
+        try text.append(allocator, '\n');
+    }
+    return text;
+}
+
+test "[property] - [inputs]: a hashed input reads the records a plain one does and hashes every byte it holds" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -337,15 +352,9 @@ test "[property] - [inputs]: a digested input reads the records a plain one does
     defer allocator.free(parent);
     const path = try std.fs.path.join(allocator, &.{ parent, "input.fa" });
     defer allocator.free(path);
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(allocator);
     var prng = std.Random.DefaultPrng.init(0xd16e);
-    const random = prng.random();
-    for (0..3_000) |index| {
-        try text.print(allocator, ">p{d} protein {d}\n", .{ index, random.int(u16) });
-        for (0..random.uintLessThan(usize, 90)) |_| try text.append(allocator, "ACDEFGHIKLMNPQRSTVWY"[random.uintLessThan(usize, 20)]);
-        try text.append(allocator, '\n');
-    }
+    var text = try proteinText(allocator, prng.random(), 3_000);
+    defer text.deinit(allocator);
     const list = try Inputs.init(&.{.{ .path = path, .role = .target }});
     for ([_]usize{ 0, 1_000, READ_BYTES, text.items.len }) |wanted| {
         const len = std.mem.indexOfScalarPos(u8, text.items, wanted, '>') orelse text.items.len;
@@ -368,22 +377,16 @@ test "[property] - [inputs]: a digested input reads the records a plain one does
     }
 }
 
-test "[property] - [inputs]: spooled standard input reads back as its records, written once to scratch past its buffer" {
+test "[property] - [inputs]: spooled standard input reads back as its records in memory and on disk, written to scratch only past its buffer" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(parent);
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(allocator);
     var prng = std.Random.DefaultPrng.init(0x5b001);
-    const random = prng.random();
-    for (0..4_000) |index| {
-        try text.print(allocator, ">p{d} protein {d}\n", .{ index, random.int(u16) });
-        for (0..random.uintLessThan(usize, 90)) |_| try text.append(allocator, "ACDEFGHIKLMNPQRSTVWY"[random.uintLessThan(usize, 20)]);
-        try text.append(allocator, '\n');
-    }
+    var text = try proteinText(allocator, prng.random(), 4_000);
+    defer text.deinit(allocator);
     const list = try Inputs.init(&.{.{ .path = "-", .role = .target }});
     for ([_]usize{ 0, 1_000, READ_BYTES, text.items.len }) |wanted| {
         const len = std.mem.indexOfScalarPos(u8, text.items, wanted, '>') orelse text.items.len;

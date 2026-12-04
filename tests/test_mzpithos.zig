@@ -9,8 +9,8 @@
 //!
 //! mzPithos's malformed corpus (signed tag `v0.1.2`) is kept as each case's bytes changed from the
 //! all-layouts vector, with the case file's length and XXH3, so a rebuilt case is that file; each
-//! is refused in the phase and at the byte mzPithos names, rows 45 and 47 as its next release
-//! corrects them (900 and 1160).
+//! is refused in the phase and at the byte mzPithos names, and rows 45 and 47 at corrected bytes
+//! (900 and 1160).
 
 const std = @import("std");
 
@@ -224,7 +224,7 @@ test "[unit] - [mzpithos]: an offsets section reads as signed values of its widt
     try std.testing.expectError(error.WrongLayout, file.column(u64, file.find("name.offsets").?));
 }
 
-test "[property] - [mzpithos]: the same sections give the same bytes in pieces of every size, to a file and to memory" {
+test "[property] - [mzpithos]: the same sections give the same bytes in pieces of several sizes, to a file and to memory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var expected: mzpithos.Bytes = .empty;
@@ -252,7 +252,7 @@ test "[property] - [mzpithos]: the same sections give the same bytes in pieces o
     }
 }
 
-test "[edge] - [mzpithos]: a section past the gather buffer and a file of no sections write and read back" {
+test "[edge] - [mzpithos]: a section past the gather buffer writes to a file and reads back" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const large = try allocator.alloc(u8, mzpithos.GATHER_BYTES * 2 + 5);
@@ -281,18 +281,22 @@ test "[edge] - [mzpithos]: a section past the gather buffer and a file of no sec
     const opened = try mzpithos.open(allocator, bytes, &diagnostic);
     try mzpithos.verify(opened, &diagnostic);
     try std.testing.expectEqualSlices(u8, large, opened.sectionBytes(1));
+}
 
+test "[edge] - [mzpithos]: a file of no sections is one header and opens with no sections" {
+    const allocator = std.testing.allocator;
     var empty: mzpithos.Bytes = .empty;
     defer empty.deinit(allocator);
     var writer = try mzpithos.Writer.init(allocator, .{ .memory = &empty }, .{ .kind = "zpx.test", .kind_version = 1, .section_count = 0 });
     defer writer.deinit();
     _ = try writer.finish();
     try std.testing.expectEqual(@as(usize, mzpithos.HEADER_BYTES), empty.items.len);
+    var diagnostic: mzpithos.Diagnostic = .{};
     const none = try mzpithos.open(allocator, empty.items, &diagnostic);
     try std.testing.expectEqual(@as(u32, 0), none.section_count);
 }
 
-test "[failure] - [mzpithos]: the writer refuses what a reader would refuse" {
+test "[failure] - [mzpithos]: the writer refuses invalid names, alignments, element sizes, bitmaps, and misordered, miscounted, or repeated sections" {
     const allocator = std.testing.allocator;
     var bytes: mzpithos.Bytes = .empty;
     defer bytes.deinit(allocator);
@@ -323,7 +327,7 @@ test "[failure] - [mzpithos]: the writer refuses what a reader would refuse" {
     try std.testing.expectError(error.SectionOutOfTurn, writer.begin("more", .bytes, 1, .none));
 }
 
-test "[failure] - [mzpithos]: open names the refusal, the section, and the offset of a frame whose checks still hold" {
+test "[failure] - [mzpithos]: open names the refusal and the section of a frame whose checks still hold" {
     const allocator = std.testing.allocator;
     var written: mzpithos.Bytes = .empty;
     defer written.deinit(allocator);

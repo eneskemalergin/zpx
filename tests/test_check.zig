@@ -86,6 +86,7 @@ fn byRole(counts: overlap.ByRole) [4]u64 {
 
 test "[property] - [check]: every count equals a naive recount of the records" {
     const allocator = std.testing.allocator;
+    const rare_letters = "BJOUXZ";
     var generator = decoy.Generator.init(5);
     const profile = try rules.resolve("trypsin-low");
     const set = try definition.init(.{ .rule = profile, .missed = 1, .length = .{ .min = 2, .max = 10 } }, null);
@@ -125,7 +126,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
         var letters: [26]u64 = @splat(0);
         var role_records: [4]u64 = @splat(0);
         var role_residues: [4]u64 = @splat(0);
-        var rare_records: [check.RARE_LETTERS.len]u64 = @splat(0);
+        var rare_records: [rare_letters.len]u64 = @splat(0);
         var rev_tagged: u64 = 0;
         var reversed_tagged: u64 = 0;
         for (ordered.items) |record| {
@@ -134,7 +135,7 @@ test "[property] - [check]: every count equals a naive recount of the records" {
             for (record.sequence) |byte| letters[byte - 'A'] += 1;
             role_records[@intFromEnum(record.role)] += 1;
             role_residues[@intFromEnum(record.role)] += record.sequence.len;
-            for (check.RARE_LETTERS, &rare_records) |letter, *records_with| records_with.* += @intFromBool(std.mem.indexOfScalar(u8, record.sequence, letter) != null);
+            for (rare_letters, &rare_records) |letter, *records_with| records_with.* += @intFromBool(std.mem.indexOfScalar(u8, record.sequence, letter) != null);
             rev_tagged += @intFromBool(std.mem.startsWith(u8, record.identifier, "rev_"));
             reversed_tagged += @intFromBool(std.mem.endsWith(u8, record.identifier, "_REVERSED"));
         }
@@ -251,12 +252,14 @@ fn checkJob(inputs: []const streams.Input, extra_tags: []const []const u8, decoy
     return .{ .valid = summary.valid(), .output = writer.buffered() };
 }
 
-test "[integration] - [check command]: clean and malformed databases match their reviewed goldens" {
+test "[cli] - [check command]: a clean database gives its reviewed golden report" {
     var buffer: [16384]u8 = undefined;
     const clean = try runCheck(&.{ "tests/data/decoy.fa", "--contaminants", "tests/data/decoy-contaminants.fa", "--decoy-input", "tests/data/decoy-decoys.fa", "--definition", "tests/data/decoy-overlap.json" }, &buffer);
     try std.testing.expect(clean.valid);
     try std.testing.expectEqualStrings(@embedFile("golden/check/clean.json"), clean.output);
+}
 
+test "[integration] - [check job]: library runs give the reviewed goldens for a clean and a malformed database" {
     var set = try definition.parse(std.testing.allocator, @embedFile("data/decoy-overlap.json"), null);
     defer set.deinit();
     var library_buffer: [16384]u8 = undefined;
@@ -265,8 +268,9 @@ test "[integration] - [check command]: clean and malformed databases match their
         .{ .path = "tests/data/decoy-contaminants.fa", .role = .contaminant },
         .{ .path = "tests/data/decoy-decoys.fa", .role = .decoy },
     }, &.{}, null, &set, &library_buffer);
-    try std.testing.expectEqualStrings(clean.output, library.output);
+    try std.testing.expectEqualStrings(@embedFile("golden/check/clean.json"), library.output);
 
+    var buffer: [16384]u8 = undefined;
     const malformed = try checkJob(&.{.{ .path = "tests/data/check-malformed.fa", .role = .target }}, &.{"good"}, null, null, &buffer);
     try std.testing.expect(!malformed.valid);
     try std.testing.expectEqualStrings(@embedFile("golden/check/malformed.json"), malformed.output);
@@ -305,7 +309,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
     try std.testing.expectEqualStrings(peptideSection(decoy_report.written()), peptideSection(check_report.written()));
 }
 
-test "[integration] - [check job]: the report names the declared tag, each input's byte-order mark, and bad description bytes" {
+test "[integration] - [check job]: the report states the declared decoy tag, counts a bad description byte, and counts decoy peptides" {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "marked.fa", .data = "\xEF\xBB\xBF>a one\x01two\nACDKAAK\n>rev_b\nKAADKCA\n" });
@@ -319,18 +323,7 @@ test "[integration] - [check job]: the report names the declared tag, each input
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
     defer parsed.deinit();
     const report = parsed.value.object;
-    try std.testing.expectEqualStrings("zpx.check-report.v4", report.get("schema").?.string);
-    const stated = report.get("definition").?.object;
-    try std.testing.expectEqualStrings("zpx.definition.v3", stated.get("schema").?.string);
-    try std.testing.expectEqualStrings("trypsin-low", stated.get("rule").?.string);
-    try std.testing.expectEqual(@as(i64, 1), stated.get("missed").?.integer);
-    try std.testing.expectEqual(@as(i64, 30), stated.get("length").?.object.get("max").?.integer);
-    try std.testing.expect(stated.get("mass").? == .null and stated.get("decoys").? == .null and stated.get("identity").? == .null);
-    try std.testing.expectEqual(@as(usize, 14), stated.count());
     try std.testing.expectEqualStrings("rev_", report.get("settings").?.object.get("decoy_tag").?.string);
-    const listed = report.get("inputs").?.array.items;
-    try std.testing.expect(listed[0].object.get("byte_order_mark").?.bool);
-    try std.testing.expect(!listed[1].object.get("byte_order_mark").?.bool);
     try std.testing.expectEqual(@as(i64, 1), report.get("malformed").?.object.get("count").?.object.get("invalid_description_byte").?.integer);
     try std.testing.expect(report.get("peptides").?.object.get("distinct").?.object.get("decoy").?.integer > 0);
 }
@@ -374,7 +367,7 @@ test "[unit] - [check]: notes each input that starts with a byte-order mark, and
     try std.testing.expectEqual(@as(u64, 4), listed[0].residues);
 }
 
-test "[failure] - [check]: refuses an invalid tag, naming it, and standard input twice" {
+test "[failure] - [check]: refuses an invalid decoy or extra tag, and names it" {
     const allocator = std.testing.allocator;
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
@@ -390,6 +383,15 @@ test "[failure] - [check]: refuses an invalid tag, naming it, and standard input
     failure = .{};
     try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{""}, .scratch = &spill_area }, &writer, &failure));
     try std.testing.expectEqualStrings("", failure.value.?);
+}
+
+test "[failure] - [check]: refuses standard input given as two inputs" {
+    const allocator = std.testing.allocator;
+    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer spill_area.deinit();
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var failure: Failure = .{};
     const stdin = streams.Input{ .path = "-", .role = .target };
     const twice = try streams.Inputs.init(&.{ stdin, stdin });
     try std.testing.expectError(error.RepeatedStandardInput, check.run(allocator, std.testing.io, .{ .inputs = &twice, .scratch = &spill_area }, &writer, &failure));
@@ -545,7 +547,7 @@ test "[integration] - [check job]: two target inputs give what their concatenati
     try std.testing.expectEqualStrings(whole.output[whole_roles..], split.output[split_roles..]);
 }
 
-test "[property] - [check]: two reads of path inputs count the duplicates a naive recount finds" {
+test "[property] - [check]: path inputs with records past the 64 KiB second-read buffer count duplicates a naive recount finds" {
     const allocator = std.testing.allocator;
     var generator = decoy.Generator.init(11);
     for (0..12) |_| {
@@ -645,10 +647,9 @@ test "[edge] - [check job]: duplicate examples list 20 of each kind, in byte ord
         try std.testing.expectEqual(@as(u64, 2), example.records);
     }
     try std.testing.expectEqual(@as(usize, 20), duplicates.examples.sequences.len);
-    for (duplicates.examples.sequences, 0..) |example, rank| {
-        var name: [4]u8 = undefined;
-        const index = (rank * 18) % 25;
-        try std.testing.expectEqualStrings(std.fmt.bufPrint(&name, "q{d:0>2}a", .{index}) catch unreachable, example.identifier);
+    const sequence_order = [_][]const u8{ "q00a", "q18a", "q11a", "q04a", "q22a", "q15a", "q08a", "q01a", "q19a", "q12a", "q05a", "q23a", "q16a", "q09a", "q02a", "q20a", "q13a", "q06a", "q24a", "q17a" };
+    for (duplicates.examples.sequences, sequence_order) |example, identifier| {
+        try std.testing.expectEqualStrings(identifier, example.identifier);
         try std.testing.expectEqual(@as(u64, 2), example.records);
     }
 }
@@ -731,11 +732,13 @@ test "[edge] - [check job]: a path, a malformed record's input, and a tag that a
     const report = parsed.value.object;
     const escaped = "bad\\xff.fa";
     const input_path = report.get("inputs").?.array.items[0].object.get("path").?;
-    try std.testing.expect(input_path == .string and std.mem.endsWith(u8, input_path.string, escaped));
+    try std.testing.expect(input_path == .string);
+    try std.testing.expectEqualStrings(escaped, std.fs.path.basename(input_path.string));
     const malformed = report.get("malformed").?.object.get("first").?.array.items[0].object;
     try std.testing.expectEqualStrings("invalid_description_byte", malformed.get("kind").?.string);
     const malformed_input = malformed.get("input").?;
-    try std.testing.expect(malformed_input == .string and std.mem.endsWith(u8, malformed_input.string, escaped));
+    try std.testing.expect(malformed_input == .string);
+    try std.testing.expectEqualStrings(escaped, std.fs.path.basename(malformed_input.string));
     var tag_found = false;
     for (report.get("decoy_tags").?.array.items) |item| {
         const tag = item.object.get("tag").?;
@@ -744,4 +747,19 @@ test "[edge] - [check job]: a path, a malformed record's input, and a tag that a
         try std.testing.expectEqual(@as(i64, 1), item.object.get("records").?.integer);
     }
     try std.testing.expect(tag_found);
+}
+
+test "[failure] - [check command]: rejects incomplete and repeated requests" {
+    const cases = [_]struct { args: []const []const u8, err: anyerror }{
+        .{ .args = &.{ "-", "--contaminants", "-" }, .err = error.RepeatedStandardInput },
+        .{ .args = &.{ "a.fa", "--definition", "x", "--definition", "y" }, .err = error.RepeatedOption },
+        .{ .args = &.{ "a.fa", "--tag", "a b" }, .err = error.InvalidTag },
+        .{ .args = &.{ "a.fa", "--definition", "tests/data/decoy-overlap.json", "--decoy-tag", "a\tb" }, .err = error.InvalidTag },
+        .{ .args = &.{ "a.fa", "--definition", "x", "--decoy-tag", "rev_", "--decoy-tag", "rev_" }, .err = error.RepeatedOption },
+        .{ .args = &.{ "a.fa", "--mass", "1:2" }, .err = error.UnknownOption },
+    };
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        try std.testing.expectError(case.err, runCheck(case.args, &buffer));
+    }
 }

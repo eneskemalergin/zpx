@@ -48,7 +48,7 @@ fi
 
 check_dir=$(mktemp -d "${TMPDIR:-/var/tmp}/zpx-check.XXXXXX")
 # The scratch directory is flat: every file is written directly into it.
-trap 'rm -f -- "$check_dir"/* && rmdir -- "$check_dir"' EXIT
+trap 'rm -f -- "${check_dir:?}"/* && rmdir -- "${check_dir:?}"' EXIT
 
 # --- Installed command checks ---
 
@@ -143,7 +143,6 @@ cmp -- tests/golden/check/malformed.json "$check_dir/check.out"
 [[ ! -s $check_dir/profiles.err ]]
 IFS= read -r profile_header <"$check_dir/profiles.out"
 [[ $profile_header == $'name\tkind\tsummary\tsources' ]]
-grep -Fq $'trypsin\tcontext\t' "$check_dir/profiles.out"
 grep -Fqx $'trypsin\tcontext\tafter KR; block P; allow WKP and MRP\tPyteomics expasy_rules,Sage adapter' "$check_dir/profiles.out"
 
 "$binary" rules --explain trypsin-no-proline >"$check_dir/explain.out" 2>"$check_dir/explain.err"
@@ -157,13 +156,13 @@ grep -Fqx '    expression: (?<=[KR])' "$check_dir/explain.out"
 
 "$binary" digest tests/data/digest.fa --digest trypsin-no-proline --missed 1 --format count \
     >"$check_dir/count-path.out" 2>"$check_dir/count-path.err"
-printf '%s\n' 'records=4	residues=19	sites=7	occurrences=17' >"$check_dir/count.expected"
+printf '%s\n' $'records=4\tresidues=19\tsites=7\toccurrences=17' >"$check_dir/count.expected"
 cmp -- "$check_dir/count.expected" "$check_dir/count-path.out"
 [[ ! -s $check_dir/count-path.err ]]
 
 "$binary" digest tests/data/digest.fa --cut-after K --format count \
     >"$check_dir/custom-count.out" 2>"$check_dir/custom-count.err"
-printf '%s\n' 'records=4	residues=19	sites=4	occurrences=7' >"$check_dir/custom-count.expected"
+printf '%s\n' $'records=4\tresidues=19\tsites=4\toccurrences=7' >"$check_dir/custom-count.expected"
 cmp -- "$check_dir/custom-count.expected" "$check_dir/custom-count.out"
 [[ ! -s $check_dir/custom-count.err ]]
 
@@ -190,6 +189,8 @@ grep -Fqx '  specificity: semi' "$check_dir/definition-explain.out"
 grep -Fqx '  initiator_met: true' "$check_dir/definition-explain.out"
 "$binary" digest tests/data/digest.fa --definition tests/data/digest-definition.json --format count \
     >"$check_dir/definition-count.out" 2>"$check_dir/definition-count.err"
+printf '%s\n' $'records=4\tresidues=19\tsites=4\toccurrences=6' >"$check_dir/definition-count.expected"
+cmp -- "$check_dir/definition-count.expected" "$check_dir/definition-count.out"
 "$binary" digest tests/data/digest.fa --digest trypsin --specificity semi --missed 2 --length 7:50 --initiator-met --format count \
     >"$check_dir/flags-count.out" 2>"$check_dir/flags-count.err"
 cmp -- "$check_dir/flags-count.out" "$check_dir/definition-count.out"
@@ -208,6 +209,7 @@ cmp -- "$check_dir/count-path.out" "$check_dir/count-stdin.out"
 
 "$binary" digest tests/data/digest.fa --digest trypsin-no-proline --missed 1 --format tsv \
     >"$check_dir/tsv-path.out" 2>"$check_dir/tsv-path.err"
+table_rows "$check_dir/tsv-path.out"
 "$binary" digest - --digest trypsin-no-proline --missed 1 --format tsv \
     < tests/data/digest.fa >"$check_dir/tsv-stdin.out" 2>"$check_dir/tsv-stdin.err"
 cmp -- "$check_dir/tsv-path.out" "$check_dir/tsv-stdin.out"
@@ -291,7 +293,6 @@ core_profiles=(
     lys-c lys-c-with-x lys-c-with-x-no-proline
 )
 for profile in "${core_profiles[@]}"; do
-    expect_error 1 "zpx: $check_dir/empty-id.fa:3:4: input error: record 2 has an empty identifier [input.empty-identifier]" digest "$check_dir/empty-id.fa" --digest "$profile" --format count
     expect_error 1 'zpx: (standard input):3:4: input error: record 2 has an empty identifier [input.empty-identifier]' digest - --digest "$profile" --format tsv < "$check_dir/empty-id.fa"
     "$binary" digest "$check_dir/dense.fa" --digest "$profile" --missed 18446744073709551615 --length 2: --format count \
         > "$check_dir/max-missed.out" 2> "$check_dir/max-missed.err"
@@ -310,10 +311,11 @@ done < "$check_dir/profiles.out"
 
 # --- Search space checks ---
 
-"$binary" space tests/data/digest.fa --digest trypsin --format count > "$check_dir/space-count.out"
+"$binary" space tests/data/digest.fa --digest trypsin --format count > "$check_dir/space-count.out" 2> "$check_dir/space-count.err"
 printf '%s\n' $'records=4\tresidues=19\toccurrences=7\tskipped=0\tpeptidoforms=7\ttargets=5\tdecoys=5\tcollisions=4' \
     > "$check_dir/space-count.expected"
 cmp -- "$check_dir/space-count.expected" "$check_dir/space-count.out"
+[[ ! -s $check_dir/space-count.err ]]
 
 # A space of several slices, about 2 million span occurrences: the rows agree with the counts,
 # and the proteins held in memory give the same rows as the proteins spooled.
@@ -327,23 +329,27 @@ awk 'BEGIN {
 }' > "$check_dir/space.fa"
 space_args=(space "$check_dir/space.fa" --digest trypsin --specificity semi --missed 1
     --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M' --max-variable 2)
-space_count=$("$binary" "${space_args[@]}" --format count)
+space_count=$("$binary" "${space_args[@]}" --format count 2> "$check_dir/space-count-run.err")
+[[ ! -s $check_dir/space-count-run.err ]]
 [[ $space_count =~ targets=([0-9]+).decoys=([0-9]+) ]]
 space_targets=${BASH_REMATCH[1]}
 space_decoys=${BASH_REMATCH[2]}
-"$binary" "${space_args[@]}" > "$check_dir/space.tsv"
+"$binary" "${space_args[@]}" > "$check_dir/space.tsv" 2> "$check_dir/space-tsv.err"
+[[ ! -s $check_dir/space-tsv.err ]]
 # The line above the header records the definition, with the decoys and identity the space used.
 IFS= read -r space_definition <"$check_dir/space.tsv"
 [[ $space_definition == '#{"schema":"zpx.definition.v3","rule":"trypsin","specificity":"semi","missed":1,'*'"fixed":["[Carbamidomethyl]@C"],"variable":["[Oxidation]@M"],"max_variable":2,"strict_sites":false,"decoys":{"method":"enzyme-reverse","collisions":"flag"},"identity":"il"}' ]]
 [[ $(awk -F '\t' '$2 == "target"' "$check_dir/space.tsv" | wc -l) -eq $space_targets ]]
 [[ $(awk -F '\t' '$2 == "decoy"' "$check_dir/space.tsv" | wc -l) -eq $space_decoys ]]
-"$binary" "${space_args[@]}" --in-memory | cmp -- "$check_dir/space.tsv" -
+"$binary" "${space_args[@]}" --in-memory 2> "$check_dir/space-memory.err" | cmp -- "$check_dir/space.tsv" -
+[[ ! -s $check_dir/space-memory.err ]]
 
 # Standard input read twice: targets-first and entrapment generation read its copy, on scratch
 # disk or in memory, and write what the run on the path writes.
 for twice in '--order targets-first' '--digest trypsin --entrapment-copies 1'; do
     read -ra twice_args <<<"$twice"
-    "$binary" decoy "$check_dir/space.fa" "${twice_args[@]}" > "$check_dir/twice-path.fa"
+    "$binary" decoy "$check_dir/space.fa" "${twice_args[@]}" > "$check_dir/twice-path.fa" 2> "$check_dir/twice-path.err"
+    [[ ! -s $check_dir/twice-path.err && -s $check_dir/twice-path.fa ]]
     "$binary" decoy - "${twice_args[@]}" < "$check_dir/space.fa" 2> "$check_dir/twice.err" | cmp -- "$check_dir/twice-path.fa" -
     [[ ! -s $check_dir/twice.err ]]
     "$binary" decoy - "${twice_args[@]}" --in-memory < "$check_dir/space.fa" 2> "$check_dir/twice.err" | cmp -- "$check_dir/twice-path.fa" -
@@ -354,12 +360,17 @@ done
 # gives its counts, and the rows the proteins held in memory give.
 awk 'BEGIN { printf ">r\n"; for (i = 0; i < 1600000; i++) printf "A"; printf "\n" }' > "$check_dir/poly-a.fa"
 poly_args=(space "$check_dir/poly-a.fa" --digest trypsin --specificity none --length 7:7)
-"$binary" "${poly_args[@]}" --format count > "$check_dir/poly-a-count.out"
+"$binary" "${poly_args[@]}" --format count > "$check_dir/poly-a-count.out" 2> "$check_dir/poly-a-count.err"
 printf '%s\n' $'records=1\tresidues=1600000\toccurrences=1599994\tskipped=0\tpeptidoforms=1599994\ttargets=1\tdecoys=1\tcollisions=1' \
     > "$check_dir/poly-a-count.expected"
 cmp -- "$check_dir/poly-a-count.expected" "$check_dir/poly-a-count.out"
-"$binary" "${poly_args[@]}" > "$check_dir/poly-a.tsv"
-"$binary" "${poly_args[@]}" --in-memory | cmp -- "$check_dir/poly-a.tsv" -
+[[ ! -s $check_dir/poly-a-count.err ]]
+"$binary" "${poly_args[@]}" > "$check_dir/poly-a.tsv" 2> "$check_dir/poly-a-tsv.err"
+[[ ! -s $check_dir/poly-a-tsv.err ]]
+[[ $(awk -F '\t' '$2 == "target"' "$check_dir/poly-a.tsv" | wc -l) -eq 1 ]]
+[[ $(awk -F '\t' '$2 == "decoy"' "$check_dir/poly-a.tsv" | wc -l) -eq 1 ]]
+"$binary" "${poly_args[@]}" --in-memory 2> "$check_dir/poly-a-memory.err" | cmp -- "$check_dir/poly-a.tsv" -
+[[ ! -s $check_dir/poly-a-memory.err ]]
 expect_error 2 'zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]' space tests/data/digest.fa --digest formic-acid
 expect_error 2 'zpx: --decoys shuffle: settings error: expected enzyme-reverse, both-ends-reverse, or none [settings.choice]' space tests/data/digest.fa --digest trypsin --decoys shuffle
 
@@ -367,10 +378,11 @@ expect_error 2 'zpx: --decoys shuffle: settings error: expected enzyme-reverse, 
 
 # Output and diagnostics land where the file's offset stands, between what is written there
 # before and after them.
-{ printf 'before\n'; "$binary" digest tests/data/digest.fa --digest trypsin --format count; printf 'after\n'; } \
+{ printf 'before\n'; "$binary" digest tests/data/digest.fa --digest trypsin --format count 2> "$check_dir/shared-count.err"; printf 'after\n'; } \
     > "$check_dir/shared.out"
 printf 'before\n%s\nafter\n' $'records=4\tresidues=19\tsites=4\toccurrences=7' > "$check_dir/shared.expected"
 cmp -- "$check_dir/shared.expected" "$check_dir/shared.out"
+[[ ! -s $check_dir/shared-count.err ]]
 "$binary" digest 2> "$check_dir/alone.err" || true
 { printf 'before\n' >&2; "$binary" digest || true; printf 'after\n' >&2; } 2> "$check_dir/shared.err"
 { printf 'before\n'; cat -- "$check_dir/alone.err"; printf 'after\n'; } > "$check_dir/shared-err.expected"
@@ -431,11 +443,12 @@ if [[ -c /dev/full ]]; then
         cmp -- "$check_dir/write-error.expected" "$check_dir/full.err"
     done
     status=0
-    "$binary" --unknown > "$check_dir/stderr-full.out" 2> /dev/full || status=$?
+    "$binary" --unknown > "$check_dir/unknown-full.out" 2> /dev/full || status=$?
     [[ $status -eq 1 ]]
-    [[ ! -s $check_dir/stderr-full.out ]]
+    [[ ! -s $check_dir/unknown-full.out ]]
 else
-    printf '%s\n' 'skipped: final-flush failure check requires /dev/full' >&2
+    printf '%s\n' 'error: the final-flush failure check requires /dev/full' >&2
+    exit 1
 fi
 
 printf '%s\n' 'root checks passed'

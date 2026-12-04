@@ -157,7 +157,7 @@ pub inline fn putDecimal(out: []u8, at: usize, value: usize) usize {
 
 // --- Tests ---
 
-test "[failure] - [tsv]: rejects control bytes and DEL in fields" {
+test "[failure] - [tsv]: rejects control bytes and DEL in fields and accepts a plain field" {
     try checkField("sp|P12345|NAME desc");
     for ([_][]const u8{ "bad\tfield", "two\nlines", "cr\r", "nul\x00", "del\x7f" }) |field| {
         try std.testing.expectError(error.InvalidField, checkField(field));
@@ -214,7 +214,7 @@ const Collector = struct {
     }
 };
 
-test "[property] - [row]: writes the same bytes through every buffer size" {
+test "[property] - [row]: writes the same bytes through every buffer size and to a fixed writer" {
     const head = [_][]const u8{ "12\t", "sp|P12345|LONG_IDENTIFIER", "\t" };
     const prefix = head[0] ++ head[1] ++ head[2];
     const text = "PEPTIDEK";

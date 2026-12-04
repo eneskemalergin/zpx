@@ -506,7 +506,7 @@ fn LetterCounts(comptime letters: []const u8) type {
 
 // --- Tests ---
 
-test "[property] - [check census]: the census of a record past 2^32 - 1 residues counts in 64 bits what the 32-bit census counts" {
+test "[property] - [check census]: the 32-bit census counts each letter as the 64-bit census does, for records up to 300 residues" {
     var prng = std.Random.DefaultPrng.init(0xce45);
     const random = prng.random();
     var sequence: [300]u8 = undefined;

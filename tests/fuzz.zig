@@ -9,9 +9,17 @@ const options = @import("fuzz_options");
 
 pub const MAX_PART = 4096;
 
+const MAX_PARTS = 4;
+
 pub const Target = fn (void, *std.testing.Smith) anyerror!void;
 
 pub fn run(comptime target: Target, comptime corpus: []const []const []const u8) !void {
+    comptime {
+        if (corpus.len == 0) @compileError("a fuzz target needs at least one corpus entry");
+        for (corpus) |parts| {
+            if (parts.len > MAX_PARTS) @compileError("a fuzz corpus entry has more than 4 parts");
+        }
+    }
     const encoded = comptime blk: {
         var entries: [corpus.len][]const u8 = undefined;
         for (corpus, &entries) |parts, *entry| entry.* = encode(parts);
@@ -21,10 +29,10 @@ pub fn run(comptime target: Target, comptime corpus: []const []const []const u8)
 
     var prng = std.Random.DefaultPrng.init(0xf022);
     const random = prng.random();
-    var parts: [4][MAX_PART]u8 = undefined;
-    var lens: [4]usize = undefined;
-    var input: [4 * (4 + MAX_PART)]u8 = undefined;
-    for (0..options.rounds) |_| {
+    var parts: [MAX_PARTS][MAX_PART]u8 = undefined;
+    var lens: [MAX_PARTS]usize = undefined;
+    var input: [MAX_PARTS * (4 + MAX_PART)]u8 = undefined;
+    for (0..options.rounds) |round| {
         const entry = corpus[random.uintLessThan(usize, corpus.len)];
         var len: usize = 0;
         for (entry, 0..) |part, index| {
@@ -35,6 +43,7 @@ pub fn run(comptime target: Target, comptime corpus: []const []const []const u8)
         }
         var smith: std.testing.Smith = .{ .in = input[0..len] };
         target({}, &smith) catch |err| {
+            std.debug.print("round {d} failed with {d} parts:\n", .{ round, entry.len });
             for (0..entry.len) |index| std.debug.print("part {d}: \"{f}\"\n", .{ index, std.zig.fmtString(parts[index][0..lens[index]]) });
             return err;
         };
