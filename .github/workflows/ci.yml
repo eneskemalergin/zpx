@@ -1,6 +1,7 @@
 name: CI
 
-# Checks every pull request and push to main; started by hand on a branch, it runs everything.
+# Checks every pull request and every push to dev and main; started by hand on a branch, it runs
+# everything. Work lands on dev, and dev reaches main through a pull request.
 #
 # - changes: seconds. Picks what the commit needs (documentation, wiki pages, and assets skip the
 #   build; CITATION.cff alone runs only its check; without a base commit in the shallow clone,
@@ -16,7 +17,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
   pull_request:
   workflow_dispatch:
 

@@ -5,6 +5,8 @@ updates:
   # are updated by hand.
   - package-ecosystem: github-actions
     directories: ["/", "/.github/actions/*"]
+    # Changes land on dev, which reaches main through a pull request.
+    target-branch: dev
     schedule:
       interval: monthly
     # Propose a release only once it is a week old.
