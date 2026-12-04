@@ -24,7 +24,7 @@ tmp/
 /tools/adapters/**/target/
 
 # Benchmark inputs, caches, and raw results; each suite's report and PNG figures are tracked
-bench/shared/data/
+bench/data/
 bench/cache/
 bench/*/results/*
 !bench/*/results/figures/
