@@ -220,7 +220,7 @@ zpx: target-decoy.fasta: input error: record 2 (rev_P1) already carries the deco
 1
 ```
 
-Record numbers count from 0, so `record: 1` is `rev_P1`. `decoy` knows the same common tags as `check`, so a record with another of them is refused too, and the message names it. Save this as `decoy-tag.fasta`:
+Record numbers in a message count from 1, so `record 2` is `rev_P1`. `decoy` knows the same common tags as `check`, so a record with another of them is refused too, and the message names it. Save this as `decoy-tag.fasta`:
 
 <!-- file: decoy-tag.fasta -->
 ```text

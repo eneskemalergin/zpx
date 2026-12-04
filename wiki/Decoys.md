@@ -207,7 +207,7 @@ zpx: earlier.fasta: input error: record 2 (rev_P2) already carries the decoy tag
 1
 ```
 
-The record number counts from 0, so `record: 1` is the second record of the file. A failed run can leave partial output in the file it wrote, so discard that file.
+The record number in a message counts from 1, so `record 2` is the second record of the file. A failed run can leave partial output in the file it wrote, so discard that file.
 
 The guard also knows the common tags, so a record named `DECOY_P1` or `P9_decoy` stops the job under the default tag too, and the message names the tag it found:
 

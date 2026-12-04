@@ -4,7 +4,7 @@ A zpx job keeps some of its data in memory. What outgrows its buffers goes to sc
 
 ## Peak memory by job
 
-Peak resident memory of one run per job on the human proteome (11.5 million residues in 20,652 records), with zpx 0.2.0-dev, ReleaseFast. Each figure is the result of three runs; repeated runs on other days differ by up to 0.4 MiB. `space` writes its table (the default `--format tsv`), and `decoy` writes its FASTA. GNU `time` reports the peak in KiB (`%M`), and the tables give MiB. The memory stage is `validation/memory.sh`, which the repository's test script `validation/run.sh` runs; it measures the same way and checks each row against its limit. `--full` extends it to whole Swiss-Prot.
+Peak resident memory of one run per job on the human proteome (11.5 million residues in 20,652 records), with zpx 0.2.0-dev, ReleaseFast. Each figure is the result of three runs; repeated runs differ by up to 0.4 MiB. `space` writes its table (the default `--format tsv`), and `decoy` writes its FASTA. GNU `time` reports the peak in KiB (`%M`), and the tables give MiB. The memory stage is `validation/memory.sh`, which the repository's test script `validation/run.sh` runs; it measures the same way and checks each row against its limit. `--full` extends it to whole Swiss-Prot.
 
 | Job                                        | Settings                         | Human (MiB) | Limit (MiB) | Limit from      |
 | ------------------------------------------ | -------------------------------- | ----------- | ----------- | --------------- |
@@ -29,7 +29,7 @@ The rows that say "the definition below" use this set definition, which `--defin
 - Of the figures `--help` states, only the K example of `space` names an input, Swiss-Prot. The others name none, and a long protein goes past them ([The longest protein](#the-longest-protein)).
 - `decoy --entrapment-copies N` writes N shuffled copies of each target protein after it. Each piece between cleavage sites is shuffled among letters the rule treats alike. A piece of five or more residues that equals a target piece is shuffled again, up to 20 draws in all, and otherwise kept as the target's, so a copy can keep some pieces unchanged ([Decoys](Decoys#entrapment) explains entrapment). `decoy --overlap` adds a peptide section to its report: the distinct peptides on each side, and how many the two sides share ([The report](Decoys#the-report)). The row writes its report.
 - On whole Swiss-Prot, `space` with `validation/definition.json`, the definition below, peaks at 28.5 MiB writing its table, and at 20.3 MiB with `--format count`. zpx 0.2.0-dev, ReleaseFast, GNU `time`. The other rows are not given for whole Swiss-Prot.
-- `space --format mzpithos` with the same definition peaks at 23.9 to 24.1 MiB on the human proteome, against 21.8 MiB with `--format count` in the same runs, and at 24.9 to 26.0 MiB on whole Swiss-Prot, against 19.4 to 20.3 MiB. The file adds about 2.3 MiB of buffers and 5 bytes a protein, kept in arrays that grow by half again as they fill; Swiss-Prot has 575,748 proteins. Its file is 58.6 MB for the human proteome and 991.8 MB for Swiss-Prot ([Save it as a file](Search-Space#save-it-as-a-file)).
+- `space --format mzpithos` with the same definition peaks at 23.9 to 24.1 MiB on the human proteome, against 21.8 MiB with `--format count` in the same runs, and at 24.9 to 26.0 MiB on whole Swiss-Prot, against 19.4 to 20.3 MiB. The file's buffers come to about 2.3 MiB, which the help rounds up to 2.5 MiB, and 5 bytes a protein, kept in arrays that grow by half again as they fill, so up to 8 bytes a protein, as the help says; Swiss-Prot has 575,748 proteins. Its file is 58.6 MB for the human proteome and 991.8 MB for Swiss-Prot ([Save it as a file](Search-Space#save-it-as-a-file)).
 - On the human proteome, the largest row is `space` at 22.8 to 23.0 MiB, then `decoy --overlap` at 16.5 MiB.
 
 ## Two kinds of job
@@ -62,7 +62,7 @@ A job uses scratch only when its data does not fit in its buffers. The table giv
 | `check`, standard input               | 64 KiB, a copy of the input               | 65,537 bytes                                         |
 | `decoy`, standard input read twice    | 64 KiB, a copy of the input               | 65,537 bytes                                         |
 | `check`, a file                       | 65,536 pairs of identifier and sequence   | 32,769 records with no repeats                       |
-| `check`, a repeated sequence          | the same pairs                            | 29,694 records sharing one sequence                  |
+| `check`, a repeated sequence          | the same pairs                            | 27,236 records of one sequence, short identifiers    |
 | `check --definition`                  | a 16 MiB table of distinct peptides       | 727,345 bytes of a human FASTA prefix                |
 | `decoy --overlap`                     | a 16 MiB table of distinct peptides       | between 358,750 and 359,375 bytes of a human prefix  |
 | `decoy --entrapment-copies`           | 128 KiB, for the target proteins         | between 156,339 and 157,507 bytes of a human prefix  |
@@ -70,7 +70,7 @@ A job uses scratch only when its data does not fit in its buffers. The table giv
 A prefix is the first N bytes of the file, made with `head -c N`.
 
 - `space` keeps all its proteins in one store, so its 128 KiB fills across proteins: a 155,000-byte prefix of the human proteome stays in memory, and a 156,875-byte prefix needs scratch.
-- `check` counts repeated identifiers and sequences in a second read. The first read collects a hash of each; the second reads again only the records whose hash another record shares, so the counts are exact and a hash collision costs time, not a count. Records that share a sequence reach the scratch limit sooner: 29,694 records that share one sequence need scratch, and 29,693 do not. A repeated identifier also spills: 40,000 records that share one identifier need scratch, and 32,000 do not.
+- `check` counts repeated identifiers and sequences in a second read. The first read collects a hash of each; the second reads again only the records whose hash another record shares, so the counts are exact and a hash collision costs time, not a count. Records that share a sequence reach the scratch limit sooner, since the second read sorts each sequence with its identifier: with identifiers of 6 bytes (`P0xxxx` to `P27235`) on one 15-residue sequence, 27,236 records need scratch and 27,235 do not, and with identifiers of 39 bytes, 19,066 records need it. Longer identifiers or sequences need scratch sooner. A repeated identifier also spills: 40,000 records that share one identifier need scratch, and 32,000 do not.
 - `check --definition` and `decoy --overlap` count peptides in the same table. `decoy` digests its decoys too, so its table fills sooner on the same input.
 - The example below is 31 residues, far below every threshold here. Nothing spills, so a `TMPDIR` that does not exist does not stop it:
 

@@ -6,7 +6,7 @@
 - `zpx`: *0.0.1-dev, source at 3451d86*
 - `machine`: *AMD Ryzen 9 3950X 16-Core Processor, Linux 7.3.3-200.fc44.x86_64; one CPU per run*
 - `runner`: *zebrac 0.6.2 with zexec*
-- `level`: *routine: the families run on every version; the large inputs run with BENCH_LEVEL=heavy*
+- `level`: *routine: every family runs on every version; the suite has no heavy families*
 - `data`:
   - **Reference proteomes**
     - `human`: *Human reference proteome, one protein per gene (UniProt UP000005640); 20,652 proteins, 13 MiB*

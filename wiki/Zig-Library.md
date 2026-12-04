@@ -54,7 +54,7 @@ The package builds in Debug, ReleaseSafe, and ReleaseFast. Its build refuses Rel
 
 ## Count a digest
 
-`src/digest_count.zig` reads a FASTA file and prints the count line that `zpx digest --format count` writes for the same file and profile, with the command's defaults: full specificity, no missed cleavage, and any length. The [output reference](Output-Reference#digest) lists the count fields.
+`src/digest_count.zig` (the repository's copy is `examples/digest_count.zig`) reads a FASTA file and prints the count line that `zpx digest --format count` writes for the same file and profile, with the command's defaults: full specificity, no missed cleavage, and any length. The [output reference](Output-Reference#digest) lists the count fields.
 
 ```zig
 const std = @import("std");

@@ -23,7 +23,7 @@ The repository is laid out by what a file is for:
 
 - **`src/`**: the library and the command line, one file per job or shared subject.
 - **`tests/`**: tests of the commands and of some internal modules, small fixtures, and expected outputs.
-- **`examples/`**: programs on the package, built and run by the tests.
+- **`examples/`**: programs on the package, built and run by `zig build examples`.
 - **`validation/`**: the checks beyond `zig build test`: the quick check, and the long checks on whole proteomes. Not part of the package.
 - **`bench/`**: the benchmark suites and their reports.
 - **`tools/`**: the installer and adapters for the tools zpx is compared with, and the Unimod generator.
@@ -60,7 +60,7 @@ $ validation/run.sh --full
 
 The run builds zpx in the Debug and the ReleaseFast mode first, in a directory of its own. Without `--full` it checks the human proteome and four shapes: `titin`, proteins of titin's length; `repeats`, low-complexity repeats; `short`, 30-residue proteins; and `ambiguous`, sequences with ambiguity codes. Each fuzz target runs 100,000 mutations. `--full` adds whole Swiss-Prot and runs 2,000,000 mutations per target. Each check prints `pass`, `fail`, or `skip`. The run exits with 1 when a check fails or is skipped, unless `--allow-skip` is given.
 
-A job here is one of the 17 cases in `CASES` in `validation/run.sh`, each a `digest`, `decoy`, `check`, or `space` command with fixed options: `digest-rows`, `digest-semi`, `digest-forms`, `digest-mass`, `digest-reject`, `digest-asp-n`, `digest-fasta`, `decoy-reverse`, `decoy-switch`, `decoy-shuffle`, `decoy-pseudo`, `decoy-overlap`, `decoy-entrap`, `check`, `check-peptides`, `space`, and `space-semi`. The `mods` command is in no stage, and `rules` is covered only by the rules stage.
+A job here is one of the 18 cases in `CASES` in `validation/run.sh`, each a `digest`, `decoy`, `check`, or `space` command with fixed options: `digest-rows`, `digest-semi`, `digest-forms`, `digest-mass`, `digest-reject`, `digest-asp-n`, `digest-fasta`, `decoy-reverse`, `decoy-switch`, `decoy-shuffle`, `decoy-pseudo`, `decoy-overlap`, `decoy-entrap`, `check`, `check-peptides`, `space`, `space-semi`, and `space-file`. The `mods` command is in no stage, and `rules` is covered only by the rules stage.
 
 The stages on the Debug build:
 
@@ -118,7 +118,7 @@ $ bash bench/digest/run.sh release
 
 ## What a change needs
 
-- A test that shows it. Tests are named `[type] - [target]: behavior`, where the type is one of `property`, `unit`, `integration`, `failure`, `edge`, `cli`, or `fuzz`. Tests live in `tests/`, which covers the commands and some internal modules, and beside the code they test in `src/`. Their fixtures sit under `tests/data`.
+- A test that shows it. Tests are named `[type] - [target]: behavior`, where the type is one of `property`, `unit`, `integration`, `failure`, `edge`, `cli`, `fuzz`, or `regression`. Tests live in `tests/`, which covers the commands and some internal modules, and beside the code they test in `src/`. Their fixtures sit under `tests/data`.
 - A job that has an optimized route for a count or a check is tested against a plain recount, as the naive recounts in `tests/test_check.zig` are.
 - The FASTA parser reports malformed input with named errors, the `Error` set in `src/fasta.zig`. The edges and fuzz stages check that no job crashes on the edge files or on mutated inputs.
 - Output a change does not mean to alter stays byte for byte what it was.

@@ -146,7 +146,7 @@ Each suite report says what its causes mean and which inputs they come from.
 ## Levels
 
 - **Routine** (the default): the families run on every version or feature, a few minutes a suite.
-- **Heavy** (`BENCH_LEVEL=heavy`): adds the search spaces of whole Swiss-Prot and of semi-specific digestion, where a peer needs tens of GiB. The other suites run whole Swiss-Prot at the routine level.
+- **Heavy** (`BENCH_LEVEL=heavy`): the search-space suite adds the spaces of whole Swiss-Prot and of semi-specific digestion, where a peer needs tens of GiB. The other suites have no heavy families and run whole Swiss-Prot at the routine level.
 
 ## Limits
 
@@ -161,8 +161,8 @@ Each suite report says what its causes mean and which inputs they come from.
 tools/install.sh all                 # the peers and the Python packages
 bench/lib/corpus/make.sh all         # the real inputs, pinned by size and SHA-256
 bench/lib/shapes/make.sh all         # the synthetic shapes
-bash bench/check/run.sh release      # one suite: checks, timing, its README; then decoy, digest, space
+bash bench/check/run.sh release      # one suite: checks, timing, its README; repeat for decoy, digest, space
 bash bench/check/run.sh summary      # this page and its figures, from every suite's stored results
 ```
 
-Each `run.sh` takes a mode: `init` checks the tools, inputs, and machine; `check` compares every tool's output; `release` checks, times what is not timed yet, and writes the report; `report` writes it from stored results; `ab REV` times zpx at another commit; `summary` writes this page; `help` lists them. Checks and timings are kept under `bench/SUITE/results/` (ignored by git) and reused until a tool, zpx, the input, or the checking code changes. `CASES=REGEX` keeps some cases, `ZPX=PATH` times another build, and `BENCH_RUNS=N` makes a smoke run that the report names as such.
+Each `run.sh` takes a mode: `list` lists the cases; `init` checks the tools, inputs, and machine; `check` compares every tool's output; `release` checks, times what is not timed yet, and writes the report; `report` writes it from stored results; `ab REV` times zpx at another commit; `summary` writes this page; `help` lists them. Checks and timings are kept under `bench/SUITE/results/` (ignored by git) and reused until a tool, zpx, the input, or the checking code changes. `CASES=REGEX` keeps some cases, `ZPX=PATH` times another build, and `BENCH_RUNS=N` makes a smoke run that the report names as such.

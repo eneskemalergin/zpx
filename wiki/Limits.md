@@ -11,10 +11,9 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Records in one input                   | 2^32 - 1                    |
 | Residues in one protein                | 2^32 - 1                    |
 | Records kept by one `space` job        | 2^32 - 1                    |
-| Peptides or repeats in a `space` file  | 2^32 - 1 each               |
+| Peptides or repeats, `space` file v3   | 2^32 - 1 each               |
 | Forms of one peptide in a `space` file | 2^32 - 1                    |
 | Records in one peptide section         | 2^40                        |
-| Residues held by `space --in-memory`   | 2^32 - 1                    |
 | Bytes in one input to `check`          | 2^48                        |
 | Mass of one protein, with water        | 2^64 - 1 nanodaltons        |
 | Counts in a count line                 | 2^64 - 1                    |
@@ -25,7 +24,8 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 - A record past the 2^32 - 1 of one input stops the job with `limit.records`.
 - `space` and peptidoforms leave out a peptide longer than 65,534 residues, as if `--length` ended there when its maximum is open; a `--length` maximum above 65,534 is refused as [`settings.length`](Errors-and-Exit-Codes#settingslength). Plain `digest`, `check`, and `decoy` have no such limit.
 - A `space` job counts the records it keeps: those `--ambiguity reject` leaves out do not count.
-- A `space --format mzpithos` file holds one row per distinct peptide and one repeat per occurrence after a peptide's first; passing its limits on peptides, repeats, or forms of one peptide stops the job with `limit.space-size` before the file replaces `--output`.
+- A `space --format mzpithos` file holds one row per distinct peptide and one repeat per occurrence after a peptide's first. A space past 4,294,967,295 residues or span occurrences is written as version 4, whose peptide and repeat references are 64 bits, so only version 3 has the limit on peptides and repeats; passing it, or the limit on forms of one peptide, stops the job with `limit.space-size` before the file replaces `--output`.
+- `space --in-memory` holds its proteins in memory with 32-bit offsets; past 4 GiB of residues or of identifiers it keeps them in memory the way it would spool them to scratch, so no limit applies.
 - A peptide section is what `decoy --overlap` and `check --definition` count; its records include the decoys and entrapment proteins `decoy` writes.
 - The mass of one protein, its residues and one water, summed when a job needs masses, ends near 1.8 × 10^10 Da: one record of 90 million W passes `digest --mass`, and one of 100 million fails with `input.protein-mass`. `space` always sums masses.
 - Spaces and tabs at either end of a sequence line, and a carriage return before its line feed, are dropped. Any other byte in a sequence line that is not a letter fails the job, except in `check`, which logs it, drops it, and reads on ([Checking a database](Checking-a-Database#malformed-records)).

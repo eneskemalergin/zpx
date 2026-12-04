@@ -538,7 +538,7 @@ $ jq -c '.duplicates' report.json
 
 ## The peptide section
 
-Written by `zpx check --definition` and `zpx decoy --overlap`. Every record is digested under the definition. A record is one protein of an input. Peptides are compared as whole residue strings; `collisions_il`, `entrapment_known_il`, and `entrapment_ratio` read I as L. Variable modifications take no part. A fixed modification on residues anywhere shifts each peptide's mass, so under a mass window it decides which peptides count; a fixed modification on a terminus does not: with `[Acetyl]@N-term` and a window of 1360 to 1370, `digest` keeps `LDECRPAEYVK`, and the section counts none. Peptides holding B, J, X, or Z are counted like others with the default `skip` and no mass window (`ambiguous.fasta` gives three target occurrences); with a mass window they are left out (one).
+Written by `zpx check --definition` and `zpx decoy --overlap`. Every record is digested under the definition. A record is one protein of an input. Peptides are compared as whole residue strings; `collisions_il`, `entrapment_known_il`, and `entrapment_ratio` read I as L. Variable modifications take no part. A fixed modification on residues anywhere shifts each peptide's mass, so under a mass window it decides which peptides count; a fixed modification on a terminus does not shift it here: with `[Acetyl]@N-term` and a window of 1360 to 1370, `digest` keeps `LDECRPAEYVK`, and the section counts none. Peptides holding B, J, X, or Z are counted like others with the default `skip` and no mass window (`ambiguous.fasta` gives three target occurrences); with a mass window they are left out (one).
 
 - **Per role** (`target`, `contaminant`, `entrapment`, `decoy`):
   - `occurrences`: peptide occurrences.

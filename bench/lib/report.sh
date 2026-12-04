@@ -105,7 +105,10 @@ head_section() {
     printf -- '- `zpx`: *%s, source at %s%s*\n' "$(meta zpx_version)" "$(meta zpx_revision)" "$([[ "$(meta zpx_modified)" == yes ]] && printf ' with uncommitted changes')"
     printf -- '- `machine`: *%s, Linux %s; one CPU per run*\n' "$(meta cpu_model)" "$(meta kernel)"
     printf -- '- `runner`: *zebrac %s with zexec*\n' "$(meta zebrac_version)"
-    printf -- '- `level`: *%s*\n' "$([[ "$(meta level)" == heavy ]] && echo "heavy: every family, the large inputs included" || echo "routine: the families run on every version; the large inputs run with BENCH_LEVEL=heavy")"
+    local level_text="routine: every family runs on every version; the suite has no heavy families"
+    [[ "$(word has_heavy)" != yes ]] || level_text="routine: the families run on every version; the large inputs run with BENCH_LEVEL=heavy"
+    [[ "$(meta level)" != heavy ]] || level_text="heavy: every family, the large inputs included"
+    printf -- '- `level`: *%s*\n' "$level_text"
     printf -- '- `data`:\n'
     q 'pass == 1 && screen(v("family")) { next } pass == 2 && !screen(v("family")) { next }
        { g = v("group"); s = v("source"); if (!(g in seen)) { seen[g]; groups[++ng] = g }

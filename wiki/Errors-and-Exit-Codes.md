@@ -582,7 +582,7 @@ Status 1. `check` reads each input a second time to confirm it, and refuses an i
 
 ### `input.protein-mass`
 
-Status 1. The residue masses of one protein sum to more than 2^64 nanodaltons (`src/digest.zig`). The heaviest residue weighs 186 Da, so a protein needs about 100 million residues to reach it. No command is shown.
+Status 1. The residue masses of one protein sum to more than 2^64 nanodaltons (`src/digest.zig`). The heaviest residue, pyrrolysine (O), weighs 237 Da, so a protein needs at least about 78 million residues to reach it. No command is shown.
 
 ### `input.peptide-length`
 

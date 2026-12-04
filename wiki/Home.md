@@ -59,7 +59,7 @@ New here? [Install zpx](Installation), then follow [Getting started](Getting-Sta
 - One executable, tested on x86-64 Linux, written in Zig 0.16.0, with no dependencies. Early development: the commands, their output, and the API may change until a release promises them.
 - Single-threaded; a streaming job holds one protein at a time, and jobs that need the whole database sort what does not fit in memory on scratch disk. Peak memory grows with the longest protein and, much more slowly, with the database: the search space of all of Swiss-Prot, 575,748 proteins, peaks at 35 MiB writing its table and at 26 MiB counting it, under the settings [Memory and disk](Memory-and-Disk) gives.
 - Masses are exact to the nanodalton ([Modifications and masses](Modifications-and-Masses#masses)).
-- Checked against Sage, OpenMS, Pyteomics, and pyOpenMS on whole proteomes ([Comparing with other tools](Comparing-with-Other-Tools)).
+- Checked against Sage, OpenMS, Pyteomics, pyOpenMS, and other tools on whole proteomes ([Comparing with other tools](Comparing-with-Other-Tools)).
 
 > [!NOTE]
 > zpx stops at the neutral peptide and its mass. It is not a search engine ([Limits](Limits#what-zpx-does-not-do)).

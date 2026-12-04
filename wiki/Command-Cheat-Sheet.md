@@ -76,7 +76,7 @@ zpx rules --compare RULE RULE INPUT [--format tsv|count]
 | `--compare`           | the bonds where exactly one of two rules cuts |         |
 | `--format tsv\|count` | for `--compare`: the bonds, or the totals     | `tsv`   |
 
-`--explain --definition PATH` also prints the digestion settings; `mass`, `fixed`, `variable`, `max_variable`, and `strict_sites` print only when the file sets them. In `--compare`, each RULE is a profile name, or a rule file's path when it ends in `.json`.
+`--explain --definition PATH` also prints the digestion settings; `mass` prints when the file sets it, `fixed` and `variable` when it declares them, `max_variable` with a variable modification, and `strict_sites` with any modification. In `--compare`, each RULE is a profile name, or a rule file's path when it ends in `.json`.
 
 - `--explain` refuses digestion options, such as `--missed` and `--format`.
 - The two rules of `--compare` need different names: `trypsin trypsin` is refused.
@@ -138,13 +138,13 @@ zpx decoy INPUT... [RULE] [options]
 - `pseudo-reverse` reverses each stretch between the rule's cleavage sites and keeps each site residue in place.
 - `shuffle` permutes each protein using the seed, the identifier, and the residues. Running the same record with the same seed gives the same decoy; changing the seed, the identifier, or the residues usually gives a different one (a protein of one repeated letter cannot change). It is meant for entrapment and comparisons, not for searches.
 - `reverse` and `shuffle` take no RULE unless `--entrapment-copies` is given. `reverse-switch`, `pseudo-reverse`, and `--entrapment-copies` need a RULE.
-- `reverse-switch` and `pseudo-reverse` refuse a rule with no single cleavage side: one whose patterns do not all reach further on the same side of the bond, such as `formic-acid` (cuts after and before D) or `hydroxylamine` (N\|G, one residue each way).
+- `reverse-switch` and `pseudo-reverse` refuse a rule with no single cleavage side: one whose patterns do not all reach further on the same side of the bond, such as `formic-acid` (cuts after and before D, B, or X) or `hydroxylamine` (N\|G, one residue each way).
 - `--seed` is refused unless the method is `shuffle` or `--entrapment-copies` is given.
 - `--keep-initiator` is refused unless the method is `reverse` or `shuffle`.
 - `--tagged fail` stops the run with exit 1 at the first target-side record (see [input roles](#shared-options)) whose identifier already carries a decoy tag: the `--tag` text, or one of the [common tags](Checking-a-Database#decoy-tags). Output written before it may be partial. `--tagged pass` writes that record as a target, makes no decoy of it, and counts it under `tagged_records` in the report.
 - `--report` writes a JSON document with the settings, the records and residues read per role, the decoys written, and the tagged records. With `--overlap`, it adds a peptide section and a duplicates section. `--overlap` takes a definition file, and every record read and decoy written is digested under it.
 - `--entrapment-tag` needs `--entrapment-copies`, and `--overlap` needs `--report`.
-- A `-` input, in any role, is refused with `--order targets-first` or `--entrapment-copies`.
+- With `--order targets-first` or `--entrapment-copies`, a `-` input is first copied to scratch and each pass reads the copy.
 - A tag (`--tag`, `--entrapment-tag`) is 1 to 64 bytes, with no space or control character.
 
 ## check
@@ -179,17 +179,18 @@ zpx space INPUT --definition PATH [options]
 
 Takes every digestion and modification option of [`digest`](#digest), and:
 
-| Option                                | Meaning                                       | Default          |
-| ------------------------------------- | --------------------------------------------- | ---------------- |
-| `--decoys enzyme-reverse\|none`       | the decoy of each target peptide              | `enzyme-reverse` |
-| `--identity il\|exact`                | whether I and L count as equal in a collision | `il`             |
-| `--contaminants PATH`                 | a contaminant input; repeats                  | none             |
-| `--entrapment PATH`                   | an entrapment input; repeats                  | none             |
-| `--decoy-input PATH`                  | ready decoys; needs `--decoys none`           | none             |
-| `--format tsv\|count\|plan\|mzpithos` | one row per entry, counts, or a file          | `tsv`            |
-| `--output PATH`                       | the file of `--format mzpithos`; needed by it | none             |
+| Option                                             | Meaning                                       | Default          |
+| -------------------------------------------------- | --------------------------------------------- | ---------------- |
+| `--decoys enzyme-reverse\|both-ends-reverse\|none` | the decoy of each target peptide              | `enzyme-reverse` |
+| `--identity il\|exact`                             | whether I and L count as equal in a collision | `il`             |
+| `--contaminants PATH`                              | a contaminant input; repeats                  | none             |
+| `--entrapment PATH`                                | an entrapment input; repeats                  | none             |
+| `--decoy-input PATH`                               | ready decoys; needs `--decoys none`           | none             |
+| `--format tsv\|count\|plan\|mzpithos`              | one row per entry, counts, or a file          | `tsv`            |
+| `--output PATH`                                    | the file of `--format mzpithos`; needed by it | none             |
 
 - `enzyme-reverse` reverses a peptide's residues and keeps the cleavage residue in place: the C-terminal one for a rule that cuts after, the N-terminal one for a rule that cuts before. `MSGK` gives `GSMK`.
+- `both-ends-reverse` keeps the first and the last residue in place and reverses the rest, with any rule. A peptide of three residues or fewer is its own decoy, flagged as a collision.
 - A collision is a decoy whose residues equal a target's. It is kept and flagged. Modifications are not compared. `--identity il` reads I as L in that comparison; `exact` compares the residues as written.
 - `--decoys enzyme-reverse` is refused for a rule with no single cleavage side, such as `formic-acid` or `hydroxylamine`. `--decoys none` accepts that rule.
 - `--identity il`, the default, refuses a fixed modification on I or L alone, such as `[Oxidation]@L`, even with `--decoys none`. `--identity exact` accepts it. See [Definition files](Definition-Files).

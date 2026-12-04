@@ -59,6 +59,7 @@ tools/bin/sage-space DATABASE.json tsv
 
 ```bash
 tools/venv/bin/python -I -B tools/adapters/python/digest.py pyteomics|pyopenms FASTA MISSED MIN MAX full|semi
+tools/venv/bin/python -I -B tools/adapters/python/digest.py alphabase FASTA MISSED MIN MAX full
 tools/venv/bin/python -I -B tools/adapters/python/decoy.py pyteomics reverse|shuffle FASTA
 tools/venv/bin/python -I -B tools/adapters/python/decoy.py pyopenms reverse|pseudo-reverse|shuffle FASTA
 tools/venv/bin/python -I -B tools/adapters/python/check.py FASTA

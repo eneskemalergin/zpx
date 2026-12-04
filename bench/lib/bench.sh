@@ -297,6 +297,7 @@ BENCH_LEVEL="${BENCH_LEVEL:-routine}"
 level() {
     in_family level || return 0
     [[ "$1" == heavy ]] || { DECL_ERRS+=("family $CUR_FAMILY: level must be heavy"); return 0; }
+    WORD[has_heavy]=yes
     [[ "$BENCH_LEVEL" != heavy ]] || return 0
     local kept=() f
     for f in "${FAMILIES[@]}"; do [[ "$f" == "$CUR_FAMILY" ]] || kept+=("$f"); done
