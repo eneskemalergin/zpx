@@ -13,9 +13,7 @@
   <!-- From the first GitHub release on; the version comes from the latest release tag:
   <a href="https://github.com/eneskemalergin/zpx/releases/latest"><img src="https://img.shields.io/github/v/release/eneskemalergin/zpx?sort=semver&style=flat-square&label=version&color=8B5CF6" alt="Latest version"></a>
   -->
-  <!-- When CI runs on pushes and pull requests:
   <a href="https://github.com/eneskemalergin/zpx/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/zpx/ci.yml?branch=main&style=flat-square&logo=github&label=CI" alt="CI"></a>
-  -->
   <!-- When test coverage is measured and uploaded:
   <a href="https://codecov.io/gh/eneskemalergin/zpx"><img src="https://img.shields.io/codecov/c/github/eneskemalergin/zpx?style=flat-square&logo=codecov&label=coverage" alt="Coverage"></a>
   -->

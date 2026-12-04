@@ -1,0 +1,48 @@
+name: Wiki
+
+on:
+  push:
+    branches: [main]
+    paths: ["wiki/**"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: wiki
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync wiki/
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # pushes to the wiki repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The GitHub wiki is a git repository of its own; it mirrors wiki/ on main exactly.
+      - name: Push wiki/ to the GitHub wiki
+        env:
+          TOKEN: ${{ github.token }}
+          WIKI_URL: ${{ github.server_url }}/${{ github.repository }}.wiki.git
+          SOURCE: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "${TOKEN}" | base64 -w0)"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}"
+          wiki="${RUNNER_TEMP}/wiki"
+          git clone --quiet --depth 1 "${WIKI_URL}" "${wiki}"
+          git -C "${wiki}" rm -rq --ignore-unmatch .
+          cp -R wiki/. "${wiki}/"
+          git -C "${wiki}" add -A
+          if git -C "${wiki}" diff --cached --quiet; then
+            echo "The wiki already matches wiki/."
+            exit 0
+          fi
+          git -C "${wiki}" -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "Sync wiki/ at ${SOURCE}"
+          git -C "${wiki}" push --quiet origin HEAD

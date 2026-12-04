@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Draft release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write # creates the draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-zig
+      - name: Match the tag to the package version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)"
+          test "${TAG}" = "v${version}" || { echo "::error::tag ${TAG} does not match build.zig.zon version ${version}"; exit 1; }
+          echo "VERSION=${version}" >> "${GITHUB_ENV}"
+      - name: Check
+        run: ZIG="$(command -v zig)" validation/check.sh
+      # The release build: x86_64 Linux at x86_64_v3 (AVX2), ReleaseFast, stripped, static.
+      - name: Build
+        run: |
+          set -euo pipefail
+          zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux -Dcpu=x86_64_v3 --prefix "${RUNNER_TEMP}/out"
+          test "$("${RUNNER_TEMP}/out/bin/zpx" --version)" = "${VERSION}"
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="zpx-${VERSION}-x86_64-linux"
+          mkdir "${RUNNER_TEMP}/${name}"
+          cp "${RUNNER_TEMP}/out/bin/zpx" README.md LICENSE NOTICE DSL.txt "${RUNNER_TEMP}/${name}/"
+          tar -C "${RUNNER_TEMP}" -czf "${name}.tar.gz" "${name}"
+          sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          awk -v v="${VERSION}" 'index($0, "## [" v "]") == 1 { on = 1; next } on && (/^## \[/ || /^\[[^]]+\]: /) { exit } on { print }' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "::error::CHANGELOG.md has no section for ${VERSION}"; exit 1; }
+      - name: Draft the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "${TAG}" --draft --verify-tag --title "zpx ${VERSION}" --notes-file notes.md \
+            "zpx-${VERSION}-x86_64-linux.tar.gz" "zpx-${VERSION}-x86_64-linux.tar.gz.sha256"
