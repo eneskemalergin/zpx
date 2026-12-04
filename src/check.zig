@@ -431,29 +431,29 @@ const Report = struct {
 fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     const checker = report.checker;
     const summary = &checker.summary;
-    const MalformedIssue = struct { input: []const u8, line: usize, column: usize, kind: []const u8, byte: ?u8 };
+    const MalformedIssue = struct { input: ReportText, line: usize, column: usize, kind: []const u8, byte: ?u8 };
     var first: [fasta.IssueLog.CAPACITY]MalformedIssue = undefined;
     for (checker.issues.first[0..checker.issues.len], 0..) |issue, index| first[index] = .{
-        .input = report.inputs[issue.input].path,
+        .input = .{ .bytes = report.inputs[issue.input].path },
         .line = issue.line,
         .column = issue.column,
         .kind = @tagName(issue.kind),
         .byte = issue.byte,
     };
     const counts = checker.issues.counts;
-    const TagCount = struct { tag: []const u8, position: []const u8, records: u64 };
+    const TagCount = struct { tag: ReportText, position: []const u8, records: u64 };
     var tags: [MAX_TAGS]TagCount = undefined;
     var tag_len: usize = 0;
     for (checker.tags[0..checker.tag_count], checker.tag_records[0..checker.tag_count]) |tag, records| {
         if (records == 0) continue;
-        tags[tag_len] = .{ .tag = tag.text, .position = @tagName(tag.position), .records = records };
+        tags[tag_len] = .{ .tag = .{ .bytes = tag.text }, .position = @tagName(tag.position), .records = records };
         tag_len += 1;
     }
 
     try std.json.Stringify.value(.{
         .schema = "zpx.check-report.v4",
         .definition = if (checker.analysis) |analysis| @as(?*const Definition, analysis.definition()) else null,
-        .settings = .{ .decoy_tag = checker.decoy_tag },
+        .settings = .{ .decoy_tag = if (checker.decoy_tag) |tag| ReportText{ .bytes = tag } else null },
         .inputs = report.inputs,
         .roles = .{
             .target = summary.roles.get(.target),
