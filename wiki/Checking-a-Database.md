@@ -263,7 +263,7 @@ $ jq '.peptides | {target_side, decoys, collisions_exact, collisions_il, distinc
 - `target_side` and `decoys` count distinct peptides on each side.
 - `collisions_exact` counts peptides on both sides. Here `MSGK` is one: `trypsin` cuts after K or R unless P follows, except that K in WKP and R in MRP are cut, and the target `P1` yields it too ([Digestion](Digestion)). `collisions_il` counts the same with I and L read as one residue, which also matches `ADITR` to the target's `ADLTR`.
 - `distinct_ratio` is `decoys` divided by `target_side`: 1.8 means 1.8 distinct decoy peptides for each distinct target peptide. `check` gives no threshold for it or for the collision counts.
-- `length_distance` is half the sum of the differences between the two sides' peptide length distributions, each taken as fractions of its side. It is 0 when the distributions match or either side has no peptides, and 1 when no length occurs on both sides. Here it is 0.377778.
+- `length_distance` is half the sum of the differences between the two sides' peptide length distributions, each taken as fractions of its side. It is 0 when the distributions match, `null` when either side has no peptides, and 1 when no length occurs on both sides. Here it is 0.377778.
 
 Per role, the peptide section gives `occurrences`, `distinct`, `shared`, and `unique`, as described in [The peptide section](Output-Reference#the-peptide-section). Without `--decoy-tag`, only the `--decoy-input` files are on the decoy side. To audit a target-decoy database made elsewhere, pass its decoy tag: `collisions_exact` then counts how many target peptides are also decoy peptides.
 

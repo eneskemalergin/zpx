@@ -615,17 +615,18 @@ fn overlap(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Recor
         const class = try folded(arena, key.*);
         if (target_classes.contains(class)) try both.put(arena, class, {});
     }
-    const ratio: f64 = if (t == 0) 0 else @as(f64, @floatFromInt(d)) / @as(f64, @floatFromInt(t));
+    const ratio: ?f64 = if (t == 0) null else @as(f64, @floatFromInt(d)) / @as(f64, @floatFromInt(t));
     const a = try targets.lengths(arena);
     const b = try reversed_side.lengths(arena);
-    var distance: f64 = 0;
+    var distance: ?f64 = null;
     if (t > 0 and d > 0) {
+        var total: f64 = 0;
         for (0..@max(a.len, b.len)) |len| {
             const in_a: f64 = @floatFromInt(if (len < a.len) a[len] else 0);
             const in_b: f64 = @floatFromInt(if (len < b.len) b[len] else 0);
-            distance += @abs(in_a / @as(f64, @floatFromInt(t)) - in_b / @as(f64, @floatFromInt(d)));
+            total += @abs(in_a / @as(f64, @floatFromInt(t)) - in_b / @as(f64, @floatFromInt(d)));
         }
-        distance /= 2;
+        distance = total / 2;
     }
     const st = targets.shared();
     const sd = reversed_side.shared();
@@ -633,8 +634,15 @@ fn overlap(arena: std.mem.Allocator, out: *std.Io.Writer, records: []const Recor
         "\"distinct\":{{\"target\":{d},\"contaminant\":0,\"entrapment\":0,\"decoy\":{d}}}," ++
         "\"shared\":{{\"target\":{d},\"contaminant\":0,\"entrapment\":0,\"decoy\":{d}}}," ++
         "\"unique\":{{\"target\":{d},\"contaminant\":0,\"entrapment\":0,\"decoy\":{d}}}," ++
-        "\"target_side\":{d},\"decoys\":{d},\"collisions_exact\":{d},\"collisions_il\":{d}," ++
-        "\"distinct_ratio\":{d:.6},\"length_distance\":{d:.6},\"entrapment_known_il\":null,\"entrapment_ratio\":null}}\n", .{
-        targets.occurrences, reversed_side.occurrences, t, d, st, sd, t - st, d - sd, t, d, exact, both.count(), ratio, distance,
+        "\"target_side\":{d},\"decoys\":{d},\"collisions_exact\":{d},\"collisions_il\":{d},\"distinct_ratio\":", .{
+        targets.occurrences, reversed_side.occurrences, t, d, st, sd, t - st, d - sd, t, d, exact, both.count(),
     });
+    try writeDecimal(out, ratio);
+    try out.writeAll(",\"length_distance\":");
+    try writeDecimal(out, distance);
+    try out.writeAll(",\"entrapment_known_il\":null,\"entrapment_ratio\":null}\n");
+}
+
+fn writeDecimal(out: *std.Io.Writer, value: ?f64) !void {
+    if (value) |found| try out.print("{d:.6}", .{found}) else try out.writeAll("null");
 }

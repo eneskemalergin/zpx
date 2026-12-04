@@ -435,6 +435,35 @@ fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:
     return paths;
 }
 
+test "[edge] - [check job]: what nothing was counted for is null, and a real zero stays zero" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "empty.fa", .data = "" });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "empty.fa", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var set = try definition.parse(std.testing.allocator, @embedFile("data/decoy-overlap.json"), null);
+    defer set.deinit();
+
+    var buffer: [16384]u8 = undefined;
+    const alone = try checkJob(&.{.{ .path = path, .role = .target }}, &.{}, null, &set, &buffer);
+    const empty = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, alone.output, .{});
+    defer empty.deinit();
+    const input = empty.value.object.get("inputs").?.array.items[0].object;
+    try std.testing.expect(input.get("shortest").? == .null and input.get("longest").? == .null);
+    const none = empty.value.object.get("peptides").?.object;
+    try std.testing.expect(none.get("distinct_ratio").? == .null and none.get("length_distance").? == .null);
+
+    var entrapped_buffer: [16384]u8 = undefined;
+    const entrapped = try checkJob(&.{ .{ .path = path, .role = .target }, .{ .path = "tests/data/decoy.fa", .role = .entrapment } }, &.{}, null, &set, &entrapped_buffer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, entrapped.output, .{});
+    defer parsed.deinit();
+    const peptides = parsed.value.object.get("peptides").?.object;
+    try std.testing.expectEqual(@as(f64, 0), peptides.get("distinct_ratio").?.float);
+    try std.testing.expect(peptides.get("length_distance").? == .null);
+    try std.testing.expectEqual(@as(i64, 0), peptides.get("entrapment_known_il").?.integer);
+    try std.testing.expect(peptides.get("entrapment_ratio").? == .null);
+}
+
 test "[integration] - [check job]: two target inputs give what their concatenation gives, each listed in the report" {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});

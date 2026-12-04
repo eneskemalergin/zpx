@@ -413,11 +413,17 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         try std.testing.expectEqual(naive[3].items.items.len, found.decoys);
         try std.testing.expectEqual(target_side.shared(&naive[3]), found.collisions_exact);
         try std.testing.expectEqual(target_side_il.shared(&naive_il[3]), found.collisions_il);
-        const ratio = if (target_side.items.items.len == 0) 0 else @as(f64, @floatFromInt(naive[3].items.items.len)) / @as(f64, @floatFromInt(target_side.items.items.len));
-        try std.testing.expectApproxEqAbs(ratio, found.distinct_ratio.value, 1e-12);
+        if (target_side.items.items.len == 0) {
+            try std.testing.expect(found.distinct_ratio == null);
+        } else {
+            const ratio = @as(f64, @floatFromInt(naive[3].items.items.len)) / @as(f64, @floatFromInt(target_side.items.items.len));
+            try std.testing.expectApproxEqAbs(ratio, found.distinct_ratio.?.value, 1e-12);
+        }
 
-        var tvd: f64 = 0;
-        if (target_side.items.items.len > 0 and naive[3].items.items.len > 0) {
+        if (target_side.items.items.len == 0 or naive[3].items.items.len == 0) {
+            try std.testing.expect(found.length_distance == null);
+        } else {
+            var tvd: f64 = 0;
             for (0..13) |len| {
                 var in_a: f64 = 0;
                 var in_b: f64 = 0;
@@ -425,14 +431,18 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
                 for (naive[3].items.items) |item| in_b += @floatFromInt(@intFromBool(item.len == len));
                 tvd += @abs(in_a / @as(f64, @floatFromInt(target_side.items.items.len)) - in_b / @as(f64, @floatFromInt(naive[3].items.items.len)));
             }
+            try std.testing.expectApproxEqAbs(tvd / 2, found.length_distance.?.value, 1e-12);
         }
-        try std.testing.expectApproxEqAbs(tvd / 2, found.length_distance.value, 1e-12);
 
         if (naive[2].items.items.len > 0 or found.entrapment_known_il != null) {
             const shared = naive_il[2].shared(&known_il);
             try std.testing.expectEqual(shared, found.entrapment_known_il.?);
-            const r = if (known_il.items.items.len == 0) 0 else @as(f64, @floatFromInt(naive_il[2].items.items.len - shared)) / @as(f64, @floatFromInt(known_il.items.items.len));
-            try std.testing.expectApproxEqAbs(r, found.entrapment_ratio.?.value, 1e-12);
+            if (known_il.items.items.len == 0) {
+                try std.testing.expect(found.entrapment_ratio == null);
+            } else {
+                const r = @as(f64, @floatFromInt(naive_il[2].items.items.len - shared)) / @as(f64, @floatFromInt(known_il.items.items.len));
+                try std.testing.expectApproxEqAbs(r, found.entrapment_ratio.?.value, 1e-12);
+            }
         }
         try std.testing.expectEqual(name_count - names.items.items.len, duplicates.identifiers);
         try std.testing.expectEqual(name_count - sequences.items.items.len, duplicates.sequences);

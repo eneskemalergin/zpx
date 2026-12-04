@@ -63,7 +63,7 @@ const InputCounts = struct {
     residues: u64 = 0,
     empty_records: u64 = 0,
     shortest: ?usize = null,
-    longest: usize = 0,
+    longest: ?usize = null,
 };
 
 const Checker = struct {
@@ -121,7 +121,7 @@ const Checker = struct {
             counts.residues += sequence.len;
             counts.empty_records += @intFromBool(sequence.len == 0);
             counts.shortest = @min(counts.shortest orelse sequence.len, sequence.len);
-            counts.longest = @max(counts.longest, sequence.len);
+            counts.longest = @max(counts.longest orelse 0, sequence.len);
             const role_counts = self.summary.roles.getPtr(counted);
             role_counts.records += 1;
             role_counts.residues += sequence.len;

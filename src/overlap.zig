@@ -342,12 +342,12 @@ const Counter = struct {
             .decoys = self.decoys,
             .collisions_exact = self.collisions_exact,
             .collisions_il = self.collisions_il,
-            .distinct_ratio = .of(ratio(self.decoys, self.target_side)),
-            .length_distance = .of(lengthDistance(self.lengths[0].items, self.lengths[1].items, self.target_side, self.decoys)),
+            .distinct_ratio = ratio(self.decoys, self.target_side),
+            .length_distance = lengthDistance(self.lengths[0].items, self.lengths[1].items, self.target_side, self.decoys),
         };
         if (self.occurrences.get(.entrapment) > 0) {
             found.entrapment_known_il = self.entrapment_shared;
-            found.entrapment_ratio = .of(ratio(self.entrapment_all - self.entrapment_shared, self.entrapment_known));
+            found.entrapment_ratio = ratio(self.entrapment_all - self.entrapment_shared, self.entrapment_known);
         }
         return found;
     }
@@ -551,8 +551,8 @@ pub const Peptides = struct {
     decoys: u64 = 0,
     collisions_exact: u64 = 0,
     collisions_il: u64 = 0,
-    distinct_ratio: Fixed = .of(0),
-    length_distance: Fixed = .of(0),
+    distinct_ratio: ?Fixed = null,
+    length_distance: ?Fixed = null,
     entrapment_known_il: ?u64 = null,
     entrapment_ratio: ?Fixed = null,
 };
@@ -570,13 +570,13 @@ pub const ByRole = struct {
 
 pub const DuplicateCounts = struct { identifiers: u64 = 0, sequences: u64 = 0 };
 
-fn ratio(numerator: usize, denominator: usize) f64 {
-    if (denominator == 0) return 0;
-    return @as(f64, @floatFromInt(numerator)) / @as(f64, @floatFromInt(denominator));
+fn ratio(numerator: usize, denominator: usize) ?Fixed {
+    if (denominator == 0) return null;
+    return .of(@as(f64, @floatFromInt(numerator)) / @as(f64, @floatFromInt(denominator)));
 }
 
-fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: usize) f64 {
-    if (total_a == 0 or total_b == 0) return 0;
+fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: usize) ?Fixed {
+    if (total_a == 0 or total_b == 0) return null;
     const na: f64 = @floatFromInt(total_a);
     const nb: f64 = @floatFromInt(total_b);
     var total: f64 = 0;
@@ -585,7 +585,7 @@ fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: u
         const in_b: f64 = @floatFromInt(if (len < b.len) b[len] else 0);
         total += @abs(in_a / na - in_b / nb);
     }
-    return total / 2;
+    return .of(total / 2);
 }
 
 // --- Tests ---
