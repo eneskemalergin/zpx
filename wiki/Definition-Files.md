@@ -154,6 +154,22 @@ $ zpx digest example.fasta --definition dup.json
 zpx: dup.json:5:14: settings error: invalid JSON: duplicate field [settings.definition-file]
 ```
 
+Every command checks the whole file, also the fields it does not use, so a file one command accepts, every command accepts. `digest` never reads `decoys`, but a wrong method there still stops it:
+
+<!-- file: unused.json -->
+```json
+{
+  "schema": "zpx.definition.v3",
+  "rule": "trypsin",
+  "decoys": { "method": "shuffle", "collisions": "flag" }
+}
+```
+
+```console
+$ zpx digest example.fasta --definition unused.json --format count
+zpx: unused.json:4:15: settings error: "decoys.method": expected enzyme-reverse, both-ends-reverse, or none [settings.definition-file]
+```
+
 A file may be up to 1 MiB, which is 1,048,576 bytes. A larger file is refused:
 
 ```console

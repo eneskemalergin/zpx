@@ -13,9 +13,10 @@ PSI-MS name, monoisotopic mass, elemental composition, and sites, and leaves out
 else. The rest of zpx is not derived from Unimod; its aggregation with the table does not bring
 it under the Design Science License.
 
-The Z in assets/zpx-icon.svg, assets/footer-dark.svg, and assets/footer-light.svg is the
-logomark of the Zig logo, https://github.com/ziglang/logo, by the Zig Software Foundation,
-licensed under the Creative Commons Attribution-ShareAlike 4.0 International License,
+The Z in assets/zpx-icon.svg, assets/footer-dark.svg, assets/footer-light.svg, and
+assets/social-preview.svg (and its PNG export) is the logomark of the Zig logo,
+https://github.com/ziglang/logo, by the Zig Software Foundation, licensed under the Creative
+Commons Attribution-ShareAlike 4.0 International License,
 https://creativecommons.org/licenses/by-sa/4.0/.
 
 Changes: the Z is scaled and recolored, and combined with zpx's own drawing. These adapted files

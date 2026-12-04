@@ -10,12 +10,29 @@
 
 <p align="center">
   <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0"></a>
-  <a href="#status"><img src="https://img.shields.io/badge/status-early%20development-C17D10?style=flat-square" alt="Status: early development"></a>
+  <!-- From the first GitHub release on; the version comes from the latest release tag:
+  <a href="https://github.com/eneskemalergin/zpx/releases/latest"><img src="https://img.shields.io/github/v/release/eneskemalergin/zpx?sort=semver&style=flat-square&label=version&color=8B5CF6" alt="Latest version"></a>
+  -->
+  <!-- When CI runs on pushes and pull requests:
+  <a href="https://github.com/eneskemalergin/zpx/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/zpx/ci.yml?branch=main&style=flat-square&logo=github&label=CI" alt="CI"></a>
+  -->
+  <!-- When test coverage is measured and uploaded:
+  <a href="https://codecov.io/gh/eneskemalergin/zpx"><img src="https://img.shields.io/codecov/c/github/eneskemalergin/zpx?style=flat-square&logo=codecov&label=coverage" alt="Coverage"></a>
+  -->
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-4B9D6E?style=flat-square" alt="Apache 2.0"></a>
 </p>
 
 <p align="center">
-  <a href="#commands">Commands</a> | <a href="#quick-start">Quick start</a> | <a href="#definition-files">Definition files</a> | <a href="#rule-files">Rule files</a> | <a href="#zig-api">Zig API</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#status">Status</a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-CHANGELOG-E05D44?style=flat-square" alt="Changelog"></a>
+  <a href="https://github.com/eneskemalergin/zpx/wiki"><img src="https://img.shields.io/badge/documentation-wiki-4B9D6E?style=flat-square" alt="Documentation"></a>
+  <a href="bench/README.md"><img src="https://img.shields.io/badge/benchmarks-8%20jobs-0066CC?style=flat-square" alt="Benchmarks"></a>
+  <a href="CITATION.cff"><img src="https://img.shields.io/badge/cite-CITATION.cff-C17D10?style=flat-square" alt="Citation"></a>
+  <!-- When the repository is public:
+  <a href="https://github.com/eneskemalergin/zpx/issues"><img src="https://img.shields.io/badge/issues-GitHub-8B5CF6?style=flat-square" alt="GitHub issues"></a>
+  -->
+  <!-- When a release is archived on Zenodo, with its concept DOI:
+  <a href="https://doi.org/10.5281/zenodo.RECORD"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.RECORD-1682D4?style=flat-square" alt="DOI"></a>
+  -->
 </p>
 
 <p align="center">
@@ -28,22 +45,40 @@
 
 zpx turns a protein database into the peptides a proteomics search will look for, and says exactly which ones: the enzyme rule, the specificity, the missed cleavages, the length and mass limits, and where each peptide sits in its protein. I am building it as the peptide side of my Zig mass-spectrometry tools, next to [zmz](https://github.com/eneskemalergin/zmz) and mzBridge: digestion, decoys, and database checks for search engines and for people preparing their databases.
 
-It reads one protein at a time, so memory stays bounded by the longest protein. A job whose answer spans the whole database says what it holds: duplicate identifiers and sequences and the peptide comparisons are grouped, and entrapment generation sorted, on scratch disk in buffers of fixed size, and the search space spools its proteins and peptides to that disk and builds in slices of fixed size too. The same input and settings always give the same bytes.
+It reads one protein at a time, so memory stays bounded by the longest protein, and a job whose answer spans the whole database sorts on scratch disk in buffers of fixed size. The same input and settings always give the same bytes. [Memory and disk](https://github.com/eneskemalergin/zpx/wiki/Memory-and-Disk) says what each job holds.
 
 ## Commands
 
-The executable is `zpx`:
-
-- `zpx rules`: lists the built-in enzyme rules, explains one rule, and compares two rules bond by bond on a database. Custom rules come from options or a rule file.
-- `zpx digest`: full, semi-specific, or non-specific digestion with missed cleavages, length limits, the initiator methionine, and a neutral mass window. Fixed and variable modifications, named from Unimod or by formula in ProForma 2.1 notation, give peptidoforms with exact masses. Writes TSV with coordinates, FASTA, peptidoforms, or counts.
-- `zpx decoy`: writes a target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminant, entrapment, and decoy inputs, shuffled-peptide entrapment proteins, and a JSON report of the target-decoy peptide overlap.
-- `zpx mods`: lists the compiled Unimod table, explains one modification (its record, delta, formula, and Unimod's sites), and finds the records, or pairs of records, whose mass matches a shift an open search observed.
-- `zpx check`: reads a database to the end and reports malformed records with their line and column, the residue census, duplicate identifiers and sequences, existing decoy tags, and per-role peptide counts.
-- `zpx space`: builds the target-decoy search space of a definition: every distinct target peptidoform with its exact mass, how many proteins hold it and the first of them, its peptide-level decoy, and whether that decoy equals a target. Span and peptidoform counts come before the build, which spools the proteins and works in slices of peptide mass, in the same memory however large the space. `--format mzpithos` saves it as one file that processes map and share.
+- [`zpx rules`](https://github.com/eneskemalergin/zpx/wiki/Enzyme-Rules): lists the built-in enzyme rules, explains one, and compares two bond by bond on a database. Custom rules come from options or a rule file.
+- [`zpx digest`](https://github.com/eneskemalergin/zpx/wiki/Digestion): full, semi-specific, or non-specific digestion, and peptidoforms with exact masses under fixed and variable modifications. Writes TSV, FASTA, or counts.
+- [`zpx decoy`](https://github.com/eneskemalergin/zpx/wiki/Decoys): a target-decoy FASTA by reverse, reverse-switch, pseudo-reverse, or shuffle, with contaminants, entrapment, and a report of the target-decoy peptide overlap.
+- [`zpx mods`](https://github.com/eneskemalergin/zpx/wiki/Modifications-and-Masses): looks Unimod modifications up by name, accession, or the mass shift an open search observed.
+- [`zpx check`](https://github.com/eneskemalergin/zpx/wiki/Checking-a-Database): reads a database to the end and reports malformed records, duplicates, decoy tags, and peptide counts.
+- [`zpx space`](https://github.com/eneskemalergin/zpx/wiki/Search-Space): the target-decoy search space of a definition, as a table or as one mzPithos file that processes map and share.
 
 ## Quick start
 
-A definition file holds the settings that define a peptide set, so the commands that take one agree on it. The examples below use this one as `peptides.json`:
+zpx needs [**Zig 0.16.0**](https://ziglang.org/download/) exactly and nothing else; only x86_64 Linux is tested. Build it from a checkout:
+
+```bash
+git clone https://github.com/eneskemalergin/zpx.git
+cd zpx
+zig build -Doptimize=ReleaseFast        # writes zig-out/bin/zpx
+export PATH="$PWD/zig-out/bin:$PATH"
+```
+
+Then run it on a protein FASTA, here `human.fasta`, such as the [UniProt human reference proteome](https://www.uniprot.org/proteomes/UP000005640):
+
+```bash
+zpx rules --explain trypsin
+zpx digest human.fasta --digest trypsin --missed 2 --length 7:50 --format count
+zpx digest human.fasta --digest trypsin --missed 2 --length 7:50 \
+    --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M' --variable '[Acetyl]@Protein-N-term' \
+    --max-variable 2 --format forms
+zpx decoy human.fasta --method reverse-switch --digest trypsin > target-decoy.fasta
+```
+
+A definition file holds those settings once, so every command that takes one agrees on them. Save this as `peptides.json`:
 
 ```json
 {"schema": "zpx.definition.v3", "rule": "trypsin", "missed": 2, "length": {"min": 7, "max": 50},
@@ -51,58 +86,36 @@ A definition file holds the settings that define a peptide set, so the commands 
 ```
 
 ```bash
-zig build -Doptimize=ReleaseFast
-zig build test --summary all
-
-zpx rules --explain trypsin
-zpx digest human.fasta --digest trypsin --missed 2 --length 7:50 --format count
-zpx digest human.fasta --digest trypsin --missed 2 --length 7:50 \
-    --fixed '[Carbamidomethyl]@C' --variable '[Oxidation]@M' --variable '[Acetyl]@Protein-N-term' \
-    --max-variable 2 --format forms
-zpx decoy human.fasta --method reverse-switch --digest trypsin > target-decoy.fasta
 zpx check target-decoy.fasta --definition peptides.json --decoy-tag rev_
 zpx space human.fasta --definition peptides.json --format count
 ```
 
-A modification is written as in ProForma 2.1's global modifications, `[TERM]@POSITIONS`: a Unimod name (`Oxidation`) or accession (`UNIMOD:35`), a formula (`Formula:C2H3NO`), or a signed mass, then residues and termini (`M`, `S,T,Y`, `N-term:Q`, `Protein-N-term`), and for a variable one an optional cap (`[Phospho]@S,T,Y^2`). A variable modification may replace a fixed one on its position, as with fixed TMT and a variable protein N-terminal acetyl. Masses come from elemental compositions and the AME2020 atomic masses, as exact integers.
-
 Every command exits 0 on success, 1 when it fails, 2 for a usage or settings error, and 141 when the reader closes its output early (`zpx digest ... | head`); `zpx check` also exits 3 when its report is complete but a problem is logged. `zpx --help` lists the commands, and each command's `--help` its options.
 
-## Definition files
+[Getting started](https://github.com/eneskemalergin/zpx/wiki/Getting-Started) runs each command on one small protein and shows what it prints, and [Recipes](https://github.com/eneskemalergin/zpx/wiki/Recipes) has command lines for common jobs.
 
-A `zpx.definition.v3` JSON object. Unknown fields and repeated keys are refused. Errors name the field path, except a repeated key's, which gives its line, column, and `duplicate field`. Every command checks the whole definition, also the fields it does not use.
+## Documentation
 
-Every output records the definition it was made under. The TSV and forms tables of `zpx digest` and the table of `zpx space` start with one line above the column header, `#` and the whole definition with every default written out; without the `#`, that line is a definition file that gives the same peptides. The `check` and `decoy` reports hold it as their `definition` field. A reader of a table skips lines that start with `#`.
+The [wiki](https://github.com/eneskemalergin/zpx/wiki/Home) explains each job with worked examples:
 
-- `schema`: `"zpx.definition.v3"`, required. A `zpx.definition.v2` document, which has every field below but `decoys` and `identity`, is also read.
-- `rule`: required; a profile name (`"trypsin"`) or a rule object as below.
-- `specificity`: `"full"` (default), `"semi"`, or `"none"`.
-- `missed`: missed cleavages, 0 by default; not with `"none"`.
-- `length`: `{"min": 1, "max": null}`; `null` means unbounded.
-- `initiator_met`: also start peptides after a protein-initial M; `false` by default.
-- `mass`: `{"min": 0, "max": null}` in daltons; peptides outside it are left out.
-- `ambiguity`: `"skip"` (default) leaves out the peptides that need a mass and hold B, J, X, or Z; `"reject"` leaves out every record holding one.
-- `fixed`, `variable`: arrays of modifications written as above; `max_variable` (0 to 5) is required with `variable`.
-- `strict_sites`: refuse a Unimod modification on a position none of its Unimod sites covers; `false` by default.
-- `decoys`: the peptide-level decoys of the search space, `{"method": "enzyme-reverse", "collisions": "flag"}`; `method` may be `"none"`. Not stated by default, and `zpx space` then takes `--decoys`.
-- `identity`: `"il"` reads I as L when a decoy is compared with the targets, `"exact"` compares residues as written. Not stated by default, and `zpx space` then takes `--identity`.
+- **Start:** [Installation](https://github.com/eneskemalergin/zpx/wiki/Installation), [Getting started](https://github.com/eneskemalergin/zpx/wiki/Getting-Started)
+- **Make peptide sets:** [Digestion](https://github.com/eneskemalergin/zpx/wiki/Digestion), [Enzyme rules](https://github.com/eneskemalergin/zpx/wiki/Enzyme-Rules), [Modifications and masses](https://github.com/eneskemalergin/zpx/wiki/Modifications-and-Masses)
+- **Prepare a database:** [Checking a database](https://github.com/eneskemalergin/zpx/wiki/Checking-a-Database), [Decoys](https://github.com/eneskemalergin/zpx/wiki/Decoys), [The search space](https://github.com/eneskemalergin/zpx/wiki/Search-Space), [Definition files](https://github.com/eneskemalergin/zpx/wiki/Definition-Files)
+- **Look things up:** [Command cheat sheet](https://github.com/eneskemalergin/zpx/wiki/Command-Cheat-Sheet), [Output reference](https://github.com/eneskemalergin/zpx/wiki/Output-Reference), [Recipes](https://github.com/eneskemalergin/zpx/wiki/Recipes), [Errors and exit codes](https://github.com/eneskemalergin/zpx/wiki/Errors-and-Exit-Codes), [Memory and disk](https://github.com/eneskemalergin/zpx/wiki/Memory-and-Disk), [Limits](https://github.com/eneskemalergin/zpx/wiki/Limits)
+- **Compare:** [Comparing with other tools](https://github.com/eneskemalergin/zpx/wiki/Comparing-with-Other-Tools), [Performance](https://github.com/eneskemalergin/zpx/wiki/Performance), [References](https://github.com/eneskemalergin/zpx/wiki/References)
+- **Develop:** [Zig library](https://github.com/eneskemalergin/zpx/wiki/Zig-Library), [For contributors](https://github.com/eneskemalergin/zpx/wiki/For-Contributors)
 
-## Rule files
+Topics by question:
 
-`--rule-file PATH`, or a definition's `rule`, takes a `zpx.rule.v1` JSON object for a rule the catalog lacks. `tests/data/digest-rule-*.json` holds one of each kind.
+- **Writing modifications:** ProForma 2.1 notation (`[Oxidation]@M`, `[Phospho]@S,T,Y^2`), Unimod names and accessions, formulas, and exact masses from the AME2020 atomic masses: [Modifications and masses](https://github.com/eneskemalergin/zpx/wiki/Modifications-and-Masses).
+- **Every field of a definition file**, its defaults, and how the tables record it: [Definition files](https://github.com/eneskemalergin/zpx/wiki/Definition-Files).
+- **A rule the catalog lacks**, as a `zpx.rule.v1` file: [Rule files](https://github.com/eneskemalergin/zpx/wiki/Enzyme-Rules#rule-files).
+- **Every column and report field:** [Output reference](https://github.com/eneskemalergin/zpx/wiki/Output-Reference).
+- **What a failure means** and every error code: [Errors and exit codes](https://github.com/eneskemalergin/zpx/wiki/Errors-and-Exit-Codes).
 
-- Every rule has `schema` (`"zpx.rule.v1"`), `name` (its own, not a catalog profile's), `kind`, `alphabet` (`"ABCDEFGHIJKLMNOPQRSTUVWXYZ"`), and `boundary` (`"internal"`).
-- `"pockets"`: `direction` (`"after"` or `"before"`), the residues it cuts at (`cut`), and optionally the residues that block a cut (`restrict`: the next residue for `after`, the cut residue for `before`).
-- `"context"`: `accept` lists patterns of residues `before` and `after` the bond, nearest first, each with an optional `reject` that vetoes it; a top-level `reject` vetoes any cut. A position is a residue string or `{"include": "...", "exclude": "..."}`.
-- `"no_cleavage"`: each protein is one peptide.
+## Zig library
 
-Residues are uppercase A to Z, each literal: `X` matches X only.
-
-Requires **Zig 0.16.0** exactly and nothing else. Only x86_64 Linux is tested.
-
-## Zig API
-
-The same jobs are available as the `zpx` package module, exported by `build.zig`; [`src/root.zig`](src/root.zig) lists its modules, and [`examples/`](examples/) has programs, built and run by `zig build examples`, that count a digest and build a search space through it.
+The same jobs are available as the `zpx` package module, exported by `build.zig`; [`src/root.zig`](src/root.zig) lists its modules, and [`examples/`](examples/) has programs, built and run by `zig build examples`, that count a digest and build a search space through it. [Zig library](https://github.com/eneskemalergin/zpx/wiki/Zig-Library) shows how to add zpx to a build and call it.
 
 ## Benchmarks
 
@@ -116,17 +129,21 @@ The same jobs are available as the `zpx` package module, exported by `build.zig`
   </a>
 </p>
 
-Every tool on one CPU and the same inputs, timed only where its output passed the check against zpx's. [bench/](bench/README.md) has time against memory for every tool, memory against database size, what each tool does with a malformed file, and a report per job.
+Every tool on one CPU and the same inputs, timed only where its output passed the check against zpx's. [bench/](bench/README.md) has time against memory for every tool, memory against database size, what each tool does with a malformed file, and a report per job. [Comparing with other tools](https://github.com/eneskemalergin/zpx/wiki/Comparing-with-Other-Tools) says what each comparison measures, and [Performance](https://github.com/eneskemalergin/zpx/wiki/Performance) how time and memory grow.
 
 ## Status
 
 Early development. The commands, their output, and the API may still change; nothing is promised until a release. Mapping a list of peptides back to their proteins may come in a later version.
 
-zpx stops at the neutral peptide and its mass. It does not read spectra, score matches, estimate FDR, or infer proteins.
+zpx stops at the neutral peptide and its mass. It does not read spectra, score matches, estimate FDR, or infer proteins. [Limits](https://github.com/eneskemalergin/zpx/wiki/Limits) has the bounds on what it accepts.
+
+## Citation
+
+If you use zpx in your work, please cite it. [CITATION.cff](CITATION.cff) holds the reference, and GitHub's "Cite this repository" button gives it as APA or BibTeX.
 
 ## License
 
-Apache 2.0. See [LICENSE](LICENSE). The Unimod table in `src/unimod.zig` is derived from Unimod and distributed under the Design Science License ([DSL.txt](DSL.txt)). The logo and icons in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0. [NOTICE](NOTICE) has the details.
+Apache 2.0. See [LICENSE](LICENSE). The Unimod table in `src/unimod.zig` is derived from Unimod and distributed under the Design Science License ([DSL.txt](DSL.txt)). The logo, icons, and social card in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0. [NOTICE](NOTICE) has the details.
 
 <p align="center">
   <picture>

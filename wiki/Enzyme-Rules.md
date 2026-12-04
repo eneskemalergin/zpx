@@ -287,6 +287,8 @@ The fields of a rule file:
 - `anchor` is optional in a context pattern. With `"start"`, the pattern matches only where its `before` positions reach the first residue of the protein. Use it for a cut that should apply only at the N-terminus: `pepsin-ph2-start-anchored` uses it in two of its patterns, `accept[1]` and `accept[3]`.
 - Regular expressions are not accepted: a `regex` key is an unknown field.
 
+The repository holds one rule file of each kind, the files `tests/data/digest-rule-pockets.json`, `tests/data/digest-rule-context.json`, and `tests/data/digest-rule-no-cleavage.json`, to copy as a start.
+
 The `anchor` field has no example in the list above, so here it is on one protein. With `"before": ["K"]` and `"anchor": "start"`, the pattern can match only where its single before position is residue 1, so the rule cuts after the first K and nowhere else:
 
 <!-- file: start-only.json -->
