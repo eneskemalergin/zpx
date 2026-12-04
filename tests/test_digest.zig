@@ -950,7 +950,7 @@ test "[integration] - [digest]: releases reader and growing scratch on allocatio
     }
 }
 
-test "[failure] - [digest job]: a span past 65,534 residues with modifications names its record, and one without them is written" {
+test "[edge] - [digest job]: peptidoforms leave out a span past 65,534 residues and refuse a longer --length maximum, while plain spans keep it" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -968,17 +968,19 @@ test "[failure] - [digest job]: a span past 65,534 residues with modifications n
     defer allocator.free(path);
     const variable = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
     const modified = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &variable, .max_variable = 1 }, null);
+    var counted: [128]u8 = undefined;
+    var counted_writer = std.Io.Writer.fixed(&counted);
+    var failure: Failure = .{};
+    _ = try digest.run(allocator, io, .{ .input = path, .definition = &modified, .format = .count }, &counted_writer, &failure);
+    try std.testing.expectEqualStrings("records=2\tresidues=70002\tsites=0\toccurrences=1\tskipped=0\tpeptidoforms=2\tmodifiable=1\tmost_forms=2\n", counted_writer.buffered());
+    const bounded = try definition.init(.{ .rule = try rules.resolve("trypsin"), .length = .{ .min = 1, .max = mods.MAX_PEPTIDE_LEN + 1 }, .modifications = &variable, .max_variable = 1 }, null);
     for ([_]digest.Format{ .forms, .count }) |format| {
         var discard: std.Io.Writer.Discarding = .init(&.{});
-        var failure: Failure = .{};
-        try std.testing.expectError(error.PeptideTooLong, digest.run(allocator, io, .{ .input = path, .definition = &modified, .format = format }, &discard.writer, &failure));
-        try std.testing.expectEqualStrings(path, failure.path.?);
-        try std.testing.expectEqual(@as(?u64, 1), failure.record);
+        try std.testing.expectError(error.LengthAboveLimit, digest.run(allocator, io, .{ .input = path, .definition = &bounded, .format = format }, &discard.writer, &failure));
     }
     const plain = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
     var buffer: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: Failure = .{};
     _ = try digest.run(allocator, io, .{ .input = path, .definition = &plain, .format = .count }, &writer, &failure);
     try std.testing.expectEqualStrings("records=2\tresidues=70002\tsites=0\toccurrences=2\n", writer.buffered());
 }

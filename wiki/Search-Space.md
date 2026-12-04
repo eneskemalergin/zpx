@@ -217,7 +217,7 @@ skipped=0
 peptidoforms=6
 ```
 
-`plan` stops at the build's limit too: a peptide longer than 65,534 residues fails it, as it fails the build ([Limits](Limits)). `occurrences` counts the places where a peptide occurs in the proteins, with a form in the `--mass` bounds when one is given, and `peptidoforms` counts their forms before distinct ones are merged ([Output reference](Output-Reference#space)). With `--mass 0:400`, the same two proteins give `occurrences=2`: AGK and GAK, since the other peptides weigh more. `count` runs the whole build and adds the targets, the decoys, and the collisions:
+`plan` counts within the build's limit too: a peptide longer than 65,534 residues is left out of it, as it is of the build ([Limits](Limits)). `occurrences` counts the places where a peptide occurs in the proteins, with a form in the `--mass` bounds when one is given, and `peptidoforms` counts their forms before distinct ones are merged ([Output reference](Output-Reference#space)). With `--mass 0:400`, the same two proteins give `occurrences=2`: AGK and GAK, since the other peptides weigh more. `count` runs the whole build and adds the targets, the decoys, and the collisions:
 
 ```console
 $ zpx space two.fasta --digest trypsin --length 3: --format count | tr '\t' '\n'
@@ -309,20 +309,11 @@ In the default mode, which spools to scratch disk, three cases take more memory,
 
 The last two also take more memory while their entries are written, as the help says. A long protein also raises the peak ([Memory and disk](Memory-and-Disk#where-memory-can-exceed-the-constant)). [`--in-memory`](Memory-and-Disk#keeping-it-in-memory) holds the proteins in memory instead and writes nothing to disk; it uses another layout for the slices, so the cases above are stated for the default mode.
 
-A peptide longer than 65,534 residues fails the build, unless `--length` or `--mass` leaves it out ([Limits](Limits)). A protein of 70,000 residues with no cleavage site is one such peptide:
+The space holds peptides of at most 65,534 residues ([Limits](Limits)). With an open `--length` maximum, a longer peptide is left out, as if `--length` ended there, so a protein of 70,000 residues with no cleavage site builds, with no peptide in range:
 
 ```console
 $ printf '>P1 long\n%s\n' "$(head -c 70000 /dev/zero | tr '\0' A)" > long.fasta
-$ zpx space long.fasta --digest trypsin --format count; echo $?
-zpx: long.fasta: input error: record 1 (P1) holds a peptide longer than 65,534 residues [input.peptide-length]
-  hint: bound the peptide length, such as --length 7:50
-1
-```
-
-With `--length 7:50` the same protein builds, with no peptide in range, and so does `--mass 0:1000`:
-
-```console
-$ zpx space long.fasta --digest trypsin --length 7:50 --format count | tr '\t' '\n'
+$ zpx space long.fasta --digest trypsin --format count | tr '\t' '\n'
 records=1
 residues=70000
 occurrences=0
@@ -331,4 +322,12 @@ peptidoforms=0
 targets=0
 decoys=0
 collisions=0
+```
+
+A `--length` maximum above 65,534 is refused before the build:
+
+```console
+$ zpx space long.fasta --digest trypsin --length 1:70000 --format count; echo $?
+zpx: settings error: peptidoforms and the search space hold peptides of at most 65,534 residues [settings.length]
+2
 ```

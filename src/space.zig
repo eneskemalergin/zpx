@@ -590,6 +590,7 @@ pub const Space = struct {
     fn initTuned(allocator: std.mem.Allocator, set: *const Definition, scratch: *spill.Scratch, tuning: Tuning) !Space {
         const decoys = set.decoys orelse DEFAULT_DECOYS;
         const policy = set.identity orelse DEFAULT_IDENTITY;
+        if ((set.length.max orelse 0) > MAX_PEPTIDE_LEN) return error.LengthAboveLimit;
         try set.admits(decoys, policy);
         const modifications = &set.modifications;
         const window = set.mass orelse mass.Window{};
@@ -754,7 +755,9 @@ pub const Space = struct {
 
     fn spansWithin(self: *const Space, min: u64, max: u64) digest.Spans {
         const sites: digest.Spans.Sites = if (self.file != null and self.definition.specificity == .none) .all else .bounding;
-        return digest.Spans.initWindow(self.allocator, self.definition, sites, .{ .min = min, .max = max });
+        var spans = digest.Spans.initWindow(self.allocator, self.definition, sites, .{ .min = min, .max = max });
+        spans.length_limit = MAX_PEPTIDE_LEN;
+        return spans;
     }
 
     pub fn plan(self: *Space) !Plan {

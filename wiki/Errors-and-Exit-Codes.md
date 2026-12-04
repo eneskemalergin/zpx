@@ -394,7 +394,7 @@ Status 2. A number option is outside its range. `--max-variable` takes 0 to 5, t
 
 ### `settings.length`
 
-Status 2. `--length` is `MIN:MAX`, with MIN at least 1. An empty MAX is unbounded, so `--length 1:` is valid. Text that is not `MIN:MAX` gets `expected MIN:MAX, such as 7:50 or 7:`. A MIN of 0 gets `expected a positive integer`, and a MIN above MAX gets `the minimum is above the maximum`.
+Status 2. `--length` is `MIN:MAX`, with MIN at least 1. An empty MAX is unbounded, so `--length 1:` is valid. Text that is not `MIN:MAX` gets `expected MIN:MAX, such as 7:50 or 7:`. A MIN of 0 gets `expected a positive integer`, and a MIN above MAX gets `the minimum is above the maximum`. For `space` and peptidoforms, a MAX above 65,534 gets `peptidoforms and the search space hold peptides of at most 65,534 residues`, and an empty MAX ends there.
 
 ### `settings.mass-text`
 
@@ -521,14 +521,6 @@ $ zpx check commented.fasta > report.json; echo $?
 3
 $ jq -c .malformed report.json
 {"count":{"sequence_before_header":1,"empty_identifier":0,"invalid_identifier_byte":0,"invalid_description_byte":0,"invalid_sequence_byte":0},"first":[{"input":"commented.fasta","line":1,"column":1,"kind":"sequence_before_header","byte":null}]}
-$ { echo '>big protein'; head -c 70000 /dev/zero | tr '\0' A; echo; } > big.fasta
-$ zpx space big.fasta --cut-after K --format count
-zpx: big.fasta: input error: record 1 (big) holds a peptide longer than 65,534 residues [input.peptide-length]
-  hint: bound the peptide length, such as --length 7:50
-$ zpx space big.fasta --cut-after K --length 1:1000 --format count
-records=1	residues=70000	occurrences=0	skipped=0	peptidoforms=0	targets=0	decoys=0	collisions=0
-$ zpx digest big.fasta --cut-after K | sed 1,2d | cut -f 6 | wc -c
-70001
 ```
 
 <!-- file: commented.fasta -->
@@ -594,7 +586,7 @@ Status 1. The residue masses of one protein sum to more than 2^64 nanodaltons (`
 
 ### `input.peptide-length`
 
-Status 1. The space stores each peptide's length in 16 bits (`src/space.zig`), and its limit, `MAX_PEPTIDE_LEN`, is one less than the largest 16-bit value, so 65,534 residues is the longest peptide it holds. Bound the length with `--length MIN:MAX`, as the `space` run with `--length 1:1000` above does. `digest` writes the same peptide, 70,000 residues long, without a length limit, as the last run above shows: its peptide column is 70,001 bytes with the newline. With a variable modification it stops at the same limit, since a modification's position is held in 16 bits too (`src/mods.zig`).
+Status 1. Only a library caller meets it: `mods.Placer` and `mods.Counter` hold a modification's position in 16 bits (`src/mods.zig`), so they refuse a span longer than 65,534 residues. The commands never pass them one: `space` and peptidoforms keep peptides within 65,534 residues ([`settings.length`](#settingslength)), and plain `digest` writes longer ones, since it places no modification.
 
 ## Limits
 

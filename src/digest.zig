@@ -904,6 +904,7 @@ pub const Spans = struct {
     residue_min: mass.Mass = 0,
     residue_max: mass.Mass = 0,
     heaviest_residue: mass.Mass = 0,
+    length_limit: usize = std.math.maxInt(usize),
 
     pub const Sites = enum { all, bounding };
 
@@ -942,7 +943,7 @@ pub const Spans = struct {
             .specificity = set.specificity,
             .missed = set.missed,
             .min_len = set.length.min,
-            .max_len = set.length.max orelse std.math.maxInt(usize),
+            .max_len = @min(set.length.max orelse std.math.maxInt(usize), self.length_limit),
             .initiator_start = initiatorStart(set.initiator_met, sequence),
         };
         if (self.window != null) try self.prepareMasses(sequence);
@@ -1165,6 +1166,7 @@ fn runForms(
     format: Format,
     writer: *std.Io.Writer,
 ) !Summary {
+    if ((set.length.max orelse 0) > mods.MAX_PEPTIDE_LEN) return error.LengthAboveLimit;
     const plan = &set.modifications;
     if (format == .count and set.mass == null) {
         if (mods.Counter.init(allocator, plan, set.length.min)) |counter| return countForms(allocator, reader, set, counter, writer);
@@ -1176,6 +1178,7 @@ fn runForms(
         .min = window.min -| bounds.up,
         .max = if (window.max) |limit| limit +| bounds.down else null,
     });
+    spans.length_limit = mods.MAX_PEPTIDE_LEN;
     defer spans.deinit();
     var placer = mods.Placer.init(allocator, plan);
     defer placer.deinit();
@@ -1220,6 +1223,7 @@ fn countForms(
     writer: *std.Io.Writer,
 ) !Summary {
     var spans = Spans.init(allocator, set, .all);
+    spans.length_limit = mods.MAX_PEPTIDE_LEN;
     defer spans.deinit();
     var counter = prefix_sums;
     defer counter.deinit();

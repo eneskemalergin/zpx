@@ -492,6 +492,25 @@ fn randomFasta(allocator: std.mem.Allocator, seed: u64, records: usize, length: 
 
 // --- Tests ---
 
+test "[edge] - [search space]: leaves out a peptide past 65,534 residues and refuses a longer --length maximum" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const long = try allocator.alloc(u8, mods.MAX_PEPTIDE_LEN + 1);
+    @memset(long, 'A');
+    const text = try std.mem.concat(allocator, u8, &.{ ">short\nMK\n>long\n", long, "\n" });
+    const inputs = [_]Input{.{ .role = .target, .text = text }};
+    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    const built = try build(allocator, &settings, &inputs);
+    try std.testing.expectEqual(@as(u64, 1), built.counts.occurrences);
+    try std.testing.expectEqual(@as(u64, 1), built.counts.targets);
+
+    const bounded = try definition.init(.{ .rule = try rules.resolve("trypsin"), .length = .{ .min = 1, .max = mods.MAX_PEPTIDE_LEN + 1 } }, null);
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    try std.testing.expectError(error.LengthAboveLimit, space.Space.init(std.testing.allocator, &bounded, &scratch));
+}
+
 test "[integration] - [search space]: both-ends decoys need no cleavage side, so a rule without one takes them" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

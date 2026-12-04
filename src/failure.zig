@@ -163,6 +163,7 @@ const ROWS = [_]struct { anyerror, Code, []const u8 }{
     .{ error.InvalidVariableLimit, .@"settings.range", "expected 0 to 5" },
     .{ error.InvalidEntrapmentCopies, .@"settings.range", "expected 1 to 16" },
     .{ error.InvalidLength, .@"settings.length", "{message}" },
+    .{ error.LengthAboveLimit, .@"settings.length", "peptidoforms and the search space hold peptides of at most 65,534 residues" },
     .{ error.InvalidDaltons, .@"settings.mass-text", "expected daltons, with at most nine decimals" },
     .{ error.InvalidMass, .@"settings.mass-text", "expected MIN:MAX in daltons, with at most nine decimals" },
     .{ error.InvertedMass, .@"settings.mass-range", "{message}" },

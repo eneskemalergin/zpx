@@ -9,6 +9,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Input files in one job, all roles      | 64                          |
 | Inputs read from standard input (`-`)  | 1                           |
 | Records in one input                   | 2^32 - 1                    |
+| Residues in one protein                | 2^32 - 1                    |
 | Records kept by one `space` job        | 2^32 - 1                    |
 | Peptides or repeats in a `space` file  | 2^32 - 1 each               |
 | Forms of one peptide in a `space` file | 2^32 - 1                    |
@@ -22,7 +23,7 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Rule file, definition file             | 1 MiB                       |
 
 - A record past the 2^32 - 1 of one input stops the job with `limit.records`.
-- `space` refuses a peptide longer than 65,534 residues only among the peptides `--length` and `--mass` admit, so a bound such as `--length 7:50` or `--mass 0:1000` avoids it.
+- `space` and peptidoforms leave out a peptide longer than 65,534 residues, as if `--length` ended there when its maximum is open; a `--length` maximum above 65,534 is refused as [`settings.length`](Errors-and-Exit-Codes#settingslength). Plain `digest`, `check`, and `decoy` have no such limit.
 - A `space` job counts the records it keeps: those `--ambiguity reject` leaves out do not count.
 - A `space --format mzpithos` file holds one row per distinct peptide and one repeat per occurrence after a peptide's first; passing its limits on peptides, repeats, or forms of one peptide stops the job with `limit.space-size` before the file replaces `--output`.
 - A peptide section is what `decoy --overlap` and `check --definition` count; its records include the decoys and entrapment proteins `decoy` writes.
