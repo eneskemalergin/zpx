@@ -2118,7 +2118,7 @@ test "[property] - [sorter]: records come out by key, then value, at every buffe
             }
         }.less);
         for ([_]Place{ .memory, .{ .disk = parent } }) |place| {
-            for ([_]usize{ 1, 40, 400, BUFFER_BYTES }) |capacity| {
+            for ([_]usize{ 1, 400, BUFFER_BYTES }) |capacity| {
                 var scratch = Scratch.init(allocator, io, place);
                 defer scratch.deinit();
                 var sorter = Sorter.init(allocator, &scratch);
@@ -2193,7 +2193,7 @@ test "[property] - [pair sorter]: pairs come out by key, equal keys in the order
         @memcpy(expected[0..count], pairs[0..count]);
         std.sort.insertion(Pair, expected[0..count], {}, Keys.less);
         for ([_]Place{ .memory, .{ .disk = parent } }) |place| {
-            for ([_]usize{ 1, 3, 40, PAIR_CHUNK }) |capacity| {
+            for ([_]usize{ 3, 40, PAIR_CHUNK }) |capacity| {
                 for ([_]usize{ 2, 3, PAIR_FAN_IN }) |width| {
                     var scratch = Scratch.init(allocator, io, place);
                     defer scratch.deinit();

@@ -37,6 +37,8 @@ fn expectEnd(cursor: *digest.Cursor) !void {
 }
 
 const VALID_FIXTURE = @embedFile("data/digest.fa");
+const SCALAR_MAX = 64;
+
 fn scalarSpans(
     specificity: digest.Specificity,
     initiator: bool,
@@ -47,23 +49,27 @@ fn scalarSpans(
     max_len: usize,
     out: []digest.Span,
 ) usize {
+    std.debug.assert(sequence_len <= SCALAR_MAX);
+    var cut = [_]bool{false} ** (SCALAR_MAX + 1);
+    for (sites) |site| cut[site] = true;
+    var cuts_before = [_]usize{0} ** (SCALAR_MAX + 2);
+    for (0..sequence_len + 1) |at| cuts_before[at + 1] = cuts_before[at] + @intFromBool(cut[at]);
     var count: usize = 0;
     for (0..sequence_len) |start| {
-        const start_bounded = start == 0 or std.mem.indexOfScalar(usize, sites, start) != null or (initiator and start == 1);
-        for (start + 1..sequence_len + 1) |end| {
-            const end_bounded = end == sequence_len or std.mem.indexOfScalar(usize, sites, end) != null;
+        const start_bounded = start == 0 or cut[start] or (initiator and start == 1);
+        if (specificity == .full and !start_bounded) continue;
+        const last = @min(sequence_len, start +| max_len);
+        var end = start +| @max(min_len, 1);
+        while (end <= last) : (end += 1) {
+            const end_bounded = end == sequence_len or cut[end];
             const accepted = switch (specificity) {
                 .full => start_bounded and end_bounded,
                 .semi => start_bounded or end_bounded,
                 .none => true,
             };
             if (!accepted) continue;
-            var internal: usize = 0;
-            for (sites) |site| {
-                if (site > start and site < end) internal += 1;
-            }
+            const internal = cuts_before[end] - cuts_before[start + 1];
             if (specificity != .none and internal > missed) continue;
-            if (end - start < min_len or end - start > max_len) continue;
             out[count] = .{ .start = start, .end = end, .missed = internal };
             count += 1;
         }
@@ -1196,29 +1202,29 @@ test "[property] - [spans]: prepare, sites, count, and cursor match the referenc
     var sequence: [6]u8 = undefined;
     var expected_sites: [6]usize = undefined;
     var expected: [64]digest.Span = undefined;
-    for (0..7) |length| {
-        var code: usize = 0;
-        while (code < std.math.pow(usize, 3, length)) : (code += 1) {
-            var rest = code;
-            for (sequence[0..length]) |*residue| {
-                residue.* = "AKM"[rest % 3];
-                rest /= 3;
-            }
-            const site_count = collectSites(sequence[0..length], &expected_sites);
-            for ([_]digest.Specificity{ .full, .semi, .none }) |specificity| {
-                for ([_]bool{ false, true }) |initiator_met| {
-                    for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |missed| {
-                        if (specificity == .none and missed != 0) continue;
-                        for ([_]struct { usize, ?usize }{ .{ 1, null }, .{ 1, 1 }, .{ 2, 3 }, .{ 3, 6 }, .{ 2, null }, .{ 4, 4 }, .{ 6, null } }) |window| {
-                            const set = try definition.init(.{
-                                .rule = profile,
-                                .specificity = specificity,
-                                .missed = if (specificity == .none) null else missed,
-                                .length = .{ .min = window[0], .max = window[1] },
-                                .initiator_met = initiator_met,
-                            }, null);
-                            var spans = digest.Spans.init(std.testing.allocator, &set, .all);
-                            defer spans.deinit();
+    for ([_]digest.Specificity{ .full, .semi, .none }) |specificity| {
+        for ([_]bool{ false, true }) |initiator_met| {
+            for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |missed| {
+                if (specificity == .none and missed != 0) continue;
+                for ([_]struct { usize, ?usize }{ .{ 1, null }, .{ 1, 1 }, .{ 2, 3 }, .{ 3, 6 }, .{ 2, null }, .{ 4, 4 }, .{ 6, null } }) |window| {
+                    const set = try definition.init(.{
+                        .rule = profile,
+                        .specificity = specificity,
+                        .missed = if (specificity == .none) null else missed,
+                        .length = .{ .min = window[0], .max = window[1] },
+                        .initiator_met = initiator_met,
+                    }, null);
+                    var spans = digest.Spans.init(std.testing.allocator, &set, .all);
+                    defer spans.deinit();
+                    for (0..7) |length| {
+                        var code: usize = 0;
+                        while (code < std.math.pow(usize, 3, length)) : (code += 1) {
+                            var rest = code;
+                            for (sequence[0..length]) |*residue| {
+                                residue.* = "AKM"[rest % 3];
+                                rest /= 3;
+                            }
+                            const site_count = collectSites(sequence[0..length], &expected_sites);
                             try spans.prepare(sequence[0..length]);
                             try std.testing.expectEqualSlices(usize, expected_sites[0..site_count], spans.sites());
                             const initiator = initiator_met and length >= 2 and sequence[0] == 'M';
@@ -1554,6 +1560,7 @@ test "[property] - [mass spans]: spans, counts, and forEach match the reference 
     var sites: [60]usize = undefined;
     var reference: [2048]digest.Span = undefined;
     var expected: [2048]digest.Span = undefined;
+    var expected_mass: [2048]mass.Mass = undefined;
     var found: [2048]digest.Span = undefined;
     const specificities = [_]digest.Specificity{ .full, .semi, .none };
     const missed_limits = [_]usize{ 0, 1, 2, std.math.maxInt(usize) };
@@ -1589,12 +1596,14 @@ test "[property] - [mass spans]: spans, counts, and forEach match the reference 
         var count: usize = 0;
         var skipped: usize = 0;
         for (reference[0..reference_count]) |span| {
-            const span_mass = (summedMass(residues, sequence[span.start..span.end]) orelse {
+            const peptide_mass = summedMass(residues, sequence[span.start..span.end]) orelse {
                 skipped += 1;
                 continue;
-            }) - mass.WATER;
+            };
+            const span_mass = peptide_mass - mass.WATER;
             if (span_mass < low or span_mass > high orelse span_mass) continue;
             expected[count] = span;
+            expected_mass[count] = peptide_mass;
             count += 1;
         }
 
@@ -1613,13 +1622,13 @@ test "[property] - [mass spans]: spans, counts, and forEach match the reference 
         try std.testing.expectEqual(count, spans.count());
         try std.testing.expectEqual(skipped, spans.skipped());
         var cursor = spans.cursor();
-        for (expected[0..count]) |span| {
+        for (expected[0..count], expected_mass[0..count]) |span, peptide_mass| {
             const got = cursor.next() orelse return error.MissingSpan;
             std.testing.expectEqual(span, got) catch |err| {
                 std.debug.print("round {d}: {s} {s} missed {d} length {d}:{d} mass {d}:{?d}\n", .{ round, sequence[0..length], @tagName(specificity), missed, min_len, max_len, low, high });
                 return err;
             };
-            try std.testing.expectEqual(summedMass(residues, sequence[span.start..span.end]).?, spans.peptideMass(got));
+            try std.testing.expectEqual(peptide_mass, spans.peptideMass(got));
         }
         try expectEnd(&cursor);
         var collector = SpanCollector{ .spans = found[0..count], .residues = residues, .sequence = sequence[0..length] };

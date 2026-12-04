@@ -195,18 +195,20 @@ fn plainSpace(allocator: std.mem.Allocator, settings: *const Definition, declara
         const site_buffer = try allocator.alloc(usize, sequence.len);
         const sites = site_buffer[0..oracle.sites(settings.rule.rule, sequence, site_buffer)];
         const initiator = settings.initiator_met and sequence.len >= 2 and sequence[0] == 'M';
+        const cuts = try allocator.alloc(usize, sequence.len + 1);
+        var placed: usize = 0;
+        for (cuts, 0..) |*cut, at| {
+            cut.* = placed;
+            if (placed < sites.len and sites[placed] == at) placed += 1;
+        }
+        const shortest = @max(settings.length.min, 1);
         for (0..sequence.len) |start| {
-            for (start + 1..sequence.len + 1) |end| {
-                const len = end - start;
-                if (len < settings.length.min or len > settings.length.max orelse len) continue;
-                var inside: usize = 0;
-                var at_start = start == 0 or (initiator and start == 1);
-                var at_end = end == sequence.len;
-                for (sites) |site| {
-                    if (site > start and site < end) inside += 1;
-                    if (site == start) at_start = true;
-                    if (site == end) at_end = true;
-                }
+            const longest = if (settings.length.max) |max| @min(sequence.len, start +| max) else sequence.len;
+            if (start + shortest > longest) continue;
+            for (start + shortest..longest + 1) |end| {
+                const inside = cuts[end] - cuts[start + 1];
+                const at_start = start == 0 or (initiator and start == 1) or cuts[start + 1] - cuts[start] == 1;
+                const at_end = end == sequence.len or cuts[end + 1] - cuts[end] == 1;
                 const admitted = switch (settings.specificity) {
                     .full => at_start and at_end and inside <= settings.missed,
                     .semi => (at_start or at_end) and inside <= settings.missed,
@@ -836,15 +838,10 @@ fn rowWidth(settings: *const Definition) u32 {
     return @intCast(12 + SiteEntries.of(settings).len);
 }
 
-fn digestMissed(allocator: std.mem.Allocator, settings: *const Definition, protein: []const u8, start: usize, end: usize) !u8 {
-    var spans = digest.Spans.initWindow(allocator, settings, .all, null);
-    defer spans.deinit();
-    try spans.prepare(protein);
-    var cursor = spans.cursor();
-    while (cursor.next()) |span| {
-        if (span.start == start and span.end == end) return @intCast(@min(span.missed, 255));
-    }
-    return error.TestUnexpectedResult;
+fn missedInside(sites: []const usize, start: usize, end: usize) u8 {
+    var inside: usize = 0;
+    for (sites) |site| inside += @intFromBool(site > start and site < end);
+    return @intCast(@min(inside, 255));
 }
 
 fn expectSites(settings: *const Definition, residues: []const u8, sites: []const u8) !void {
@@ -855,6 +852,10 @@ fn expectSites(settings: *const Definition, residues: []const u8, sites: []const
         for (residues) |letter| held += (settings.modifications.variable_residue[0][letter - 'A'] >> @intCast(entry)) & 1;
         try std.testing.expectEqual(@as(u8, @intCast(@min(held, 255))), got);
     }
+}
+
+fn formsAt(forms_of: std.StringHashMapUnmanaged([2]u64), residues: []const u8) [2]u64 {
+    return forms_of.get(residues) orelse @as([2]u64, @splat(0));
 }
 
 fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Definition, declarations: []const definition.Declaration, inputs: []const Input, counts: space.Built) !void {
@@ -997,10 +998,16 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
     const repeat_starts = try section.typed(file, u32, "repeat.start");
     try std.testing.expectEqual(rows.items.len, masses.len);
     var repeats: usize = 0;
+    var forms_of: std.StringHashMapUnmanaged([2]u64) = .empty;
+    for (plain.entries.values()) |entry| {
+        if (entry.target != null) continue;
+        const slot = try forms_of.getOrPutValue(allocator, entry.residues, .{ 0, 0 });
+        slot.value_ptr[@intFromEnum(entry.role)] += 1;
+    }
     var forms_total: u64 = 0;
     for (rows.items) |row| {
         if (row.role != .target) continue;
-        for (plain.entries.values()) |entry| forms_total += @intFromBool(entry.role == .target and std.mem.eql(u8, entry.residues, row.residues));
+        forms_total += formsAt(forms_of, row.residues)[@intFromEnum(Side.target)];
     }
     try std.testing.expectEqual(counts.targets, forms_total);
     const stated = try statedDeclarations(allocator, declarations);
@@ -1050,6 +1057,11 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
     };
     try std.testing.expectEqualSlices(u64, want_forms.items, try section.typed(file, u64, "form.bin.forms"));
     try std.testing.expectEqualSlices(u64, want_residues.items, try section.typed(file, u64, "form.bin.residues"));
+    const record_sites = try allocator.alloc([]usize, records.len);
+    for (records, record_sites) |record, *slot| {
+        const buffer = try allocator.alloc(usize, record.sequence.len);
+        slot.* = buffer[0..oracle.sites(settings.rule.rule, record.sequence, buffer)];
+    }
     for (rows.items, 0..) |row, index| {
         try std.testing.expectEqual(base.of(row.residues), masses[index]);
         const first = row.occurrences.items[0];
@@ -1065,7 +1077,7 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
             if (occurrence[2] == protein.len) outer |= 2;
         }
         try std.testing.expectEqual(row.ends | @as(u8, @intFromBool(collides)) << 4 | @as(u8, @intFromBool(repeated)) << 5 | outer << 6, flags[index]);
-        try std.testing.expectEqual(try digestMissed(allocator, settings, records[first[0]].sequence, first[1], first[2]), missed[index]);
+        try std.testing.expectEqual(missedInside(record_sites[first[0]], first[1], first[2]), missed[index]);
         try expectSites(settings, row.residues, sites[index * columns.len ..][0..columns.len]);
         var holding: u8 = 0;
         for (row.occurrences.items) |occurrence| holding |= @as(u8, 1) << @intCast(@intFromEnum(records[occurrence[0]].role));
@@ -1090,8 +1102,7 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
     }
     var held_forms: [4]u64 = @splat(0);
     for (rows.items) |row| {
-        var forms: u64 = 0;
-        for (plain.entries.values()) |entry| forms += @intFromBool(entry.role == row.role and entry.target == null and std.mem.eql(u8, entry.residues, row.residues));
+        const forms = formsAt(forms_of, row.residues)[@intFromEnum(row.role)];
         var holding: u8 = 0;
         for (row.occurrences.items) |occurrence| holding |= @as(u8, 1) << @intCast(@intFromEnum(records[occurrence[0]].role));
         for (&held_forms, 0..) |*held, role| {

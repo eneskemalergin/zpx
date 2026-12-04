@@ -6209,7 +6209,7 @@ fn buildCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none }, null);
     var built = try Space.initTuned(allocator, &settings, &scratch, .{ .capacity = 5, .sort_bytes = 1024, .spool_buffer = 64, .layout = layout });
     defer built.deinit();
-    try addText(&built, allocator, ">r\n" ++ "A" ** 24 ++ "\n", .target);
+    try addText(&built, allocator, ">r\n" ++ "A" ** 20 ++ "\n", .target);
     var entries = try built.iterator();
     defer entries.deinit();
     var occurrences: usize = 0;
@@ -6217,7 +6217,7 @@ fn buildCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
         var each = entry.occurrences.iterator();
         while (try each.next()) |_| occurrences += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2 * 300), occurrences);
+    try std.testing.expectEqual(@as(usize, 2 * 210), occurrences);
 }
 
 fn buildLargeGroups(allocator: std.mem.Allocator, layout: Layout) !void {

@@ -94,11 +94,21 @@ fn expectPrefixSites(
     comptime scalar: fn (@TypeOf(context), []const u8, []usize) usize,
 ) !void {
     var optimized: [128]usize = undefined;
+    var whole: [128]usize = undefined;
     var expected: [128]usize = undefined;
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(std.testing.allocator);
+    const finder = rules.SiteFinder.init(rule);
+    const whole_count = scalar(context, sequence, &whole);
     for (0..sequence.len + 1) |length| {
         errdefer std.debug.print("length={d}, sequence={s}\n", .{ length, sequence[0..length] });
-        const optimized_count = try findSites(rule, sequence[0..length], &optimized);
-        const expected_count = scalar(context, sequence[0..length], &expected);
+        const optimized_count = try findSitesWith(finder, &found, sequence[0..length], &optimized);
+        var expected_count: usize = 0;
+        for (whole[0..whole_count]) |site| {
+            if (site >= length) continue;
+            expected[expected_count] = site;
+            expected_count += 1;
+        }
         try std.testing.expectEqualSlices(usize, expected[0..expected_count], optimized[0..optimized_count]);
     }
 }
@@ -164,7 +174,11 @@ fn scalarProlineEndopeptidaseSites(_: void, sequence: []const u8, out: []usize) 
 fn findSites(rule: rules.Rule, sequence: []const u8, out: []usize) !usize {
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(std.testing.allocator);
-    const boundaries = try rules.SiteFinder.init(rule).boundaries(std.testing.allocator, &found, sequence);
+    return findSitesWith(rules.SiteFinder.init(rule), &found, sequence, out);
+}
+
+fn findSitesWith(finder: rules.SiteFinder, found: *std.ArrayList(usize), sequence: []const u8, out: []usize) !usize {
+    const boundaries = try finder.boundaries(std.testing.allocator, found, sequence);
     const sites = boundaries[1 .. boundaries.len - 1];
     @memcpy(out[0..sites.len], sites);
     return sites.len;
@@ -1055,9 +1069,13 @@ test "[property] - [rule catalog]: source variants share internal cuts on litera
         .{ "lys-c", "lys-c-followed-by-residue" },
         .{ "iodosobenzoate", "iodosobenzoate-followed-by-residue" },
     };
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(std.testing.allocator);
     for (pairs) |pair| {
         const left = try rules.resolve(pair[0]);
         const right = try rules.resolve(pair[1]);
+        const left_finder = rules.SiteFinder.init(left.rule);
+        const right_finder = rules.SiteFinder.init(right.rule);
         var sequence: [3]u8 = undefined;
         var left_sites: [3]usize = undefined;
         var right_sites: [3]usize = undefined;
@@ -1070,8 +1088,8 @@ test "[property] - [rule catalog]: source variants share internal cuts on litera
                     residue.* = 'A' + @as(u8, @intCast(value % 26));
                     value /= 26;
                 }
-                const left_count = try findSites(left.rule, sequence[0..length], &left_sites);
-                const right_count = try findSites(right.rule, sequence[0..length], &right_sites);
+                const left_count = try findSitesWith(left_finder, &found, sequence[0..length], &left_sites);
+                const right_count = try findSitesWith(right_finder, &found, sequence[0..length], &right_sites);
                 try std.testing.expectEqualSlices(usize, left_sites[0..left_count], right_sites[0..right_count]);
             }
         }

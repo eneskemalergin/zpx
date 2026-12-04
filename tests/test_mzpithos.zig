@@ -79,19 +79,6 @@ fn writeSample(allocator: std.mem.Allocator, sink: mzpithos.Sink, piece: usize) 
     return writer.finish();
 }
 
-fn opens(allocator: std.mem.Allocator, bytes: []align(mzpithos.SMALL_ALIGN) const u8) bool {
-    var diagnostic: mzpithos.Diagnostic = .{};
-    _ = mzpithos.open(allocator, bytes, &diagnostic) catch return false;
-    return true;
-}
-
-fn verifies(allocator: std.mem.Allocator, bytes: []align(mzpithos.SMALL_ALIGN) const u8) bool {
-    var diagnostic: mzpithos.Diagnostic = .{};
-    const file = mzpithos.open(allocator, bytes, &diagnostic) catch return false;
-    mzpithos.verify(file, &diagnostic) catch return false;
-    return true;
-}
-
 fn reseal(bytes: []u8) void {
     const sections = std.mem.readInt(u32, bytes[60..64], .little);
     const parents = std.mem.readInt(u32, bytes[72..76], .little);
@@ -166,8 +153,13 @@ test "[property] - [mzpithos]: open refuses a changed byte of the frame, and ver
             for ([_]u8{ 0x01, 0x80 }) |flip| {
                 @memcpy(copy, original);
                 copy[at] ^= flip;
-                try std.testing.expectEqual(at >= frame, opens(allocator, copy));
-                try std.testing.expect(!verifies(allocator, copy));
+                var diagnostic: mzpithos.Diagnostic = .{};
+                if (mzpithos.open(allocator, copy, &diagnostic)) |file| {
+                    try std.testing.expect(at >= frame);
+                    if (mzpithos.verify(file, &diagnostic)) |_| return error.TestUnexpectedResult else |_| {}
+                } else |_| {
+                    try std.testing.expect(at < frame);
+                }
             }
         }
     }

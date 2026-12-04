@@ -528,7 +528,7 @@ test "[cli] - [scratch]: an unopenable scratch parent fails check, space, and de
     defer directory.cleanup();
     var text: std.Io.Writer.Allocating = .init(allocator);
     defer text.deinit();
-    for (0..2200) |index| try text.writer.print(">P{d}\n{s}\n", .{ index, "ACDEFGHIKL" ** 100 });
+    for (0..30000) |index| try text.writer.print(">P{d}\n{s}\n", .{ index, "ACDEFGHIKL" });
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "repeated.fa", .data = text.written() });
     const path = try directory.dir.realPathFileAlloc(std.testing.io, "repeated.fa", allocator);
     defer allocator.free(path);

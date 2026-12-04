@@ -1373,7 +1373,11 @@ test "[unit] - [decoy job]: the report names every setting and count" {
 fn testSites(finder: rules.SiteFinder, sequence: []const u8, out: []usize) !usize {
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(std.testing.allocator);
-    const boundaries = try finder.boundaries(std.testing.allocator, &found, sequence);
+    return testSitesInto(finder, &found, sequence, out);
+}
+
+fn testSitesInto(finder: rules.SiteFinder, found: *std.ArrayList(usize), sequence: []const u8, out: []usize) !usize {
+    const boundaries = try finder.boundaries(std.testing.allocator, found, sequence);
     const sites = boundaries[1 .. boundaries.len - 1];
     @memcpy(out[0..sites.len], sites);
     return sites.len;
@@ -1406,6 +1410,8 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *Generator) !void {
     var entrapper = try Entrapper.init(allocator, rule, 9, 1, &scratch, Entrapper.BLOOM_MAX_BITS);
     defer entrapper.deinit();
     const finder = rules.SiteFinder.init(rule);
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(allocator);
     var sequences: [80][400]u8 = undefined;
     var lens: [80]usize = undefined;
     for (&sequences, &lens) |*protein, *len| {
@@ -1423,8 +1429,8 @@ fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *Generator) !void {
         const record = fasta.Record{ .input = 0, .number = @intCast(number), .identifier = "P1", .description = "", .sequence = sequence[0..len] };
         const made = try entrapper.make(record, 1);
         try std.testing.expectEqual(len, made.len);
-        const a = if (len == 0) 0 else try testSites(finder, sequence[0..len], &target_sites);
-        const b = if (len == 0) 0 else try testSites(finder, made, &entrapment_sites);
+        const a = if (len == 0) 0 else try testSitesInto(finder, &found, sequence[0..len], &target_sites);
+        const b = if (len == 0) 0 else try testSitesInto(finder, &found, made, &entrapment_sites);
         try std.testing.expectEqualSlices(usize, target_sites[0..a], entrapment_sites[0..b]);
         var start: usize = 0;
         for (0..a + 1) |index| {

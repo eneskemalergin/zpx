@@ -57,7 +57,7 @@ const Recorder = struct {
     placements: std.ArrayList(mods.Placement) = .empty,
 
     pub fn form(self: *Recorder, placer: *mods.Placer, delta: mass.Delta) !void {
-        var text: std.Io.Writer.Allocating = .init(self.allocator);
+        var text = try std.Io.Writer.Allocating.initCapacity(self.allocator, 128);
         try placer.writeForm(&text.writer);
         try self.forms.append(self.allocator, .{ .text = text.written(), .mass = @as(i128, self.base) + delta, .key = &.{} });
         try self.placements.append(self.allocator, placer.placement().*);
@@ -138,13 +138,16 @@ test "[property] - [placements]: forms, placements, masses, and counts equal a p
         var placer = mods.Placer.init(allocator, &plan);
         try placer.prepare(protein[0..protein_len]);
         var alone = mods.Placer.init(allocator, &plan);
+        const residues = try plan.residueMasses();
+        var counter = mods.Counter.init(allocator, &plan, 1);
+        if (counter) |*prefix_sums| try prefix_sums.prepare(protein[0..protein_len]);
         for (0..protein_len) |start| {
             for (start + 1..protein_len + 1) |end| {
                 const span = mods.ProteinSpan{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein_len };
                 const peptide = protein[start..end];
                 try placer.select(span);
                 var base: mass.Mass = mass.WATER;
-                for (peptide) |letter| base += (try plan.residueMasses()).of(letter);
+                for (peptide) |letter| base += residues.of(letter);
                 var recorder = Recorder{ .allocator = allocator, .base = base };
                 try placer.forEach(&recorder);
                 try alone.selectPeptide(peptide, span.protein_n, span.protein_c);
@@ -158,14 +161,12 @@ test "[property] - [placements]: forms, placements, masses, and counts equal a p
                 }
                 const expected = try oracle.forms(allocator, &standard, fixed.items, variable.items, plan.max_variable, peptide, span.protein_n, span.protein_c);
                 try std.testing.expectEqual(expected.len, recorder.forms.items.len);
-                const prefix = mods.Counter.init(allocator, &plan, 1);
                 if (plan.capped) {
-                    try std.testing.expect(prefix == null);
-                } else if (prefix) |prefix_sums| {
-                    var counter = prefix_sums;
-                    try counter.prepare(protein[0..protein_len]);
-                    try std.testing.expectEqual(@as(u64, expected.len), (try counter.countSpan(span)).peptidoforms);
-                    try std.testing.expectEqual(placer.modifiable(), (try counter.countSpan(span)).modifiable);
+                    try std.testing.expect(counter == null);
+                } else if (counter) |*prefix_sums| {
+                    const counted = try prefix_sums.countSpan(span);
+                    try std.testing.expectEqual(@as(u64, expected.len), counted.peptidoforms);
+                    try std.testing.expectEqual(placer.modifiable(), counted.modifiable);
                 }
                 for (expected, recorder.forms.items, recorder.placements.items, 0..) |want, got, placement, index| {
                     try std.testing.expectEqualStrings(want.text, got.text);
@@ -661,34 +662,45 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     }
 }
 
+fn tabulatedDeltas(allocator: std.mem.Allocator) !std.ArrayList(mass.Delta) {
+    var deltas: std.ArrayList(mass.Delta) = .empty;
+    errdefer deltas.deinit(allocator);
+    for (0..std.math.maxInt(u16) + 1) |accession| {
+        if (mods.byAccession(@intCast(accession))) |record| try deltas.append(allocator, record.delta());
+    }
+    return deltas;
+}
+
+fn pairsWithin(deltas: []const mass.Delta, target: mass.Delta, tolerance: u64) usize {
+    var expected: usize = 0;
+    for (deltas, 0..) |first, i| {
+        const rest = @as(i128, first) - target;
+        if (@abs(rest) <= tolerance) expected += 1;
+        for (deltas[i..]) |second| {
+            if (@abs(rest + second) <= tolerance) expected += 1;
+        }
+    }
+    return expected;
+}
+
 test "[property] - [unimod]: mass matches equal a scan of every record and every pair" {
     const allocator = std.testing.allocator;
-    var records: std.ArrayList(mods.Record) = .empty;
-    defer records.deinit(allocator);
-    for (0..std.math.maxInt(u16) + 1) |accession| {
-        if (mods.byAccession(@intCast(accession))) |record| try records.append(allocator, record);
-    }
+    var deltas = try tabulatedDeltas(allocator);
+    defer deltas.deinit(allocator);
     var seed: u64 = 7;
     for (0..40) |trial| {
         seed = seed *% 6364136223846793005 +% 1442695040888963407;
-        const a = (seed >> 11) % records.items.len;
-        const b = (seed >> 29) % records.items.len;
+        const a = (seed >> 11) % deltas.items.len;
+        const b = (seed >> 29) % deltas.items.len;
         const target: mass.Delta = switch (trial % 3) {
-            0 => records.items[a].delta() + @as(mass.Delta, @intCast((seed >> 50) % 2000)) - 1000,
-            1 => records.items[a].delta() + records.items[b].delta(),
+            0 => deltas.items[a] + @as(mass.Delta, @intCast((seed >> 50) % 2000)) - 1000,
+            1 => deltas.items[a] + deltas.items[b],
             else => @as(mass.Delta, @intCast((seed >> 20) % 400_000_000_000)) - 100_000_000_000,
         };
         const tolerance: u64 = (seed >> 40) % 20_000_000;
         var found = try mods.MassMatches.find(allocator, target, tolerance, true);
         defer found.deinit(allocator);
-        var expected: usize = 0;
-        for (records.items, 0..) |first, i| {
-            if (@abs(@as(i128, first.delta()) - target) <= tolerance) expected += 1;
-            for (records.items[i..]) |second| {
-                if (@abs(@as(i128, first.delta()) + second.delta() - target) <= tolerance) expected += 1;
-            }
-        }
-        try std.testing.expectEqual(expected, found.matches.items.len);
+        try std.testing.expectEqual(pairsWithin(deltas.items, target, tolerance), found.matches.items.len);
         for (found.matches.items, 0..) |match, at| {
             const sum = @as(i128, match.first.delta()) + (if (match.second) |s| s.delta() else 0);
             try std.testing.expectEqual(sum - target, match.error_nda);
@@ -707,12 +719,13 @@ test "[property] - [unimod]: mass matches equal a scan of every record and every
 }
 
 test "[edge] - [unimod]: a tolerance past 2^63 - 1 nDa searches as that tolerance" {
+    const allocator = std.testing.allocator;
+    var deltas = try tabulatedDeltas(allocator);
+    defer deltas.deinit(allocator);
     for ([_]mass.Delta{ std.math.minInt(mass.Delta), 0, std.math.maxInt(mass.Delta) }) |target| {
-        var found = try mods.MassMatches.find(std.testing.allocator, target, std.math.maxInt(u64), true);
-        defer found.deinit(std.testing.allocator);
-        var capped = try mods.MassMatches.find(std.testing.allocator, target, std.math.maxInt(mass.Delta), true);
-        defer capped.deinit(std.testing.allocator);
-        try std.testing.expectEqual(capped.matches.items.len, found.matches.items.len);
+        var found = try mods.MassMatches.find(allocator, target, std.math.maxInt(u64), true);
+        defer found.deinit(allocator);
+        try std.testing.expectEqual(pairsWithin(deltas.items, target, std.math.maxInt(mass.Delta)), found.matches.items.len);
         for (found.matches.items) |match| {
             const sum = @as(i128, match.first.delta()) + (if (match.second) |s| s.delta() else 0);
             try std.testing.expectEqual(sum - target, match.error_nda);
@@ -963,11 +976,12 @@ test "[property] - [peptidoform]: renders into a slice the bytes it writes to a 
         defer entries.deinit();
         var rendered: std.ArrayList(u8) = .empty;
         defer rendered.deinit(allocator);
+        var marked: std.Io.Writer.Allocating = .init(allocator);
+        defer marked.deinit();
         while (try entries.next()) |entry| {
             try rendered.resize(allocator, mods.peptidoformBound(built.modifications, entry.residues.len));
             const len = mods.renderPeptidoform(built.modifications, entry.residues, &entry.placement, rendered.items);
-            var marked: std.Io.Writer.Allocating = .init(allocator);
-            defer marked.deinit();
+            marked.clearRetainingCapacity();
             try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, &marked.writer);
             try std.testing.expectEqualStrings(marked.written(), rendered.items[0..len]);
         }

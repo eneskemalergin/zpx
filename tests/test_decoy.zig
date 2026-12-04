@@ -26,19 +26,16 @@ fn oracleReverse(out: []u8, sequence: []const u8, keep_initiator: bool) void {
 fn oracleReverseSwitch(out: []u8, sequence: []const u8, cut: []const u8, side: rules.Direction) void {
     const n = sequence.len;
     for (0..n) |i| out[i] = sequence[n - 1 - i];
-    const isCut = struct {
-        fn f(set: []const u8, byte: u8) bool {
-            return std.mem.indexOfScalar(u8, set, byte) != null;
-        }
-    }.f;
+    var is_cut: [256]bool = @splat(false);
+    for (cut) |byte| is_cut[byte] = true;
     var i: usize = 0;
     while (i < n) {
-        if (!isCut(cut, out[i])) {
+        if (!is_cut[out[i]]) {
             i += 1;
             continue;
         }
         var end = i;
-        while (end < n and isCut(cut, out[end])) end += 1;
+        while (end < n and is_cut[out[end]]) end += 1;
         switch (side) {
             .after => if (i > 0) {
                 const moved = out[i - 1];
@@ -84,9 +81,11 @@ fn oraclePseudoReverse(out: []u8, sequence: []const u8, sites: []const usize, si
 fn siteOracle(sequence: []const u8, cut: []const u8, side: rules.Direction, out: []usize) usize {
     var count: usize = 0;
     if (sequence.len < 2) return 0;
+    var is_cut: [256]bool = @splat(false);
+    for (cut) |byte| is_cut[byte] = true;
     for (1..sequence.len) |bond| {
         const byte = if (side == .after) sequence[bond - 1] else sequence[bond];
-        if (std.mem.indexOfScalar(u8, cut, byte) != null) {
+        if (is_cut[byte]) {
             out[count] = bond;
             count += 1;
         }
@@ -94,10 +93,10 @@ fn siteOracle(sequence: []const u8, cut: []const u8, side: rules.Direction, out:
     return count;
 }
 
-fn sortedCopy(buffer: []u8, bytes: []const u8) []u8 {
-    @memcpy(buffer[0..bytes.len], bytes);
-    std.mem.sort(u8, buffer[0..bytes.len], {}, std.sort.asc(u8));
-    return buffer[0..bytes.len];
+fn composition(bytes: []const u8) [256]usize {
+    var counts: [256]usize = @splat(0);
+    for (bytes) |byte| counts[byte] += 1;
+    return counts;
 }
 
 fn checkCut(sequence: []const u8, cut: []const u8, side: rules.Direction, got: []u8, want: []u8, sites: []usize, boundaries: []usize) !void {
@@ -158,8 +157,6 @@ test "[property] - [decoy transforms]: random proteins keep composition and cut-
     var sequence: [600]u8 = undefined;
     var decoy_bytes: [600]u8 = undefined;
     var again: [600]u8 = undefined;
-    var sorted_a: [600]u8 = undefined;
-    var sorted_b: [600]u8 = undefined;
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(std.testing.allocator);
     const trypsin = try rules.resolve("trypsin");
@@ -169,6 +166,7 @@ test "[property] - [decoy transforms]: random proteins keep composition and cut-
         for (sequence[0..len]) |*byte| byte.* = fasta.LETTERS[@intCast(generator.below(26))];
         if (len > 0 and generator.below(2) == 0) sequence[0] = 'M';
         const s = sequence[0..len];
+        const composed = composition(s);
 
         for ([_]bool{ false, true }) |keep| {
             decoy.reverse(&decoy_bytes, s, keep);
@@ -183,14 +181,14 @@ test "[property] - [decoy transforms]: random proteins keep composition and cut-
         for (boundaries[1 .. boundaries.len - 1]) |site| try std.testing.expectEqual(s[site - 1], decoy_bytes[site - 1]);
 
         decoy.reverseSwitch(&decoy_bytes, s, &table, .after);
-        try std.testing.expectEqualStrings(sortedCopy(&sorted_a, s), sortedCopy(&sorted_b, decoy_bytes[0..len]));
+        try std.testing.expectEqualSlices(usize, &composed, &composition(decoy_bytes[0..len]));
 
         for ([_]bool{ false, true }) |keep| {
             const seed = decoy.contentSeed(5, &.{ "id", s });
             decoy.shuffle(&decoy_bytes, s, keep, seed);
             decoy.shuffle(&again, s, keep, seed);
             try std.testing.expectEqualStrings(decoy_bytes[0..len], again[0..len]);
-            try std.testing.expectEqualStrings(sortedCopy(&sorted_a, s), sortedCopy(&sorted_b, decoy_bytes[0..len]));
+            try std.testing.expectEqualSlices(usize, &composed, &composition(decoy_bytes[0..len]));
             if (keep and len > 0 and s[0] == 'M') try std.testing.expectEqual(@as(u8, 'M'), decoy_bytes[0]);
         }
     }
@@ -373,6 +371,9 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 2, .max = 12 } }, null);
     var spilled: usize = 0;
     for (0..25) |round| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const sets = arena.allocator();
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
         var analysis = overlap.Analysis.init(allocator, &set, &spill_area, .{ .duplicates = true });
@@ -389,11 +390,6 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         var occurrences: [4]usize = @splat(0);
         var names: NaiveSet = .{};
         var sequences: NaiveSet = .{};
-        defer for ([_]*[4]NaiveSet{ &naive, &naive_il, &once, &twice }) |group| {
-            for (group) |*item| item.deinit(allocator);
-        };
-        defer names.deinit(allocator);
-        defer sequences.deinit(allocator);
         var name_count: usize = 0;
         var spans = digest.Spans.init(allocator, &set, .all);
         defer spans.deinit();
@@ -405,25 +401,24 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
             const group: fasta.Role = @enumFromInt(generator.below(4));
             var name: [3]u8 = .{ 'P', 'A' + @as(u8, @intCast(generator.below(4))), 'A' + @as(u8, @intCast(generator.below(4))) };
             try analysis.add(group, "", &name, sequence[0..len]);
-            try names.add(allocator, &name, false);
-            try sequences.add(allocator, sequence[0..len], false);
+            try names.add(sets, &name, false);
+            try sequences.add(sets, sequence[0..len], false);
             name_count += 1;
             try spans.prepare(sequence[0..len]);
             var cursor = spans.cursor();
             var in_record: NaiveSet = .{};
-            defer in_record.deinit(allocator);
             const role = @intFromEnum(group);
             while (cursor.next()) |window| {
                 const peptide = sequence[window.start..window.end];
-                try naive[role].add(allocator, peptide, false);
-                try naive_il[role].add(allocator, peptide, true);
+                try naive[role].add(sets, peptide, false);
+                try naive_il[role].add(sets, peptide, true);
                 occurrences[role] += 1;
                 if (in_record.has(peptide)) continue;
-                try in_record.add(allocator, peptide, false);
+                try in_record.add(sets, peptide, false);
                 if (!once[role].has(peptide)) {
-                    try once[role].add(allocator, peptide, false);
+                    try once[role].add(sets, peptide, false);
                 } else if (!twice[role].has(peptide)) {
-                    try twice[role].add(allocator, peptide, false);
+                    try twice[role].add(sets, peptide, false);
                 }
             }
         }
@@ -432,23 +427,20 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
         spilled += @intFromBool(analysis.peptides.top != null);
 
         var target_side: NaiveSet = .{};
-        defer target_side.deinit(allocator);
         var target_side_il: NaiveSet = .{};
-        defer target_side_il.deinit(allocator);
         var known_il: NaiveSet = .{};
-        defer known_il.deinit(allocator);
         for (0..3) |group| {
-            for (naive[group].items.items) |item| try target_side.add(allocator, item, false);
-            for (naive_il[group].items.items) |item| try target_side_il.add(allocator, item, false);
-            if (group < 2) for (naive_il[group].items.items) |item| try known_il.add(allocator, item, false);
+            for (naive[group].items.items) |item| try target_side.add(sets, item, false);
+            for (naive_il[group].items.items) |item| try target_side_il.add(sets, item, false);
+            if (group < 2) for (naive_il[group].items.items) |item| try known_il.add(sets, item, false);
         }
-        for (&naive) |*item| item.finish(allocator);
-        for (&naive_il) |*item| item.finish(allocator);
-        target_side.finish(allocator);
-        target_side_il.finish(allocator);
-        known_il.finish(allocator);
-        names.finish(allocator);
-        sequences.finish(allocator);
+        for (&naive) |*item| item.finish(sets);
+        for (&naive_il) |*item| item.finish(sets);
+        target_side.finish(sets);
+        target_side_il.finish(sets);
+        known_il.finish(sets);
+        names.finish(sets);
+        sequences.finish(sets);
 
         const by_role = [_][4]usize{
             .{ found.occurrences.target, found.occurrences.contaminant, found.occurrences.entrapment, found.occurrences.decoy },
