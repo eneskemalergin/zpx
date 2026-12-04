@@ -25,14 +25,14 @@ const Text = @import("failure.zig").Text;
 
 // --- The set definition ---
 
-pub const SCHEMA = "zpx.definition.v3";
-pub const SCHEMA_V2 = "zpx.definition.v2";
+const SCHEMA = "zpx.definition.v3";
+const SCHEMA_V2 = "zpx.definition.v2";
 
 pub const MAX_BYTES: usize = 1 << 20;
 
 pub const Ambiguity = enum { skip, reject };
 
-pub const AMBIGUITY_CODES = "BJXZ";
+const AMBIGUITY_CODES = "BJXZ";
 
 pub const Length = struct {
     min: usize = 1,
@@ -378,7 +378,7 @@ fn fileCount(count: usize) u64 {
     return @min(count, std.math.maxInt(i64));
 }
 
-pub fn modificationMessage(err: mods.Plan.AddError) []const u8 {
+fn modificationMessage(err: mods.Plan.AddError) []const u8 {
     return switch (err) {
         error.InvalidModification, error.InvalidComposition => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
         error.UnknownModification => "names no Unimod record",

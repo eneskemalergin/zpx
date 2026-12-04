@@ -123,7 +123,7 @@ pub const Location = struct {
     column: usize = 1,
     byte: ?u8 = null,
 
-    pub fn failure(self: Location, path: []const u8, cause: ?anyerror) Failure {
+    fn failure(self: Location, path: []const u8, cause: ?anyerror) Failure {
         return .{
             .path = path,
             .position = if (self.line == 0) null else .{ .line = self.line, .column = self.column },
@@ -169,7 +169,7 @@ pub const IssueLog = struct {
 
     pub const capacity = 100;
 
-    pub fn add(self: *IssueLog, issue: Issue) void {
+    fn add(self: *IssueLog, issue: Issue) void {
         self.counts.getPtr(issue.kind).* += 1;
         if (self.len == capacity) return;
         self.first[self.len] = issue;
@@ -344,9 +344,9 @@ pub const Reader = struct {
         return found;
     }
 
-    pub const Stopped = struct { record: u64, identifier: []const u8 };
+    const Stopped = struct { record: u64, identifier: []const u8 };
 
-    pub fn stoppedRecord(self: *const Reader) ?Stopped {
+    fn stoppedRecord(self: *const Reader) ?Stopped {
         if (self.failed == null) return null;
         if (self.failed_header) |header| return header;
         if (!self.have_record) return null;

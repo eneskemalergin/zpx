@@ -381,14 +381,14 @@ pub const Method = union(enum) {
     @"pseudo-reverse": rules.Profile,
     shuffle: struct { seed: u64 = 0, keep_initiator: bool = false },
 
-    pub fn rule(self: Method) ?rules.Profile {
+    fn rule(self: Method) ?rules.Profile {
         return switch (self) {
             .@"reverse-switch", .@"pseudo-reverse" => |profile| profile,
             else => null,
         };
     }
 
-    pub fn seed(self: Method) ?u64 {
+    fn seed(self: Method) ?u64 {
         return switch (self) {
             .shuffle => |settings| settings.seed,
             else => null,
@@ -429,11 +429,11 @@ pub const Options = struct {
     contaminant_decoys: bool = true,
     entrapment: ?Entrapment = null,
 
-    pub fn rule(self: Options) ?rules.Profile {
+    fn rule(self: Options) ?rules.Profile {
         return self.method.rule() orelse if (self.entrapment) |entrapment| entrapment.rule else null;
     }
 
-    pub fn seed(self: Options) ?u64 {
+    fn seed(self: Options) ?u64 {
         return self.method.seed() orelse if (self.entrapment) |entrapment| entrapment.seed else null;
     }
 };
@@ -459,7 +459,7 @@ pub const Counts = struct {
     tagged: u64 = 0,
     entrapment: EntrapmentCounts = .{},
 
-    pub fn of(self: *Counts, role: fasta.Role, provenance: fasta.Provenance) *RoleCounts {
+    fn of(self: *Counts, role: fasta.Role, provenance: fasta.Provenance) *RoleCounts {
         return switch (provenance) {
             .read => self.read.getPtr(role),
             .generated => blk: {
@@ -1087,7 +1087,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: 
     };
 }
 
-pub fn validate(settings: Options, job_inputs: *const streams.Inputs, failure: *Failure) !void {
+pub const SettingsError = error{ InvalidEntrapmentCopies, InvalidTag, ConflictingDecoySettings, RepeatedStandardInput, RuleWithoutCleavageSide };
+
+pub fn validate(settings: Options, job_inputs: *const streams.Inputs, failure: *Failure) SettingsError!void {
     if (settings.entrapment) |entrapment| {
         if (entrapment.copies == 0 or entrapment.copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
         checkTag(entrapment.tag) catch |err| {

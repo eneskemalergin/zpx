@@ -186,13 +186,13 @@ pub fn load(
     return owned.*.?.profile();
 }
 
-pub fn reservedName(name: []const u8) bool {
+fn reservedName(name: []const u8) bool {
     if (std.mem.eql(u8, name, catalog.CUSTOM_NAME)) return true;
     _ = resolve(name) catch return false;
     return true;
 }
 
-pub fn resolve(name: []const u8) ResolveError!Profile {
+pub fn resolve(name: []const u8) error{UnknownProfile}!Profile {
     for (catalog.DEFINITIONS[0..]) |*entry| {
         if (!std.mem.eql(u8, name, entry.canonical_id)) continue;
         return .{ .canonical_id = entry.canonical_id, .rule = entry.rule, .summary = entry.summary, .evidence = entry.evidence };
@@ -210,7 +210,7 @@ pub fn compileCustom(
     cut_after: []const u8,
     cut_before: []const u8,
     restrict: []const u8,
-) ResolveError!Profile {
+) error{ EmptyCustomRule, ConflictingRuleDirections, InvalidRuleResidue, RuleTooLong }!Profile {
     if (cut_after.len > 0 and cut_before.len > 0) return error.ConflictingRuleDirections;
     if (cut_after.len == 0 and cut_before.len == 0) return error.EmptyCustomRule;
     try validateResidues(cut_after);
@@ -227,7 +227,7 @@ const CATALOG_IDS = ids: {
     break :ids ids;
 };
 
-pub fn validateResidues(bytes: []const u8) ResolveError!void {
+fn validateResidues(bytes: []const u8) error{ RuleTooLong, InvalidRuleResidue }!void {
     if (bytes.len > 26) return error.RuleTooLong;
     for (bytes) |byte| {
         if (byte < 'A' or byte > 'Z') return error.InvalidRuleResidue;
@@ -719,7 +719,7 @@ pub fn compile(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     diagnostic: ?*definition.Diagnostic,
-) (ResolveError || error{RuleFileTooLarge} || std.mem.Allocator.Error)!OwnedRule {
+) (error{ InvalidRuleFile, RuleFileTooLarge } || std.mem.Allocator.Error)!OwnedRule {
     if (diagnostic) |detail| detail.* = .{};
     if (bytes.len > MAX_BYTES) return error.RuleFileTooLarge;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -753,11 +753,11 @@ pub fn compile(
     };
 }
 
-pub fn compileValue(
+fn compileValue(
     allocator: std.mem.Allocator,
     value: *const std.json.Value,
     diagnostic: ?*definition.Diagnostic,
-) (ResolveError || std.mem.Allocator.Error)!OwnedRule {
+) (error{InvalidRuleFile} || std.mem.Allocator.Error)!OwnedRule {
     if (diagnostic) |detail| detail.* = .{};
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -771,7 +771,7 @@ pub fn compileValue(
     };
 }
 
-pub fn write(jw: anytype, profile: Profile) !void {
+fn write(jw: anytype, profile: Profile) !void {
     try jw.beginObject();
     try jw.objectField("schema");
     try jw.write(RULE_FILE_SCHEMA);
@@ -903,7 +903,7 @@ fn compileRuleDocument(
     rule_allocator: std.mem.Allocator,
     value: *const std.json.Value,
     diagnostic: ?*definition.Diagnostic,
-) (ResolveError || std.mem.Allocator.Error)!RuleDocument {
+) (error{InvalidRuleFile} || std.mem.Allocator.Error)!RuleDocument {
     const object = try ruleFileObject(value, "$", diagnostic);
 
     const schema = try ruleFileString(&object, "schema", diagnostic);
@@ -940,7 +940,7 @@ fn invalidRuleField(diagnostic: ?*definition.Diagnostic, key: ?[]const u8, messa
     return error.InvalidRuleFile;
 }
 
-fn ruleFileObject(value: *const std.json.Value, key: ?[]const u8, diagnostic: ?*definition.Diagnostic) ResolveError!std.json.ObjectMap {
+fn ruleFileObject(value: *const std.json.Value, key: ?[]const u8, diagnostic: ?*definition.Diagnostic) error{InvalidRuleFile}!std.json.ObjectMap {
     return switch (value.*) {
         .object => |object| object,
         else => invalidRuleField(diagnostic, key, "expected an object"),
@@ -951,7 +951,7 @@ fn ruleFileString(
     object: *const std.json.ObjectMap,
     key: []const u8,
     diagnostic: ?*definition.Diagnostic,
-) ResolveError![]const u8 {
+) error{InvalidRuleFile}![]const u8 {
     const value = object.get(key) orelse return invalidRuleField(diagnostic, key, "required field");
     return switch (value) {
         .string => |text| text,
@@ -963,7 +963,7 @@ fn ruleFileOptionalString(
     object: *const std.json.ObjectMap,
     key: []const u8,
     diagnostic: ?*definition.Diagnostic,
-) ResolveError!?[]const u8 {
+) error{InvalidRuleFile}!?[]const u8 {
     const value = object.get(key) orelse return null;
     return switch (value) {
         .string => |text| text,
@@ -976,7 +976,7 @@ fn ruleFileArray(
     key: []const u8,
     required: bool,
     diagnostic: ?*definition.Diagnostic,
-) ResolveError![]const std.json.Value {
+) error{InvalidRuleFile}![]const std.json.Value {
     const value = object.get(key) orelse {
         if (required) return invalidRuleField(diagnostic, key, "required field");
         return &.{};
@@ -991,14 +991,14 @@ fn validateRuleFileKeys(
     object: *const std.json.ObjectMap,
     allowed: []const []const u8,
     diagnostic: ?*definition.Diagnostic,
-) ResolveError!void {
+) error{InvalidRuleFile}!void {
     if (definition.unknownKey(object, allowed)) |key| return invalidRuleField(diagnostic, key, "unknown field");
 }
 
 fn parsePocketRule(
     object: *const std.json.ObjectMap,
     diagnostic: ?*definition.Diagnostic,
-) (ResolveError || std.mem.Allocator.Error)!Rule {
+) error{InvalidRuleFile}!Rule {
     const direction_name = try ruleFileString(object, "direction", diagnostic);
     const direction = if (std.mem.eql(u8, direction_name, "after"))
         Direction.after
@@ -1018,7 +1018,7 @@ fn parseContextRule(
     allocator: std.mem.Allocator,
     object: *const std.json.ObjectMap,
     diagnostic: ?*definition.Diagnostic,
-) (ResolveError || std.mem.Allocator.Error)!Rule {
+) (error{InvalidRuleFile} || std.mem.Allocator.Error)!Rule {
     const alternatives = try ruleFileArray(object, "accept", true, diagnostic);
     if (alternatives.len == 0 or alternatives.len > MAX_RULE_FILE_ALTERNATIVES) {
         return invalidRuleField(diagnostic, "accept", "expected 1 through 64 alternatives");
@@ -1058,7 +1058,7 @@ fn parseRulePatterns(
     key: []const u8,
     pattern_count: *usize,
     diagnostic: ?*definition.Diagnostic,
-) (ResolveError || std.mem.Allocator.Error)![]const Pattern {
+) (error{InvalidRuleFile} || std.mem.Allocator.Error)![]const Pattern {
     const values = try ruleFileArray(object, key, false, diagnostic);
     if (values.len > MAX_RULE_FILE_PATTERNS) return invalidRuleField(diagnostic, key, "expected at most 128 patterns in the whole rule");
 
@@ -1077,7 +1077,7 @@ fn parseRulePattern(
     value: *const std.json.Value,
     allow_reject: bool,
     diagnostic: ?*definition.Diagnostic,
-) (ResolveError || std.mem.Allocator.Error)!Pattern {
+) (error{InvalidRuleFile} || std.mem.Allocator.Error)!Pattern {
     const object = try ruleFileObject(value, null, diagnostic);
     const allowed: []const []const u8 = if (allow_reject)
         &.{ "before", "after", "anchor", "reject" }
@@ -1102,7 +1102,7 @@ fn parseRuleSets(
     object: *const std.json.ObjectMap,
     key: []const u8,
     diagnostic: ?*definition.Diagnostic,
-) (ResolveError || std.mem.Allocator.Error)![]const fasta.Set {
+) (error{InvalidRuleFile} || std.mem.Allocator.Error)![]const fasta.Set {
     const values = try ruleFileArray(object, key, false, diagnostic);
     if (values.len > MAX_RULE_FILE_WIDTH) return invalidRuleField(diagnostic, key, "expected at most 8 positions");
 
@@ -1114,7 +1114,7 @@ fn parseRuleSets(
     return sets.toOwnedSlice(allocator);
 }
 
-fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*definition.Diagnostic) ResolveError!fasta.Set {
+fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*definition.Diagnostic) error{InvalidRuleFile}!fasta.Set {
     return switch (value.*) {
         .string => |include| blk: {
             if (include.len == 0) return invalidRuleField(diagnostic, null, "expected a nonempty residue set");
@@ -1134,16 +1134,16 @@ fn parseRuleSet(value: *const std.json.Value, diagnostic: ?*definition.Diagnosti
     };
 }
 
-fn addRulePattern(pattern_count: *usize, diagnostic: ?*definition.Diagnostic) ResolveError!void {
+fn addRulePattern(pattern_count: *usize, diagnostic: ?*definition.Diagnostic) error{InvalidRuleFile}!void {
     pattern_count.* += 1;
     if (pattern_count.* > MAX_RULE_FILE_PATTERNS) return invalidRuleField(diagnostic, null, "expected at most 128 patterns in the whole rule");
 }
 
-fn validateRuleResidues(bytes: []const u8, key: ?[]const u8, diagnostic: ?*definition.Diagnostic) ResolveError!void {
+fn validateRuleResidues(bytes: []const u8, key: ?[]const u8, diagnostic: ?*definition.Diagnostic) error{InvalidRuleFile}!void {
     validateResidues(bytes) catch return invalidRuleField(diagnostic, key, "expected at most 26 uppercase A-Z bytes");
 }
 
-fn validateRuleLabel(label: []const u8) ResolveError!void {
+fn validateRuleLabel(label: []const u8) error{InvalidRuleFile}!void {
     if (label.len == 0 or label.len > 128) return error.InvalidRuleFile;
     for (label) |byte| {
         if (byte < 0x21 or byte == 0x7f) return error.InvalidRuleFile;

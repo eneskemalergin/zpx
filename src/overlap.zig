@@ -94,7 +94,7 @@ pub const Analysis = struct {
         if (self.duplicates) |*duplicates| duplicates.deinit();
     }
 
-    pub const AddError = spill.Error || error{ OffsetTooLarge, RecordTooLarge, ProteinTooHeavy };
+    pub const AddError = spill.RecordError || error{ OffsetTooLarge, RecordTooLarge, ProteinTooHeavy };
 
     pub fn add(self: *Analysis, role: fasta.Role, prefix: []const u8, identifier: []const u8, sequence: []const u8) AddError!void {
         if (self.duplicates) |*duplicates| try duplicates.add(prefix, identifier, sequence);
@@ -113,14 +113,14 @@ pub const Analysis = struct {
         }
     }
 
-    pub fn finish(self: *Analysis) spill.Error!Peptides {
+    pub fn finish(self: *Analysis) spill.RecordError!Peptides {
         var counter: Counter = .{ .allocator = self.allocator, .occurrences = self.occurrences };
         defer counter.deinit();
         try self.peptides.finish(&counter, Counter.visit);
         return counter.result();
     }
 
-    pub fn duplicateCounts(self: *Analysis) spill.Error!DuplicateCounts {
+    pub fn duplicateCounts(self: *Analysis) spill.RecordError!DuplicateCounts {
         return self.duplicates.?.finish();
     }
 };
@@ -361,17 +361,17 @@ pub const Repeats = struct {
 
     pub const TABLE_BYTES = 2 << 20;
 
-    pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Repeats {
+    fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Repeats {
         return .{ .allocator = allocator, .names = .init(allocator, scratch, TABLE_BYTES), .sequences = .init(allocator, scratch, TABLE_BYTES) };
     }
 
-    pub fn deinit(self: *Repeats) void {
+    fn deinit(self: *Repeats) void {
         self.names.deinit();
         self.sequences.deinit();
         self.name.deinit(self.allocator);
     }
 
-    pub fn add(self: *Repeats, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
+    fn add(self: *Repeats, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.RecordError!void {
         if (prefix.len + identifier.len > std.math.maxInt(u32) or sequence.len > std.math.maxInt(u32)) return error.SortRecordTooLarge;
         self.name.clearRetainingCapacity();
         try self.name.appendSlice(self.allocator, prefix);
@@ -380,7 +380,7 @@ pub const Repeats = struct {
         try self.sequences.add(sequence, .{ .records = 1 });
     }
 
-    pub fn finish(self: *Repeats) spill.Error!DuplicateCounts {
+    fn finish(self: *Repeats) spill.RecordError!DuplicateCounts {
         var names: u64 = 0;
         try self.names.finish(&names, countRepeats);
         var sequences: u64 = 0;
@@ -457,7 +457,7 @@ pub const Duplicates = struct {
         self.sequences.deinit();
     }
 
-    pub fn addAt(self: *Duplicates, record: u64, kinds: u8, identifier: []const u8, sequence: []const u8) spill.Error!void {
+    pub fn addAt(self: *Duplicates, record: u64, kinds: u8, identifier: []const u8, sequence: []const u8) spill.RecordError!void {
         if (kinds & KIND_IDENTIFIER != 0) try self.names.add(&.{identifier}, &.{});
         if (kinds & KIND_SEQUENCE != 0) {
             var number: [8]u8 = undefined;
@@ -533,7 +533,7 @@ pub const Duplicates = struct {
 pub const Fixed = struct {
     value: f64,
 
-    pub fn of(value: f64) Fixed {
+    fn of(value: f64) Fixed {
         return .{ .value = value };
     }
 
@@ -563,7 +563,7 @@ pub const ByRole = struct {
     entrapment: u64 = 0,
     decoy: u64 = 0,
 
-    pub fn of(values: std.enums.EnumArray(fasta.Role, usize)) ByRole {
+    fn of(values: std.enums.EnumArray(fasta.Role, usize)) ByRole {
         return .{ .target = values.get(.target), .contaminant = values.get(.contaminant), .entrapment = values.get(.entrapment), .decoy = values.get(.decoy) };
     }
 };

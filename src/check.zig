@@ -352,7 +352,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *
     };
 }
 
-pub fn validate(job_inputs: *const streams.Inputs, extra_tags: []const []const u8, decoy_tag: ?[]const u8, failure: *Failure) !void {
+pub const SettingsError = error{ RepeatedStandardInput, InvalidTag };
+
+pub fn validate(job_inputs: *const streams.Inputs, extra_tags: []const []const u8, decoy_tag: ?[]const u8, failure: *Failure) SettingsError!void {
     if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
     if (decoy_tag) |tag| decoy.checkTag(tag) catch |err| {
         failure.value = tag;

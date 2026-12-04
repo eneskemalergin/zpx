@@ -40,7 +40,7 @@ const Delta = mass.Delta;
 
 pub const MAX_PEPTIDE_LEN = std.math.maxInt(u16) - 1;
 
-pub const MAX_SITES = blk: {
+const MAX_SITES = blk: {
     var residues = 0;
     for ('A'..'Z' + 1) |letter| residues += @intFromBool(mass.Residues.standard().of(letter) != 0);
     break :blk residues * 5 + 4;
@@ -55,11 +55,11 @@ pub const Position = enum(u3) {
     protein_n_term,
     protein_c_term,
 
-    pub fn isN(self: Position) bool {
+    fn isN(self: Position) bool {
         return self == .n_term or self == .protein_n_term;
     }
 
-    pub fn isC(self: Position) bool {
+    fn isC(self: Position) bool {
         return self == .c_term or self == .protein_c_term;
     }
 };
@@ -70,7 +70,7 @@ pub const Site = struct {
 };
 
 pub const SNAPSHOT = unimod.snapshot;
-pub const COUNT = UNIMOD_LEN;
+const COUNT = UNIMOD_LEN;
 
 pub const Record = enum(u16) {
     _,
@@ -79,7 +79,7 @@ pub const Record = enum(u16) {
         return UNIMOD_ACCESSIONS[@intFromEnum(record)];
     }
 
-    pub fn name(record: Record) []const u8 {
+    fn name(record: Record) []const u8 {
         return run(u8, &UNIMOD_NAMES, &UNIMOD_NAME_ENDS, @intFromEnum(record));
     }
 
@@ -87,15 +87,15 @@ pub const Record = enum(u16) {
         return UNIMOD_DELTAS[@intFromEnum(record)];
     }
 
-    pub fn tabulated(record: Record) []const u8 {
+    fn tabulated(record: Record) []const u8 {
         return run(u8, &UNIMOD_TABULATED, &UNIMOD_TABULATED_ENDS, @intFromEnum(record));
     }
 
-    pub fn sites(record: Record) []const Site {
+    fn sites(record: Record) []const Site {
         return run(Site, &UNIMOD_SITES, &UNIMOD_SITE_ENDS, @intFromEnum(record));
     }
 
-    pub fn writeFormula(record: Record, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    fn writeFormula(record: Record, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         for (run(mass.Atoms, &UNIMOD_ATOMS, &UNIMOD_ATOM_ENDS, @intFromEnum(record))) |atom| {
             const symbol = @tagName(atom.element);
             if (std.ascii.isDigit(symbol[0])) {
@@ -133,7 +133,7 @@ pub fn suggest(text: []const u8) ?[]const u8 {
     return suggestion.best;
 }
 
-pub fn writeSite(site: Site, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+fn writeSite(site: Site, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     const terminus: []const u8 = switch (site.position) {
         .anywhere => "",
         .n_term => "N-term",
@@ -146,7 +146,7 @@ pub fn writeSite(site: Site, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeByte(residue);
 }
 
-pub fn covers(listed: Site, wanted: Site) bool {
+fn covers(listed: Site, wanted: Site) bool {
     if (listed.residue != wanted.residue) return false;
     if (wanted.residue == null) return switch (wanted.position) {
         .anywhere => false,
@@ -364,7 +364,7 @@ pub const Declaration = struct {
         return self.site_buffer[0..self.site_count];
     }
 
-    pub fn withinUnimodSites(self: *const Declaration) ?bool {
+    fn withinUnimodSites(self: *const Declaration) ?bool {
         const record = self.term.record orelse return null;
         for (self.sites()) |target| {
             if (!siteCovers(record, target)) return false;
@@ -1244,7 +1244,7 @@ pub const Placer = struct {
         try self.spreadWalk(batches[0..len], batches[0].mask, batches[0].slots, self.plan.max_variable, start, min, max, 1, sink);
     }
 
-    pub fn spreadLetters(self: *Placer, groups: *const LetterGroups, letters: *const [26]u32, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !void {
+    fn spreadLetters(self: *Placer, groups: *const LetterGroups, letters: *const [26]u32, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !void {
         std.debug.assert(self.anywhere_only);
         var batches: [26]Batch = undefined;
         const made = groups.batches(letters, &batches);
@@ -1282,7 +1282,7 @@ pub const Placer = struct {
         }
     }
 
-    pub const Batch = struct { mask: u32, displaced: Delta, slots: u64 };
+    const Batch = struct { mask: u32, displaced: Delta, slots: u64 };
 
     fn walk(self: *Placer, batches: []const Batch, ids: u32, free: u64, remaining: usize, total: i128, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
         const id: u8 = @ctz(ids);
@@ -1423,7 +1423,7 @@ pub const LetterGroups = struct {
     candidates: [26]Candidate = undefined,
     count: u8 = 0,
 
-    pub fn of(plan: *const Plan) LetterGroups {
+    fn of(plan: *const Plan) LetterGroups {
         var groups: LetterGroups = .{};
         for (0..26) |index| {
             const candidate = plan.anywhereCandidate(index, 0);
@@ -1442,7 +1442,7 @@ pub const LetterGroups = struct {
         return groups;
     }
 
-    pub fn batches(self: *const LetterGroups, letters: *const [26]u32, out: *[26]Placer.Batch) []Placer.Batch {
+    fn batches(self: *const LetterGroups, letters: *const [26]u32, out: *[26]Placer.Batch) []Placer.Batch {
         var len: usize = 0;
         for (self.letters[0..self.count], self.candidates[0..self.count]) |members, candidate| {
             var slots: u64 = 0;

@@ -1776,7 +1776,7 @@ test "[property] - [digest]: under reject, records holding ambiguity codes give 
         const emptied = try allocator.alloc([2][]const u8, proteins.len);
         var rejected: usize = 0;
         for (proteins, emptied) |protein, *copy| {
-            const holds = std.mem.indexOfAny(u8, protein[1], definition.AMBIGUITY_CODES) != null;
+            const holds = std.mem.indexOfAny(u8, protein[1], "BJXZ") != null;
             rejected += @intFromBool(holds);
             copy.* = .{ protein[0], if (holds) "" else protein[1] };
         }

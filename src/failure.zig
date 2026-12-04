@@ -242,7 +242,7 @@ pub const Text = struct {
     truncated: bool = false,
     full: u32 = 0,
 
-    pub const CAPACITY = 128;
+    const CAPACITY = 128;
 
     pub fn init(given: []const u8) Text {
         const len = @min(given.len, CAPACITY);
@@ -389,7 +389,7 @@ pub const Failure = struct {
 
 const IDENTIFIER_SHOWN = 64;
 
-pub fn hint(code: Code) ?[]const u8 {
+fn hint(code: Code) ?[]const u8 {
     return switch (code) {
         .@"input.decoy-tag" => "pass --tagged pass, or give its decoys with --decoy-input",
         .@"input.changed" => "do not write to an input while check runs",
@@ -470,7 +470,7 @@ pub const Suggestion = struct {
     best: ?[]const u8 = null,
     distance: usize = MAX_EDITS + 1,
 
-    pub const MAX_EDITS = 2;
+    const MAX_EDITS = 2;
 
     pub fn consider(self: *Suggestion, name: []const u8) void {
         const found = editDistance(self.given, name, self.distance - 1) orelse return;

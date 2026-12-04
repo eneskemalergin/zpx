@@ -66,7 +66,7 @@ fn WindowCursorOf(comptime with_initiator: bool) type {
         first_start: if (with_initiator) usize else void = if (with_initiator) 0 else {},
         initiator: if (with_initiator) bool else void = if (with_initiator) false else {},
 
-        pub fn init(
+        fn init(
             sites: []const usize,
             sequence_len: usize,
             missed: usize,
@@ -88,7 +88,7 @@ fn WindowCursorOf(comptime with_initiator: bool) type {
             return self;
         }
 
-        pub fn next(self: *Self) ?Span {
+        fn next(self: *Self) ?Span {
             while (self.segment < self.segment_count) {
                 const width_limit = @min(self.max_width, self.segment_count - self.segment);
                 if (self.width > width_limit) {
@@ -198,7 +198,7 @@ const SpanCursor = struct {
         return .{ .sites = sites, .sequence_len = sequence_len, .options = options };
     }
 
-    pub fn next(self: *SpanCursor) ?Span {
+    fn next(self: *SpanCursor) ?Span {
         while (true) {
             if (!self.active and !self.beginStart()) return null;
             if (self.every_end) {
@@ -340,7 +340,7 @@ const MassSpanCursor = struct {
         return .{ .scan = MassScan.init(boundaries, options, bounds) };
     }
 
-    pub fn next(self: *MassSpanCursor) ?Span {
+    fn next(self: *MassSpanCursor) ?Span {
         if (!self.active or self.end > self.range.last) {
             if (self.active) self.scan.start += 1;
             self.range = switch (self.scan.specificity) {
@@ -398,7 +398,7 @@ const MassEndCursor = struct {
         };
     }
 
-    pub fn next(self: *MassEndCursor) ?MassStarts {
+    fn next(self: *MassEndCursor) ?MassStarts {
         const running = self.running;
         while (self.end <= self.sequence_len) {
             const end = self.end;
@@ -464,7 +464,7 @@ const MassSiteCursor = struct {
         };
     }
 
-    pub fn next(self: *MassSiteCursor) ?MassSpanRun {
+    fn next(self: *MassSiteCursor) ?MassSpanRun {
         const boundaries = self.boundaries;
         const segments = boundaries.len - 1;
         const running = self.running;
@@ -563,7 +563,7 @@ const MassWindowCursor = struct {
         };
     }
 
-    pub fn next(self: *MassWindowCursor) ?Span {
+    fn next(self: *MassWindowCursor) ?Span {
         while (self.end > self.last) {
             if (self.segment + 1 >= self.boundaries.len) return null;
             const segment = self.segment;
@@ -1099,7 +1099,7 @@ pub const Cursor = union(enum) {
     }
 };
 
-pub fn checkFormat(set: *const Definition, format: Format) error{ ModificationsNeedForms, FixedModsWithoutMass }!void {
+fn checkFormat(set: *const Definition, format: Format) error{ ModificationsNeedForms, FixedModsWithoutMass }!void {
     const plan = &set.modifications;
     if (plan.isEmpty() or format == .forms or format == .count) return;
     if (!plan.onlyResidueFixed()) return error.ModificationsNeedForms;

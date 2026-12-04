@@ -157,7 +157,7 @@ pub const Built = struct {
     scratch_bytes: u64 = 0,
 };
 
-pub const RecordView = struct {
+const RecordView = struct {
     input: u16,
     ordinal: usize,
     identifier: []const u8,
@@ -186,7 +186,7 @@ pub const Occurrences = struct {
         return .{ .occurrences = self };
     }
 
-    pub fn spread(self: Occurrences) Spread {
+    fn spread(self: Occurrences) Spread {
         if (self.disk) |disk| return disk.spreads[self.mask];
         const space = self.slice.space;
         var result: Spread = .{ .records = 0, .sources = .{}, .first = undefined, .holder = undefined };
@@ -227,7 +227,7 @@ pub const Occurrences = struct {
         return result;
     }
 
-    pub fn same(self: Occurrences, other: Occurrences) bool {
+    fn same(self: Occurrences, other: Occurrences) bool {
         if (self.disk != null or other.disk != null) {
             const a = self.disk orelse return false;
             const b = other.disk orelse return false;
@@ -280,7 +280,7 @@ pub const OccurrenceIterator = struct {
     }
 };
 
-pub const Spread = struct {
+const Spread = struct {
     records: usize,
     sources: std.EnumSet(fasta.Role),
     first: Occurrence,
@@ -705,7 +705,7 @@ pub const Space = struct {
         if (self.identifiers) |*spool| try spool.finish();
     }
 
-    pub fn record(self: *Space, index: usize) !RecordView {
+    fn record(self: *Space, index: usize) !RecordView {
         if (self.layout == .store) return self.storedRecord(index);
         try self.seal();
         const buffer = try self.allocator.alloc(u8, SPOOL_BUFFER);
@@ -3650,7 +3650,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
         var opened = try if (file == null) streams.open(allocator, io, job_inputs, index, .strict, null, failure) else streams.openDigested(allocator, io, job_inputs, index, failure);
         defer opened.deinit();
         built.add(&opened.reader, input.role) catch |err| {
-            failure.* = opened.stopped(err == error.ProteinTooHeavy or err == error.RecordTooLarge or err == error.SpaceTooLarge or err == error.PeptideTooLong);
+            failure.* = opened.stopped(err == error.RecordTooLarge or err == error.SpaceTooLarge);
             return err;
         };
         if (built.file) |started| try started.input(input.role, opened.digest() orelse return error.PlanMismatch);
@@ -3899,7 +3899,7 @@ const FormBins = struct {
     }
 };
 
-pub const FileError = spill.Error || error{ SpaceTooLarge, SpaceFileTooLarge, PlanMismatch, WriteFailed };
+pub const FileError = spill.Error || error{ SpaceFileTooLarge, PlanMismatch, WriteFailed };
 
 pub const Written = struct { built: Built, identity: u64 };
 
@@ -4124,7 +4124,7 @@ pub const FileWriter = struct {
         self.frame.deinit();
     }
 
-    pub fn record(self: *FileWriter, sequence: []const u8, identifier: []const u8, description: []const u8, number: u32, role: fasta.Role, input_index: u16) FileError!void {
+    fn record(self: *FileWriter, sequence: []const u8, identifier: []const u8, description: []const u8, number: u32, role: fasta.Role, input_index: u16) FileError!void {
         try self.record_starts.append(self.allocator, self.residues);
         const initiator: u8 = if (digest.initiatorStart(self.initiator_met, sequence)) RECORD_INITIATOR else 0;
         try self.record_roles.append(self.allocator, @intFromEnum(role) | initiator);
@@ -4144,7 +4144,7 @@ pub const FileWriter = struct {
         return self.record_starts.get(record_index);
     }
 
-    pub fn chooseWidth(self: *FileWriter, occurrences: u64, force_wide: bool) void {
+    fn chooseWidth(self: *FileWriter, occurrences: u64, force_wide: bool) void {
         self.wide = force_wide or self.residues > std.math.maxInt(u32) or occurrences > std.math.maxInt(u32);
     }
 
@@ -4154,7 +4154,7 @@ pub const FileWriter = struct {
         try self.input_hashes.append(self.allocator, content.hash());
     }
 
-    pub fn peptide(self: *FileWriter, found: Peptide) FileError!void {
+    fn peptide(self: *FileWriter, found: Peptide) FileError!void {
         if ((!self.wide and self.rows == std.math.maxInt(u32)) or found.forms > std.math.maxInt(u32)) return error.SpaceFileTooLarge;
         const row = self.rows;
         var each = found.occurrences;
@@ -4238,7 +4238,7 @@ pub const FileWriter = struct {
         held.outer |= @as(u8, @intFromBool(begins)) | @as(u8, @intFromBool(closes)) << 1;
     }
 
-    pub fn finish(self: *FileWriter, built: Built, inputs: u16) FileError!u64 {
+    fn finish(self: *FileWriter, built: Built, inputs: u16) FileError!u64 {
         if (self.input_roles.items.len != inputs) return error.PlanMismatch;
         try self.end();
         const read_buffer = try self.allocator.alloc(u8, COLUMN_BATCH);
@@ -4517,7 +4517,7 @@ pub const FileEntry = struct {
     mask: u8,
 };
 
-pub const FileSpread = struct { spread: Spread, occurrences: usize };
+const FileSpread = struct { spread: Spread, occurrences: usize };
 
 // --- File candidates ---
 
@@ -5310,7 +5310,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 groups.next_id += try groups.placeGroup(target_runs);
             }
 
-            pub fn spread(self: *Entries, found: FileEntry) error{BadSpaceFile}!FileSpread {
+            fn spread(self: *Entries, found: FileEntry) error{BadSpaceFile}!FileSpread {
                 const reader = self.reader;
                 const space = self.space;
                 var each = try reader.occurrences(found.row, try reader.row(found.row));
@@ -5335,7 +5335,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 return result;
             }
 
-            pub fn writeTable(self: *Entries, writer: *std.Io.Writer) !void {
+            fn writeTable(self: *Entries, writer: *std.Io.Writer) !void {
                 const built = self.space;
                 try writeTableHead(built, writer);
                 var held: FileSpread = undefined;
@@ -5376,7 +5376,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 return result;
             }
 
-            pub fn reset(self: *Candidates, low: u64, high: u64) void {
+            fn reset(self: *Candidates, low: u64, high: u64) void {
                 const rows = self.reader.window(low, high);
                 self.row = rows.start;
                 self.end = rows.end;

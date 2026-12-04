@@ -18,7 +18,7 @@ const tsv = @import("tsv.zig");
 
 // --- Sorting ---
 
-pub fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, scratch: []T, counts: []u32, comptime keyOf: anytype) void {
+fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, scratch: []T, counts: []u32, comptime keyOf: anytype) void {
     if (items.len == 0) return;
     const Key = @typeInfo(@TypeOf(keyOf)).@"fn".return_type.?;
     const Digit = std.meta.Int(.unsigned, digit_bits);
@@ -47,7 +47,7 @@ pub fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, sc
     if (from.ptr != items.ptr) @memcpy(items, from);
 }
 
-pub fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: anytype) void {
+fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: anytype) void {
     std.debug.assert(scratch.len >= items.len and items.len <= std.math.maxInt(u32));
     const Key = @typeInfo(@TypeOf(keyOf)).@"fn".return_type.?;
     if (items.len < 2) return;
@@ -89,7 +89,7 @@ pub fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: a
     if (from.ptr != items.ptr) @memcpy(items, from);
 }
 
-pub const SMALL_RADIX = 32;
+const SMALL_RADIX = 32;
 
 pub fn introsort(comptime T: type, items: []T, ordering: anytype) void {
     if (items.len < 2) return;
@@ -194,14 +194,15 @@ fn swapValues(comptime T: type, items: []T, a: usize, b: usize) void {
 // --- Scratch, runs, and merges ---
 
 pub const BUFFER_BYTES = 16 << 20;
-pub const FAN_IN = 512;
+const FAN_IN = 512;
 
 pub const Place = union(enum) {
     disk: []const u8,
     memory,
 };
 
-pub const Error = std.mem.Allocator.Error || error{ ScratchFailed, SortRecordTooLarge };
+pub const Error = std.mem.Allocator.Error || error{ScratchFailed};
+pub const RecordError = Error || error{SortRecordTooLarge};
 
 pub const Scratch = struct {
     allocator: std.mem.Allocator,
@@ -340,7 +341,7 @@ pub const Sorter = struct {
         self.allocator.free(self.radix_counts);
     }
 
-    pub fn add(self: *Sorter, key: []const []const u8, value: []const []const u8) Error!void {
+    pub fn add(self: *Sorter, key: []const []const u8, value: []const []const u8) RecordError!void {
         const key_len = joinedLen(key);
         const value_len = joinedLen(value);
         const room = try self.reserve(key_len + value_len);
@@ -356,7 +357,7 @@ pub const Sorter = struct {
         try self.commit(key_len, value_len);
     }
 
-    pub fn reserve(self: *Sorter, len: usize) Error![]u8 {
+    pub fn reserve(self: *Sorter, len: usize) RecordError![]u8 {
         const used = self.bytes.items.len + self.entries.items.len * entry_cost;
         if (self.entries.items.len > 0 and used + len + entry_cost > self.capacity) try self.spill();
         if (self.bytes.items.len + len > std.math.maxInt(u32)) return error.SortRecordTooLarge;
@@ -364,7 +365,7 @@ pub const Sorter = struct {
         return self.bytes.unusedCapacitySlice()[0..len];
     }
 
-    pub fn commit(self: *Sorter, key_len: usize, value_len: usize) Error!void {
+    pub fn commit(self: *Sorter, key_len: usize, value_len: usize) std.mem.Allocator.Error!void {
         const start = self.bytes.items.len;
         self.bytes.items.len += key_len + value_len;
         try self.entries.append(self.allocator, .{
@@ -721,7 +722,7 @@ pub const PairReader = struct {
             return if (self.file != null) &self.file_reader.interface else &self.fixed;
         }
 
-        fn advance(self: *PairCursor, scratch: *Scratch) Error!void {
+        fn advance(self: *PairCursor, scratch: *Scratch) error{ScratchFailed}!void {
             const bytes = self.reader().takeArray(@sizeOf(Pair)) catch |err| switch (err) {
                 error.EndOfStream => {
                     self.done = true;
@@ -768,7 +769,7 @@ pub const PairReader = struct {
         self.allocator.free(self.heap);
     }
 
-    pub fn next(self: *PairReader) Error!?Pair {
+    pub fn next(self: *PairReader) error{ScratchFailed}!?Pair {
         if (self.cursors.len == 0) {
             if (self.index == self.pairs.len) return null;
             self.index += 1;
@@ -794,8 +795,8 @@ pub const PairReader = struct {
     }
 };
 
-pub const PAIR_CHUNK = 1 << 16;
-pub const PAIR_FAN_IN = 64;
+const PAIR_CHUNK = 1 << 16;
+const PAIR_FAN_IN = 64;
 const PAIR_READ_BYTES = 16 << 10;
 
 pub const Spool = struct {
@@ -806,7 +807,7 @@ pub const Spool = struct {
     len: u64 = 0,
     writing: bool = true,
 
-    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, buffer_bytes: usize) Error!Spool {
+    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, buffer_bytes: usize) std.mem.Allocator.Error!Spool {
         return .{ .allocator = allocator, .scratch = scratch, .buffer = try allocator.alloc(u8, buffer_bytes) };
     }
 
@@ -818,7 +819,7 @@ pub const Spool = struct {
         self.allocator.free(self.buffer);
     }
 
-    pub fn add(self: *Spool, key: []const []const u8, value: []const []const u8) Error!u64 {
+    pub fn add(self: *Spool, key: []const []const u8, value: []const []const u8) RecordError!u64 {
         std.debug.assert(self.writing);
         const offset = self.len;
         if (self.run == null) {
@@ -851,13 +852,13 @@ pub const Spool = struct {
         return offset;
     }
 
-    pub fn finish(self: *Spool) Error!void {
+    pub fn finish(self: *Spool) error{ScratchFailed}!void {
         std.debug.assert(self.writing);
         self.writing = false;
         if (self.run) |*run| try run.close();
     }
 
-    pub fn reader(self: *const Spool, offset: u64, buffer: []u8) Error!SpoolReader {
+    pub fn reader(self: *const Spool, offset: u64, buffer: []u8) error{ScratchFailed}!SpoolReader {
         std.debug.assert(!self.writing and offset <= self.len);
         const scratch = self.scratch;
         const run = self.run orelse {
@@ -889,7 +890,7 @@ pub const Log = struct {
     len: u64 = 0,
     writing: bool = true,
 
-    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, buffer_bytes: usize) Error!Log {
+    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, buffer_bytes: usize) std.mem.Allocator.Error!Log {
         return .{ .allocator = allocator, .scratch = scratch, .buffer = try allocator.alloc(u8, buffer_bytes) };
     }
 
@@ -901,7 +902,7 @@ pub const Log = struct {
         self.allocator.free(self.buffer);
     }
 
-    pub fn writable(self: *Log, len: usize) Error![]u8 {
+    fn writable(self: *Log, len: usize) Error![]u8 {
         std.debug.assert(self.writing and len <= self.buffer.len);
         if (self.run == null) {
             const used: usize = @intCast(self.len);
@@ -927,13 +928,13 @@ pub const Log = struct {
         self.scratch.written += bytes.len;
     }
 
-    pub fn finish(self: *Log) Error!void {
+    pub fn finish(self: *Log) error{ScratchFailed}!void {
         std.debug.assert(self.writing);
         self.writing = false;
         if (self.run) |*run| try run.close();
     }
 
-    pub fn reader(self: *const Log, buffer: []u8) Error!LogReader {
+    pub fn reader(self: *const Log, buffer: []u8) error{ScratchFailed}!LogReader {
         std.debug.assert(!self.writing);
         const scratch = self.scratch;
         const run = self.run orelse return .{ .scratch = scratch, .fixed = .fixed(self.buffer[0..@intCast(self.len)]) };
@@ -954,7 +955,7 @@ pub const LogReader = struct {
         return if (self.file != null) &self.file_reader.interface else &self.fixed;
     }
 
-    pub fn seekTo(self: *LogReader, offset: u64) Error!void {
+    pub fn seekTo(self: *LogReader, offset: u64) error{ScratchFailed}!void {
         if (self.file != null) {
             self.file_reader.seekTo(offset) catch |err| return self.scratch.fail(err);
             return;
@@ -967,7 +968,7 @@ pub const LogReader = struct {
         return self.scratch.fail(if (self.file != null) self.file_reader.err orelse error.ReadFailed else error.ReadFailed);
     }
 
-    pub fn logicalPos(self: *const LogReader) u64 {
+    fn logicalPos(self: *const LogReader) u64 {
         return if (self.file != null) self.file_reader.logicalPos() else self.fixed.seek;
     }
 
@@ -995,7 +996,7 @@ pub const Regions = struct {
         size: u64,
     };
 
-    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, sizes: []const u64, buffer_bytes: usize) Error!Regions {
+    pub fn init(allocator: std.mem.Allocator, scratch: *Scratch, sizes: []const u64, buffer_bytes: usize) std.mem.Allocator.Error!Regions {
         const regions = try allocator.alloc(Region, sizes.len);
         errdefer allocator.free(regions);
         const rooms = try allocator.alloc([]u8, sizes.len);
@@ -1069,7 +1070,7 @@ pub const Regions = struct {
         return !self.overflowed;
     }
 
-    pub fn read(self: *const Regions, index: usize, out: []u8) Error!void {
+    pub fn read(self: *const Regions, index: usize, out: []u8) error{ScratchFailed}!void {
         const region = self.regions[index];
         std.debug.assert(self.finished and out.len == self.len(index));
         if (region.size <= self.buffer_bytes) return @memcpy(out, self.buffers[@intCast(region.start)..][0..out.len]);
@@ -1164,7 +1165,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             if (self.top) |*partitions| partitions.deinit();
         }
 
-        pub fn add(self: *Self, key: []const u8, state: State) Error!void {
+        pub fn add(self: *Self, key: []const u8, state: State) RecordError!void {
             const hash = hashOf(key);
             if (self.top) |*partitions| return append(partitions, hash, key, state);
             if (try self.put(hash, key, state)) return;
@@ -1176,7 +1177,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             try append(&self.top.?, hash, key, state);
         }
 
-        pub fn finish(self: *Self, context: anytype, comptime visit: fn (@TypeOf(context), entries: []const Entry, keys: []const u8, whole: bool) Error!void) Error!void {
+        pub fn finish(self: *Self, context: anytype, comptime visit: fn (@TypeOf(context), entries: []const Entry, keys: []const u8, whole: bool) Error!void) RecordError!void {
             if (self.top) |*partitions| {
                 try self.spill(partitions);
                 return self.drain(partitions, context, visit);
@@ -1184,7 +1185,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             try self.visitTable(context, visit, true);
         }
 
-        fn put(self: *Self, hash: u64, key: []const u8, state: State) Error!bool {
+        fn put(self: *Self, hash: u64, key: []const u8, state: State) RecordError!bool {
             const tag = hash >> 32;
             var siblings = false;
             if (self.slots.len > 0) {
@@ -1216,7 +1217,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             return true;
         }
 
-        fn reserve(self: *Self, key_len: usize) Error!bool {
+        fn reserve(self: *Self, key_len: usize) RecordError!bool {
             const entries_need = self.entries.items.len + 1;
             const keys_need = self.keys.items.len + key_len;
             if (keys_need > std.math.maxInt(u32)) return error.SortRecordTooLarge;
@@ -1300,7 +1301,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             try partitions.append(part, head[0..state_len]);
         }
 
-        fn drain(self: *Self, partitions: *Shelf, context: anytype, comptime visit: anytype) Error!void {
+        fn drain(self: *Self, partitions: *Shelf, context: anytype, comptime visit: anytype) RecordError!void {
             try partitions.finish();
             const buffer = try self.allocator.alloc(u8, TALLY_READ_BYTES);
             defer self.allocator.free(buffer);
@@ -1341,7 +1342,7 @@ pub fn Tally(comptime State: type, comptime hashOf: fn (key: []const u8) u64) ty
             }
         }
 
-        fn feed(self: *Self, sub: *?Shelf, partitions: *const Shelf, bytes: u64, hash: u64, key: []const u8, state: State) Error!void {
+        fn feed(self: *Self, sub: *?Shelf, partitions: *const Shelf, bytes: u64, hash: u64, key: []const u8, state: State) RecordError!void {
             if (sub.*) |*split| return append(split, hash, key, state);
             if (try self.put(hash, key, state)) return;
             const exact = partitions.exact or self.oneHash(hash);
@@ -1661,7 +1662,7 @@ const ShelfReader = struct {
         }
     }
 };
-pub const TALLY_STATE_MAX = 64;
+const TALLY_STATE_MAX = 64;
 
 pub const SpoolReader = struct {
     allocator: std.mem.Allocator,
@@ -1805,17 +1806,17 @@ const RunWriter = struct {
         if (self.file) |file| file.close(self.scratch.io) else self.scratch.memory_runs.items[self.id] = self.allocating.toArrayList();
     }
 
-    fn close(self: *RunWriter) Error!void {
+    fn close(self: *RunWriter) error{ScratchFailed}!void {
         const scratch = self.scratch;
         if (self.file) |file| {
             defer file.close(scratch.io);
-            self.file_writer.interface.flush() catch return self.failed();
+            self.file_writer.interface.flush() catch return scratch.fail(self.file_writer.err orelse error.WriteFailed);
         } else {
             scratch.memory_runs.items[self.id] = self.allocating.toArrayList();
         }
     }
 
-    fn parts(self: *RunWriter, key: []const []const u8, value: []const []const u8) Error!usize {
+    fn parts(self: *RunWriter, key: []const []const u8, value: []const []const u8) RecordError!usize {
         const out = self.writer();
         const key_len = joinedLen(key);
         const value_len = joinedLen(value);

@@ -171,12 +171,7 @@ pub const cli = struct {
         return if (zpx.failure.exitStatus(described.code.fault()) == 2) .usage else .failure;
     }
 
-    pub const Error = error{
-        MissingOptionValue,
-        UnexpectedArgument,
-    };
-
-    pub fn namesArgument(err: anyerror) bool {
+    fn namesArgument(err: anyerror) bool {
         return err == error.UnknownOption or err == error.UnexpectedArgument or err == error.RepeatedOption or err == error.MissingOptionValue;
     }
 
@@ -189,7 +184,7 @@ pub const cli = struct {
             return .{ .values = values };
         }
 
-        pub fn next(self: *Args) ?[]const u8 {
+        fn next(self: *Args) ?[]const u8 {
             if (self.index == self.values.len) return null;
             const value = self.values[self.index];
             self.index += 1;
@@ -197,12 +192,12 @@ pub const cli = struct {
             return value;
         }
 
-        pub fn peek(self: *const Args) ?[]const u8 {
+        fn peek(self: *const Args) ?[]const u8 {
             if (self.index == self.values.len) return null;
             return self.values[self.index];
         }
 
-        pub fn help(self: *Args, writer: *std.Io.Writer, text: []const u8) !bool {
+        fn help(self: *Args, writer: *std.Io.Writer, text: []const u8) !bool {
             const first = self.peek() orelse return false;
             if (!std.mem.eql(u8, first, "--help")) return false;
             _ = self.next();
@@ -211,7 +206,7 @@ pub const cli = struct {
             return true;
         }
 
-        pub fn requireEnd(self: *Args) Error!void {
+        fn requireEnd(self: *Args) error{UnexpectedArgument}!void {
             if (self.next() != null) return error.UnexpectedArgument;
         }
     };
@@ -234,7 +229,7 @@ pub const cli = struct {
 
     pub const Grammar = struct { options: []const Option, positional: ?Option = null, required: bool = false };
 
-    pub fn within(comptime prefix: []const u8, comptime options: []const Option) [options.len]Option {
+    fn within(comptime prefix: []const u8, comptime options: []const Option) [options.len]Option {
         var result: [options.len]Option = undefined;
         for (options, &result) |option, *out| {
             out.* = option;
@@ -343,14 +338,14 @@ pub const cli = struct {
         return text;
     }
 
-    pub fn number(comptime value: u64) []const u8 {
+    fn number(comptime value: u64) []const u8 {
         const digits = std.fmt.comptimePrint("{d}", .{value});
         var text: []const u8 = "";
         for (digits, 0..) |digit, index| text = text ++ (if (index > 0 and (digits.len - index) % 3 == 0) "," else "") ++ .{digit};
         return text;
     }
 
-    pub fn daltons(comptime nanodaltons: u64) []const u8 {
+    fn daltons(comptime nanodaltons: u64) []const u8 {
         const fraction = std.mem.trimEnd(u8, std.fmt.comptimePrint("{d:0>9}", .{nanodaltons % mass.PER_DALTON}), "0");
         return std.fmt.comptimePrint("{d}", .{nanodaltons / mass.PER_DALTON}) ++ (if (fraction.len > 0) "." ++ fraction else "");
     }
@@ -396,7 +391,7 @@ pub const cli = struct {
         return &@field(base, path);
     }
 
-    pub fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
+    fn parseDecimal(comptime T: type, text: []const u8) error{InvalidValue}!T {
         if (text.len == 0) return error.InvalidValue;
         for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidValue;
         return std.fmt.parseUnsigned(T, text, 10) catch error.InvalidValue;
@@ -417,17 +412,17 @@ pub const cli = struct {
         return .{ .min = min, .max = max };
     }
 
-    pub fn scratchPlace(parent: []const u8, in_memory: bool) spill.Place {
+    fn scratchPlace(parent: []const u8, in_memory: bool) spill.Place {
         return if (in_memory) .memory else .{ .disk = parent };
     }
 
-    pub const ROLE_OPTIONS = [_]cli.Option{
+    const ROLE_OPTIONS = [_]cli.Option{
         .{ .name = "--contaminants", .value = .{ .input = .contaminant }, .field = "inputs" },
         .{ .name = "--entrapment", .value = .{ .input = .entrapment }, .field = "inputs" },
         .{ .name = "--decoy-input", .value = .{ .input = .decoy }, .field = "inputs" },
     };
 
-    pub fn ruleArgument(comptime options: []const cli.Option, args: *const cli.Args) ?[2][]const u8 {
+    fn ruleArgument(comptime options: []const cli.Option, args: *const cli.Args) ?[2][]const u8 {
         inline for (RuleOptions.OPTIONS) |option| {
             if (cli.valueGiven(options, args.values, option.name)) |value| return .{ option.name, value };
         }
@@ -449,7 +444,7 @@ pub const cli = struct {
             .{ .name = "--restrict", .value = .text, .field = "restrict" },
         };
 
-        pub fn given(self: RuleOptions) bool {
+        fn given(self: RuleOptions) bool {
             return self.profile_name != null or self.rule_file != null or self.custom();
         }
 
@@ -457,7 +452,7 @@ pub const cli = struct {
             return self.cut_after != null or self.cut_before != null or self.restrict != null;
         }
 
-        pub fn load(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, owned: *?rules.OwnedRule, failure: *Failure) !?rules.Profile {
+        fn load(self: RuleOptions, allocator: std.mem.Allocator, io: std.Io, owned: *?rules.OwnedRule, failure: *Failure) !?rules.Profile {
             var bytes: ?[]u8 = null;
             defer if (bytes) |held| allocator.free(held);
             const chosen = try self.source(allocator, io, &bytes, failure) orelse return null;
@@ -498,7 +493,7 @@ pub const cli = struct {
             return .{ .profile = self.profile_name orelse return null };
         }
 
-        pub fn givenName(self: RuleOptions) ?[]const u8 {
+        fn givenName(self: RuleOptions) ?[]const u8 {
             if (self.profile_name != null) return "--digest";
             if (self.rule_file != null) return "--rule-file";
             return if (self.custom()) self.customName() else null;
@@ -522,7 +517,7 @@ pub const cli = struct {
         }
     };
 
-    pub fn loadDefinition(
+    fn loadDefinition(
         allocator: std.mem.Allocator,
         io: std.Io,
         path: []const u8,
@@ -573,7 +568,7 @@ pub const cli = struct {
             self.declarations.deinit(allocator);
         }
 
-        pub fn settingsGiven(self: *const SetOptions) bool {
+        fn settingsGiven(self: *const SetOptions) bool {
             return self.missed != null or self.length != null or self.specificity != null or self.initiator_met or self.ambiguity != null or
                 self.mass_window != null or self.declarations.items.len > 0 or self.max_variable != null or self.strict_sites;
         }

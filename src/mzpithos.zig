@@ -31,12 +31,12 @@ const std = @import("std");
 
 pub const HEADER_BYTES = 128;
 pub const ENTRY_BYTES = 72;
-pub const PARENT_BYTES = 40;
-pub const NAME_BYTES = 32;
+const PARENT_BYTES = 40;
+const NAME_BYTES = 32;
 pub const SMALL_ALIGN = 64;
 pub const MIN_SECTION_ALIGN: u32 = 4096;
 pub const MAX_SECTION_ALIGN: u32 = 1 << 21;
-pub const MAGIC = "MZPITHOS";
+const MAGIC = "MZPITHOS";
 
 pub const Layout = enum(u8) {
     unsigned = 1,
@@ -68,13 +68,13 @@ pub const Entry = struct {
     check: u64,
 };
 
-pub const NameError = error{InvalidName};
+const NameError = error{InvalidName};
 
 pub const Bytes = std.array_list.Aligned(u8, .fromByteUnits(SMALL_ALIGN));
 
 // --- Frame ---
 
-pub fn name(text: []const u8) NameError!Name {
+fn name(text: []const u8) NameError!Name {
     if (text.len == 0 or text.len >= NAME_BYTES) return error.InvalidName;
     var out: Name = @splat(0);
     for (text, 0..) |byte, at| {
@@ -84,7 +84,7 @@ pub fn name(text: []const u8) NameError!Name {
     return out;
 }
 
-pub fn kind(text: []const u8) NameError!Name {
+fn kind(text: []const u8) NameError!Name {
     const out = try name(text);
     if (text[0] == '.' or text[text.len - 1] == '.' or std.mem.indexOfScalar(u8, text, '.') == null) return error.InvalidName;
     return out;
@@ -107,7 +107,7 @@ fn storedKind(stored: *const Name) bool {
     return true;
 }
 
-pub fn validWidth(layout: Layout, width: u32) bool {
+fn validWidth(layout: Layout, width: u32) bool {
     return switch (layout) {
         .unsigned, .signed => width == 1 or width == 2 or width == 4 or width == 8,
         .float, .offsets => width == 4 or width == 8,
@@ -117,7 +117,7 @@ pub fn validWidth(layout: Layout, width: u32) bool {
     };
 }
 
-pub fn lengthOf(layout: Layout, width: u32, count: u64) ?u64 {
+fn lengthOf(layout: Layout, width: u32, count: u64) ?u64 {
     if (layout == .bitmap) return count / 8 + @intFromBool(count % 8 != 0);
     return std.math.mul(u64, width, count) catch null;
 }

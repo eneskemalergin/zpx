@@ -364,7 +364,7 @@ test "[failure] - [mzpithos]: open names the refusal, the section, and the offse
     }
 
     @memcpy(copy, written.items);
-    @memcpy(copy[entry + 72 ..][0..mzpithos.NAME_BYTES], copy[entry..][0..mzpithos.NAME_BYTES]);
+    @memcpy(copy[entry + 72 ..][0..@sizeOf(mzpithos.Name)], copy[entry..][0..@sizeOf(mzpithos.Name)]);
     reseal(copy);
     try std.testing.expectError(error.BadEntry, mzpithos.open(allocator, copy, &diagnostic));
     try std.testing.expectEqual(@as(?u32, 1), diagnostic.section);
