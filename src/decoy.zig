@@ -28,6 +28,7 @@ const rules = @import("rules.zig");
 const spill = @import("spill.zig");
 const Definition = @import("definition.zig").Definition;
 const Failure = @import("failure.zig").Failure;
+const ReportText = @import("failure.zig").ReportText;
 
 // --- Seeded generators ---
 
@@ -1203,9 +1204,9 @@ fn writeReport(writer: *std.Io.Writer, request: Request, summary: Summary) std.I
     const options = request.settings;
     const counts = summary.counts;
     const job_inputs = request.inputs.items();
-    const ReportInput = struct { path: []const u8, role: []const u8 };
+    const ReportInput = struct { path: ReportText, role: []const u8 };
     var listed: [streams.MAX_INPUTS]ReportInput = undefined;
-    for (job_inputs, 0..) |input, index| listed[index] = .{ .path = input.path, .role = @tagName(input.role) };
+    for (job_inputs, 0..) |input, index| listed[index] = .{ .path = .{ .bytes = input.path }, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
         .schema = "zpx.decoy-report.v4",
         .definition = request.overlap,
@@ -1221,7 +1222,7 @@ fn writeReport(writer: *std.Io.Writer, request: Request, summary: Summary) std.I
             .contaminant_decoys = options.contaminant_decoys,
             .entrapment_copies = if (options.entrapment) |entrapment| entrapment.copies else 0,
             .entrapment_tag = if (options.entrapment) |entrapment| entrapment.tag else null,
-            .overlap = request.overlap_path,
+            .overlap = if (request.overlap_path) |path| ReportText{ .bytes = path } else null,
         },
         .roles = .{
             .target = counts.read.get(.target),

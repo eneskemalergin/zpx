@@ -12,6 +12,7 @@ const std = @import("std");
 const Definition = @import("definition.zig").Definition;
 const digest = @import("digest.zig");
 const fasta = @import("fasta.zig");
+const ReportText = @import("failure.zig").ReportText;
 const spill = @import("spill.zig");
 
 // --- Peptide identity ---
@@ -441,6 +442,15 @@ fn countLength(allocator: std.mem.Allocator, counts: *std.ArrayList(usize), len:
 pub const Example = struct {
     identifier: []const u8,
     records: u64,
+
+    pub fn jsonStringify(self: Example, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("identifier");
+        try jw.write(ReportText{ .bytes = self.identifier });
+        try jw.objectField("records");
+        try jw.write(self.records);
+        try jw.endObject();
+    }
 };
 
 pub const Duplicates = struct {

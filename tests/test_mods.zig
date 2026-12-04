@@ -496,10 +496,10 @@ fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
     for ([_]mods.Kind{ .fixed, .variable }, &texts) |kind, *buffer| {
         const text = buffer[0..smith.slice(buffer)];
         const declaration = mods.parseDeclaration(text) catch |err| switch (err) {
-            error.InvalidModification, error.InvalidComposition, error.UnknownModification, error.InvalidDelta, error.DeltaTooLarge, error.RepeatedPosition, error.InvalidCap => continue,
+            error.InvalidModification, error.InvalidAccession, error.InvalidComposition, error.UnknownModification, error.InvalidDelta, error.DeltaTooLarge, error.RepeatedPosition, error.InvalidCap => continue,
         };
         plan.add(kind, text) catch |err| switch (err) {
-            error.InvalidModification, error.UnknownModification, error.InvalidDelta, error.RepeatedPosition, error.InvalidCap => return error.TestUnexpectedResult,
+            error.InvalidModification, error.InvalidAccession, error.UnknownModification, error.InvalidDelta, error.RepeatedPosition, error.InvalidCap => return error.TestUnexpectedResult,
             else => continue,
         };
         try (if (kind == .fixed) &fixed else &variable).append(allocator, declaration);

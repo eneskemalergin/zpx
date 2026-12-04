@@ -382,6 +382,7 @@ fn fileCount(count: usize) u64 {
 fn modificationMessage(err: mods.Plan.AddError) []const u8 {
     return switch (err) {
         error.InvalidModification, error.InvalidComposition => "expected [TERM]@POSITIONS: a Unimod name or accession, a formula, or a signed mass, then residues or termini",
+        error.InvalidAccession => "UNIMOD: takes an accession number, such as UNIMOD:35",
         error.UnknownModification => "names no Unimod record",
         error.RepeatedPosition => "names one position twice",
         error.InvalidCap => "a cap ^N takes 1 to 5",

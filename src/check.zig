@@ -5,9 +5,11 @@
 //! decoy tags, and keeps a 64-bit hash of each identifier and sequence with where it was read.
 //! Records whose hashes repeat are candidates only: a second read compares their bytes, so a
 //! duplicate is always an exact one, and an input whose bytes differ between the two reads fails
-//! as `InputChangedDuringCheck`. Standard input is copied to scratch first, and both reads take
-//! the copy. Given a set definition, the peptides of each role are counted too (`overlap`), the
-//! records starting with the declared decoy tag on the decoy side. `run` writes the report and
+//! as `InputChangedDuringCheck`. The second read starts at each candidate's byte offset and knows
+//! no record numbers, so a failure there names the input and its position, not a record.
+//! Standard input is copied to scratch first, and both reads take the copy. Given a set
+//! definition, the peptides of each role are counted too (`overlap`), the records starting with
+//! the declared decoy tag on the decoy side. `run` writes the report and
 //! returns its counts as a `Summary`, whose `valid` says whether no record is malformed.
 
 const std = @import("std");
@@ -20,6 +22,7 @@ const spill = @import("spill.zig");
 
 const Definition = @import("definition.zig").Definition;
 const Failure = @import("failure.zig").Failure;
+const ReportText = @import("failure.zig").ReportText;
 
 const Tag = decoy.Tag;
 
@@ -64,6 +67,16 @@ const InputCounts = struct {
     empty_records: u64 = 0,
     shortest: ?usize = null,
     longest: ?usize = null,
+
+    pub fn jsonStringify(self: InputCounts, jw: anytype) !void {
+        try jw.beginObject();
+        inline for (@typeInfo(InputCounts).@"struct".fields) |field| {
+            try jw.objectField(field.name);
+            const value = @field(self, field.name);
+            if (comptime std.mem.eql(u8, field.name, "path")) try jw.write(ReportText{ .bytes = value }) else try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 const Checker = struct {

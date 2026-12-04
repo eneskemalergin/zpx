@@ -426,7 +426,7 @@ Status 2. `--missed` was given with `--specificity none`. Remove `--missed`.
 
 ### `settings.modification`
 
-Status 2. A declaration is not in the form `[TERM]@POSITIONS`, such as `[Oxidation]@M`. A name without brackets, as in `--fixed Oxidation`, is refused the same way. A declaration in the form is refused with what is wrong in it: a position named twice, as in `[Oxidation]@M,M`; a cap outside 1 to 5, as in `^6`; a mass delta with more than nine decimals, or one past 576,460,752 Da either way. A declaration that is well formed can still fail on its term or its sites: see [`settings.formula`](#settingsformula), [`settings.unknown-modification`](#settingsunknown-modification), [`settings.repeated-modification`](#settingsrepeated-modification), [`settings.fixed-clash`](#settingsfixed-clash), and [`settings.fixed-cap`](#settingsfixed-cap).
+Status 2. A declaration is not in the form `[TERM]@POSITIONS`, such as `[Oxidation]@M`. A name without brackets, as in `--fixed Oxidation`, is refused the same way. A declaration in the form is refused with what is wrong in it: a position named twice, as in `[Oxidation]@M,M`; a cap outside 1 to 5, as in `^6`; a mass delta with more than nine decimals, or one past 576,460,752 Da either way; an accession that is not a number, as in `UNIMOD:x`, gets `UNIMOD: takes an accession number, such as UNIMOD:35`. A declaration that is well formed can still fail on its term or its sites: see [`settings.formula`](#settingsformula), [`settings.unknown-modification`](#settingsunknown-modification), [`settings.repeated-modification`](#settingsrepeated-modification), [`settings.fixed-clash`](#settingsfixed-clash), and [`settings.fixed-cap`](#settingsfixed-cap).
 
 ### `settings.formula`
 

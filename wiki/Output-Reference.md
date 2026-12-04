@@ -461,7 +461,7 @@ $ jq -c '{duplicates, decoy_tags, valid}' report.json
 - **`settings`**
   - `decoy_tag`: the tag given with `--decoy-tag`, or `null`. `--decoy-tag` needs `--definition`.
 - **`inputs`**, one object per input, in role order (targets, then contaminants, entrapment, and decoy inputs), each role in the order given. `malformed.first` names an input by its path, not by a number.
-  - `path`, `role`
+  - `path`, `role`; a path that is not UTF-8 is written as such an identifier is (`duplicates`).
   - `byte_order_mark`: whether the input starts with a UTF-8 byte-order mark.
   - `records` and `residues` read, and `empty_records`: the records with no residues.
   - `shortest`, `longest`: the shortest and longest sequence. Both are `null` for an input with no records.
@@ -473,7 +473,7 @@ $ jq -c '{duplicates, decoy_tags, valid}' report.json
   - `first`: up to 100 problems, in input order, each with `input`, `line`, `column`, `kind`, and `byte`. `line` and `column` count from one; for an empty identifier the column is the one after the `>` and any spaces or tabs that follow it. `byte` is the byte's decimal value, `49` for `1`, and `null` for `sequence_before_header` and `empty_identifier`.
 - **`duplicates`**
   - `identifiers`, `sequences`: the records beyond the first in each group of equal identifiers, or of equal sequences. Four records named `P1` count 3.
-  - `examples`: at most 20 of each kind, in sorted order (by identifier, or by sequence), each with `identifier` and `records`, the number of records that share it. In `sequences`, `identifier` is the identifier of the first record in the file that holds the sequence.
+  - `examples`: at most 20 of each kind, in sorted order (by identifier, or by sequence), each with `identifier` and `records`, the number of records that share it. In `sequences`, `identifier` is the identifier of the first record in the file that holds the sequence. An identifier that is not UTF-8 is written as a string, as an error message writes it: `\xNN` for each byte outside printable ASCII and `\\` for a backslash.
 - **`decoy_tags`**: one object per tag found, with `tag`, `position` (`prefix` or `suffix`), and `records`, the number of records that carry it. The built-in tags are on [Checking a database](Checking-a-Database#decoy-tags); `--tag TEXT` adds a prefix to look for.
 - **`peptides`**: [the peptide section](#the-peptide-section), or `null` without `--definition`.
 - **`valid`**: `true` when every count under `malformed` is 0. A stray line before the first header is not a record, but it is counted as `sequence_before_header`, so it makes `valid` `false`.
@@ -508,7 +508,7 @@ $ jq -c '{peptides, duplicates, entrapment}' report.json
 - **`schema`**: `"zpx.decoy-report.v4"`.
 - **`definition`**: the definition of `--overlap`, every field written out ([Definition files](Definition-Files#fields)), or `null`.
 - **`settings`**, the job as it ran:
-  - `inputs`: each input's `path` and `role`, in role order (targets, contaminants, entrapment, decoys), each role in the order given.
+  - `inputs`: each input's `path` and `role`, in role order (targets, contaminants, entrapment, decoys), each role in the order given. A path that is not UTF-8, here or in `overlap`, is written as the check report writes one.
   - `method`, `rule`, `seed`, `keep_initiator`: `rule` is the rule's name, and `null` unless the method takes a rule or `--entrapment-copies` is set. `seed` is `null` unless the method or the entrapment generation uses one. `keep_initiator` is `true` only when the method uses it and `--keep-initiator` is given.
   - `tag` (the decoy prefix, `rev_` by default), `tagged` (`fail` or `pass`, `fail` by default), and `order` (`interleaved`, `targets-first`, or `decoys-only`, `interleaved` by default); [Decoys](Decoys#tags-and-order) explains them.
   - `contaminant_decoys`: whether contaminants get decoys, `true` by default.

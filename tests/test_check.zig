@@ -464,6 +464,24 @@ test "[edge] - [check job]: what nothing was counted for is null, and a real zer
     try std.testing.expect(peptides.get("entrapment_ratio").? == .null);
 }
 
+test "[edge] - [check job]: an identifier that is not UTF-8 is a string with the diagnostic's escapes" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "bytes.fa", .data = ">a\"b\\c\xff\nAK\n>a\"b\\c\xff\nAK\n" });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "bytes.fa", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var buffer: [16384]u8 = undefined;
+    const found = try checkJob(&.{.{ .path = path, .role = .target }}, &.{}, null, null, &buffer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
+    defer parsed.deinit();
+    const examples = parsed.value.object.get("duplicates").?.object.get("examples").?.object;
+    for ([_][]const u8{ "identifiers", "sequences" }) |kind| {
+        const example = examples.get(kind).?.array.items[0].object;
+        try std.testing.expectEqualStrings("a\"b\\\\c\\xff", example.get("identifier").?.string);
+        try std.testing.expectEqual(@as(i64, 2), example.get("records").?.integer);
+    }
+}
+
 test "[integration] - [check job]: two target inputs give what their concatenation gives, each listed in the report" {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});

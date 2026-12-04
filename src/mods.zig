@@ -161,7 +161,7 @@ fn covers(listed: Site, wanted: Site) bool {
     };
 }
 
-pub const TermError = error{ InvalidModification, InvalidComposition, UnknownModification, InvalidDelta, DeltaTooLarge };
+pub const TermError = error{ InvalidModification, InvalidAccession, InvalidComposition, UnknownModification, InvalidDelta, DeltaTooLarge };
 
 pub const Term = struct {
     text: []const u8,
@@ -172,7 +172,9 @@ pub const Term = struct {
 pub fn resolve(text: []const u8) TermError!Term {
     if (text.len == 0) return error.InvalidModification;
     if (std.mem.startsWith(u8, text, "UNIMOD:")) {
-        const accession = decimal(u16, text["UNIMOD:".len..]) orelse return error.UnknownModification;
+        const digits = text["UNIMOD:".len..];
+        if (!allDigits(digits)) return error.InvalidAccession;
+        const accession = decimal(u16, digits) orelse return error.UnknownModification;
         const record = byAccession(accession) orelse return error.UnknownModification;
         return .{ .text = text, .delta = record.delta(), .record = record };
     }
@@ -1945,7 +1947,7 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
     try std.testing.expectEqual(@as(Delta, -18_010_565_000), (try parseDeclaration("[-18.010565]@C-term")).term.delta);
     try std.testing.expectEqualStrings("Xlink:DTSSP[88]", (try parseDeclaration("[Xlink:DTSSP[88]]@K")).term.text);
 
-    const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:x]@M", "[UNIMOD:99999]@M", "[UNIMOD:3_5]@M", "[UNIMOD:+35]@M", "[UNIMOD:]@M" };
+    const unknown = [_][]const u8{ "[Oxidised]@M", "[UNIMOD:14]@M", "[UNIMOD:99999]@M" };
     for (unknown) |text| try std.testing.expectError(error.UnknownModification, parseDeclaration(text));
     const invalid = [_][]const u8{
         "",                  "Oxidation@M",        "[Oxidation]",     "[Oxidation]@",       "[Oxidation]M",
@@ -1956,6 +1958,7 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
         "[Oxidation]@M^1^1", "[Oxidation]@M^0_2",  "[+1.]@M",
     };
     for (invalid) |text| try std.testing.expectError(error.InvalidModification, parseDeclaration(text));
+    for ([_][]const u8{ "[UNIMOD:x]@M", "[UNIMOD:3_5]@M", "[UNIMOD:+35]@M", "[UNIMOD:]@M" }) |text| try std.testing.expectError(error.InvalidAccession, parseDeclaration(text));
     try std.testing.expectError(error.InvalidComposition, parseDeclaration("[Formula:Xx]@M"));
     for ([_][]const u8{ "[Oxidation]@M,M", "[Acetyl]@N-term,K,N-term" }) |text| try std.testing.expectError(error.RepeatedPosition, parseDeclaration(text));
     for ([_][]const u8{ "[Oxidation]@M^0", "[Oxidation]@M^6", "[Oxidation]@M^255" }) |text| try std.testing.expectError(error.InvalidCap, parseDeclaration(text));

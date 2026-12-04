@@ -23,6 +23,9 @@
 //!   one followed by `...` and its length; a visible byte as its character, `'1'`, else as `0x01`;
 //!   a system cause in words. `Suggestion` finds the name within two edits of one given, for
 //!   `did you mean`.
+//! - Report text: `ReportText` puts input text, an identifier or a path, into a JSON report as a
+//!   string; text that is not UTF-8 takes the line's escapes, `\\` and `\xNN`, so the field
+//!   stays a string and still names every byte.
 
 const std = @import("std");
 
@@ -176,6 +179,7 @@ const ROWS = [_]struct { anyerror, Code, []const u8 }{
     .{ error.InvalidCap, .@"settings.modification", "a cap ^N takes 1 to 5" },
     .{ error.InvalidDelta, .@"settings.modification", "a mass delta takes at most nine decimals" },
     .{ error.DeltaTooLarge, .@"settings.modification", "a mass delta lies within 576,460,752 Da of zero" },
+    .{ error.InvalidAccession, .@"settings.modification", "UNIMOD: takes an accession number, such as UNIMOD:35" },
     .{ error.InvalidComposition, .@"settings.formula", "expected elements with counts, such as Formula:C2H3NO" },
     .{ error.UnknownModification, .@"settings.unknown-modification", "no Unimod record has this name{; suggestion}" },
     .{ error.RepeatedModification, .@"settings.repeated-modification", "declared twice" },
@@ -429,6 +433,24 @@ fn writeEscaped(text: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!vo
         }
     }
 }
+
+pub const ReportText = struct {
+    bytes: []const u8,
+
+    pub fn jsonStringify(self: ReportText, jw: anytype) !void {
+        if (std.unicode.utf8ValidateSlice(self.bytes)) return jw.write(self.bytes);
+        try jw.beginWriteRaw();
+        try jw.writer.writeByte('"');
+        for (self.bytes) |byte| switch (byte) {
+            '"' => try jw.writer.writeAll("\\\""),
+            '\\' => try jw.writer.writeAll("\\\\\\\\"),
+            ' '...'!', '#'...'[', ']'...'~' => try jw.writer.writeByte(byte),
+            else => try jw.writer.print("\\\\x{x:0>2}", .{byte}),
+        };
+        try jw.writer.writeByte('"');
+        jw.endWriteRaw();
+    }
+};
 
 fn writeCount(count: u64, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     var digits: [20]u8 = undefined;
