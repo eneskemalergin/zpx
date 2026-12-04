@@ -10,9 +10,7 @@
 
 <p align="center">
   <a href="https://ziglang.org/download/"><img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0"></a>
-  <!-- From the first GitHub release on; the version comes from the latest release tag:
   <a href="https://github.com/eneskemalergin/zpx/releases/latest"><img src="https://img.shields.io/github/v/release/eneskemalergin/zpx?sort=semver&style=flat-square&label=version&color=8B5CF6" alt="Latest version"></a>
-  -->
   <a href="https://github.com/eneskemalergin/zpx/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/zpx/ci.yml?branch=main&style=flat-square&logo=github&label=CI" alt="CI"></a>
   <!-- When test coverage is measured and uploaded:
   <a href="https://codecov.io/gh/eneskemalergin/zpx"><img src="https://img.shields.io/codecov/c/github/eneskemalergin/zpx?style=flat-square&logo=codecov&label=coverage" alt="Coverage"></a>
@@ -24,10 +22,8 @@
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-CHANGELOG-E05D44?style=flat-square" alt="Changelog"></a>
   <a href="https://github.com/eneskemalergin/zpx/wiki"><img src="https://img.shields.io/badge/documentation-wiki-4B9D6E?style=flat-square" alt="Documentation"></a>
   <a href="bench/README.md"><img src="https://img.shields.io/badge/benchmarks-8%20jobs-0066CC?style=flat-square" alt="Benchmarks"></a>
-  <a href="CITATION.cff"><img src="https://img.shields.io/badge/cite-CITATION.cff-C17D10?style=flat-square" alt="Citation"></a>
-  <!-- When the repository is public:
   <a href="https://github.com/eneskemalergin/zpx/issues"><img src="https://img.shields.io/badge/issues-GitHub-8B5CF6?style=flat-square" alt="GitHub issues"></a>
-  -->
+  <a href="CITATION.cff"><img src="https://img.shields.io/badge/cite-CITATION.cff-C17D10?style=flat-square" alt="Citation"></a>
   <!-- When a release is archived on Zenodo, with its concept DOI:
   <a href="https://doi.org/10.5281/zenodo.RECORD"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.RECORD-1682D4?style=flat-square" alt="DOI"></a>
   -->
