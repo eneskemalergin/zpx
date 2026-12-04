@@ -10,8 +10,8 @@
 # stages release and memory, and only when no Debug stage of the run has failed.
 #
 # STAGE is one of those eight; the default is all of them, in that order.
-# Without --full the inputs are the human proteome and the fuzz targets run
-# 100,000 mutations each; --full adds whole Swiss-Prot and runs 2,000,000. The
+# Without --full the inputs are the human proteome; --full adds whole Swiss-Prot.
+# The fuzz targets run 100,000 mutations each, at most 15 minutes in all. The
 # inputs are the benchmark corpus (bench/lib/corpus/make.sh all), read from
 # VALIDATION_DATA, by default bench/data. VALIDATION_JOBS (default 4) is the
 # most checks and compiler jobs running at once.

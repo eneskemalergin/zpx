@@ -1,13 +1,13 @@
 # Validation
 
-The long and heavy checks of zpx: whole proteomes, every way a job can run, injected system faults, leak detection, and long fuzzing. They are development checks, run before a release and whenever a change calls for one. They are not part of the package and not what `zig build test` runs; the fast tests that ship with zpx are in [tests/](../tests). Nothing here is timed; [bench/](../bench/README.md) times.
+The long and heavy checks of zpx: whole proteomes, every way a job can run, injected system faults, leak detection, and fuzzing well past what the test step runs. They are development checks, run before a release and whenever a change calls for one. They are not part of the package and not what `zig build test` runs; the fast tests that ship with zpx are in [tests/](../tests). Nothing here is timed; [bench/](../bench/README.md) times.
 
 ## Run
 
 ```bash
 bench/lib/corpus/make.sh all          # the real inputs, shared with the benchmarks
 validation/run.sh                     # every stage on the human proteome and the shapes
-validation/run.sh --full              # adds whole Swiss-Prot and the long fuzz run
+validation/run.sh --full              # adds whole Swiss-Prot
 validation/run.sh determinism faults  # some stages
 ```
 
@@ -29,7 +29,7 @@ The stages that loop over the inputs also run on four synthetic shapes of the co
 - **determinism**: each job's output, byte for byte, equals that of a second run, of a run with `--in-memory` when the job spills, and of a run reading standard input when the job takes it; for `zpx space --format mzpithos`, the output is the file it writes. The runs go at the same time and are compared through pipes, so nothing is stored, sorted, or hashed; a run that writes nothing fails, since two empty outputs prove nothing. Every run must also leave stderr empty, which is where the allocator reports a leak. A failed job leaves before that report, so the leak check covers the runs that succeed.
 - **edges**: every job on every file of the edge set, which a benchmark suite's `check` mode writes to `bench/data/edges`: FASTA that is empty, malformed, oddly laid out, or holds bytes a reader must refuse. No job may crash or trap on any of them. It succeeds with stderr empty, so nothing leaked, or refuses with status 1 or 2 and a diagnostic that starts with `zpx:`, which must not hold bytes the allocator writes over freed memory; and no run leaves scratch behind.
 - **faults**: a full scratch disk, a missing or read-only scratch parent, a full output device, and a full disk under the search-space file each end the job with status 1 and exactly the diagnostic that names the fault, its cause, and the path it concerns; a reader that leaves early ends it with 141; and no scratch directory is left in any case, nor any part of the search-space file.
-- **fuzz**: every fuzz target of the test suites on 100,000 seeded mutations of its corpus, 2,000,000 with `--full`.
+- **fuzz**: every fuzz target of the test suites on 100,000 seeded mutations of its corpus, with or without `--full`. The stage stops after 15 minutes of wall time, its build included, and a stage stopped at that limit fails.
 - **oracle**: zpx against [oracle.zig](oracle.zig), a plain second implementation that shares no code with it. Occurrence counts for full, semi-specific, and non-specific digestion and the initiator methionine; peptidoform counts with two variable modifications, at most 1, 3, and 5 per form; every peptidoform row with its mass to the nanodalton (Swiss-Prot's only in the release stage); occurrences in a mass window, and the spans left out for B, J, X, or Z; the target and reversed records of a decoy database, with and without the initiator kept; the search space's count line, with I read as L and residues as written: distinct target peptidoforms, one enzyme-reverse decoy each, and the decoys equal to a target; the database census: records, residues, each letter, and repeated identifiers and sequences, the last also on the duplicates shape; and the peptide overlap of a target-decoy database: distinct and shared peptides by side, collisions exactly and under I = L, the distinct ratio, and the length distance. The space, the census, and the overlap hold every distinct peptide in memory and leave out whole Swiss-Prot.
 - **rules**: the rules the catalog takes from Pyteomics, OpenMS, and cleaver. The expression the catalog records must be the source's own, and zpx's cleavage sites must be the sites that expression gives, on every sequence of one to three letters and on the contexts the rules distinguish. The sources are Pyteomics' and OpenMS's rule tables and Bioconductor's cleaver. Expasy's PeptideCutter is checked for trypsin on one sequence, its answer kept in [peptidecutter.txt](peptidecutter.txt).
 
