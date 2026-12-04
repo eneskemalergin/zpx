@@ -6,6 +6,10 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- `zpx check`, and `zpx decoy` with `--order targets-first` or `--entrapment-copies`, read a named pipe such as `<(zcat db.fa.gz)` as they read standard input: copied to scratch first, so each pass reads the whole input. A second pass used to find the pipe empty, so `decoy` wrote no decoys with exit status 0, and `check` failed on any duplicate as an input that changed between its reads.
+
 ## [0.2.0] - 2026-12-04
 
 The first public release of zpx, a streaming Zig library and command line that turns protein FASTA into exactly defined peptide sets. Every job's memory is set by constants, except that it grows with the longest protein, and `space` with a peptide mass that occurs very often; the same input and settings always give the same bytes.

@@ -7,10 +7,10 @@
 //! duplicate is always an exact one, and an input whose bytes differ between the two reads fails
 //! as `InputChangedDuringCheck`. The second read starts at each candidate's byte offset and knows
 //! no record numbers, so a failure there names the input and its position, not a record.
-//! Standard input is copied to scratch first, and both reads take the copy. Given a set
-//! definition, the peptides of each role are counted too (`overlap`), the records starting with
-//! the declared decoy tag on the decoy side. `run` writes the report and
-//! returns its counts as a `Summary`, whose `valid` says whether no record is malformed.
+//! Standard input and any named pipe are copied to scratch first, and both reads take the copy.
+//! Given a set definition, the peptides of each role are counted too (`overlap`), the records
+//! starting with the declared decoy tag on the decoy side. `run` writes the report and returns
+//! its counts as a `Summary`, whose `valid` says whether no record is malformed.
 
 const std = @import("std");
 
@@ -256,9 +256,9 @@ const Source = struct {
     file_reader: std.Io.File.Reader = undefined,
     copy: ?spill.LogReader = null,
 
-    fn open(self: *Source, io: std.Io, job_inputs: *const streams.Inputs, index: u16, copy: ?*const spill.Log, buffer: []u8, failure: *Failure) !void {
-        if (std.mem.eql(u8, job_inputs.items()[index].path, "-")) {
-            self.* = .{ .copy = try copy.?.reader(buffer) };
+    fn open(self: *Source, io: std.Io, job_inputs: *const streams.Inputs, index: u16, copies: *const streams.Spools, buffer: []u8, failure: *Failure) !void {
+        if (copies.of(index)) |copy| {
+            self.* = .{ .copy = try copy.reader(buffer) };
             return;
         }
         const file = std.Io.Dir.cwd().openFile(io, job_inputs.items()[index].path, .{}) catch |err| {
@@ -295,7 +295,7 @@ fn confirmCandidates(
     job_inputs: *const streams.Inputs,
     checker: *Checker,
     candidates: *spill.PairSorter,
-    copy: ?*const spill.Log,
+    copies: *const streams.Spools,
     buffer: []u8,
     failure: *Failure,
 ) !void {
@@ -321,7 +321,7 @@ fn confirmCandidates(
                 source.close(io);
                 open_input = null;
             }
-            try source.open(io, job_inputs, input, copy, buffer, failure);
+            try source.open(io, job_inputs, input, copies, buffer, failure);
             records = fasta.Reader.init(allocator, source.interface(), input, .{ .lenient = &quiet });
             open_input = input;
         }
@@ -388,16 +388,15 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     defer checker.deinit();
     checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;
     checker.duplicates.sequences.capacity = Hashed.EXACT_BUFFER_BYTES;
-    var copy = try streams.spoolStandardInput(allocator, io, job_inputs, scratch, failure);
-    defer if (copy) |*log| log.deinit();
-    const copied: ?*const spill.Log = if (copy) |*log| log else null;
+    var copies = try streams.spoolStreams(allocator, io, job_inputs, scratch, failure);
+    defer copies.deinit();
     const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
     defer allocator.free(buffer);
     var counts: [streams.MAX_INPUTS]InputCounts = undefined;
     for (job_inputs.items(), 0..) |input, index| {
         counts[index] = .{ .path = input.path, .role = input.role };
         var source: Source = .{};
-        try source.open(io, job_inputs, @intCast(index), copied, buffer, failure);
+        try source.open(io, job_inputs, @intCast(index), &copies, buffer, failure);
         defer source.close(io);
         var reader = fasta.Reader.init(allocator, source.interface(), @intCast(index), .{ .lenient = &checker.issues });
         defer reader.deinit();
@@ -410,7 +409,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
         var candidates = spill.PairSorter.init(allocator, scratch);
         defer candidates.deinit();
         try checker.hashed.collect(&candidates);
-        try confirmCandidates(allocator, io, job_inputs, &checker, &candidates, copied, buffer, failure);
+        try confirmCandidates(allocator, io, job_inputs, &checker, &candidates, &copies, buffer, failure);
     }
     var report = try checker.finish(counts[0..job_inputs.len]);
     defer report.deinit(allocator);
@@ -564,7 +563,8 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     defer candidates.deinit();
     try checker.hashed.collect(&candidates);
     var read_buffer: [SECOND_READ_BYTES]u8 = undefined;
-    try std.testing.expectError(error.InputChangedDuringCheck, confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, null, &read_buffer, &failure));
+    const no_copies: streams.Spools = .{};
+    try std.testing.expectError(error.InputChangedDuringCheck, confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &no_copies, &read_buffer, &failure));
 }
 
 test "[property] - [check]: standard input's copy reads twice like a path, counting the duplicates a naive recount finds" {
@@ -597,8 +597,10 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
         try job_inputs.add(.{ .path = "-", .role = .target });
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var copy = try spill.Log.init(allocator, &spill_area, 4096);
-        defer copy.deinit();
+        var copies: streams.Spools = .{};
+        defer copies.deinit();
+        copies.logs[0] = try spill.Log.init(allocator, &spill_area, 4096);
+        const copy = &copies.logs[0].?;
         try copy.append(text.items);
         try copy.finish();
 
@@ -618,7 +620,7 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
         try checker.hashed.collect(&candidates);
         var failure: Failure = .{};
         var read_buffer: [SECOND_READ_BYTES]u8 = undefined;
-        try confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copy, &read_buffer, &failure);
+        try confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copies, &read_buffer, &failure);
         var report = try checker.finish(&.{.{ .path = "-", .role = .target }});
         defer report.deinit(allocator);
         try std.testing.expectEqual(naiveDuplicates(names.items), checker.summary.duplicates.identifiers);

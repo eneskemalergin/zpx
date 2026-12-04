@@ -144,7 +144,7 @@ zpx decoy INPUT... [RULE] [options]
 - `--tagged fail` stops the run with exit 1 at the first target-side record (see [input roles](#shared-options)) whose identifier already carries a decoy tag: the `--tag` text, or one of the [common tags](Checking-a-Database#decoy-tags). Output written before it may be partial. `--tagged pass` writes that record as a target, makes no decoy of it, and counts it under `tagged_records` in the report.
 - `--report` writes a JSON document with the settings, the records and residues read per role, the decoys written, and the tagged records. With `--overlap`, it adds a peptide section and a duplicates section. `--overlap` takes a definition file, and every record read and decoy written is digested under it.
 - `--entrapment-tag` needs `--entrapment-copies`, and `--overlap` needs `--report`.
-- With `--order targets-first` or `--entrapment-copies`, a `-` input is first copied to scratch and each pass reads the copy.
+- With `--order targets-first` or `--entrapment-copies`, a `-` input or a named pipe such as `<(zcat db.fa.gz)` is first copied to scratch and each pass reads the copy.
 - A tag (`--tag`, `--entrapment-tag`) is 1 to 64 bytes, with no space or control character.
 
 ## check

@@ -915,12 +915,12 @@ const Entrapper = struct {
     }
 };
 
-fn targetSideBytes(io: std.Io, list: *const streams.Inputs, spooled: ?*const spill.Log) u64 {
+fn targetSideBytes(io: std.Io, list: *const streams.Inputs, spooled: ?*const streams.Spools) u64 {
     var total: u64 = 0;
-    for (list.items()) |input| {
+    for (list.items(), 0..) |input, index| {
         if (input.role == .decoy) continue;
-        if (spooled) |log| {
-            if (std.mem.eql(u8, input.path, "-")) {
+        if (spooled) |copies| {
+            if (copies.of(index)) |log| {
                 total +|= log.len;
                 continue;
             }
@@ -1120,9 +1120,9 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
     var analysis: ?overlap.Analysis = if (request.overlap) |set| overlap.Analysis.init(allocator, set, request.scratch, .{ .duplicates = true }) else null;
     defer if (analysis) |*found| found.deinit();
     const reads_twice = request.order == .@"targets-first" or settings.entrapment != null;
-    var spool = if (reads_twice) try streams.spoolStandardInput(allocator, io, job_inputs, request.scratch, failure) else null;
-    defer if (spool) |*log| log.deinit();
-    const spooled: ?*const spill.Log = if (spool) |*log| log else null;
+    var spools = if (reads_twice) try streams.spoolStreams(allocator, io, job_inputs, request.scratch, failure) else null;
+    defer if (spools) |*copies| copies.deinit();
+    const spooled: ?*const streams.Spools = if (spools) |*copies| copies else null;
 
     var entrapper: ?Entrapper = null;
     defer if (entrapper) |*generator| generator.deinit();

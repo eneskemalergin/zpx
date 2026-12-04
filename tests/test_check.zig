@@ -15,6 +15,7 @@ const streams = @import("zpx").streams;
 const overlap = @import("zpx").overlap;
 const rules = @import("zpx").rules;
 const spill = @import("zpx").spill;
+const command = @import("command");
 
 const Record = struct { identifier: []const u8, sequence: []const u8, role: fasta.Role };
 
@@ -274,6 +275,28 @@ test "[integration] - [check job]: library runs give the reviewed goldens for a 
     const malformed = try checkJob(&.{.{ .path = "tests/data/check-malformed.fa", .role = .target }}, &.{"good"}, null, null, &buffer);
     try std.testing.expect(!malformed.valid);
     try std.testing.expectEqualStrings(@embedFile("golden/check/malformed.json"), malformed.output);
+}
+
+test "[integration] - [check job]: a named pipe holding duplicates gives the report of its file" {
+    const io = std.testing.io;
+    const text = ">a first\nMKTAYIAK\n>b\nMKTAYIAK\n>a second\nPEPTIDER\n>c\nPEPTIDER\n";
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(io, .{ .sub_path = "dup.fa", .data = text });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const file_path = path[0..try directory.dir.realPathFile(io, "dup.fa", &path)];
+    var file_buffer: [8192]u8 = undefined;
+    const from_file = try checkJob(&.{.{ .path = file_path, .role = .target }}, &.{}, null, null, &file_buffer);
+
+    const input = try command.pipe(text);
+    defer input.close();
+    var pipe_buffer: [8192]u8 = undefined;
+    const from_pipe = try checkJob(&.{.{ .path = input.path(), .role = .target }}, &.{}, null, null, &pipe_buffer);
+    try std.testing.expect(from_pipe.valid);
+    const file_rest = from_file.output[std.mem.indexOf(u8, from_file.output, "\"byte_order_mark\"").?..];
+    const pipe_rest = from_pipe.output[std.mem.indexOf(u8, from_pipe.output, "\"byte_order_mark\"").?..];
+    try std.testing.expectEqualStrings(file_rest, pipe_rest);
+    try std.testing.expect(std.mem.indexOf(u8, pipe_rest, "\"identifiers\": 1,\n    \"sequences\": 2,") != null);
 }
 
 fn peptideSection(report: []const u8) []const u8 {

@@ -839,6 +839,25 @@ test "[cli] - [decoy command]: every method and order matches its golden" {
     try std.testing.expectEqualStrings(@embedFile("golden/decoy/reverse.fa"), library.output);
 }
 
+test "[cli] - [decoy command]: a named pipe read in two passes gives the golden of its file" {
+    const cases = [_]struct { args: []const []const u8, golden: []const u8 }{
+        .{ .args = &.{ "--keep-initiator", "--order", "targets-first" }, .golden = @embedFile("golden/decoy/reverse-initiator-targets-first.fa") },
+        .{ .args = &.{ "--digest", "trypsin", "--entrapment-copies", "2", "--seed", "5" }, .golden = @embedFile("golden/decoy/entrapment-trypsin-2.fa") },
+        .{ .args = &.{ "--contaminants", "tests/data/decoy-contaminants.fa", "--entrapment", "tests/data/decoy-entrapment.fa", "--decoy-input", "tests/data/decoy-decoys.fa", "--contaminant-decoys", "no", "--order", "targets-first" }, .golden = @embedFile("golden/decoy/roles-targets-first.fa") },
+    };
+    for (cases) |case| {
+        const input = try command.pipe(@embedFile("data/decoy.fa"));
+        defer input.close();
+        var args: [16][]const u8 = undefined;
+        args[0] = input.path();
+        @memcpy(args[1..][0..case.args.len], case.args);
+        var buffer: [4096]u8 = undefined;
+        var failure: Failure = .{};
+        const output = try runCommand(args[0 .. 1 + case.args.len], &buffer, &failure);
+        try std.testing.expectEqualStrings(case.golden, output);
+    }
+}
+
 fn runFiles(inputs: []const streams.Input, settings: decoy.Options, peptides_of: ?*const definition.Definition, overlap_path: ?[]const u8, report: ?*std.Io.Writer, data: *std.Io.Writer) !decoy.Summary {
     var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
     defer scratch.deinit();

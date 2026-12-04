@@ -4,12 +4,13 @@
 //!   (`fasta.Role`), kept in reading order by role, at most `MAX_INPUTS`. `open` opens one as a
 //!   FASTA reader with a 64 KiB buffer. Commands open their inputs here, except `check`, which
 //!   opens its own for its two reads, and `decoy`, which sizes them. A job that reads its inputs
-//!   more than once copies standard input to scratch once (`spoolStandardInput`), and `open`,
-//!   given that copy, reads it for `-`. An input that fails to open, read, or parse fills the
-//!   job's `Failure` with its path, its position when known, and the record it stopped on with
-//!   its identifier. `openHashed` opens an input the same way and hashes every byte the reader
-//!   takes from it (`ContentHash`: XXH3-64, seed 0, and the byte count), so a job that records its
-//!   inputs by content reads each once.
+//!   more than once first copies each input that cannot be read twice, standard input and any
+//!   named pipe (a shell's `<(...)` among them), to scratch once (`spoolStreams`), and `open`,
+//!   given those copies, reads the copy for such an input. An input that fails to open, read,
+//!   or parse fills the job's `Failure` with its path, its position when known, and the record
+//!   it stopped on with its identifier. `openHashed` opens an input the same way and hashes
+//!   every byte the reader takes from it (`ContentHash`: XXH3-64, seed 0, and the byte count), so
+//!   a job that records its inputs by content reads each once.
 //! - Mapped files: `Mapped` maps a regular file read-only, every page shared with the page cache
 //!   and none read until touched, so processes that map one file hold one copy of it; the bytes
 //!   stay valid and unchanged until `deinit`, since zpx replaces a file it writes by rename.
@@ -145,12 +146,11 @@ pub fn openPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, inpu
     };
 }
 
-pub fn open(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, mode: fasta.Mode, spooled: ?*const spill.Log, failure: *Failure) (spill.Error || error{InputOpenFailed})!Opened {
-    const path = list.items()[index].path;
-    if (spooled) |log| {
-        if (std.mem.eql(u8, path, "-")) return openSpooled(allocator, io, log, @intCast(index), mode);
+pub fn open(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, mode: fasta.Mode, spooled: ?*const Spools, failure: *Failure) (spill.Error || error{InputOpenFailed})!Opened {
+    if (spooled) |copies| {
+        if (copies.of(index)) |log| return openSpooled(allocator, io, log, @intCast(index), mode);
     }
-    return openInput(allocator, io, path, @intCast(index), mode, failure);
+    return openInput(allocator, io, list.items()[index].path, @intCast(index), mode, failure);
 }
 
 fn openSpooled(allocator: std.mem.Allocator, io: std.Io, log: *const spill.Log, input: u16, mode: fasta.Mode) spill.Error!Opened {
@@ -170,18 +170,46 @@ fn openSpooled(allocator: std.mem.Allocator, io: std.Io, log: *const spill.Log, 
     };
 }
 
-pub fn spoolStandardInput(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, scratch: *spill.Scratch, failure: *Failure) (spill.Error || error{ReadFailed})!?spill.Log {
-    if (list.standardInputCount() == 0) return null;
-    var log = try spill.Log.init(allocator, scratch, READ_BYTES);
-    errdefer log.deinit();
+pub const Spools = struct {
+    logs: [MAX_INPUTS]?spill.Log = @splat(null),
+
+    pub fn of(self: *const Spools, index: usize) ?*const spill.Log {
+        return if (self.logs[index]) |*log| log else null;
+    }
+
+    pub fn deinit(self: *Spools) void {
+        for (&self.logs) |*slot| {
+            if (slot.*) |*log| log.deinit();
+        }
+    }
+};
+
+pub fn spoolStreams(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, scratch: *spill.Scratch, failure: *Failure) (spill.Error || error{ ReadFailed, InputOpenFailed })!Spools {
+    var spools: Spools = .{};
+    errdefer spools.deinit();
     const buffer = try allocator.alloc(u8, READ_BYTES);
     defer allocator.free(buffer);
-    var stdin = std.Io.File.stdin().readerStreaming(io, buffer);
-    spool(&stdin.interface, &log) catch |err| {
-        if (err == error.ReadFailed) failure.* = .{ .path = "-", .cause = stdin.err };
-        return err;
-    };
-    return log;
+    for (list.items(), spools.logs[0..list.len]) |input, *slot| {
+        const is_stdin = std.mem.eql(u8, input.path, "-");
+        if (!is_stdin and !isPipe(io, input.path)) continue;
+        const file = if (is_stdin) std.Io.File.stdin() else std.Io.Dir.cwd().openFile(io, input.path, .{}) catch |err| {
+            failure.* = .{ .path = input.path, .cause = err };
+            return error.InputOpenFailed;
+        };
+        defer if (!is_stdin) file.close(io);
+        slot.* = try spill.Log.init(allocator, scratch, READ_BYTES);
+        var source = file.readerStreaming(io, buffer);
+        spool(&source.interface, &slot.*.?) catch |err| {
+            if (err == error.ReadFailed) failure.* = .{ .path = input.path, .cause = source.err };
+            return err;
+        };
+    }
+    return spools;
+}
+
+fn isPipe(io: std.Io, path: []const u8) bool {
+    const found = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return found.kind == .named_pipe;
 }
 
 fn spool(source: *std.Io.Reader, log: *spill.Log) (spill.Error || error{ReadFailed})!void {
@@ -393,17 +421,18 @@ test "[property] - [inputs]: spooled standard input reads back as its records in
         for ([_]spill.Place{ .memory, .{ .disk = parent } }) |place| {
             var scratch = spill.Scratch.init(allocator, io, place);
             defer scratch.deinit();
-            var log = try spill.Log.init(allocator, &scratch, READ_BYTES);
-            defer log.deinit();
+            var spools: Spools = .{};
+            defer spools.deinit();
+            spools.logs[0] = try spill.Log.init(allocator, &scratch, READ_BYTES);
             var source = std.Io.Reader.fixed(text.items[0..len]);
-            try spool(&source, &log);
+            try spool(&source, &spools.logs[0].?);
             try std.testing.expectEqual(@as(u64, if (len > READ_BYTES) len else 0), scratch.written);
 
             var direct_source = std.Io.Reader.fixed(text.items[0..len]);
             var direct = fasta.Reader.init(allocator, &direct_source, 0, .strict);
             defer direct.deinit();
             var failure: Failure = .{};
-            var opened = try open(allocator, io, &list, 0, .strict, &log, &failure);
+            var opened = try open(allocator, io, &list, 0, .strict, &spools, &failure);
             defer opened.deinit();
             while (try direct.next()) |expected| {
                 const record = (try opened.reader.next()).?;

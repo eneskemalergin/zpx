@@ -2,7 +2,9 @@
 //! with fixed buffers for standard output and standard error and a scratch parent that does not
 //! exist, and returns the status and both outputs. `expectUsageRefusal` expects status 2, no
 //! output, and the given message; `expectNames` expects a directory to hold exactly the named
-//! files.
+//! files. `pipe` gives a path that names a pipe holding the given bytes, as a shell's `<(...)`
+//! does: a second open of the path finds the pipe already read. The bytes fit the pipe's buffer
+//! (64 KiB on Linux), so no second process writes them.
 
 const std = @import("std");
 
@@ -37,6 +39,31 @@ pub fn expectUsageRefusal(args: []const []const u8, message: []const u8) !void {
     try std.testing.expectEqual(cli.Status.usage, result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout);
     try std.testing.expectEqualStrings(message, result.stderr);
+}
+
+pub const Pipe = struct {
+    read_end: std.Io.File,
+    path_bytes: [32]u8,
+    path_len: usize,
+
+    pub fn path(self: *const Pipe) []const u8 {
+        return self.path_bytes[0..self.path_len];
+    }
+
+    pub fn close(self: *const Pipe) void {
+        self.read_end.close(std.testing.io);
+    }
+};
+
+pub fn pipe(bytes: []const u8) !Pipe {
+    if (bytes.len > 64 << 10) return error.PipeTooSmall;
+    const ends = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const write_end: std.Io.File = .{ .handle = ends[1], .flags = .{ .nonblocking = false } };
+    defer write_end.close(std.testing.io);
+    try write_end.writeStreamingAll(std.testing.io, bytes);
+    var result: Pipe = .{ .read_end = .{ .handle = ends[0], .flags = .{ .nonblocking = false } }, .path_bytes = undefined, .path_len = 0 };
+    result.path_len = (try std.fmt.bufPrint(&result.path_bytes, "/proc/self/fd/{d}", .{ends[0]})).len;
+    return result;
 }
 
 pub fn expectNames(dir: *const std.Io.Dir, expected: []const []const u8) !void {
