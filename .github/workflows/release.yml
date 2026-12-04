@@ -1,8 +1,23 @@
 name: Release
 
+# Publishes a release for a vX.Y.Z tag, in two jobs; the first failure stops it.
+#
+# - gate: the tag names the version in build.zig.zon and CITATION.cff and its dated CHANGELOG.md
+#   entry; the tagged commit is on main; and main's CI on that commit has passed and kept the
+#   release archive. A tag pushed with main finds that run still going and waits for it. Nothing
+#   is built or tested again.
+# - publish: the archive that CI run tested, with SHA256SUMS and the changelog entry as notes, as
+#   a draft first, so a failed upload or attestation can be re-run without a half-published
+#   release; then the build provenance attestation; and only then the public release.
+#
+# A commit whose push skipped the build (documentation only), or whose archive expired after
+# seven days, gets one by running CI on main by hand; then run this workflow on the tag again.
+# Started by hand on main, it rehearses the gate for main's version and publishes nothing.
+
 on:
   push:
-    tags: ["v*.*.*"]
+    tags: ["v*"]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -10,50 +25,142 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  release:
-    name: Draft release
+  gate:
+    name: Tag, versions, and main's CI
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 40
     permissions:
-      contents: write # creates the draft release
+      contents: read
+      actions: read # find main's CI run and its archive
+    outputs:
+      tag: ${{ steps.versions.outputs.tag }}
+      version: ${{ steps.versions.outputs.version }}
+      run: ${{ steps.ci.outputs.run }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: $/.github/actions/setup-zig
-      - name: Match the tag to the package version
-        env:
-          TAG: ${{ github.ref_name }}
+      - name: Check the tag against build.zig.zon, CITATION.cff, and CHANGELOG.md
+        id: versions
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)"
-          test "${TAG}" = "v${version}" || { echo "::error::tag ${TAG} does not match build.zig.zon version ${version}"; exit 1; }
-          echo "VERSION=${version}" >> "${GITHUB_ENV}"
-      - name: Check
-        run: ZIG="$(command -v zig)" validation/check.sh
-      # The release build: x86_64 Linux at x86_64_v3 (AVX2), ReleaseFast, stripped, static.
-      - name: Build
+          version="$(sed -n 's/^    \.version = "\([^"]*\)",$/\1/p' build.zig.zon)"
+          if [ "${GITHUB_REF}" = refs/heads/main ]; then
+            tag="v${version}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          [[ "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::a release is vX.Y.Z, not ${tag}"; exit 1; }
+          [ "${tag}" = "v${version}" ] || { echo "::error::${tag} does not match build.zig.zon's version ${version:-(none)}"; exit 1; }
+          entry="$(grep -E "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md)" ||
+            { echo "::error::CHANGELOG.md needs a dated entry: ## [${version}] - YYYY-MM-DD"; exit 1; }
+          grep -qx "version: ${version}" CITATION.cff || { echo "::error::CITATION.cff does not name version ${version}"; exit 1; }
+          grep -qx "date-released: ${entry##* - }" CITATION.cff ||
+            { echo "::error::CITATION.cff's date-released is not ${entry##* - }, the changelog's date"; exit 1; }
+          printf 'tag=%s\nversion=%s\n' "${tag}" "${version}" >> "${GITHUB_OUTPUT}"
+      - name: Check the commit is on main
         run: |
           set -euo pipefail
-          zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux -Dcpu=x86_64_v3 --prefix "${RUNNER_TEMP}/out"
-          test "$("${RUNNER_TEMP}/out/bin/zpx" --version)" = "${VERSION}"
-      - name: Package
+          # "ahead" or "identical": main holds the tagged commit.
+          status="$(gh api "repos/${GH_REPO}/compare/${GITHUB_SHA}...main" --jq .status)"
+          [ "${status}" = ahead ] || [ "${status}" = identical ] ||
+            { echo "::error::${GITHUB_SHA} is not on main (main is ${status} of it)"; exit 1; }
+      - name: Find main's passed CI run that kept the archive
+        id: ci
         run: |
           set -euo pipefail
-          name="zpx-${VERSION}-x86_64-linux"
-          mkdir "${RUNNER_TEMP}/${name}"
-          cp "${RUNNER_TEMP}/out/bin/zpx" README.md LICENSE NOTICE DSL.txt "${RUNNER_TEMP}/${name}/"
-          tar -C "${RUNNER_TEMP}" -czf "${name}.tar.gz" "${name}"
-          sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
-          awk -v v="${VERSION}" 'index($0, "## [" v "]") == 1 { on = 1; next } on && (/^## \[/ || /^\[[^]]+\]: /) { exit } on { print }' CHANGELOG.md > notes.md
-          test -s notes.md || { echo "::error::CHANGELOG.md has no section for ${VERSION}"; exit 1; }
-      - name: Draft the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          deadline=$((SECONDS + 2100))
+          while :; do
+            pending=false
+            while IFS=$'\t' read -r id status conclusion; do
+              [ -n "${id}" ] || continue
+              if [ "${status}" != completed ]; then
+                pending=true
+              elif [ "${conclusion}" = success ] &&
+                gh api "repos/${GH_REPO}/actions/runs/${id}/artifacts" \
+                  --jq '.artifacts[] | select(.name == "release-x86_64-linux" and (.expired | not)) | .id' | grep -q .; then
+                echo "CI run ${id} on main passed and kept the archive"
+                echo "run=${id}" >> "${GITHUB_OUTPUT}"
+                exit 0
+              fi
+            done < <(gh run list --workflow ci.yml --branch main --commit "${GITHUB_SHA}" --limit 20 \
+              --json databaseId,event,status,conclusion \
+              --jq '.[] | select(.event == "push" or .event == "workflow_dispatch") | [.databaseId, .status, .conclusion] | @tsv')
+            if ! ${pending}; then
+              echo "::error::no passed CI run on main kept a release archive for ${GITHUB_SHA}; run CI on main by hand, then this workflow again"
+              exit 1
+            fi
+            ((SECONDS < deadline)) || { echo "::error::CI on main is still running for ${GITHUB_SHA}"; exit 1; }
+            sleep 30
+          done
+
+  publish:
+    name: Publish
+    needs: gate
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release and upload its files
+      actions: read # download the archive CI kept
+      id-token: write # sign the attestation
+      attestations: write # store the attestation
+      artifact-metadata: write # link the attestation to the release files
+    env:
+      TAG: ${{ needs.gate.outputs.tag }}
+      VERSION: ${{ needs.gate.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag still names the verified commit
         run: |
           set -euo pipefail
-          gh release create "${TAG}" --draft --verify-tag --title "zpx ${VERSION}" --notes-file notes.md \
-            "zpx-${VERSION}-x86_64-linux.tar.gz" "zpx-${VERSION}-x86_64-linux.tar.gz.sha256"
+          tagged="$(gh api "repos/${GH_REPO}/commits/${TAG}" --jq .sha)"
+          [ "${tagged}" = "${GITHUB_SHA}" ] || { echo "::error::${TAG} moved to ${tagged} during the release"; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ needs.gate.outputs.run }}
+          github-token: ${{ github.token }}
+          name: release-x86_64-linux
+          path: ${{ runner.temp }}/assets
+      - name: Write the checksums and notes
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/assets"
+          archive="zpx-${VERSION}-x86_64-linux.tar.gz"
+          [ "$(find . -maxdepth 1 -type f | wc -l)" -eq 1 ] && [ -s "${archive}" ] ||
+            { echo "::error::expected only ${archive}, found: $(ls)"; exit 1; }
+          sha256sum "${archive}" > SHA256SUMS
+          # The version's changelog entry, without its heading and the link definitions after it.
+          awk -v heading="## [${VERSION}] - " '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## / { exit }
+            found && !/^\[[^]]+\]: / { print }
+          ' "${GITHUB_WORKSPACE}/CHANGELOG.md" > "${RUNNER_TEMP}/notes.md"
+          grep -q '[^[:space:]]' "${RUNNER_TEMP}/notes.md" || { echo "::error::the changelog entry is empty"; exit 1; }
+      - name: Create or resume the draft release
+        run: |
+          set -euo pipefail
+          if draft="$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [ "${draft}" = true ] || { echo "::error::${TAG} is already published"; exit 1; }
+          else
+            gh release create "${TAG}" --draft --verify-tag --title "zpx ${VERSION}" --notes-file "${RUNNER_TEMP}/notes.md"
+          fi
+          gh release upload "${TAG}" "${RUNNER_TEMP}/assets"/* --clobber
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/assets/SHA256SUMS
+      - name: Publish the release
+        run: gh release edit "${TAG}" --draft=false --latest --verify-tag

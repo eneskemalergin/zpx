@@ -1,15 +1,19 @@
 version: 2
 
 updates:
+  # Zig has no Dependabot ecosystem: the Zig release and its checksums in .github/actions/setup-zig
+  # are updated by hand.
   - package-ecosystem: github-actions
-    directory: /
+    directories: ["/", "/.github/actions/*"]
     schedule:
       interval: monthly
+    # Propose a release only once it is a week old.
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 1
+    # All updates in one pull request, and at most one open at a time.
     groups:
-      github-actions:
+      actions:
         patterns: ["*"]
+    open-pull-requests-limit: 1
     commit-message:
       prefix: ci
