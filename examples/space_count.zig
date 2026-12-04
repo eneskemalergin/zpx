@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
     var entries = try space.iterator();
     defer entries.deinit();
     while (try entries.next()) |entry| {
-        if (entry.role == .target) targets += 1 else decoys += 1;
+        if (entry.side == .target) targets += 1 else decoys += 1;
         lightest = if (lightest) |least| @min(least, entry.mass) else entry.mass;
     }
 

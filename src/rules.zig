@@ -115,7 +115,7 @@ pub const Evidence = struct {
     note: []const u8 = "",
 };
 
-pub const RuleDefinition = struct {
+pub const ProfileEntry = struct {
     canonical_id: []const u8,
     summary: []const u8,
     rule: Rule,
@@ -167,7 +167,7 @@ pub const MAX_BYTES: usize = 1 << 20;
 pub const Source = union(enum) {
     profile: []const u8,
     residues: struct { after: []const u8 = "", before: []const u8 = "", restrict: []const u8 = "" },
-    file: []const u8,
+    document: []const u8,
     value: *const std.json.Value,
 };
 
@@ -180,8 +180,14 @@ pub fn load(
     switch (source) {
         .profile => |name| return resolve(name),
         .residues => |flags| return compileCustom(flags.after, flags.before, flags.restrict),
-        .file => |bytes| owned.* = try compile(allocator, bytes, diagnostic),
-        .value => |value| owned.* = try compileValue(allocator, value, diagnostic),
+        .document => |bytes| {
+            std.debug.assert(owned.* == null);
+            owned.* = try compile(allocator, bytes, diagnostic);
+        },
+        .value => |value| {
+            std.debug.assert(owned.* == null);
+            owned.* = try compileValue(allocator, value, diagnostic);
+        },
     }
     return owned.*.?.profile();
 }
@@ -193,7 +199,7 @@ fn reservedName(name: []const u8) bool {
 }
 
 pub fn resolve(name: []const u8) error{UnknownProfile}!Profile {
-    for (catalog.DEFINITIONS[0..]) |*entry| {
+    for (catalog.PROFILES[0..]) |*entry| {
         if (!std.mem.eql(u8, name, entry.canonical_id)) continue;
         return .{ .canonical_id = entry.canonical_id, .rule = entry.rule, .summary = entry.summary, .evidence = entry.evidence };
     }
@@ -218,12 +224,12 @@ pub fn compileCustom(
     try validateResidues(restrict);
     const direction: Direction = if (cut_after.len > 0) .after else .before;
     const cut = if (cut_after.len > 0) cut_after else cut_before;
-    return .{ .canonical_id = catalog.CUSTOM_NAME, .rule = catalog.residueSemantic(direction, cut, restrict), .summary = null, .evidence = &catalog.CUSTOM_EVIDENCE };
+    return .{ .canonical_id = catalog.CUSTOM_NAME, .rule = catalog.pocketRule(direction, cut, restrict), .summary = null, .evidence = &catalog.CUSTOM_EVIDENCE };
 }
 
 const CATALOG_IDS = ids: {
-    var ids: [catalog.DEFINITIONS.len][]const u8 = undefined;
-    for (catalog.DEFINITIONS, 0..) |entry, index| ids[index] = entry.canonical_id;
+    var ids: [catalog.PROFILES.len][]const u8 = undefined;
+    for (catalog.PROFILES, 0..) |entry, index| ids[index] = entry.canonical_id;
     break :ids ids;
 };
 
@@ -235,11 +241,6 @@ fn validateResidues(bytes: []const u8) error{ RuleTooLong, InvalidRuleResidue }!
 }
 
 // --- Site finding ---
-
-fn findSites(rule: Rule, sequence: []const u8, out: []usize) usize {
-    const finder = SiteFinder.init(rule);
-    return finder.find(sequence, out);
-}
 
 pub const SiteFinder = struct {
     rule: Rule,
@@ -446,7 +447,7 @@ const VectorContext = struct {
         return 7 + 0.6 * @as(f64, @floatFromInt(self.compare_count)) + 3.4 * @as(f64, @floatFromInt(terms));
     }
 
-    inline fn sites(self: *const VectorContext, sequence: []const u8, pos: usize) u32 {
+    inline fn siteMask(self: *const VectorContext, sequence: []const u8, pos: usize) u32 {
         var chunks: [max_shifts]SimdBytes = undefined;
         for (self.shifts[0..self.shift_count], 0..) |shift, index| {
             chunks[index] = sequence[@as(usize, @intCast(@as(isize, @intCast(pos)) + shift))..][0..SIMD_CHUNK].*;
@@ -488,7 +489,7 @@ fn findSitesVectorContext(rule: ContextRule, vector: *const VectorContext, seque
     var count = findSitesGenericContextBetween(rule, sequence, out, 1, @min(first + 1, sequence.len), 0);
     var pos = first;
     while (pos + SIMD_CHUNK + tail <= sequence.len) : (pos += SIMD_CHUNK) {
-        var mask = vector.sites(sequence, pos);
+        var mask = vector.siteMask(sequence, pos);
         while (mask != 0) : (mask &= mask - 1) {
             out[count] = pos + @ctz(mask) + 1;
             count += 1;
@@ -1170,7 +1171,7 @@ const CONTEXT_WIDTH = 4;
 
 const Difference = struct {
     bond: usize,
-    first: bool,
+    cut_by_first: bool,
 };
 
 const Differences = struct {
@@ -1191,10 +1192,10 @@ const Differences = struct {
             }
             if (a < b) {
                 self.i += 1;
-                return .{ .bond = a, .first = true };
+                return .{ .bond = a, .cut_by_first = true };
             }
             self.j += 1;
-            return .{ .bond = b, .first = false };
+            return .{ .bond = b, .cut_by_first = false };
         }
     }
 };
@@ -1250,7 +1251,7 @@ pub fn compareReader(
         var differences = Differences{ .first = a[1 .. a.len - 1], .second = b[1 .. b.len - 1] };
         if (format == .tsv) try tsv.checkField(record.identifier);
         while (differences.next()) |difference| {
-            try digest.addCounter(if (difference.first) &counts.first_only else &counts.second_only, 1);
+            try digest.addCounter(if (difference.cut_by_first) &counts.first_only else &counts.second_only, 1);
             if (format != .tsv) continue;
             if (!wrote_header) {
                 try writer.writeAll("record\tidentifier\tbond\tcut_by\tcontext\n");
@@ -1259,7 +1260,7 @@ pub fn compareReader(
             const bond = difference.bond;
             const left = sequence[bond -| CONTEXT_WIDTH..bond];
             const right = sequence[bond..@min(sequence.len, bond + CONTEXT_WIDTH)];
-            const rule = if (difference.first) first.canonical_id else second.canonical_id;
+            const rule = if (difference.cut_by_first) first.canonical_id else second.canonical_id;
             try writer.print("{d}\t{s}\t{d}\t{s}\t{s}|{s}\n", .{ record.number, record.identifier, bond, rule, left, right });
         }
     }
@@ -1415,10 +1416,15 @@ test "[failure] - [rule file]: a document over 1 MiB is refused before it is rea
     defer std.testing.allocator.free(bytes);
     @memset(bytes, ' ');
     var owned: ?OwnedRule = null;
-    try std.testing.expectError(error.RuleFileTooLarge, load(std.testing.allocator, .{ .file = bytes }, &owned, null));
+    try std.testing.expectError(error.RuleFileTooLarge, load(std.testing.allocator, .{ .document = bytes }, &owned, null));
     try std.testing.expectEqual(null, owned);
     @memset(bytes[MAX_BYTES..], 'x');
     try std.testing.expectError(error.InvalidRuleFile, compile(std.testing.allocator, bytes[0..MAX_BYTES], null));
+}
+
+fn findSites(rule: Rule, sequence: []const u8, out: []usize) usize {
+    const finder = SiteFinder.init(rule);
+    return finder.find(sequence, out);
 }
 
 fn setsEql(left: []const fasta.Set, right: []const fasta.Set) bool {
@@ -1478,8 +1484,8 @@ fn representationEql(left: Rule, right: Rule) bool {
     };
 }
 
-fn findDefinition(canonical_id: []const u8) usize {
-    for (catalog.DEFINITIONS, 0..) |entry, index| {
+fn findProfileEntry(canonical_id: []const u8) usize {
+    for (catalog.PROFILES, 0..) |entry, index| {
         if (std.mem.eql(u8, entry.canonical_id, canonical_id)) return index;
     }
     unreachable;
@@ -1532,9 +1538,9 @@ test "[unit] - [profile resolver]: each profile has its rule's kind" {
 }
 
 test "[property] - [rule catalog]: canonical definitions do not duplicate rule representations" {
-    for (catalog.DEFINITIONS, 0..) |left, left_index| {
+    for (catalog.PROFILES, 0..) |left, left_index| {
         const left_semantic = left.rule;
-        for (catalog.DEFINITIONS[left_index + 1 ..]) |right| {
+        for (catalog.PROFILES[left_index + 1 ..]) |right| {
             const right_semantic = right.rule;
             try std.testing.expect(!representationEql(left_semantic, right_semantic));
         }
@@ -1542,10 +1548,10 @@ test "[property] - [rule catalog]: canonical definitions do not duplicate rule r
 }
 
 test "[property] - [profile catalog]: every source mapping identifies its rule" {
-    for (catalog.DEFINITIONS, 0..) |entry, index| {
+    for (catalog.PROFILES, 0..) |entry, index| {
         try std.testing.expect(std.mem.indexOfScalar(u8, entry.canonical_id, ':') == null);
         try std.testing.expect(entry.evidence.len > 0);
-        for (catalog.DEFINITIONS[index + 1 ..]) |other| {
+        for (catalog.PROFILES[index + 1 ..]) |other| {
             try std.testing.expect(!eqlCanonical(entry.canonical_id, other.canonical_id));
         }
         for (entry.evidence) |evidence| {
@@ -1558,42 +1564,42 @@ test "[property] - [profile catalog]: every source mapping identifies its rule" 
 }
 
 test "[unit] - [profile catalog]: records equivalences and intentional differences" {
-    const cnbr = catalog.DEFINITIONS[findDefinition("cnbr-with-x")];
+    const cnbr = catalog.PROFILES[findProfileEntry("cnbr-with-x")];
     try std.testing.expectEqual(@as(usize, 2), cnbr.evidence.len);
     try std.testing.expectEqual(EvidenceRelation.equivalent, cnbr.evidence[1].relation);
 
-    const arg_c = catalog.DEFINITIONS[findDefinition("arg-c-with-x-no-proline")];
+    const arg_c = catalog.PROFILES[findProfileEntry("arg-c-with-x-no-proline")];
     try std.testing.expectEqual(@as(usize, 2), arg_c.evidence.len);
     try std.testing.expectEqual(EvidenceRelation.equivalent, arg_c.evidence[1].relation);
 
-    const trypsin = catalog.DEFINITIONS[findDefinition("trypsin")].rule;
+    const trypsin = catalog.PROFILES[findProfileEntry("trypsin")].rule;
     const trypsin_exceptions =
-        catalog.DEFINITIONS[findDefinition("trypsin-with-exceptions")].rule;
-    const trypsin_x = catalog.DEFINITIONS[findDefinition("trypsin-with-x")].rule;
+        catalog.PROFILES[findProfileEntry("trypsin-with-exceptions")].rule;
+    const trypsin_x = catalog.PROFILES[findProfileEntry("trypsin-with-x")].rule;
     const trypsin_x_permissive =
-        catalog.DEFINITIONS[findDefinition("trypsin-with-x-no-proline")].rule;
+        catalog.PROFILES[findProfileEntry("trypsin-with-x-no-proline")].rule;
     try std.testing.expect(!representationEql(trypsin, trypsin_exceptions));
     try std.testing.expect(!representationEql(trypsin_x, trypsin_x_permissive));
 }
 
 test "[unit] - [profile catalog]: keeps source rule representations separate" {
-    const pyteomics_lysc = catalog.DEFINITIONS[findDefinition("lys-c")].rule;
+    const pyteomics_lysc = catalog.PROFILES[findProfileEntry("lys-c")].rule;
     const cleaver_lysc =
-        catalog.DEFINITIONS[findDefinition("lys-c-followed-by-residue")].rule;
-    const openms_iodo = catalog.DEFINITIONS[findDefinition("iodosobenzoate")].rule;
+        catalog.PROFILES[findProfileEntry("lys-c-followed-by-residue")].rule;
+    const openms_iodo = catalog.PROFILES[findProfileEntry("iodosobenzoate")].rule;
     const cleaver_iodo =
-        catalog.DEFINITIONS[findDefinition("iodosobenzoate-followed-by-residue")].rule;
-    const pyteomics_pepsin = catalog.DEFINITIONS[findDefinition("pepsin-ph2")].rule;
+        catalog.PROFILES[findProfileEntry("iodosobenzoate-followed-by-residue")].rule;
+    const pyteomics_pepsin = catalog.PROFILES[findProfileEntry("pepsin-ph2")].rule;
     const cleaver_pepsin =
-        catalog.DEFINITIONS[findDefinition("pepsin-ph2-start-anchored")].rule;
+        catalog.PROFILES[findProfileEntry("pepsin-ph2-start-anchored")].rule;
 
     try std.testing.expect(!representationEql(pyteomics_lysc, cleaver_lysc));
     try std.testing.expect(!representationEql(openms_iodo, cleaver_iodo));
     try std.testing.expect(!representationEql(pyteomics_pepsin, cleaver_pepsin));
-    try std.testing.expectEqual(@as(usize, 2), catalog.DEFINITIONS[findDefinition("lys-c")].evidence.len);
+    try std.testing.expectEqual(@as(usize, 2), catalog.PROFILES[findProfileEntry("lys-c")].evidence.len);
     try std.testing.expectEqual(
         @as(usize, 1),
-        catalog.DEFINITIONS[findDefinition("lys-c-followed-by-residue")].evidence.len,
+        catalog.PROFILES[findProfileEntry("lys-c-followed-by-residue")].evidence.len,
     );
 }
 
@@ -1963,10 +1969,10 @@ test "[failure] - [custom rule file]: rejects unbounded or malformed rule dialec
 test "[unit] - [rule comparison]: yields the bonds in one site list only, in order" {
     var differences = Differences{ .first = &.{ 2, 5, 9, 12 }, .second = &.{ 3, 5, 12, 14 } };
     const expected = [_]Difference{
-        .{ .bond = 2, .first = true },
-        .{ .bond = 3, .first = false },
-        .{ .bond = 9, .first = true },
-        .{ .bond = 14, .first = false },
+        .{ .bond = 2, .cut_by_first = true },
+        .{ .bond = 3, .cut_by_first = false },
+        .{ .bond = 9, .cut_by_first = true },
+        .{ .bond = 14, .cut_by_first = false },
     };
     for (expected) |difference| try std.testing.expectEqual(difference, differences.next().?);
     try std.testing.expect(differences.next() == null);

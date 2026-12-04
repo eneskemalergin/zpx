@@ -9,7 +9,8 @@
 //!   content and never placement.
 //! - Writer: a whole file (part 0 of 1, build 0, no parents, every merge rule unset) written one
 //!   section at a time in table order, into the caller's file by positional writes or into the
-//!   caller's aligned list. A section shorter than the section align is held in one buffer of
+//!   caller's aligned list, which grows with the writer's allocator, so the caller makes and
+//!   frees it with that one. A section shorter than the section align is held in one buffer of
 //!   that size until it ends and is placed at the next 64 bytes; one that reaches the section
 //!   align starts at the next multiple of it and streams to its place. Writes to a file are
 //!   gathered in a 1 MiB buffer, so a section written in small pieces costs one system call a
@@ -227,7 +228,7 @@ pub const WriteError = error{
     FileTooLarge,
 } || std.mem.Allocator.Error || std.Io.File.WritePositionalError || std.Io.File.SetLengthError;
 
-pub const Options = struct {
+pub const WriterOptions = struct {
     kind: []const u8,
     kind_version: u32,
     section_count: u32,
@@ -265,7 +266,7 @@ pub const Writer = struct {
         last: u8 = 0,
     };
 
-    pub fn init(allocator: std.mem.Allocator, sink: Sink, options: Options) WriteError!Writer {
+    pub fn init(allocator: std.mem.Allocator, sink: Sink, options: WriterOptions) WriteError!Writer {
         const section_align = options.section_align;
         if (section_align < MIN_SECTION_ALIGN or section_align > MAX_SECTION_ALIGN or !std.math.isPowerOfTwo(section_align)) return error.InvalidSectionAlign;
         const stored_kind = kind(options.kind) catch return error.InvalidName;

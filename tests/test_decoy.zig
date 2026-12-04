@@ -375,7 +375,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
             }
         }
         const found = try analysis.finish();
-        const duplicates = try analysis.duplicateCounts();
+        const duplicates = try analysis.finishDuplicates();
         spilled += @intFromBool(analysis.peptides.top != null);
 
         var target_side: NaiveSet = .{};

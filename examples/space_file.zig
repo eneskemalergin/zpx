@@ -28,10 +28,10 @@ pub fn main(init: std.process.Init) !void {
     space.file = &file;
     const inputs = try zpx.streams.Inputs.init(&.{.{ .path = args[1], .role = .target }});
     var failure: zpx.failure.Failure = .{};
-    var input = try zpx.streams.openDigested(init.gpa, init.io, &inputs, 0, &failure);
+    var input = try zpx.streams.openHashed(init.gpa, init.io, &inputs, 0, &failure);
     defer input.deinit();
     try space.add(&input.reader, .target);
-    try file.input(.target, input.digest() orelse return error.Unhashed);
+    try file.input(.target, input.contentHash() orelse return error.Unhashed);
     _ = try space.writeFile(&file);
 
     var diagnostic: zpx.mzpithos.Diagnostic = .{};

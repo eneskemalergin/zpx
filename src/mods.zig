@@ -70,7 +70,6 @@ pub const Site = struct {
 };
 
 pub const SNAPSHOT = unimod.snapshot;
-const COUNT = UNIMOD_LEN;
 
 pub const Record = enum(u16) {
     _,
@@ -686,7 +685,7 @@ pub const Plan = struct {
         return true;
     }
 
-    pub fn residues(self: *const Plan) error{ResidueWithoutMass}!mass.Residues {
+    pub fn residueMasses(self: *const Plan) error{ResidueWithoutMass}!mass.Residues {
         var table = mass.Residues.standard();
         for (self.fixed_residue[0], 'A'..) |id, letter| {
             if (id != 0) try table.shift(@intCast(letter), self.fixedEntry(id).delta);
@@ -774,7 +773,7 @@ pub const Plan = struct {
 
     fn formsHaveMass(self: *const Plan, min_len: usize) error{ResidueWithoutMass}!bool {
         const standard = mass.Residues.standard();
-        const modified = try self.residues();
+        const modified = try self.residueMasses();
         var lightest: u64 = std.math.maxInt(u64);
         for (standard.masses, modified.masses) |plain, fixed| {
             if (plain == 0) continue;
@@ -831,7 +830,7 @@ const Candidate = struct {
     displaced: Delta = 0,
 };
 
-pub const SpanContext = struct {
+pub const ProteinSpan = struct {
     start: usize,
     end: usize,
     protein_n: bool,
@@ -928,12 +927,12 @@ pub const Counter = struct {
         return self.unknown.items[end] != self.unknown.items[start];
     }
 
-    pub inline fn countSpan(self: *Counter, span: SpanContext) error{ CounterOverflow, PeptideTooLong }!SpanCount {
+    pub inline fn countSpan(self: *Counter, span: ProteinSpan) error{ CounterOverflow, PeptideTooLong }!SpanCount {
         std.debug.assert(!self.plan.capped);
         const len = span.end - span.start;
         if (self.anywhere_only and self.single_choice and len <= SHORT_SPAN) {
             const n: u64 = self.prefix.items[span.end] - self.prefix.items[span.start];
-            return .{ .forms = binomialSum(u64, n, self.plan.max_variable), .modifiable = n > 0 };
+            return .{ .peptidoforms = binomialSum(u64, n, self.plan.max_variable), .modifiable = n > 0 };
         }
         if (len > SHORT_SPAN) {
             @branchHint(.unlikely);
@@ -942,21 +941,21 @@ pub const Counter = struct {
         return self.countSpanIn(u64, span);
     }
 
-    pub const SpanCount = struct { forms: u64, modifiable: bool };
+    pub const SpanCount = struct { peptidoforms: u64, modifiable: bool };
 
-    noinline fn countLongSpan(self: *Counter, span: SpanContext) error{ CounterOverflow, PeptideTooLong }!SpanCount {
+    noinline fn countLongSpan(self: *Counter, span: ProteinSpan) error{ CounterOverflow, PeptideTooLong }!SpanCount {
         if (span.end - span.start > MAX_PEPTIDE_LEN) return error.PeptideTooLong;
         return self.countSpanIn(u128, span);
     }
 
-    inline fn countSpanIn(self: *const Counter, comptime T: type, span: SpanContext) error{CounterOverflow}!SpanCount {
+    inline fn countSpanIn(self: *const Counter, comptime T: type, span: ProteinSpan) error{CounterOverflow}!SpanCount {
         switch (self.plan.max_variable) {
             inline 0...MAX_VARIABLE_LIMIT => |limit| return self.countSpanUpTo(T, limit, span),
             else => unreachable,
         }
     }
 
-    inline fn countSpanUpTo(self: *const Counter, comptime T: type, comptime limit: usize, span: SpanContext) error{CounterOverflow}!SpanCount {
+    inline fn countSpanUpTo(self: *const Counter, comptime T: type, comptime limit: usize, span: ProteinSpan) error{CounterOverflow}!SpanCount {
         const plan = self.plan;
         const len = span.end - span.start;
         var modifiable = false;
@@ -991,7 +990,7 @@ pub const Counter = struct {
         if (!ends_have_rules) {
             var total: T = 0;
             inline for (interior) |value| total = std.math.add(T, total, value) catch return error.CounterOverflow;
-            return .{ .forms = std.math.cast(u64, total) orelse return error.CounterOverflow, .modifiable = modifiable };
+            return .{ .peptidoforms = std.math.cast(u64, total) orelse return error.CounterOverflow, .modifiable = modifiable };
         }
         var ends_ways: [limit + 1]T = undefined;
         ends_ways[0] = 1;
@@ -1013,10 +1012,10 @@ pub const Counter = struct {
                 total = std.math.add(T, total, ways) catch return error.CounterOverflow;
             }
         }
-        return .{ .forms = std.math.cast(u64, total) orelse return error.CounterOverflow, .modifiable = modifiable };
+        return .{ .peptidoforms = std.math.cast(u64, total) orelse return error.CounterOverflow, .modifiable = modifiable };
     }
 
-    inline fn residueChoices(self: *const Counter, span: SpanContext, offset: usize, len: usize) u32 {
+    inline fn residueChoices(self: *const Counter, span: ProteinSpan, offset: usize, len: usize) u32 {
         const index = self.sequence[span.start + offset] - 'A';
         return @popCount(self.plan.variableOn(index, offset == 0, offset == len - 1, span.protein_n, span.protein_c));
     }
@@ -1034,7 +1033,7 @@ pub const Placer = struct {
     conditional_delta: Delta = 0,
     conditional: [4]Conditional = undefined,
     conditional_count: u8 = 0,
-    span: SpanContext = undefined,
+    span: ProteinSpan = undefined,
     alone: bool = false,
     anywhere_only: bool,
     current: Placement = .{},
@@ -1089,7 +1088,7 @@ pub const Placer = struct {
         self.fixed_prefix.items[sequence.len] = @intCast(self.fixed_positions.items.len);
     }
 
-    pub fn select(self: *Placer, span: SpanContext) error{ OutOfMemory, PeptideTooLong }!void {
+    pub fn select(self: *Placer, span: ProteinSpan) error{ OutOfMemory, PeptideTooLong }!void {
         return self.selectSpan(span, false);
     }
 
@@ -1099,7 +1098,7 @@ pub const Placer = struct {
         return self.selectSpan(.{ .start = 0, .end = peptide.len, .protein_n = protein_n, .protein_c = protein_c }, true);
     }
 
-    inline fn selectSpan(self: *Placer, span: SpanContext, comptime alone: bool) error{ OutOfMemory, PeptideTooLong }!void {
+    inline fn selectSpan(self: *Placer, span: ProteinSpan, comptime alone: bool) error{ OutOfMemory, PeptideTooLong }!void {
         const len = span.end - span.start;
         if (len > MAX_PEPTIDE_LEN) return error.PeptideTooLong;
         self.span = span;
@@ -1296,12 +1295,15 @@ pub const Placer = struct {
         while (true) {
             const reached = total + @as(i128, delta) * c;
             self.used[id] += @intCast(c);
-            const rest = if (rest_ids != 0)
-                try self.walk(batches, rest_ids, free - c, remaining - c, reached, min, max)
-            else if (batches.len > 1)
-                try self.walk(batches[1..], batches[1].mask, batches[1].slots, remaining - c, reached, min, max)
-            else
-                @intFromBool(reached > 0 and reached >= min and reached <= max);
+            const rest = rest: {
+                errdefer self.used[id] -= @intCast(c);
+                break :rest if (rest_ids != 0)
+                    try self.walk(batches, rest_ids, free - c, remaining - c, reached, min, max)
+                else if (batches.len > 1)
+                    try self.walk(batches[1..], batches[1].mask, batches[1].slots, remaining - c, reached, min, max)
+                else
+                    @intFromBool(reached > 0 and reached >= min and reached <= max);
+            };
             self.used[id] -= @intCast(c);
             if (rest != 0) {
                 const counted = std.math.mul(u64, ways orelse return error.CounterOverflow, rest) catch return error.CounterOverflow;
@@ -1733,7 +1735,7 @@ pub const DEFAULT_TOLERANCE: mass.Mass = 10_000_000;
 
 pub fn writeTable(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll("accession\tname\tdelta\tunimod_delta\tformula\tunimod_sites\n");
-    for (0..COUNT) |index| {
+    for (0..UNIMOD_LEN) |index| {
         const record: Record = @enumFromInt(index);
         try writer.print("{d}\t{s}\t", .{ record.accession(), record.name() });
         try mass.formatDelta(record.delta(), writer);
@@ -2123,14 +2125,14 @@ test "[failure] - [plans]: conflicting, repeated, and capped fixed modifications
     try heavy.add(.fixed, "[-100]@G");
     try std.testing.expectError(error.ResidueWithoutMass, heavy.checkResidues());
     try std.testing.expectEqualStrings("[-100]@G", heavy.residueWithoutMass().?);
-    try std.testing.expectError(error.ResidueWithoutMass, heavy.residues());
+    try std.testing.expectError(error.ResidueWithoutMass, heavy.residueMasses());
     var to_zero = Plan{};
     try to_zero.add(.fixed, "[-57.021463719]@G");
     try std.testing.expectError(error.ResidueWithoutMass, to_zero.checkResidues());
     var to_one = Plan{};
     try to_one.add(.fixed, "[-57.021463718]@G");
     try to_one.checkResidues();
-    try std.testing.expectEqual(@as(mass.Mass, 1), (try to_one.residues()).of('G'));
+    try std.testing.expectEqual(@as(mass.Mass, 1), (try to_one.residueMasses()).of('G'));
     var terminal = Plan{};
     try terminal.add(.fixed, "[-200]@N-term:G");
     try std.testing.expectEqualStrings("[-200]@N-term:G", terminal.residueWithoutMass().?);
@@ -2187,7 +2189,7 @@ test "[unit] - [unimod]: formulas and sites are written so they parse back" {
     var writer = std.Io.Writer.fixed(&buffer);
     try byName("TMTpro").?.writeFormula(&writer);
     try std.testing.expectEqualStrings("H25C8[13C7]N[15N2]O3", writer.buffered());
-    for (0..COUNT) |index| {
+    for (0..UNIMOD_LEN) |index| {
         const record: Record = @enumFromInt(index);
         writer = std.Io.Writer.fixed(&buffer);
         try record.writeFormula(&writer);
@@ -2274,9 +2276,9 @@ test "[property] - [placements]: spans longer than the u64 path count the same i
             defer counter.deinit();
             try counter.prepare(&protein);
             for ([_][2]usize{ .{ 0, 6000 }, .{ 17, 5000 }, .{ 900, 5000 } }) |bounds| {
-                const span = SpanContext{ .start = bounds[0], .end = bounds[1], .protein_n = bounds[0] == 0, .protein_c = bounds[1] == protein.len };
+                const span = ProteinSpan{ .start = bounds[0], .end = bounds[1], .protein_n = bounds[0] == 0, .protein_c = bounds[1] == protein.len };
                 try placer.select(span);
-                try std.testing.expectEqual(countByChoices(&placer), (try counter.countSpan(span)).forms);
+                try std.testing.expectEqual(countByChoices(&placer), (try counter.countSpan(span)).peptidoforms);
             }
         }
     }

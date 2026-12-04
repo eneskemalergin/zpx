@@ -135,7 +135,7 @@ pub fn main(init: std.process.Init) !void {
     var entries = try space.iterator();
     defer entries.deinit();
     while (try entries.next()) |entry| {
-        if (entry.role == .target) targets += 1 else decoys += 1;
+        if (entry.side == .target) targets += 1 else decoys += 1;
         lightest = if (lightest) |least| @min(least, entry.mass) else entry.mass;
     }
 
@@ -178,7 +178,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 | Field         | Holds                                              |
 | ------------- | -------------------------------------------------- |
 | `id`          | its position in the space's order                  |
-| `role`        | `.target` or `.decoy`                              |
+| `side`        | `.target` or `.decoy`                              |
 | `residues`    | the peptide's residues                             |
 | `placement`   | its modifications and their positions              |
 | `mass`        | its mass, in nanodaltons, as an integer            |

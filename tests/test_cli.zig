@@ -32,7 +32,7 @@ test "[unit] - [failures]: the limits a failure's text states are the library's 
         .{ .err = error.DefinitionFileTooLarge, .stated = std.fmt.comptimePrint("{d} MiB", .{zpx.definition.MAX_BYTES >> 20}) },
     };
     for (limits) |limit| {
-        const text = zpx.failure.describe(limit.err).?.text;
+        const text = zpx.failure.describe(limit.err).?.template;
         if (std.mem.indexOf(u8, text, limit.stated) == null) {
             std.debug.print("{s}: \"{s}\" does not state \"{s}\"\n", .{ @errorName(limit.err), text, limit.stated });
             return error.TestUnexpectedResult;

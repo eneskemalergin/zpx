@@ -132,10 +132,10 @@ pub const Residues = struct {
     masses: [26]Mass,
 
     pub fn standard() Residues {
-        return standard_residues;
+        return STANDARD_RESIDUES;
     }
 
-    const standard_residues: Residues = blk: {
+    const STANDARD_RESIDUES: Residues = blk: {
         var table = Residues{ .masses = @splat(0) };
         for (RESIDUE_COMPOSITIONS) |entry| table.masses[entry[0] - 'A'] = fromComposition(entry[1]);
         break :blk table;
@@ -209,17 +209,17 @@ pub fn renderDaltons(value: Mass, out: []u8) usize {
     tsv.writeDecimal(out[0..whole_len], whole);
     const fraction: u32 = @intCast(value % PER_DALTON);
     const low = fraction % 100_000_000;
-    const text = out[whole_len..][0..FRACTION_TEXT];
+    const text = out[whole_len..][0..FRACTION_LEN];
     text[0] = '.';
     text[1] = '0' + @as(u8, @intCast(fraction / 100_000_000));
     text[2..4].* = std.fmt.digits2(@intCast(low / 1_000_000));
     text[4..6].* = std.fmt.digits2(@intCast(low / 10_000 % 100));
     text[6..8].* = std.fmt.digits2(@intCast(low / 100 % 100));
     text[8..10].* = std.fmt.digits2(@intCast(low % 100));
-    return whole_len + FRACTION_TEXT;
+    return whole_len + FRACTION_LEN;
 }
 
-const FRACTION_TEXT = ".000000000".len;
+const FRACTION_LEN = ".000000000".len;
 
 const ELEMENT_PICODALTONS = std.enums.EnumArray(Element, u64).init(.{
     .H = 1_007_825_031_898,
@@ -309,7 +309,7 @@ fn nuclide(symbol: []const u8, mass_number: ?u16) ?Element {
     for (std.enums.values(Element)) |element| {
         const entry = SYMBOLS.get(element);
         if (!std.mem.eql(u8, entry[0], symbol)) continue;
-        const plain = std.mem.indexOfScalar(u8, @tagName(element), entry[0][0]) == 0;
+        const plain = std.mem.eql(u8, @tagName(element), entry[0]);
         if (mass_number) |number| {
             if (entry[1] == number) return element;
         } else if (plain) return element;

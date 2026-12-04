@@ -1041,7 +1041,7 @@ test "[integration] - [digest]: propagates a read failure after a complete recor
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
         };
         try std.testing.expectEqualStrings(expected, rowsOf(writer.buffered()));
-        try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 3, .byte = null }, fasta_reader.failure().?);
+        try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 3, .byte = null }, fasta_reader.failedAt().?);
     }
 }
 
@@ -1199,7 +1199,7 @@ test "[property] - [mass window]: spans and counts match the reference filtered 
     const random = prng.random();
     var plan = mods.Plan{};
     try plan.add(.fixed, "[+57.021464]@C");
-    const fixed = try plan.residues();
+    const fixed = try plan.residueMasses();
     var sequence: [14]u8 = undefined;
     var sites: [14]usize = undefined;
     var reference: [128]digest.Span = undefined;

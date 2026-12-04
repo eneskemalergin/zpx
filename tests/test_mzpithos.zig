@@ -68,7 +68,7 @@ const Sample = struct {
     }
 };
 
-const OPTIONS: mzpithos.Options = .{ .kind = "zpx.test", .kind_version = 3, .section_count = Sample.SECTIONS };
+const OPTIONS: mzpithos.WriterOptions = .{ .kind = "zpx.test", .kind_version = 3, .section_count = Sample.SECTIONS };
 
 fn writeSample(allocator: std.mem.Allocator, sink: mzpithos.Sink, piece: usize) !u64 {
     var sample = try Sample.init(allocator);

@@ -66,10 +66,10 @@ pub fn orderFoldedThenBytes(a: []const u8, b: []const u8) std.math.Order {
 pub const Analysis = struct {
     allocator: std.mem.Allocator,
     spans: digest.Spans,
-    peptides: spill.Tally(PeptideState, peptideHash),
+    peptides: spill.Tally(PeptideRoles, peptideHash),
     occurrences: std.enums.EnumArray(fasta.Role, usize) = .initFill(0),
     records: u64 = 0,
-    duplicates: ?Repeats = null,
+    duplicates: ?DuplicateTally = null,
 
     pub const Sections = struct { duplicates: bool = false };
 
@@ -80,7 +80,7 @@ pub const Analysis = struct {
             .allocator = allocator,
             .spans = digest.Spans.init(allocator, set, .bounding),
             .peptides = .init(allocator, scratch, PEPTIDE_TABLE_BYTES),
-            .duplicates = if (sections.duplicates) Repeats.init(allocator, scratch) else null,
+            .duplicates = if (sections.duplicates) DuplicateTally.init(allocator, scratch) else null,
         };
     }
 
@@ -103,7 +103,7 @@ pub const Analysis = struct {
         self.records += 1;
         if (self.spans.definition.rejects(sequence)) return;
         try self.spans.prepare(sequence);
-        const state = PeptideState.init(role, record);
+        const state = PeptideRoles.init(role, record);
         const count = self.occurrences.getPtr(role);
         var cursor = self.spans.cursor();
         while (cursor.next()) |window| {
@@ -120,7 +120,7 @@ pub const Analysis = struct {
         return counter.result();
     }
 
-    pub fn duplicateCounts(self: *Analysis) spill.RecordError!DuplicateCounts {
+    pub fn finishDuplicates(self: *Analysis) spill.RecordError!DuplicateCounts {
         return self.duplicates.?.finish();
     }
 };
@@ -176,18 +176,18 @@ inline fn foldedRead4(bytes: []const u8, at: usize) u64 {
     return @as(u32, @truncate(fasta.foldWord(std.mem.readInt(u32, bytes[at..][0..4], .little))));
 }
 
-const PeptideState = struct {
+const PeptideRoles = struct {
     roles: u8 = 0,
     shared: u8 = 0,
     records: [4][5]u8 = undefined,
 
-    fn init(role: fasta.Role, record: u64) PeptideState {
-        var state: PeptideState = .{ .roles = @as(u8, 1) << @intFromEnum(role) };
+    fn init(role: fasta.Role, record: u64) PeptideRoles {
+        var state: PeptideRoles = .{ .roles = @as(u8, 1) << @intFromEnum(role) };
         std.mem.writeInt(u40, &state.records[@intFromEnum(role)], @intCast(record), .little);
         return state;
     }
 
-    pub fn merge(self: *PeptideState, later: PeptideState) void {
+    pub fn merge(self: *PeptideRoles, later: PeptideRoles) void {
         var differ: u8 = 0;
         inline for (0..4) |role| {
             const bit: u8 = 1 << role;
@@ -200,11 +200,11 @@ const PeptideState = struct {
         self.roles |= later.roles;
     }
 
-    pub fn encodedLen(self: PeptideState) usize {
+    pub fn encodedLen(self: PeptideRoles) usize {
         return 2 + 5 * @as(usize, @popCount(self.roles));
     }
 
-    pub fn encode(self: PeptideState, out: []u8) void {
+    pub fn encode(self: PeptideRoles, out: []u8) void {
         out[0] = self.roles;
         out[1] = self.shared;
         var at: usize = 2;
@@ -216,8 +216,8 @@ const PeptideState = struct {
         }
     }
 
-    pub fn decode(bytes: []const u8) PeptideState {
-        var state: PeptideState = .{ .roles = bytes[0], .shared = bytes[1] };
+    pub fn decode(bytes: []const u8) PeptideRoles {
+        var state: PeptideRoles = .{ .roles = bytes[0], .shared = bytes[1] };
         var at: usize = 2;
         inline for (0..4) |role| {
             if (state.roles & (1 << role) != 0) {
@@ -244,13 +244,13 @@ const Counter = struct {
     decoys: usize = 0,
     collisions_exact: usize = 0,
     collisions_il: usize = 0,
-    entrapment_known: usize = 0,
-    entrapment_all: usize = 0,
-    entrapment_shared: usize = 0,
+    known_groups: usize = 0,
+    entrapment_groups: usize = 0,
+    known_entrapment_groups: usize = 0,
     sorted: std.ArrayList(Entry) = .empty,
     parts: std.StringHashMapUnmanaged(u8) = .empty,
 
-    const Entry = spill.Tally(PeptideState, peptideHash).Entry;
+    const Entry = spill.Tally(PeptideRoles, peptideHash).Entry;
 
     fn deinit(self: *Counter) void {
         for (&self.lengths) |*list| list.deinit(self.allocator);
@@ -304,7 +304,7 @@ const Counter = struct {
         return orderFolded(a.key(keys), b.key(keys)) == .lt;
     }
 
-    fn countPeptide(self: *Counter, state: PeptideState, len: usize) !void {
+    fn countPeptide(self: *Counter, state: PeptideRoles, len: usize) !void {
         inline for (0..4) |role| {
             const bit: u8 = 1 << role;
             if (state.roles & bit != 0) {
@@ -323,9 +323,9 @@ const Counter = struct {
 
     fn endIlGroup(self: *Counter, roles: u8) void {
         self.collisions_il += @intFromBool(roles & TARGET_SIDE != 0 and roles & DECOY != 0);
-        self.entrapment_known += @intFromBool(roles & KNOWN != 0);
-        self.entrapment_all += @intFromBool(roles & ENTRAPMENT != 0);
-        self.entrapment_shared += @intFromBool(roles & ENTRAPMENT != 0 and roles & KNOWN != 0);
+        self.known_groups += @intFromBool(roles & KNOWN != 0);
+        self.entrapment_groups += @intFromBool(roles & ENTRAPMENT != 0);
+        self.known_entrapment_groups += @intFromBool(roles & ENTRAPMENT != 0 and roles & KNOWN != 0);
     }
 
     fn result(self: *Counter) Peptides {
@@ -346,14 +346,14 @@ const Counter = struct {
             .length_distance = lengthDistance(self.lengths[0].items, self.lengths[1].items, self.target_side, self.decoys),
         };
         if (self.occurrences.get(.entrapment) > 0) {
-            found.entrapment_known_il = self.entrapment_shared;
-            found.entrapment_ratio = ratio(self.entrapment_all - self.entrapment_shared, self.entrapment_known);
+            found.entrapment_known_il = self.known_entrapment_groups;
+            found.entrapment_ratio = ratio(self.entrapment_groups - self.known_entrapment_groups, self.known_groups);
         }
         return found;
     }
 };
 
-pub const Repeats = struct {
+pub const DuplicateTally = struct {
     names: spill.Tally(Count, wholeHash),
     sequences: spill.Tally(Count, wholeHash),
     name: std.ArrayList(u8) = .empty,
@@ -361,17 +361,17 @@ pub const Repeats = struct {
 
     pub const TABLE_BYTES = 2 << 20;
 
-    fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Repeats {
+    fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) DuplicateTally {
         return .{ .allocator = allocator, .names = .init(allocator, scratch, TABLE_BYTES), .sequences = .init(allocator, scratch, TABLE_BYTES) };
     }
 
-    fn deinit(self: *Repeats) void {
+    fn deinit(self: *DuplicateTally) void {
         self.names.deinit();
         self.sequences.deinit();
         self.name.deinit(self.allocator);
     }
 
-    fn add(self: *Repeats, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.RecordError!void {
+    fn add(self: *DuplicateTally, prefix: []const u8, identifier: []const u8, sequence: []const u8) spill.RecordError!void {
         if (prefix.len + identifier.len > std.math.maxInt(u32) or sequence.len > std.math.maxInt(u32)) return error.SortRecordTooLarge;
         self.name.clearRetainingCapacity();
         try self.name.appendSlice(self.allocator, prefix);
@@ -380,7 +380,7 @@ pub const Repeats = struct {
         try self.sequences.add(sequence, .{ .records = 1 });
     }
 
-    fn finish(self: *Repeats) spill.RecordError!DuplicateCounts {
+    fn finish(self: *DuplicateTally) spill.RecordError!DuplicateCounts {
         var names: u64 = 0;
         try self.names.finish(&names, countRepeats);
         var sequences: u64 = 0;
@@ -457,11 +457,11 @@ pub const Duplicates = struct {
         self.sequences.deinit();
     }
 
-    pub fn addAt(self: *Duplicates, record: u64, kinds: u8, identifier: []const u8, sequence: []const u8) spill.RecordError!void {
+    pub fn addAt(self: *Duplicates, location: u64, kinds: u8, identifier: []const u8, sequence: []const u8) spill.RecordError!void {
         if (kinds & KIND_IDENTIFIER != 0) try self.names.add(&.{identifier}, &.{});
         if (kinds & KIND_SEQUENCE != 0) {
             var number: [8]u8 = undefined;
-            std.mem.writeInt(u64, &number, record, .big);
+            std.mem.writeInt(u64, &number, location, .big);
             try self.sequences.add(&.{sequence}, &.{ &number, identifier });
         }
     }
@@ -499,7 +499,7 @@ pub const Duplicates = struct {
         return result;
     }
 
-    fn countGroups(allocator: std.mem.Allocator, sorter: *spill.Sorter, max_examples: usize, examples: *std.ArrayList(Example), by_identifier: bool) spill.Error!u64 {
+    fn countGroups(allocator: std.mem.Allocator, sorter: *spill.Sorter, max_examples: usize, examples: *std.ArrayList(Example), label_by_identifier: bool) spill.Error!u64 {
         var sorted = try sorter.finish();
         defer sorted.deinit();
         var reader = try sorted.reader();
@@ -513,7 +513,7 @@ pub const Duplicates = struct {
             const first = (try groups.next()).?;
             var size: u64 = 1;
             const listed = examples.items.len < max_examples;
-            if (listed and by_identifier) {
+            if (listed and label_by_identifier) {
                 label.clearRetainingCapacity();
                 try label.appendSlice(allocator, first.value[8..]);
             }
@@ -521,7 +521,7 @@ pub const Duplicates = struct {
             if (size < 2) continue;
             duplicates += size - 1;
             if (listed) {
-                const text = try allocator.dupe(u8, if (by_identifier) label.items else groups.key.items);
+                const text = try allocator.dupe(u8, if (label_by_identifier) label.items else groups.key.items);
                 errdefer allocator.free(text);
                 try examples.append(allocator, .{ .identifier = text, .records = size });
             }
@@ -593,9 +593,9 @@ fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: u
 test "[failure] - [overlap]: a part's peptides counted with any allocation failing free each folded key once" {
     const keys = "PEPTIDEKPEPTLDEKSAMPLERK";
     const entries = [_]Counter.Entry{
-        .{ .hash = 1, .key_start = 0, .key_len = 8, .state = PeptideState.init(.target, 0), .siblings = false },
-        .{ .hash = 1, .key_start = 8, .key_len = 8, .state = PeptideState.init(.decoy, 1), .siblings = false },
-        .{ .hash = 1, .key_start = 16, .key_len = 8, .state = PeptideState.init(.target, 2), .siblings = false },
+        .{ .hash = 1, .key_start = 0, .key_len = 8, .state = PeptideRoles.init(.target, 0), .siblings = false },
+        .{ .hash = 1, .key_start = 8, .key_len = 8, .state = PeptideRoles.init(.decoy, 1), .siblings = false },
+        .{ .hash = 1, .key_start = 16, .key_len = 8, .state = PeptideRoles.init(.target, 2), .siblings = false },
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(allocator: std.mem.Allocator, part: []const Counter.Entry, bytes: []const u8) !void {

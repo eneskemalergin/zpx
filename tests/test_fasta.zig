@@ -71,15 +71,15 @@ test "[unit] - [protein reader]: records and logged issues carry the reader's in
     try std.testing.expect((try lenient.next()) == null);
     try std.testing.expectEqual(@as(usize, 1), log.total());
     try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 3, .line = 2, .column = 2, .byte = '1' }, log.first[0]);
-    try std.testing.expectEqual(@as(?fasta.Location, null), lenient.failure());
+    try std.testing.expectEqual(@as(?fasta.Location, null), lenient.failedAt());
     try std.testing.expectEqual(@as(u32, 2), lenient.count());
 
     var strict_input = std.Io.Reader.fixed(">a\nA1K\n");
     var strict = fasta.Reader.init(std.testing.allocator, &strict_input, 3, .strict);
     defer strict.deinit();
-    try std.testing.expectEqual(@as(?fasta.Location, null), strict.failure());
+    try std.testing.expectEqual(@as(?fasta.Location, null), strict.failedAt());
     try std.testing.expectError(error.InvalidSequenceByte, strict.next());
-    try std.testing.expectEqual(fasta.Location{ .line = 2, .column = 2, .byte = '1' }, strict.failure().?);
+    try std.testing.expectEqual(fasta.Location{ .line = 2, .column = 2, .byte = '1' }, strict.failedAt().?);
     try std.testing.expectEqual(@as(u32, 0), strict.count());
 }
 
@@ -114,13 +114,13 @@ test "[edge] - [protein reader]: a byte-order mark at the start is skipped in bo
     var before = fasta.Reader.init(std.testing.allocator, &before_input, 0, .strict);
     defer before.deinit();
     try std.testing.expectError(error.SequenceBeforeHeader, before.next());
-    try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 2, .byte = null }, before.failure().?);
+    try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 2, .byte = null }, before.failedAt().?);
 
     var later_input = std.Io.Reader.fixed(">a\nK\n\xEF\xBB\xBFK\n");
     var later = fasta.Reader.init(std.testing.allocator, &later_input, 0, .strict);
     defer later.deinit();
     try std.testing.expectError(error.InvalidSequenceByte, later.next());
-    try std.testing.expectEqual(fasta.Location{ .line = 3, .column = 1, .byte = 0xEF }, later.failure().?);
+    try std.testing.expectEqual(fasta.Location{ .line = 3, .column = 1, .byte = 0xEF }, later.failedAt().?);
     try std.testing.expect(!later.byteOrderMark());
 }
 
@@ -136,7 +136,7 @@ test "[failure] - [protein reader]: a control byte in a description is refused s
         var strict = fasta.Reader.init(std.testing.allocator, &strict_input, 0, .strict);
         defer strict.deinit();
         try std.testing.expectError(error.InvalidDescriptionByte, strict.next());
-        try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 5, .byte = byte }, strict.failure().?);
+        try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 5, .byte = byte }, strict.failedAt().?);
 
         var log: fasta.IssueLog = .{};
         var lenient_input = std.Io.Reader.fixed(&text);
@@ -161,7 +161,7 @@ test "[failure] - [protein reader]: a control byte anywhere in a long descriptio
             var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
             defer reader.deinit();
             try std.testing.expectError(error.InvalidDescriptionByte, reader.next());
-            try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 4 + position, .byte = byte }, reader.failure().?);
+            try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 4 + position, .byte = byte }, reader.failedAt().?);
         }
     }
     for (text[3..83], 0..) |*slot, at| slot.* = if (at % 2 == 0) '\t' else 'x';
@@ -183,7 +183,7 @@ test "[failure] - [protein reader]: keeps byte locations across short reads and 
         try std.testing.expectEqualStrings("first", (try reader.next()).?.identifier);
         for (0..3) |_| {
             try std.testing.expectError(error.InvalidSequenceByte, reader.next());
-            try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 43, .byte = '*' }, reader.failure().?);
+            try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 43, .byte = '*' }, reader.failedAt().?);
         }
     }
 }
@@ -245,8 +245,8 @@ test "[property] - [protein reader]: random line layouts read like a direct pars
             defer reader.deinit();
             if (bad_line != std.math.maxInt(usize) and bad_column != 0) {
                 try std.testing.expectError(error.InvalidSequenceByte, reader.next());
-                try std.testing.expectEqual(bad_line + 2, reader.failure().?.line);
-                try std.testing.expectEqual(bad_column, reader.failure().?.column);
+                try std.testing.expectEqual(bad_line + 2, reader.failedAt().?.line);
+                try std.testing.expectEqual(bad_column, reader.failedAt().?.column);
                 continue;
             }
             const record = (try reader.next()).?;
@@ -409,7 +409,7 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
         }
         try std.testing.expect((try reader.next()) == null);
         try std.testing.expectEqual(issues.items.len, log.total());
-        try std.testing.expectEqual(@min(issues.items.len, fasta.IssueLog.capacity), log.len);
+        try std.testing.expectEqual(@min(issues.items.len, fasta.IssueLog.CAPACITY), log.len);
         try std.testing.expectEqualSlices(fasta.Issue, issues.items[0..log.len], log.first[0..log.len]);
     }
 }
@@ -622,8 +622,8 @@ fn readEverything(allocator: std.mem.Allocator, source: *std.Io.Reader, log: ?*f
         const record = reader.next() catch |err| switch (err) {
             error.SequenceBeforeHeader, error.EmptyIdentifier, error.InvalidIdentifierByte, error.InvalidDescriptionByte, error.InvalidSequenceByte => {
                 outcome.failure = err;
-                outcome.line = reader.failure().?.line;
-                outcome.column = reader.failure().?.column;
+                outcome.line = reader.failedAt().?.line;
+                outcome.column = reader.failedAt().?.column;
                 return outcome;
             },
             else => return err,

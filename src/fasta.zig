@@ -164,14 +164,14 @@ pub const Issue = struct {
 
 pub const IssueLog = struct {
     counts: std.enums.EnumArray(IssueKind, usize) = .initFill(0),
-    first: [capacity]Issue = undefined,
+    first: [CAPACITY]Issue = undefined,
     len: usize = 0,
 
-    pub const capacity = 100;
+    pub const CAPACITY = 100;
 
     fn add(self: *IssueLog, issue: Issue) void {
         self.counts.getPtr(issue.kind).* += 1;
-        if (self.len == capacity) return;
+        if (self.len == CAPACITY) return;
         self.first[self.len] = issue;
         self.len += 1;
     }
@@ -202,7 +202,7 @@ pub const Reader = struct {
     failed: ?Error = null,
     failed_header: ?Stopped = null,
     byte_order_mark: bool = false,
-    line_returns: bool = false,
+    uses_crlf: bool = false,
     line_letters: usize = 0,
     at: Location = .{},
     consumed: u64 = 0,
@@ -270,7 +270,7 @@ pub const Reader = struct {
 
         while (true) {
             if (self.have_record) while (true) {
-                if (self.line_returns) try self.letterLinesEnding(true) else try self.letterLinesEnding(false);
+                if (self.uses_crlf) try self.letterLinesEnding(true) else try self.letterLinesEnding(false);
                 if (self.line_letters == 0 or self.reader.end - self.reader.seek >= 2 * SIMD_CHUNK) break;
                 self.reader.fillMore() catch |err| switch (err) {
                     error.EndOfStream => break,
@@ -313,7 +313,7 @@ pub const Reader = struct {
                 const content = std.mem.trimStart(u8, line, " \t");
                 if (content.len == 0) continue;
                 self.at.column = line.len - content.len + 1;
-                if (self.log()) |issues| {
+                if (self.issueLog()) |issues| {
                     issues.add(.{ .kind = .sequence_before_header, .input = self.input, .line = self.at.line, .column = self.at.column, .byte = null });
                     continue;
                 }
@@ -328,13 +328,13 @@ pub const Reader = struct {
         return try self.currentRecord();
     }
 
-    pub fn failure(self: *const Reader) ?Location {
+    pub fn failedAt(self: *const Reader) ?Location {
         if (self.failed == null) return null;
         return self.at;
     }
 
     pub fn failureIn(self: *const Reader, path: []const u8, cause: ?anyerror) ?Failure {
-        const location = self.failure() orelse return null;
+        const location = self.failedAt() orelse return null;
         var found = location.failure(path, cause);
         if (self.failed.? == error.ReadFailed) found.position = null;
         if (self.stoppedRecord()) |record| {
@@ -371,7 +371,7 @@ pub const Reader = struct {
         return line[3..];
     }
 
-    fn log(self: *const Reader) ?*IssueLog {
+    fn issueLog(self: *const Reader) ?*IssueLog {
         return switch (self.mode) {
             .strict => null,
             .lenient => |issues| issues,
@@ -459,7 +459,7 @@ pub const Reader = struct {
         split.* = copySplitHeader(destination.allocatedSlice(), bytes, &invalid_offset) catch |err| {
             self.at.column = invalid_offset + 2;
             if (err != error.EmptyIdentifier) self.at.byte = bytes[invalid_offset];
-            const issues = self.log() orelse {
+            const issues = self.issueLog() orelse {
                 const named = std.mem.trimStart(u8, bytes, " \t");
                 const end = std.mem.indexOfAny(u8, named, " \t") orelse named.len;
                 self.failed_header = .{ .record = self.number + @intFromBool(self.have_record), .identifier = named[0..end] };
@@ -550,7 +550,7 @@ pub const Reader = struct {
             out = at;
             if (other != 0) {
                 stop = in + @ctz(other);
-                if (!crlf and window[stop.?] == '\r' and window[stop.? + 1] == '\n') self.line_returns = true;
+                if (!crlf and window[stop.?] == '\r' and window[stop.? + 1] == '\n') self.uses_crlf = true;
                 break;
             }
         }
@@ -588,7 +588,7 @@ pub const Reader = struct {
         for (trimmed[pos..], pos..) |byte, index| {
             const normalized = if (byte >= 'a' and byte <= 'z') byte - ('a' - 'A') else byte;
             if (normalized < 'A' or normalized > 'Z') {
-                if (self.log()) |issues| return self.finishLineLeniently(issues, trimmed, continued + first, index, start);
+                if (self.issueLog()) |issues| return self.finishLineLeniently(issues, trimmed, continued + first, index, start);
                 self.sequence.items.len = start;
                 self.at.column = continued + first + index + 1;
                 self.at.byte = byte;
@@ -614,9 +614,9 @@ pub const Reader = struct {
     }
 };
 
-pub fn writeRecord(writer: *std.Io.Writer, name_parts: []const []const u8, description: []const u8, sequence: []const u8) std.Io.Writer.Error!void {
+pub fn writeRecord(writer: *std.Io.Writer, identifier_parts: []const []const u8, description: []const u8, sequence: []const u8) std.Io.Writer.Error!void {
     try writer.writeByte('>');
-    for (name_parts) |part| try writer.writeAll(part);
+    for (identifier_parts) |part| try writer.writeAll(part);
     if (description.len > 0) {
         try writer.writeByte(' ');
         try writer.writeAll(description);

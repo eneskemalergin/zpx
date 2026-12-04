@@ -46,12 +46,12 @@ pub const Summary = struct {
     roles: std.enums.EnumArray(fasta.Role, RoleCounts) = .initFill(.{}),
     residues: [26]u64 = @splat(0),
     records_with: [RARE_LETTERS.len]u64 = @splat(0),
-    malformed: u64 = 0,
+    issues: u64 = 0,
     duplicates: overlap.DuplicateCounts = .{},
     peptides: ?overlap.Peptides = null,
 
     pub fn valid(self: *const Summary) bool {
-        return self.malformed == 0;
+        return self.issues == 0;
     }
 };
 
@@ -161,7 +161,7 @@ const Checker = struct {
     fn finish(self: *Checker, input_counts: []const InputCounts) !Report {
         var report = Report{ .checker = self, .inputs = input_counts, .duplicates = try self.duplicates.finish(MAX_EXAMPLES) };
         errdefer report.deinit(self.allocator);
-        self.summary.malformed = self.issues.total();
+        self.summary.issues = self.issues.total();
         self.summary.duplicates = .{ .identifiers = report.duplicates.identifiers, .sequences = report.duplicates.sequences };
         if (self.analysis) |analysis| self.summary.peptides = try analysis.finish();
         return report;
@@ -203,12 +203,12 @@ const Hashed = struct {
     }
 
     fn add(self: *Hashed, record: fasta.Record, sequence: []const u8) (spill.Error || error{OffsetTooLarge})!void {
-        const at = try place(record.input, record.offset);
-        try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_IDENTIFIER, record.identifier), .value = at });
-        try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_SEQUENCE, sequence), .value = at });
+        const location = try locationOf(record.input, record.offset);
+        try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_IDENTIFIER, record.identifier), .value = location });
+        try self.pairs.add(.{ .key = key(overlap.Duplicates.KIND_SEQUENCE, sequence), .value = location });
     }
 
-    fn place(input: u16, offset: u64) error{OffsetTooLarge}!u64 {
+    fn locationOf(input: u16, offset: u64) error{OffsetTooLarge}!u64 {
         if (offset >> 48 != 0) return error.OffsetTooLarge;
         return @as(u64, input) << 48 | offset;
     }
@@ -283,14 +283,13 @@ fn confirmCandidates(
     checker: *Checker,
     candidates: *spill.PairSorter,
     copy: ?*const spill.Log,
+    buffer: []u8,
     failure: *Failure,
 ) !void {
     var reader = try candidates.finish();
     defer reader.deinit();
     var next = try reader.next();
     if (next == null) return;
-    const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
-    defer allocator.free(buffer);
     var quiet: fasta.IssueLog = .{};
     var open_input: ?u16 = null;
     var source: Source = .{};
@@ -300,9 +299,9 @@ fn confirmCandidates(
         source.close(io);
     };
     while (next) |candidate| {
-        const at = candidate.key;
-        const input: u16 = @intCast(at >> 48);
-        const offset = at & ((1 << 48) - 1);
+        const location = candidate.key;
+        const input: u16 = @intCast(location >> 48);
+        const offset = location & ((1 << 48) - 1);
         if (open_input != input) {
             if (open_input != null) {
                 records.deinit();
@@ -314,31 +313,31 @@ fn confirmCandidates(
             open_input = input;
         }
         if (offset != records.nextOffset()) {
-            source.seekTo(offset) catch |err| return if (err == error.InputChangedDuringCheck) changed(job_inputs, input, failure) else err;
+            source.seekTo(offset) catch |err| return if (err == error.InputChangedDuringCheck) inputChanged(job_inputs, input, failure) else err;
             records.restart(0, offset);
         }
         const record = while (true) {
             const found = (records.next() catch |err| {
                 if (records.failureIn(job_inputs.items()[input].path, source.cause())) |found| failure.* = .{ .path = found.path, .byte = found.byte, .cause = found.cause };
                 return err;
-            }) orelse return changed(job_inputs, input, failure);
+            }) orelse return inputChanged(job_inputs, input, failure);
             if (found.offset == offset) break found;
-            if (found.offset > offset) return changed(job_inputs, input, failure);
+            if (found.offset > offset) return inputChanged(job_inputs, input, failure);
         };
         var kinds: u8 = 0;
         while (next) |same| {
-            if (same.key != at) break;
+            if (same.key != location) break;
             const kind = Hashed.kindOf(same.value);
             const bytes = if (kind == overlap.Duplicates.KIND_IDENTIFIER) record.identifier else record.sequence;
-            if (Hashed.key(kind, bytes) != same.value) return changed(job_inputs, input, failure);
+            if (Hashed.key(kind, bytes) != same.value) return inputChanged(job_inputs, input, failure);
             kinds |= kind;
             next = try reader.next();
         }
-        try checker.duplicates.addAt(at, kinds, record.identifier, record.sequence);
+        try checker.duplicates.addAt(location, kinds, record.identifier, record.sequence);
     }
 }
 
-fn changed(job_inputs: *const streams.Inputs, input: u16, failure: *Failure) error{InputChangedDuringCheck} {
+fn inputChanged(job_inputs: *const streams.Inputs, input: u16, failure: *Failure) error{InputChangedDuringCheck} {
     failure.* = .{ .path = job_inputs.items()[input].path };
     return error.InputChangedDuringCheck;
 }
@@ -355,7 +354,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *
 pub const SettingsError = error{ RepeatedStandardInput, InvalidTag };
 
 pub fn validate(job_inputs: *const streams.Inputs, extra_tags: []const []const u8, decoy_tag: ?[]const u8, failure: *Failure) SettingsError!void {
-    if (job_inputs.standardInputs() > 1) return error.RepeatedStandardInput;
+    if (job_inputs.standardInputCount() > 1) return error.RepeatedStandardInput;
     if (decoy_tag) |tag| decoy.checkTag(tag) catch |err| {
         failure.value = tag;
         return err;
@@ -398,7 +397,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
         var candidates = spill.PairSorter.init(allocator, scratch);
         defer candidates.deinit();
         try checker.hashed.collect(&candidates);
-        try confirmCandidates(allocator, io, job_inputs, &checker, &candidates, copied, failure);
+        try confirmCandidates(allocator, io, job_inputs, &checker, &candidates, copied, buffer, failure);
     }
     var report = try checker.finish(counts[0..job_inputs.len]);
     defer report.deinit(allocator);
@@ -420,7 +419,7 @@ fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Erro
     const checker = report.checker;
     const summary = &checker.summary;
     const MalformedIssue = struct { input: []const u8, line: usize, column: usize, kind: []const u8, byte: ?u8 };
-    var first: [fasta.IssueLog.capacity]MalformedIssue = undefined;
+    var first: [fasta.IssueLog.CAPACITY]MalformedIssue = undefined;
     for (checker.issues.first[0..checker.issues.len], 0..) |issue, index| first[index] = .{
         .input = report.inputs[issue.input].path,
         .line = issue.line,
@@ -546,7 +545,8 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     var candidates = spill.PairSorter.init(allocator, &spill_area);
     defer candidates.deinit();
     try checker.hashed.collect(&candidates);
-    try std.testing.expectError(error.InputChangedDuringCheck, confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, null, &failure));
+    var read_buffer: [SECOND_READ_BYTES]u8 = undefined;
+    try std.testing.expectError(error.InputChangedDuringCheck, confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, null, &read_buffer, &failure));
 }
 
 test "[property] - [check]: standard input's copy reads twice like a path, counting the duplicates a naive recount finds" {
@@ -599,7 +599,8 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
         defer candidates.deinit();
         try checker.hashed.collect(&candidates);
         var failure: Failure = .{};
-        try confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copy, &failure);
+        var read_buffer: [SECOND_READ_BYTES]u8 = undefined;
+        try confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copy, &read_buffer, &failure);
         var report = try checker.finish(&.{.{ .path = "-", .role = .target }});
         defer report.deinit(allocator);
         try std.testing.expectEqual(naiveDuplicates(names.items), checker.summary.duplicates.identifiers);

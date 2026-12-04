@@ -109,7 +109,7 @@ fn buildWith(allocator: std.mem.Allocator, memory: std.mem.Allocator, settings: 
         try std.testing.expectEqual(null, try each.next());
         try rows.append(allocator, .{
             .id = entry.id,
-            .role = entry.role,
+            .role = entry.side,
             .text = text.written(),
             .residues = try allocator.dupe(u8, entry.residues),
             .mass = entry.mass,
@@ -344,7 +344,7 @@ fn expectMatchesOracle(allocator: std.mem.Allocator, settings: *const Definition
     try std.testing.expectEqual(expected.entries.count(), rows.len);
     try std.testing.expectEqual(expected.forms, built.counts.peptidoforms);
     try std.testing.expectEqual(expected.collisions, built.counts.collisions);
-    const table = try settings.modifications.residues();
+    const table = try settings.modifications.residueMasses();
     var previous: ?struct { base: u64, role: Side, residues: []const u8, placement: mods.Placement } = null;
     for (rows, 0..) |row, index| {
         try std.testing.expectEqual(@as(u64, index), row.id);
@@ -567,7 +567,7 @@ fn expectPeptidesMatchOracle(allocator: std.mem.Allocator, settings: *const Defi
         try expected.append(allocator, peptide);
         if (peptide.role == .target) try targets.put(allocator, try fold(allocator, peptide.residues, policy), {});
     }
-    const table = try settings.modifications.residues();
+    const table = try settings.modifications.residueMasses();
     for ([_]Place{ .disk, .memory }) |place| {
         const found = try peptideRows(allocator, settings, inputs, place);
         try std.testing.expectEqual(expected.items.len, found.rows.len);
@@ -648,7 +648,7 @@ fn spaceFile(allocator: std.mem.Allocator, settings: *const Definition, inputs: 
         var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
         defer reader.deinit();
         try built.add(&reader, input.role);
-        var content: streams.Digest = .{};
+        var content: streams.ContentHash = .{};
         content.update(input.text);
         try file.input(input.role, content);
     }
@@ -785,7 +785,7 @@ fn expectFileMatchesOracle(allocator: std.mem.Allocator, settings: *const Defini
     const proteins = try proteinsOf(allocator, inputs);
     const plain = try plainSpace(allocator, settings, declarations, proteins);
     const policy = settings.identity orelse space.DEFAULT_IDENTITY;
-    const table = try settings.modifications.residues();
+    const table = try settings.modifications.residueMasses();
     var targets: std.StringHashMapUnmanaged(void) = .empty;
     var rows: std.ArrayList(PlainPeptide) = .empty;
     for (plain.peptides.values()) |peptide| {
@@ -1221,7 +1221,7 @@ test "[property] - [space file]: the table and the count line rendered from the 
             try std.testing.expectEqual(id, entry.id);
             var rank: u32 = 0;
             if (previous) |seen| {
-                if (seen.row == entry.row and seen.role == entry.role and std.mem.eql(u8, seen.residues, entry.residues)) rank = seen.rank + 1;
+                if (seen.row == entry.row and seen.side == entry.side and std.mem.eql(u8, seen.residues, entry.residues)) rank = seen.rank + 1;
             }
             try std.testing.expectEqual(rank, entry.rank);
             previous = entry;
@@ -1239,7 +1239,7 @@ test "[property] - [space file]: the table and the count line rendered from the 
                 while (at < table_entries.items.len and table_entries.items[at].row != row) at += 1;
                 const want = if (at < table_entries.items.len) table_entries.items[at] else return error.TestUnexpectedResult;
                 at += 1;
-                try std.testing.expectEqual(want.role, entry.role);
+                try std.testing.expectEqual(want.side, entry.side);
                 try std.testing.expectEqualStrings(want.residues, entry.residues);
                 try std.testing.expectEqual(std.math.Order.eq, mods.Placement.order(&want.placement, &entry.placement));
                 try std.testing.expectEqual(want.mass, entry.mass);
@@ -1296,10 +1296,10 @@ fn expectPeptidoformsInMassOrder(allocator: std.mem.Allocator, reader: *space.Fi
             return !a.generated and b.generated;
         }
     };
-    const generated = reader.decoys != .none;
+    const generated = reader.decoy_method != .none;
     const expected = try allocator.alloc(Keyed, table_entries.len);
     for (table_entries, expected) |entry, *keyed| {
-        const is_generated = generated and entry.role == .decoy;
+        const is_generated = generated and entry.side == .decoy;
         const target_rank = if (is_generated) table_entries[@intCast(entry.pair orelse return error.TestUnexpectedResult)].rank else entry.rank;
         keyed.* = .{ .entry = entry, .rank = target_rank, .generated = is_generated };
     }
@@ -1347,7 +1347,7 @@ fn expectPeptidoformsInMassOrder(allocator: std.mem.Allocator, reader: *space.Fi
             try std.testing.expectEqual(want.entry.row, got.row);
             try std.testing.expectEqual(want.rank, got.rank);
             try std.testing.expectEqual(want.generated, got.decoy);
-            try std.testing.expectEqual(want.entry.role, got.role);
+            try std.testing.expectEqual(want.entry.side, got.side);
             try std.testing.expectEqualStrings(want.entry.residues, got.residues);
             try std.testing.expectEqual(std.math.Order.eq, mods.Placement.order(&want.entry.placement, &got.placement));
             try std.testing.expectEqual(want.entry.mass, got.mass);
@@ -1360,11 +1360,11 @@ fn expectPeptidoformsInMassOrder(allocator: std.mem.Allocator, reader: *space.Fi
             try std.testing.expectEqualStrings(residues, resolved.residues);
             try std.testing.expectEqual(std.math.Order.eq, mods.Placement.order(&kept.placement, &resolved.placement));
             try std.testing.expectEqual(kept.mass, resolved.mass);
-            try std.testing.expectEqual(kept.role, resolved.role);
+            try std.testing.expectEqual(kept.side, resolved.side);
             try std.testing.expectEqual(kept.collision, resolved.collision);
             try std.testing.expectEqual(kept.key(), resolved.key());
             const partner = try keys.get(kept.key().pair());
-            if (generated and !(kept.role == .decoy and !kept.decoy)) {
+            if (generated and !(kept.side == .decoy and !kept.decoy)) {
                 const found = partner orelse return error.TestUnexpectedResult;
                 try std.testing.expectEqual(kept.key().pair(), found.key());
                 try std.testing.expectEqual(kept.mass, found.mass);

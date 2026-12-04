@@ -114,11 +114,11 @@ pub fn exitStatus(fault: Fault) u8 {
     };
 }
 
-pub const Description = struct { code: Code, text: []const u8 };
+pub const Description = struct { code: Code, template: []const u8 };
 
 pub fn describe(err: anyerror) ?Description {
     inline for (ROWS) |row| {
-        if (err == row[0]) return .{ .code = row[1], .text = row[2] };
+        if (err == row[0]) return .{ .code = row[1], .template = row[2] };
     }
     return null;
 }
@@ -240,13 +240,13 @@ pub const Text = struct {
     bytes: [CAPACITY]u8 = undefined,
     len: u8 = 0,
     truncated: bool = false,
-    full: u32 = 0,
+    full_len: u32 = 0,
 
     const CAPACITY = 128;
 
     pub fn init(given: []const u8) Text {
         const len = @min(given.len, CAPACITY);
-        var result: Text = .{ .len = @intCast(len), .truncated = given.len > CAPACITY, .full = std.math.cast(u32, given.len) orelse std.math.maxInt(u32) };
+        var result: Text = .{ .len = @intCast(len), .truncated = given.len > CAPACITY, .full_len = std.math.cast(u32, given.len) orelse std.math.maxInt(u32) };
         @memcpy(result.bytes[0..len], given[0..len]);
         return result;
     }
@@ -276,7 +276,7 @@ pub const Failure = struct {
         try writer.writeAll("zpx: ");
         if (try self.writeWhere(fault, writer)) try writer.writeAll(": ");
         try writer.print("{s} error: ", .{@tagName(fault)});
-        try self.writeWhat(described.text, writer);
+        try self.writeWhat(described.template, writer);
         try writer.print(" [{s}]\n", .{@tagName(described.code)});
         if (hint(described.code)) |text| try writer.print("  hint: {s}\n", .{text});
     }
@@ -337,9 +337,9 @@ pub const Failure = struct {
             while (cut > 0 and cut < identifier.len and identifier.bytes[cut] & 0xc0 == 0x80) cut -= 1;
             const shown = identifier.slice()[0..cut];
             try writeEscaped(shown, writer);
-            if (identifier.full > shown.len) {
+            if (identifier.full_len > shown.len) {
                 try writer.writeAll("...; ");
-                try writeCount(identifier.full, writer);
+                try writeCount(identifier.full_len, writer);
                 try writer.writeAll(" bytes");
             }
             return writer.writeByte(')');
@@ -400,9 +400,9 @@ fn hint(code: Code) ?[]const u8 {
     };
 }
 
-const Kind = enum { path, value };
+const Quoting = enum { path, value };
 
-fn needsQuotes(text: []const u8, kind: Kind) bool {
+fn needsQuotes(text: []const u8, kind: Quoting) bool {
     if (text.len == 0 or !std.unicode.utf8ValidateSlice(text)) return true;
     for (text) |byte| {
         if (byte <= ' ' or byte == 0x7f or byte == '"' or byte == '\\' or (byte == ':' and kind == .path)) return true;
@@ -410,7 +410,7 @@ fn needsQuotes(text: []const u8, kind: Kind) bool {
     return false;
 }
 
-fn writeQuoted(text: []const u8, kind: Kind, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+fn writeQuoted(text: []const u8, kind: Quoting, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     if (!needsQuotes(text, kind)) return writer.writeAll(text);
     try writer.writeByte('"');
     try writeEscaped(text, writer);
@@ -480,10 +480,10 @@ pub const Suggestion = struct {
     }
 
     fn editDistance(a: []const u8, b: []const u8, bound: usize) ?usize {
-        if (b.len >= ROW or a.len >= ROW) return null;
+        if (b.len >= MAX_NAME_BYTES or a.len >= MAX_NAME_BYTES) return null;
         if ((if (a.len > b.len) a.len - b.len else b.len - a.len) > bound) return null;
-        var previous: [ROW]usize = undefined;
-        var current: [ROW]usize = undefined;
+        var previous: [MAX_NAME_BYTES]usize = undefined;
+        var current: [MAX_NAME_BYTES]usize = undefined;
         for (0..b.len + 1) |column| previous[column] = column;
         for (a, 1..) |from, row| {
             current[0] = row;
@@ -499,7 +499,7 @@ pub const Suggestion = struct {
         return if (previous[b.len] <= bound) previous[b.len] else null;
     }
 
-    const ROW = 64;
+    const MAX_NAME_BYTES = 64;
 };
 
 // --- Tests ---

@@ -30,14 +30,14 @@ pub const Span = struct {
     missed: usize,
 };
 
-const WindowCursor = WindowCursorOf(false);
+const FullCursor = FullCursorOf(false);
 
-const InitiatorWindowCursor = WindowCursorOf(true);
+const InitiatorFullCursor = FullCursorOf(true);
 
-fn countBoundaryWindows(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool) u64 {
+fn countFullSpans(boundaries: []const usize, missed: usize, min_len: usize, max_len: usize, initiator_start: bool) u64 {
     std.debug.assert(boundaries.len >= 2);
     const segments = boundaries.len - 1;
-    var count = countWindowsByWidth(boundaries, missed +| 1, min_len, max_len);
+    var count = countFullByWidth(boundaries, missed +| 1, min_len, max_len);
     if (initiatorAdds(initiator_start, boundaries[segments], boundaries[1])) {
         for (boundaries[1 .. 1 + @min(missed +| 1, segments)]) |end| {
             count += @intFromBool(end - 1 -% min_len <= max_len - min_len);
@@ -50,7 +50,7 @@ fn initiatorAdds(initiator_start: bool, sequence_len: usize, first_site: ?usize)
     return initiator_start and sequence_len >= 2 and first_site != 1;
 }
 
-fn WindowCursorOf(comptime with_initiator: bool) type {
+fn FullCursorOf(comptime with_initiator: bool) type {
     return struct {
         const Self = @This();
 
@@ -139,7 +139,7 @@ fn WindowCursorOf(comptime with_initiator: bool) type {
     };
 }
 
-noinline fn countWindowsByWidth(boundaries: []const usize, widths: usize, min_len: usize, max_len: usize) u64 {
+noinline fn countFullByWidth(boundaries: []const usize, widths: usize, min_len: usize, max_len: usize) u64 {
     const segments = boundaries.len - 1;
     const spread = max_len - min_len;
     var count: u64 = 0;
@@ -989,18 +989,18 @@ pub const Spans = struct {
         return self.boundaries[self.boundaries.len - 1];
     }
 
-    fn fullWindows(self: *const Spans) bool {
+    fn fullSpecificity(self: *const Spans) bool {
         return self.options.specificity == .full;
     }
 
     pub fn count(self: *const Spans) u64 {
         if (self.sequenceLen() == 0) return 0;
-        const set = self.options;
+        const options = self.options;
         if (self.options.mass) |bounds| {
-            if (self.fullWindows()) return countMassWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start, bounds);
+            if (self.fullSpecificity()) return countMassWindows(self.boundaries, options.missed, options.min_len, options.max_len, options.initiator_start, bounds);
             return countMassSpans(self.boundaries, self.options);
         }
-        if (self.fullWindows()) return countBoundaryWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start);
+        if (self.fullSpecificity()) return countFullSpans(self.boundaries, options.missed, options.min_len, options.max_len, options.initiator_start);
         return countSpans(self.sites(), self.sequenceLen(), self.options);
     }
 
@@ -1014,27 +1014,27 @@ pub const Spans = struct {
         known_options.mass = any_mass;
         var all_options = self.options;
         all_options.mass = null;
-        const set = self.options;
-        if (self.fullWindows()) {
-            const all = countBoundaryWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start);
-            return all - countMassWindows(self.boundaries, set.missed, set.min_len, set.max_len, self.options.initiator_start, any_mass);
+        const options = self.options;
+        if (self.fullSpecificity()) {
+            const all = countFullSpans(self.boundaries, options.missed, options.min_len, options.max_len, options.initiator_start);
+            return all - countMassWindows(self.boundaries, options.missed, options.min_len, options.max_len, options.initiator_start, any_mass);
         }
         const all = countSpans(self.sites(), self.sequenceLen(), all_options);
         return all - countMassSpans(self.boundaries, known_options);
     }
 
-    fn windowCursor(self: *const Spans) WindowCursor {
-        std.debug.assert(self.fullWindows() and self.options.mass == null and !self.options.initiator_start);
-        return WindowCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
+    fn fullCursor(self: *const Spans) FullCursor {
+        std.debug.assert(self.fullSpecificity() and self.options.mass == null and !self.options.initiator_start);
+        return FullCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
     }
 
-    fn initiatorWindowCursor(self: *const Spans) InitiatorWindowCursor {
-        std.debug.assert(self.fullWindows() and self.options.mass == null and self.options.initiator_start);
-        return InitiatorWindowCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
+    fn initiatorFullCursor(self: *const Spans) InitiatorFullCursor {
+        std.debug.assert(self.fullSpecificity() and self.options.mass == null and self.options.initiator_start);
+        return InitiatorFullCursor.init(self.sites(), self.sequenceLen(), self.options.missed, self.options.min_len, self.options.max_len);
     }
 
     fn massWindowCursor(self: *const Spans) MassWindowCursor {
-        std.debug.assert(self.fullWindows() and self.options.mass != null);
+        std.debug.assert(self.fullSpecificity() and self.options.mass != null);
         return MassWindowCursor.init(self.boundaries, self.options.missed, self.options.min_len, self.options.max_len, self.options.initiator_start, self.options.mass.?);
     }
 
@@ -1048,11 +1048,11 @@ pub const Spans = struct {
 
     pub fn cursor(self: *const Spans) Cursor {
         if (self.options.mass != null) {
-            return if (self.fullWindows()) .{ .mass_windows = self.massWindowCursor() } else .{ .mass_spans = self.massSpanCursor() };
+            return if (self.fullSpecificity()) .{ .mass_windows = self.massWindowCursor() } else .{ .mass_spans = self.massSpanCursor() };
         }
         if (self.sequenceLen() == 0) return .{ .spans = SpanCursor.init(&.{}, 0, self.options) };
-        if (!self.fullWindows()) return .{ .spans = self.spanCursor() };
-        return if (self.options.initiator_start) .{ .initiator_windows = self.initiatorWindowCursor() } else .{ .windows = self.windowCursor() };
+        if (!self.fullSpecificity()) return .{ .spans = self.spanCursor() };
+        return if (self.options.initiator_start) .{ .initiator_full = self.initiatorFullCursor() } else .{ .full = self.fullCursor() };
     }
 
     pub inline fn forEach(self: *const Spans, visitor: anytype) !void {
@@ -1086,8 +1086,8 @@ pub const Spans = struct {
 };
 
 pub const Cursor = union(enum) {
-    windows: WindowCursor,
-    initiator_windows: InitiatorWindowCursor,
+    full: FullCursor,
+    initiator_full: InitiatorFullCursor,
     spans: SpanCursor,
     mass_windows: MassWindowCursor,
     mass_spans: MassSpanCursor,
@@ -1266,9 +1266,9 @@ noinline fn countRecordForms(counter: *mods.Counter, cursor: anytype, after_init
             .protein_c = span.end == len,
         });
         counts.occurrences += 1;
-        forms = std.math.add(u64, forms, found.forms) catch return error.CounterOverflow;
+        forms = std.math.add(u64, forms, found.peptidoforms) catch return error.CounterOverflow;
         counts.modifiable += @intFromBool(found.modifiable);
-        counts.most_forms = @max(counts.most_forms, found.forms);
+        counts.most_forms = @max(counts.most_forms, found.peptidoforms);
     }
     return forms;
 }
@@ -1287,8 +1287,6 @@ const FormWriter = struct {
     rows: u64 = 0,
     head_buffer: [256]u8 = undefined,
     head_len: usize = 0,
-
-    const header = "record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n";
 
     fn beginRecord(self: *FormWriter, record: fasta.Record) !void {
         try tsv.checkField(record.identifier);
@@ -1337,7 +1335,7 @@ const FormWriter = struct {
         if (!self.write) return;
         if (!self.wrote_header) {
             @branchHint(.unlikely);
-            try writeTableHead(self.writer, self.set, header);
+            try writeTableHead(self.writer, self.set, FORMS_HEADER);
             self.wrote_header = true;
         }
         if (self.fillHead()) {
@@ -1367,6 +1365,7 @@ pub fn addCounter(target: *u64, amount: u64) error{CounterOverflow}!void {
 }
 
 const TSV_HEADER = "record\tidentifier\tstart\tend\tmissed\tpeptide\n";
+const FORMS_HEADER = "record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n";
 
 noinline fn writeTableHead(writer: *std.Io.Writer, set: *const Definition, header: []const u8) std.Io.Writer.Error!void {
     try definition.writeLine(set, writer);
@@ -1397,8 +1396,8 @@ const Emitter = struct {
     fn writeRows(self: *Emitter, comptime format: Format, record: fasta.Record, cursor: anytype) !void {
         var rows: u64 = 0;
         const Step = @TypeOf(cursor.*);
-        while (@call(.always_inline, Step.next, .{cursor})) |window| {
-            const peptide = record.sequence[window.start..window.end];
+        while (@call(.always_inline, Step.next, .{cursor})) |span| {
+            const peptide = record.sequence[span.start..span.end];
             switch (format) {
                 .tsv => {
                     if (!self.wrote_header) {
@@ -1407,7 +1406,7 @@ const Emitter = struct {
                         self.wrote_header = true;
                     }
                     const head = .{ self.ordinal.slice(), record.identifier, "\t" };
-                    try tsv.writeRow(self.writer, 3, head, 3, .{ window.start, window.end, window.missed }, peptide);
+                    try tsv.writeRow(self.writer, 3, head, 3, .{ span.start, span.end, span.missed }, peptide);
                 },
                 .fasta => try tsv.writeRow(self.writer, 3, .{ ">", record.identifier, "\n" }, 0, .{}, peptide),
                 .count, .forms => comptime unreachable,
@@ -1463,7 +1462,7 @@ fn expectSameSpans(want: anytype, got: anytype) !void {
     try std.testing.expect(fast.next() == null);
 }
 
-test "[property] - [spans]: the window cursors and counters give the plain path's spans and count for every short site layout" {
+test "[property] - [spans]: the full cursors and counters give the plain path's spans and count for every short site layout" {
     var boundaries: [10]usize = undefined;
     for (0..9) |length| {
         for (0..@as(usize, 1) << @intCast(length -| 1)) |layout| {
@@ -1482,9 +1481,9 @@ test "[property] - [spans]: the window cursors and counters give the plain path'
                 const full = SpanOptions{ .specificity = .full, .missed = missed, .min_len = min_len, .max_len = max_len, .initiator_start = initiator };
                 const plain = SpanCursor.init(sites, length, full);
                 if (initiator) {
-                    try expectSameSpans(plain, InitiatorWindowCursor.init(sites, length, missed, min_len, max_len));
-                } else try expectSameSpans(plain, WindowCursor.init(sites, length, missed, min_len, max_len));
-                try std.testing.expectEqual(countBoundedSpans(sites, length, full), countBoundaryWindows(protein, missed, min_len, max_len, initiator));
+                    try expectSameSpans(plain, InitiatorFullCursor.init(sites, length, missed, min_len, max_len));
+                } else try expectSameSpans(plain, FullCursor.init(sites, length, missed, min_len, max_len));
+                try std.testing.expectEqual(countBoundedSpans(sites, length, full), countFullSpans(protein, missed, min_len, max_len, initiator));
                 var every = full;
                 every.specificity = .none;
                 try std.testing.expectEqual(countBoundedSpans(sites, length, every), countEverySpan(length, min_len, max_len));
@@ -1552,7 +1551,7 @@ test "[property] - [mass spans]: the mass window paths and run cursors give the 
     }
 }
 
-test "[edge] - [spans]: the window cursor and counter keep spans at the protein limit" {
+test "[edge] - [spans]: the full cursor and counter keep spans at the protein limit" {
     const limit = MAX_RESIDUES;
     const sites = [_]usize{ limit - 3, limit - 1 };
     const cases = [_]struct { min: usize, max: usize, expected: []const Span }{
@@ -1561,9 +1560,9 @@ test "[edge] - [spans]: the window cursor and counter keep spans at the protein 
         .{ .min = limit - 2, .max = limit - 1, .expected = &.{.{ .start = 0, .end = limit - 1, .missed = 1 }} },
     };
     for (cases) |case| {
-        var cursor = WindowCursor.init(&sites, limit, limit, case.min, case.max);
+        var cursor = FullCursor.init(&sites, limit, limit, case.min, case.max);
         for (case.expected) |expected| try std.testing.expectEqual(expected, cursor.next() orelse return error.MissingSpan);
         try std.testing.expect(cursor.next() == null);
-        try std.testing.expectEqual(case.expected.len, countBoundaryWindows(&.{ 0, sites[0], sites[1], limit }, limit, case.min, case.max, false));
+        try std.testing.expectEqual(case.expected.len, countFullSpans(&.{ 0, sites[0], sites[1], limit }, limit, case.min, case.max, false));
     }
 }

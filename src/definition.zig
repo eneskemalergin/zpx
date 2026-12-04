@@ -9,8 +9,9 @@
 //! - Document diagnostics: for the JSON documents zpx reads, rule files and definition files,
 //!   where a document was refused and why: the field path, at most 128 bytes; the one-based
 //!   position, from the scanner for a syntax error and, for a field error, from a second scan of
-//!   the bytes along the path to its key, made only when the document fails (`locate`), and null
-//!   when a field has no key in the document; the scanner's error; and a static message.
+//!   the bytes along the path to its key, made only when the document fails (`locate`, whose
+//!   allocations are never freed one by one, so it takes the document's arena), and null when a
+//!   field has no key in the document; the scanner's error; and a static message.
 
 const std = @import("std");
 
@@ -41,10 +42,10 @@ pub const Length = struct {
 
 pub const Decoys = struct {
     method: Method = .@"enzyme-reverse",
-    collisions: Collisions = .flag,
+    collisions: CollisionPolicy = .flag,
 
     pub const Method = enum { @"enzyme-reverse", @"both-ends-reverse", none };
-    pub const Collisions = enum { flag };
+    pub const CollisionPolicy = enum { flag };
 };
 
 pub const Definition = struct {
@@ -212,10 +213,10 @@ pub fn init(fields: Fields, fault: ?*Fault) Error!Definition {
         error.LimitWithoutVariable => refuse(fault, err, null, "max_variable", "requires variable modifications", null),
         error.VariableWithoutLimit => refuse(fault, err, null, "max_variable", "required with variable modifications", null),
         error.InvalidVariableLimit => refuse(fault, err, null, "max_variable", "expected 0 to 5", null),
-        error.ResidueWithoutMass => refuse(fault, err, null, "fixed", "leaves a residue weighing zero or less", given(fields, plan.residueWithoutMass())),
-        error.OutsideUnimodSites => refuse(fault, err, null, "strict_sites", "a modification is declared outside its Unimod sites", given(fields, plan.outsideUnimodSites())),
+        error.ResidueWithoutMass => refuse(fault, err, null, "fixed", "leaves a residue weighing zero or less", declaredText(fields, plan.residueWithoutMass())),
+        error.OutsideUnimodSites => refuse(fault, err, null, "strict_sites", "a modification is declared outside its Unimod sites", declaredText(fields, plan.outsideUnimodSites())),
     };
-    result.residue_masses = try plan.residues();
+    result.residue_masses = try plan.residueMasses();
     if (fields.decoys != null or fields.identity != null) {
         result.admits(fields.decoys orelse .{ .method = .none }, fields.identity orelse .exact) catch |err| return switch (err) {
             error.RuleWithoutCleavageSide => refuse(fault, err, "decoys", "method", "needs a rule whose cleavage residues sit on one side", null),
@@ -231,7 +232,7 @@ fn refuse(fault: ?*Fault, err: Error, parent: ?[]const u8, key: []const u8, mess
     return err;
 }
 
-fn given(fields: Fields, text: ?[]const u8) ?[]const u8 {
+fn declaredText(fields: Fields, text: ?[]const u8) ?[]const u8 {
     const wanted = text orelse return null;
     for (fields.modifications) |declaration| {
         if (std.mem.eql(u8, declaration.text, wanted)) return declaration.text;
@@ -281,12 +282,12 @@ fn fromValue(
     const schema = object.get("schema") orelse return invalid(diagnostic, "schema", "required field");
     const expected = "expected zpx.definition.v3 or zpx.definition.v2";
     if (schema != .string) return invalid(diagnostic, "schema", expected);
-    const current = std.mem.eql(u8, schema.string, SCHEMA);
-    if (!current and !std.mem.eql(u8, schema.string, SCHEMA_V2)) {
+    const current_schema = std.mem.eql(u8, schema.string, SCHEMA);
+    if (!current_schema and !std.mem.eql(u8, schema.string, SCHEMA_V2)) {
         const retired = std.mem.eql(u8, schema.string, "zpx.definition.v1");
         return invalid(diagnostic, "schema", if (retired) "zpx.definition.v1 is not read; write zpx.definition.v3" else expected);
     }
-    try rejectUnknownKeys(&object, if (current) KEYS[0..] else KEYS_V2[0..], null, diagnostic);
+    try rejectUnknownKeys(&object, if (current_schema) KEYS[0..] else KEYS_V2[0..], null, diagnostic);
 
     const rule_value = object.get("rule") orelse return invalid(diagnostic, "rule", "required field");
     var owned_rule: ?rules.OwnedRule = null;
@@ -305,7 +306,7 @@ fn fromValue(
     var fields: Fields = .{ .rule = profile };
 
     if (object.get("specificity")) |field| fields.specificity = try choice(digest.Specificity, field, null, "specificity", "expected full, semi, or none", diagnostic);
-    if (stated(&object, "missed", current)) |field| fields.missed = try unsigned(field, null, "missed", 0, diagnostic);
+    if (stated(&object, "missed", current_schema)) |field| fields.missed = try unsigned(field, null, "missed", 0, diagnostic);
     if (object.get("length")) |field| {
         const length = switch (field) {
             .object => |length| length,
@@ -325,7 +326,7 @@ fn fromValue(
         fields.initiator_met = field.bool;
     }
     if (object.get("ambiguity")) |field| fields.ambiguity = try choice(Ambiguity, field, null, "ambiguity", "expected skip or reject", diagnostic);
-    if (stated(&object, "mass", current)) |field| {
+    if (stated(&object, "mass", current_schema)) |field| {
         const bounds = switch (field) {
             .object => |bounds| bounds,
             else => return invalid(diagnostic, "mass", "expected an object"),
@@ -339,19 +340,19 @@ fn fromValue(
         fields.mass = window;
     }
     var declarations: std.ArrayList(Declaration) = .empty;
-    try parseModifications(document_allocator, &object, current, &fields, &declarations, diagnostic);
+    try parseModifications(document_allocator, &object, current_schema, &fields, &declarations, diagnostic);
     fields.modifications = declarations.items;
-    if (stated(&object, "decoys", current)) |field| switch (field) {
+    if (stated(&object, "decoys", current_schema)) |field| switch (field) {
         .object => |decoys| {
             try rejectUnknownKeys(&decoys, DECOYS_KEYS[0..], "decoys", diagnostic);
             var given_decoys: Decoys = .{};
             if (decoys.get("method")) |method| given_decoys.method = try choice(Decoys.Method, method, "decoys", "method", "expected enzyme-reverse, both-ends-reverse, or none", diagnostic);
-            if (decoys.get("collisions")) |collisions| given_decoys.collisions = try choice(Decoys.Collisions, collisions, "decoys", "collisions", "expected flag", diagnostic);
+            if (decoys.get("collisions")) |collisions| given_decoys.collisions = try choice(Decoys.CollisionPolicy, collisions, "decoys", "collisions", "expected flag", diagnostic);
             fields.decoys = given_decoys;
         },
         else => return invalid(diagnostic, "decoys", "expected an object or null"),
     };
-    if (stated(&object, "identity", current)) |field| fields.identity = try choice(overlap.Policy, field, null, "identity", "expected exact, il, or null", diagnostic);
+    if (stated(&object, "identity", current_schema)) |field| fields.identity = try choice(overlap.Policy, field, null, "identity", "expected exact, il, or null", diagnostic);
 
     fields.owned_rule = owned_rule;
     var fault: Fault = .{};
@@ -359,13 +360,13 @@ fn fromValue(
         if (fault.declaration) |text| {
             var counts = [2]usize{ 0, 0 };
             for (fields.modifications) |declaration| {
-                const kind: usize = @intFromBool(declaration.kind == .variable);
+                const slot: usize = @intFromBool(declaration.kind == .variable);
                 if (declaration.text.ptr == text.ptr and declaration.text.len == text.len) {
                     recordField(diagnostic, null, fault.message);
-                    prependKey(diagnostic, @tagName(declaration.kind), counts[kind]);
+                    prependKey(diagnostic, @tagName(declaration.kind), counts[slot]);
                     return error.InvalidDefinitionFile;
                 }
-                counts[kind] += 1;
+                counts[slot] += 1;
             }
         }
         return invalidIn(diagnostic, fault.parent, fault.key, fault.message);
@@ -403,7 +404,7 @@ const MASS_KEYS = LENGTH_KEYS;
 fn parseModifications(
     allocator: std.mem.Allocator,
     object: *const std.json.ObjectMap,
-    current: bool,
+    current_schema: bool,
     fields: *Fields,
     declarations: *std.ArrayList(Declaration),
     diagnostic: ?*Diagnostic,
@@ -422,16 +423,16 @@ fn parseModifications(
             try declarations.append(allocator, .{ .kind = kind, .text = text });
         }
     }
-    if (stated(object, "max_variable", current)) |field| fields.max_variable = try unsigned(field, null, "max_variable", 0, diagnostic);
+    if (stated(object, "max_variable", current_schema)) |field| fields.max_variable = try unsigned(field, null, "max_variable", 0, diagnostic);
     if (object.get("strict_sites")) |field| fields.strict_sites = switch (field) {
         .bool => |value| value,
         else => return invalid(diagnostic, "strict_sites", "expected true or false"),
     };
 }
 
-fn stated(object: *const std.json.ObjectMap, key: []const u8, current: bool) ?std.json.Value {
+fn stated(object: *const std.json.ObjectMap, key: []const u8, current_schema: bool) ?std.json.Value {
     const value = object.get(key) orelse return null;
-    return if (current and value == .null) null else value;
+    return if (current_schema and value == .null) null else value;
 }
 
 fn daltons(value: std.json.Value, key: []const u8, diagnostic: ?*Diagnostic) error{InvalidDefinitionFile}!mass.Mass {
@@ -554,14 +555,14 @@ pub fn locate(allocator: std.mem.Allocator, bytes: []const u8, diagnostic: *Diag
     if (field.truncated) return;
     var scanner = std.json.Scanner.initCompleteInput(allocator, bytes);
     defer scanner.deinit();
-    const offset = (keyOffset(allocator, &scanner, field.slice()) catch return) orelse return;
+    const offset = (pathOffset(allocator, &scanner, field.slice()) catch return) orelse return;
     const line_start = if (std.mem.lastIndexOfScalar(u8, bytes[0..offset], '\n')) |newline| newline + 1 else 0;
     diagnostic.position = .{ .line = std.mem.count(u8, bytes[0..offset], "\n") + 1, .column = offset - line_start + 1 };
 }
 
 const Segment = union(enum) { key: []const u8, index: usize };
 
-fn keyOffset(allocator: std.mem.Allocator, scanner: *std.json.Scanner, path: []const u8) !?usize {
+fn pathOffset(allocator: std.mem.Allocator, scanner: *std.json.Scanner, path: []const u8) !?usize {
     _ = try scanner.peekNextTokenType();
     var at = scanner.cursor;
     var rest: []const u8 = if (std.mem.eql(u8, path, "$")) "" else path;

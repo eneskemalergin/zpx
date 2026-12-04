@@ -140,8 +140,8 @@ pub const cli = struct {
         inline for (COMMANDS) |entry| {
             if (std.mem.eql(u8, first, entry[0])) {
                 var failure: Failure = .{};
-                const spills = @typeInfo(@TypeOf(entry[1])).@"fn".params.len == 6;
-                const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &failure) else entry[1](allocator, io, args, stdout, &failure)) catch |err| {
+                const takes_scratch = @typeInfo(@TypeOf(entry[1])).@"fn".params.len == 6;
+                const outcome = (if (takes_scratch) entry[1](allocator, io, args, scratch_parent, stdout, &failure) else entry[1](allocator, io, args, stdout, &failure)) catch |err| {
                     if (failure.value == null and namesArgument(err)) failure.value = args.last;
                     if (err == error.WriteFailed and failure.cause == null) if (stdout_error) |cause| if (cause.*) |found| {
                         if (found == error.BrokenPipe) return .closed;
@@ -213,7 +213,7 @@ pub const cli = struct {
         }
     };
 
-    pub const Value = union(enum) {
+    pub const ValueKind = union(enum) {
         flag,
         text,
         texts,
@@ -227,7 +227,7 @@ pub const cli = struct {
         input: fasta.Role,
     };
 
-    pub const Option = struct { name: []const u8, value: Value, field: []const u8 };
+    pub const Option = struct { name: []const u8, value: ValueKind, field: []const u8 };
 
     pub const Grammar = struct { options: []const Option, positional: ?Option = null, required: bool = false };
 
@@ -328,7 +328,7 @@ pub const cli = struct {
         return error.RepeatedOption;
     }
 
-    fn expected(comptime value: Value) ?[]const u8 {
+    fn expected(comptime value: ValueKind) ?[]const u8 {
         const Choice = switch (value) {
             .choice => |Choice| Choice,
             .length => return "expected MIN:MAX, such as 7:50 or 7:",
@@ -461,7 +461,7 @@ pub const cli = struct {
             var document: definition.Diagnostic = .{};
             return rules.load(allocator, chosen, owned, &document) catch |err| {
                 switch (chosen) {
-                    .file => {
+                    .document => {
                         noteDocument(&document, failure);
                         failure.path = self.rule_file;
                     },
@@ -488,7 +488,7 @@ pub const cli = struct {
             if (self.rule_file) |path| {
                 errdefer failure.path = path;
                 bytes.* = try readDocument(allocator, io, path, .rule_file, failure);
-                return .{ .file = bytes.*.? };
+                return .{ .document = bytes.*.? };
             }
             if (self.cut_after != null and self.cut_before != null) return error.ConflictingRuleDirections;
             if (self.custom()) return .{ .residues = .{ .after = self.cut_after orelse "", .before = self.cut_before orelse "", .restrict = self.restrict orelse "" } };
@@ -710,10 +710,10 @@ pub const digest_command = struct {
         io: std.Io,
         args: *cli.Args,
         writer: *std.Io.Writer,
-        given: ?*Failure,
+        failure_out: ?*Failure,
     ) !digest.Summary {
         var unused: Failure = .{};
-        const failure = given orelse &unused;
+        const failure = failure_out orelse &unused;
         failure.* = .{};
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
@@ -797,10 +797,10 @@ pub const rules_command = struct {
         io: std.Io,
         args: *cli.Args,
         writer: *std.Io.Writer,
-        given: ?*Failure,
+        failure_out: ?*Failure,
     ) !void {
         var unused: Failure = .{};
-        const failure = given orelse &unused;
+        const failure = failure_out orelse &unused;
         failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
         const request = args.next() orelse return error.MissingRulesMode;
@@ -906,10 +906,10 @@ pub const decoy_command = struct {
         args: *cli.Args,
         scratch_parent: []const u8,
         writer: *std.Io.Writer,
-        given: ?*Failure,
+        failure_out: ?*Failure,
     ) !void {
         var unused: Failure = .{};
-        const failure = given orelse &unused;
+        const failure = failure_out orelse &unused;
         failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
 
@@ -999,7 +999,7 @@ pub const decoy_command = struct {
         "--report PATH writes a zpx.decoy-report.v4 JSON document: the set definition of --overlap, written out whole, or null; the settings; per role, the records and residues read and the decoys written; the tagged records passed; the entrapment pieces shuffled; and with --overlap, the peptide and duplicates sections.\n" ++
         "--overlap DEFINITION adds the peptide section to the report (it needs --report). DEFINITION is a zpx.definition.v3 file (v2 is also read), as --definition elsewhere; every record read and every decoy written is digested under it.\n" ++
         "The section gives per role the occurrences, distinct peptides, peptides shared by two or more records, and unique ones; distinct peptides per side; target-side peptides also among the decoys, exactly and under I = L; distinct decoy peptides over distinct target-side peptides; the total variation distance between their length distributions; and with entrapment, its peptides also among the targets and contaminants and the entrapment ratio. The duplicates section counts duplicate identifiers and sequences.\n" ++
-        "Equal peptides are grouped exactly in a " ++ cli.number(zpx.overlap.Analysis.PEPTIDE_TABLE_BYTES >> 20) ++ " MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 15 bytes per input residue full tryptic and 470 semi-specific, since decoys double what is written. Duplicates are counted the same way, every identifier and sequence in tables of " ++ cli.number(zpx.overlap.Repeats.TABLE_BYTES >> 20) ++ " MiB, past which they go there too, about 2.4 bytes per input residue. The job holds under 40 MiB of memory on a typical proteome, and one very long protein raises it; it writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
+        "Equal peptides are grouped exactly in a " ++ cli.number(zpx.overlap.Analysis.PEPTIDE_TABLE_BYTES >> 20) ++ " MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 15 bytes per input residue full tryptic and 470 semi-specific, since decoys double what is written. Duplicates are counted the same way, every identifier and sequence in tables of " ++ cli.number(zpx.overlap.DuplicateTally.TABLE_BYTES >> 20) ++ " MiB, past which they go there too, about 2.4 bytes per input residue. The job holds under 40 MiB of memory on a typical proteome, and one very long protein raises it; it writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
         "--in-memory keeps that scratch data in memory instead, as much memory as the disk it saves; use it only where the scratch disk is slow or small.\n" ++
         "Output from a failed command may be partial and must be discarded.\n";
 
@@ -1121,10 +1121,10 @@ pub const check_command = struct {
         args: *cli.Args,
         scratch_parent: []const u8,
         writer: *std.Io.Writer,
-        given: ?*Failure,
+        failure_out: ?*Failure,
     ) !bool {
         var unused: Failure = .{};
-        const failure = given orelse &unused;
+        const failure = failure_out orelse &unused;
         failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return true;
 
@@ -1178,7 +1178,7 @@ pub const check_command = struct {
         "\n" ++
         "Reads every input to the end and writes a zpx.check-report.v4 JSON report: the set definition of --definition, written out whole, or null; the declared decoy tag; per input, whether it starts with a byte-order mark, its records, residues, empty records, and shortest and longest sequence; records and residues per role; the residue census and the records holding B, J, O, U, X, or Z; malformed records with their locations; duplicate identifiers and sequences; records carrying decoy tags; and valid, whether no problem is logged.\n" ++
         "Each INPUT is a target input, read in the order given; --contaminants, --entrapment, and --decoy-input add inputs with those roles. Each may repeat. One input may be - for standard input.\n" ++
-        "Malformed records are logged, not fatal: a non-blank line before the first header is skipped, a blank or control-byte identifier and a description with a control byte other than tab are kept as read, and a byte that is not a letter in a sequence is dropped. All are counted; the first " ++ cli.number(zpx.fasta.IssueLog.capacity) ++ " are listed with input, line, column, and byte. A UTF-8 byte-order mark at the start of an input is skipped.\n" ++
+        "Malformed records are logged, not fatal: a non-blank line before the first header is skipped, a blank or control-byte identifier and a description with a control byte other than tab are kept as read, and a byte that is not a letter in a sequence is dropped. All are counted; the first " ++ cli.number(zpx.fasta.IssueLog.CAPACITY) ++ " are listed with input, line, column, and byte. A UTF-8 byte-order mark at the start of an input is skipped.\n" ++
         "Common decoy tags are the prefixes rev_, REV_, DECOY_, decoy_, XXX_, ##, shuffled_, and random_ and the suffixes _REVERSED, -REVERSED, _reversed, _DECOY, _decoy, _shuffled, and _random; --tag adds a prefix to look for, up to " ++ cli.number(zpx.check.MAX_EXTRA_TAGS) ++ " of them. A tag found is counted; it moves no record unless --decoy-tag declares it.\n" ++
         "--definition PATH digests every record under a zpx.definition.v3 file (v2 is also read) and adds the peptide section of zpx decoy --overlap: counts per role (occurrences, distinct, shared by two or more records, unique), distinct peptides per side, collisions between them exactly and under I = L, the distinct ratio, the length distance, and with entrapment, its known peptides and ratio. The decoy side there is the decoy inputs and, with --decoy-tag TEXT, the records whose identifier starts with TEXT; tags found otherwise are reported, never acted on. Equal peptides are grouped exactly in a " ++ cli.number(zpx.overlap.Analysis.PEPTIDE_TABLE_BYTES >> 20) ++ " MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 6.4 bytes per residue full tryptic, 118 semi-specific.\n" ++
         "Duplicates are counted in two reads. The first sorts a 16-byte pair for each identifier and each sequence, its hash and its record's place, on scratch disk; the second reads again only the records whose hash another record shares, and counts their bytes, so the counts are exact and a hash collision costs time, never a count. An input that changes between the reads fails the check. Standard input is first copied to the scratch, as many bytes as it holds, and then read twice like a path. Without --definition the check holds under 6 MiB of memory on a proteome of typical protein lengths; with it, under 24 MiB. Memory also grows with the longest record, so one very long protein raises the peak. It writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed check leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
@@ -1198,10 +1198,10 @@ pub const mods_command = struct {
         _: std.Io,
         args: *cli.Args,
         writer: *std.Io.Writer,
-        given: ?*Failure,
+        failure_out: ?*Failure,
     ) !void {
         var unused: Failure = .{};
-        const failure = given orelse &unused;
+        const failure = failure_out orelse &unused;
         failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
         var arguments: Arguments = .{};
@@ -1283,10 +1283,10 @@ pub const space_command = struct {
         args: *cli.Args,
         scratch_parent: []const u8,
         writer: *std.Io.Writer,
-        given: ?*Failure,
+        failure_out: ?*Failure,
     ) !void {
         var unused: Failure = .{};
-        const failure = given orelse &unused;
+        const failure = failure_out orelse &unused;
         failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
 
@@ -1296,8 +1296,8 @@ pub const space_command = struct {
         defer arguments.set.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
         const made = try arguments.set.finish(allocator, io, GRAMMAR.options, args, &owned_definition, failure);
-        const name = arguments.format orelse .tsv;
-        if (arguments.output != null and name != .mzpithos) return error.OutputWithoutMzpithos;
+        const format = arguments.format orelse .tsv;
+        if (arguments.output != null and format != .mzpithos) return error.OutputWithoutMzpithos;
 
         var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
@@ -1308,7 +1308,7 @@ pub const space_command = struct {
             .definition = made.definition,
             .decoys = arguments.decoys,
             .identity = arguments.identity,
-            .format = switch (name) {
+            .format = switch (format) {
                 .mzpithos => .{ .mzpithos = try createFile(io, arguments.output orelse return error.MzpithosWithoutOutput, &output, failure) },
                 inline else => |plain| plain,
             },

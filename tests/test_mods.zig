@@ -107,11 +107,11 @@ test "[property] - [placements]: forms, placements, their order, masses, and cou
         var alone = mods.Placer.init(allocator, &plan);
         for (0..protein_len) |start| {
             for (start + 1..protein_len + 1) |end| {
-                const span = mods.SpanContext{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein_len };
+                const span = mods.ProteinSpan{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein_len };
                 const peptide = protein[start..end];
                 try placer.select(span);
                 var base: mass.Mass = mass.WATER;
-                for (peptide) |letter| base += (try plan.residues()).of(letter);
+                for (peptide) |letter| base += (try plan.residueMasses()).of(letter);
                 var recorder = Recorder{ .allocator = allocator, .base = base };
                 try placer.forEach(&recorder);
                 try alone.selectPeptide(peptide, span.protein_n, span.protein_c);
@@ -128,7 +128,7 @@ test "[property] - [placements]: forms, placements, their order, masses, and cou
                 if (mods.Counter.init(allocator, &plan, 1)) |prefix_sums| {
                     var counter = prefix_sums;
                     try counter.prepare(protein[0..protein_len]);
-                    try std.testing.expectEqual(@as(u64, expected.len), (try counter.countSpan(span)).forms);
+                    try std.testing.expectEqual(@as(u64, expected.len), (try counter.countSpan(span)).peptidoforms);
                     try std.testing.expectEqual(placer.modifiable(), (try counter.countSpan(span)).modifiable);
                 }
                 for (expected, recorder.forms.items, recorder.placements.items, 0..) |want, got, placement, index| {
@@ -177,13 +177,13 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, one 
         }
         var expected: u128 = 0;
         for (ways) |value| expected += value;
-        const span = mods.SpanContext{ .start = 0, .end = len, .protein_n = true, .protein_c = true };
+        const span = mods.ProteinSpan{ .start = 0, .end = len, .protein_n = true, .protein_c = true };
 
         var counter = mods.Counter.init(allocator, &plan, 1).?;
         defer counter.deinit();
         try counter.prepare(protein[0..len]);
         if (std.math.cast(u64, expected)) |forms| {
-            try std.testing.expectEqual(forms, (try counter.countSpan(span)).forms);
+            try std.testing.expectEqual(forms, (try counter.countSpan(span)).peptidoforms);
         } else try std.testing.expectError(error.CounterOverflow, counter.countSpan(span));
 
         if (per_residue != 1) continue;
@@ -198,7 +198,7 @@ test "[edge] - [placements]: a count past 2^64 fails with counter overflow, one 
     var plan = mods.Plan{};
     try plan.add(.variable, "[+1]@A");
     try plan.finish(1, false);
-    const span = mods.SpanContext{ .start = 0, .end = mods.MAX_PEPTIDE_LEN + 1, .protein_n = true, .protein_c = true };
+    const span = mods.ProteinSpan{ .start = 0, .end = mods.MAX_PEPTIDE_LEN + 1, .protein_n = true, .protein_c = true };
     var counter = mods.Counter.init(allocator, &plan, 1).?;
     defer counter.deinit();
     try counter.prepare(protein[0..span.end]);
@@ -513,10 +513,10 @@ fn fuzzDeclarations(_: void, smith: *std.testing.Smith) !void {
     try placer.prepare(protein);
     for (0..protein.len) |start| {
         for (start + 1..protein.len + 1) |end| {
-            const span = mods.SpanContext{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein.len };
+            const span = mods.ProteinSpan{ .start = start, .end = end, .protein_n = start == 0, .protein_c = end == protein.len };
             try placer.select(span);
             var base: mass.Mass = mass.WATER;
-            for (protein[start..end]) |letter| base += (try plan.residues()).of(letter);
+            for (protein[start..end]) |letter| base += (try plan.residueMasses()).of(letter);
             var recorder = Recorder{ .allocator = allocator, .base = base };
             try placer.forEach(&recorder);
             const expected = try oracle.forms(allocator, &mass.Residues.standard(), fixed.items, variable.items, plan.max_variable, protein[start..end], span.protein_n, span.protein_c);

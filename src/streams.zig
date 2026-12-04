@@ -7,12 +7,13 @@
 //!   more than once copies standard input to scratch once (`spoolStandardInput`), and `open`,
 //!   given that copy, reads it for `-`. An input that fails to open, read, or parse fills the
 //!   job's `Failure` with its path, its position when known, and the record it stopped on with
-//!   its identifier. `openDigested` opens an input the same way and hashes every byte the reader
-//!   takes from it (`Digest`: XXH3-64, seed 0, and the byte count), so a job that records its
+//!   its identifier. `openHashed` opens an input the same way and hashes every byte the reader
+//!   takes from it (`ContentHash`: XXH3-64, seed 0, and the byte count), so a job that records its
 //!   inputs by content reads each once.
 //! - Mapped files: `Mapped` maps a regular file read-only, every page shared with the page cache
 //!   and none read until touched, so processes that map one file hold one copy of it; the bytes
 //!   stay valid and unchanged until `deinit`, since zpx replaces a file it writes by rename.
+//!   `releasePages` lets the kernel drop the pages of mapped bytes; a later touch reads them back.
 //! - Outputs: a file a job writes besides standard output (`Output`). A path that names a regular
 //!   file, or nothing yet, is written under a temporary name in its directory and replaces the
 //!   path only when `publish` is called, so a failed job leaves the path as it was; a device, a
@@ -60,7 +61,7 @@ pub const Inputs = struct {
         return self.list[0..self.len];
     }
 
-    pub fn standardInputs(self: *const Inputs) usize {
+    pub fn standardInputCount(self: *const Inputs) usize {
         var count: usize = 0;
         for (self.items()) |input| count += @intFromBool(std.mem.eql(u8, input.path, "-"));
         return count;
@@ -75,7 +76,7 @@ pub const Opened = struct {
     buffer: []u8,
     source: Source,
     reader: fasta.Reader,
-    hashed: ?*std.Io.Reader.Hashed(Digest) = null,
+    hashed: ?*std.Io.Reader.Hashed(ContentHash) = null,
 
     const Source = union(enum) {
         file: *std.Io.File.Reader,
@@ -99,7 +100,7 @@ pub const Opened = struct {
         if (self.file) |file| file.close(self.io);
     }
 
-    pub fn digest(self: *const Opened) ?Digest {
+    pub fn contentHash(self: *const Opened) ?ContentHash {
         return if (self.hashed) |hashed| hashed.hasher else null;
     }
 
@@ -170,7 +171,7 @@ fn openSpooled(allocator: std.mem.Allocator, io: std.Io, log: *const spill.Log, 
 }
 
 pub fn spoolStandardInput(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, scratch: *spill.Scratch, failure: *Failure) (spill.Error || error{ReadFailed})!?spill.Log {
-    if (list.standardInputs() == 0) return null;
+    if (list.standardInputCount() == 0) return null;
     var log = try spill.Log.init(allocator, scratch, READ_BYTES);
     errdefer log.deinit();
     const buffer = try allocator.alloc(u8, READ_BYTES);
@@ -195,27 +196,27 @@ fn spool(source: *std.Io.Reader, log: *spill.Log) (spill.Error || error{ReadFail
     try log.finish();
 }
 
-pub const Digest = struct {
+pub const ContentHash = struct {
     hasher: std.hash.XxHash3 = .init(0),
     size: u64 = 0,
 
-    pub fn update(self: *Digest, bytes: []const u8) void {
+    pub fn update(self: *ContentHash, bytes: []const u8) void {
         self.hasher.update(bytes);
         self.size += bytes.len;
     }
 
-    pub fn hash(self: Digest) u64 {
+    pub fn hash(self: ContentHash) u64 {
         var hasher = self.hasher;
         return hasher.final();
     }
 };
 
-pub fn openDigested(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, failure: *Failure) (spill.Error || error{InputOpenFailed})!Opened {
+pub fn openHashed(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, failure: *Failure) (spill.Error || error{InputOpenFailed})!Opened {
     var opened = try open(allocator, io, list, index, .strict, null, failure);
     errdefer opened.deinit();
     const buffer = try allocator.alloc(u8, READ_BYTES);
     errdefer allocator.free(buffer);
-    const hashed = try allocator.create(std.Io.Reader.Hashed(Digest));
+    const hashed = try allocator.create(std.Io.Reader.Hashed(ContentHash));
     hashed.* = .init(opened.sourceReader(), .{}, buffer);
     opened.reader.deinit();
     opened.reader = fasta.Reader.init(allocator, &hashed.reader, @intCast(index), .strict);
@@ -250,6 +251,12 @@ pub const Mapped = struct {
     }
 };
 
+pub fn releasePages(bytes: []const u8) void {
+    if (bytes.len == 0) return;
+    const start: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(@constCast(bytes.ptr)));
+    std.posix.madvise(start, bytes.len, std.posix.MADV.DONTNEED) catch {};
+}
+
 pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, index: u16, mode: fasta.Mode, failure: *Failure) error{ OutOfMemory, InputOpenFailed }!Opened {
     return openPath(allocator, io, path, index, mode) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -264,37 +271,37 @@ const READ_BYTES = 64 << 10;
 
 pub const Output = struct {
     file: std.Io.File,
-    whole: ?std.Io.File.Atomic,
+    atomic: ?std.Io.File.Atomic,
 
     pub fn create(io: std.Io, path: []const u8) (std.Io.Dir.CreateFileAtomicError || std.Io.File.OpenError)!Output {
         if (regularOrAbsent(io, path)) {
-            const whole = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
-            return .{ .file = whole.file, .whole = whole };
+            const atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+            return .{ .file = atomic.file, .atomic = atomic };
         }
-        return .{ .file = try std.Io.Dir.cwd().createFile(io, path, .{}), .whole = null };
+        return .{ .file = try std.Io.Dir.cwd().createFile(io, path, .{}), .atomic = null };
     }
 
     pub fn createWhole(io: std.Io, path: []const u8) (std.Io.Dir.CreateFileAtomicError || std.Io.Dir.StatFileError || error{NotRegularFile})!Output {
         if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |found| {
             if (found.kind != .file) return error.NotRegularFile;
         } else |err| if (err != error.FileNotFound) return err;
-        const whole = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
-        return .{ .file = whole.file, .whole = whole };
+        const atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+        return .{ .file = atomic.file, .atomic = atomic };
     }
 
     pub const PublishError = std.Io.File.SyncError || std.Io.File.Atomic.ReplaceError || std.Io.Dir.OpenError;
 
     pub fn publish(self: *Output, io: std.Io) PublishError!void {
-        const whole = if (self.whole) |*whole| whole else return;
-        try whole.file.sync(io);
-        try whole.replace(io);
-        var dir = try whole.dir.openDir(io, ".", .{ .iterate = true });
+        const atomic = if (self.atomic) |*atomic| atomic else return;
+        try atomic.file.sync(io);
+        try atomic.replace(io);
+        var dir = try atomic.dir.openDir(io, ".", .{ .iterate = true });
         defer dir.close(io);
         try (std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(io);
     }
 
     pub fn deinit(self: *Output, io: std.Io) void {
-        if (self.whole) |*whole| whole.deinit(io) else self.file.close(io);
+        if (self.atomic) |*atomic| atomic.deinit(io) else self.file.close(io);
     }
 };
 
@@ -314,7 +321,7 @@ test "[unit] - [inputs]: inputs keep reading order by role, each role in the ord
     try list.add(.{ .path = "-", .role = .entrapment });
     const expected = [_][]const u8{ "human.fa", "crap.fa", "more.fa", "-", "decoys.fa" };
     for (expected, list.items()) |path, input| try std.testing.expectEqualStrings(path, input.path);
-    try std.testing.expectEqual(@as(usize, 1), list.standardInputs());
+    try std.testing.expectEqual(@as(usize, 1), list.standardInputCount());
     for (list.len..MAX_INPUTS) |_| try list.add(.{ .path = "x.fa", .role = .target });
     try std.testing.expectError(error.TooManyInputs, list.add(.{ .path = "x.fa", .role = .target }));
     const many = [_]Input{.{ .path = "x.fa", .role = .target }} ** (MAX_INPUTS + 1);
@@ -347,7 +354,7 @@ test "[property] - [inputs]: a digested input reads the records a plain one does
         var direct = fasta.Reader.init(allocator, &direct_source, 0, .strict);
         defer direct.deinit();
         var failure: Failure = .{};
-        var opened = try openDigested(allocator, io, &list, 0, &failure);
+        var opened = try openHashed(allocator, io, &list, 0, &failure);
         defer opened.deinit();
         while (try direct.next()) |expected| {
             const record = (try opened.reader.next()).?;
@@ -355,7 +362,7 @@ test "[property] - [inputs]: a digested input reads the records a plain one does
             try std.testing.expectEqualStrings(expected.sequence, record.sequence);
         }
         try std.testing.expect((try opened.reader.next()) == null);
-        const content = opened.digest().?;
+        const content = opened.contentHash().?;
         try std.testing.expectEqual(@as(u64, len), content.size);
         try std.testing.expectEqual(std.hash.XxHash3.hash(0, text.items[0..len]), content.hash());
     }
