@@ -43,8 +43,9 @@ pub fn main(init: std.process.Init) !u8 {
 
     var exit_code = cli.run(init.gpa, init.io, args[1..], init.environ_map.get("TMPDIR"), &stdout_writer.interface, &stdout_writer.err, &stderr_writer.interface);
     const flushed = if (stdout_writer.interface.flush()) true else |_| false;
-    if (stdout_writer.err) |err| if (err == error.BrokenPipe) return @intFromEnum(cli.Status.closed);
-    if (!flushed) {
+    const closed = if (stdout_writer.err) |err| err == error.BrokenPipe else false;
+    if (exit_code == .closed or (closed and (exit_code == .success or exit_code == .findings))) return @intFromEnum(cli.Status.closed);
+    if (!flushed and !closed) {
         if (exit_code == .success) {
             (Failure{ .cause = stdout_writer.err }).write(error.WriteFailed, &stderr_writer.interface) catch {};
         }
@@ -143,6 +144,7 @@ pub const cli = struct {
                 const outcome = (if (spills) entry[1](allocator, io, args, scratch_parent, stdout, &failure) else entry[1](allocator, io, args, stdout, &failure)) catch |err| {
                     if (failure.value == null and namesArgument(err)) failure.value = args.last;
                     if (err == error.WriteFailed and failure.cause == null) if (stdout_error) |cause| if (cause.*) |found| {
+                        if (found == error.BrokenPipe) return .closed;
                         failure.cause = found;
                     };
                     try failure.write(err, stderr);

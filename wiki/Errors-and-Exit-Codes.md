@@ -32,7 +32,7 @@ flowchart TD
 
 - Status 2 covers the command line, its settings, and a rule file or definition file ([below](#settings)) whose contents are wrong. One that cannot be opened or read, or is larger than 1 MiB, is status 1, as is every other limit ([Limits](#limits)).
 - Status 3 comes from `check` alone: its report is complete and logs a problem, so the report's `valid` key, its last key, is `false`. That covers malformed records and a line of text before the first header, which is not a record. A pipeline can read the report of a status-3 run and then stop on the status ([Checking a database](Checking-a-Database#exit-status)).
-- Status 141 is what a shell reports for a program stopped by a closed pipe, as in `zpx digest ... | head`. A job that finishes while its reader has closed exits 141 with no message, and so does a job that fails after it has written output: its diagnostic is dropped, because the program exits before the error text is flushed (`src/main.zig`). A job that fails before writing keeps its message and its status. A flush failure that is not a closed pipe is status 1 ([`system.write`](#systemwrite)).
+- Status 141 is what a shell reports for a program stopped by a closed pipe, as in `zpx digest ... | head`. A job that finishes while its reader has closed exits 141 with no message, and so does a job stopped by a write to the closed pipe. A job that fails for another reason keeps its message and its status. A flush failure that is not a closed pipe is status 1 ([`system.write`](#systemwrite)).
 
 ```console
 $ awk 'BEGIN { for (i = 0; i < 50000; i++) { print ">P" i " example"; print "MSGKLDECRPAEYVKQTMNLRGWSFKADLTR" } }' > many.fasta
@@ -43,10 +43,10 @@ $ cat status.txt
 $ python3 -I -c "import os, subprocess; r, w = os.pipe(); os.close(r); print(subprocess.run(['zpx', 'digest', 'example.fasta', '--digest', 'trypsin'], stdout=w, stderr=subprocess.PIPE).returncode)"
 141
 $ python3 -I -c "import os, subprocess; r, w = os.pipe(); os.close(r); p = subprocess.run(['zpx', 'digest', 'two-records.fasta', '--digest', 'trypsin'], stdout=w, stderr=subprocess.PIPE); print(p.returncode, p.stderr)"
-141 b''
+1 b"zpx: two-records.fasta:4:3: input error: byte '*' is not a residue, in record 2 (P2) [input.sequence-byte]\n"
 ```
 
-Both Python runs close the read end of a pipe before zpx writes to it, so zpx's first write fails. The second run is a job that would fail on its input (`two-records.fasta` has a bad byte on line 4): it exits 141 and its error text is not in the captured standard error (`b''`).
+Both Python runs close the read end of a pipe before zpx writes to it, so zpx's first write fails. The second run is a job that fails on its input (`two-records.fasta` has a bad byte on line 4) before its output leaves the buffer: it keeps its status, 1, and its diagnostic.
 
 > [!NOTE]
 > Output from a failed command may be partial and must be discarded. zpx writes as it reads, so a file written before an error holds the rows of the records before the failing one, not the failing record's rows, and the file is not the whole answer. Check the exit status before using the output.

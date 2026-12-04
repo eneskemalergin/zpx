@@ -399,6 +399,24 @@ for format in count tsv fasta; do
     [[ ! -s $check_dir/pipe.err ]]
 done
 
+# A job that fails on its input keeps its status and its message when the reader has left.
+printf '>p\nAK1R\n' > "$check_dir/bad.fa"
+printf 'zpx: %s:2:3: input error: byte '"'"'1'"'"' is not a residue, in record 1 (p) [input.sequence-byte]\n' "$check_dir/bad.fa" > "$check_dir/bad.expected"
+coproc {
+    read -r
+    "$binary" digest "$check_dir/bad.fa" --digest trypsin 2> "$check_dir/bad.err"
+}
+pipe_pid=$COPROC_PID
+pipe_output=${COPROC[0]}
+pipe_input=${COPROC[1]}
+exec {pipe_output}<&-
+printf '\n' >&"$pipe_input"
+exec {pipe_input}>&-
+status=0
+wait "$pipe_pid" || status=$?
+[[ $status -eq 1 ]]
+cmp -- "$check_dir/bad.expected" "$check_dir/bad.err"
+
 if [[ -c /dev/full ]]; then
     status=0
     "$binary" digest tests/data/digest.fa --digest trypsin --format count \
