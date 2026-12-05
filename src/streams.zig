@@ -147,13 +147,14 @@ pub fn openPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, inpu
 }
 
 pub fn open(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, index: usize, mode: fasta.Mode, spooled: ?*const Spools, failure: *Failure) (spill.Error || error{InputOpenFailed})!Opened {
+    const path = list.items()[index].path;
     if (spooled) |copies| {
-        if (copies.of(index)) |log| return openSpooled(allocator, io, log, @intCast(index), mode);
+        if (copies.of(index)) |log| return openSpooled(allocator, io, path, log, @intCast(index), mode);
     }
-    return openInput(allocator, io, list.items()[index].path, @intCast(index), mode, failure);
+    return openInput(allocator, io, path, @intCast(index), mode, failure);
 }
 
-fn openSpooled(allocator: std.mem.Allocator, io: std.Io, log: *const spill.Log, input: u16, mode: fasta.Mode) spill.Error!Opened {
+fn openSpooled(allocator: std.mem.Allocator, io: std.Io, path: []const u8, log: *const spill.Log, input: u16, mode: fasta.Mode) spill.Error!Opened {
     const buffer = try allocator.alloc(u8, READ_BYTES);
     errdefer allocator.free(buffer);
     const log_reader = try allocator.create(spill.LogReader);
@@ -162,7 +163,7 @@ fn openSpooled(allocator: std.mem.Allocator, io: std.Io, log: *const spill.Log, 
     return .{
         .allocator = allocator,
         .io = io,
-        .path = "-",
+        .path = path,
         .file = null,
         .buffer = buffer,
         .source = .{ .spooled = log_reader },

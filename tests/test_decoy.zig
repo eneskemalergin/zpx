@@ -858,6 +858,22 @@ test "[cli] - [decoy command]: a named pipe read in two passes gives the golden 
     }
 }
 
+test "[cli] - [decoy command]: a malformed record in a named pipe read in two passes is reported under the pipe's path" {
+    for ([_][]const []const u8{ &.{ "--order", "targets-first" }, &.{ "--digest", "trypsin", "--entrapment-copies", "1" } }) |options| {
+        const input = try command.pipe(">good\nMKAAR\n>bad\nMK1AA\n");
+        defer input.close();
+        var args: [8][]const u8 = undefined;
+        args[0] = "tests/data/decoy.fa";
+        args[1] = input.path();
+        @memcpy(args[2..][0..options.len], options);
+        var buffer: [4096]u8 = undefined;
+        var failure: Failure = .{};
+        try std.testing.expectError(error.InvalidSequenceByte, runCommand(args[0 .. 2 + options.len], &buffer, &failure));
+        try std.testing.expectEqualStrings(input.path(), failure.path.?);
+        try std.testing.expectEqual(4, failure.position.?.line);
+    }
+}
+
 fn runFiles(inputs: []const streams.Input, settings: decoy.Options, peptides_of: ?*const definition.Definition, overlap_path: ?[]const u8, report: ?*std.Io.Writer, data: *std.Io.Writer) !decoy.Summary {
     var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
     defer scratch.deinit();
