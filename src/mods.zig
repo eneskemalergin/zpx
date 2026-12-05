@@ -19,7 +19,8 @@
 //!   `spreadLetters` works from the count of each `LetterGroups` group (the letters that take the
 //!   same modifications and displace the same fixed one), and `LetterSpread` remembers each such
 //!   count's forms by delta, for at most four groups below 65,536 residues each and 65,536 deltas
-//!   in all, and gives back each group's count. `Marks` lists a peptidoform's modifications in
+//!   in all: `spread` hands out a peptide's forms by mass and each group's count, and `count` adds
+//!   up those in a mass window. `Marks` lists a peptidoform's modifications in
 //!   slot order, one a slot and at most `marksBound(len)`: the placement's and the fixed ones on
 //!   residues anywhere, a placed mark replacing a fixed one on its slot.
 //! - The mods job: the compiled table as TSV, one modification's explanation, and the records and
@@ -1486,10 +1487,39 @@ pub const LetterSpread = struct {
         self.deltas.deinit(allocator);
     }
 
+    pub const Count = struct { forms: u64, modifiable: bool };
+
+    pub inline fn count(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, residues: []const u8, base: mass.Mass, min: mass.Mass, max: mass.Mass) error{ OutOfMemory, CounterOverflow }!?Count {
+        const key = self.keyOf(residues) orelse return null;
+        if (key == 0) return .{ .forms = @intFromBool(base > 0 and base >= min and base <= max), .modifiable = false };
+        const leaves = (try self.leavesOf(allocator, placer, residues, key)) orelse return null;
+        var sum: u128 = 0;
+        for (leaves) |leaf| {
+            const reached = @as(i128, base) + leaf.delta;
+            if (reached > 0 and reached >= min and reached <= max) sum += leaf.forms;
+        }
+        return .{ .forms = std.math.cast(u64, sum) orelse return error.CounterOverflow, .modifiable = true };
+    }
+
     pub fn spread(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, residues: []const u8, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !?u64 {
+        const key = self.keyOf(residues) orelse {
+            try self.spreadCounted(placer, residues, base, min, max, sink);
+            return null;
+        };
+        const leaves = (try self.leavesOf(allocator, placer, residues, key)) orelse {
+            try self.spreadCounted(placer, residues, base, min, max, sink);
+            return key;
+        };
+        for (leaves) |leaf| {
+            const reached = @as(i128, base) + leaf.delta;
+            if (reached > 0 and reached >= min and reached <= max) try sink.add(@intCast(reached), leaf.forms);
+        }
+        return key;
+    }
+
+    inline fn keyOf(self: *const LetterSpread, residues: []const u8) ?u64 {
         const groups = &self.groups;
-        var letters: [26]u32 = @splat(0);
-        if (groups.count > 4) return spreadCounted(placer, groups, residues, &letters, base, min, max, sink);
+        if (groups.count > 4) return null;
         const Lanes = @Vector(16, u8);
         const whole = residues.len & ~@as(usize, 15);
         const tail = shortLanes(residues[whole..]);
@@ -1503,36 +1533,36 @@ pub const LetterSpread = struct {
                 while (chunk < whole) : (chunk += 16) slots += @popCount(@as(u16, @bitCast(@as(Lanes, residues[chunk..][0..16].*) == letter)));
                 slots += @popCount(@as(u16, @bitCast(tail == letter)));
             }
-            if (slots >= 1 << 16) return spreadCounted(placer, groups, residues, &letters, base, min, max, sink);
+            if (slots >= 1 << 16) return null;
             key |= slots << @intCast(16 * at);
         }
-        const found = self.known.get(key) orelse found: {
-            if (self.deltas.items.len >= MAX_DELTAS) {
-                _ = try spreadCounted(placer, groups, residues, &letters, base, min, max, sink);
-                return key;
-            }
-            const first = self.deltas.items.len;
-            const Collect = struct {
-                list: *std.ArrayList(DeltaForms),
-                allocator: std.mem.Allocator,
-                pub fn add(collect: @This(), reached: u64, forms: u128) !void {
-                    try collect.list.append(collect.allocator, .{ .delta = @as(i128, reached) - ORIGIN, .forms = forms });
-                }
-            };
-            for (residues) |letter| letters[letter - 'A'] += 1;
-            var batches: [26]Placer.Batch = undefined;
-            const made = groups.batches(&letters, &batches);
-            const collect = Collect{ .list = &self.deltas, .allocator = allocator };
-            if (made.len == 0) try collect.add(@intCast(ORIGIN), 1) else try placer.spreadWalk(made, made[0].mask, made[0].slots, placer.plan.max_variable, ORIGIN, 0, std.math.maxInt(mass.Mass), 1, collect);
-            const range = [2]u32{ @intCast(first), @intCast(self.deltas.items.len - first) };
-            try self.known.put(allocator, key, range);
-            break :found range;
-        };
-        for (self.deltas.items[found[0]..][0..found[1]]) |leaf| {
-            const reached = @as(i128, base) + leaf.delta;
-            if (reached > 0 and reached >= min and reached <= max) try sink.add(@intCast(reached), leaf.forms);
-        }
         return key;
+    }
+
+    inline fn leavesOf(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, residues: []const u8, key: u64) error{OutOfMemory}!?[]const DeltaForms {
+        const range = self.known.get(key) orelse (try self.learn(allocator, placer, residues, key)) orelse return null;
+        return self.deltas.items[range[0]..][0..range[1]];
+    }
+
+    noinline fn learn(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, residues: []const u8, key: u64) error{OutOfMemory}!?[2]u32 {
+        if (self.deltas.items.len >= MAX_DELTAS) return null;
+        const first = self.deltas.items.len;
+        const Collect = struct {
+            list: *std.ArrayList(DeltaForms),
+            allocator: std.mem.Allocator,
+            pub fn add(collect: @This(), reached: u64, forms: u128) error{OutOfMemory}!void {
+                try collect.list.append(collect.allocator, .{ .delta = @as(i128, reached) - ORIGIN, .forms = forms });
+            }
+        };
+        var letters: [26]u32 = @splat(0);
+        for (residues) |letter| letters[letter - 'A'] += 1;
+        var batches: [26]Placer.Batch = undefined;
+        const made = self.groups.batches(&letters, &batches);
+        const collect = Collect{ .list = &self.deltas, .allocator = allocator };
+        if (made.len == 0) try collect.add(@intCast(ORIGIN), 1) else try placer.spreadWalk(made, made[0].mask, made[0].slots, placer.plan.max_variable, ORIGIN, 0, std.math.maxInt(mass.Mass), 1, collect);
+        const range = [2]u32{ @intCast(first), @intCast(self.deltas.items.len - first) };
+        try self.known.put(allocator, key, range);
+        return range;
     }
 
     inline fn shortLanes(bytes: []const u8) @Vector(16, u8) {
@@ -1552,11 +1582,10 @@ pub const LetterSpread = struct {
         return @bitCast([2]u64{ low, high });
     }
 
-    fn spreadCounted(placer: *Placer, groups: *const LetterGroups, residues: []const u8, letters: *[26]u32, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !?u64 {
-        @memset(letters, 0);
+    fn spreadCounted(self: *const LetterSpread, placer: *Placer, residues: []const u8, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !void {
+        var letters: [26]u32 = @splat(0);
         for (residues) |letter| letters[letter - 'A'] += 1;
-        try placer.spreadLetters(groups, letters, base, min, max, sink);
-        return null;
+        try placer.spreadLetters(&self.groups, &letters, base, min, max, sink);
     }
 };
 
@@ -1817,6 +1846,45 @@ fn scaledTenths(text: []const u8) i128 {
     var places = decimals orelse 0;
     while (places < 10) : (places += 1) value *= 10;
     return if (negative) -value else value;
+}
+
+test "[property] - [modifications]: remembered letter counts give the forms the placer counts in a mass window" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xc0de);
+    const random = prng.random();
+    const alphabet = "MSTYKCNQAG";
+    const plans = [_][]const []const u8{
+        &.{"[Oxidation]@M"},
+        &.{ "[Oxidation]@M", "[Phospho]@S,T,Y" },
+        &.{ "[Oxidation]@M^1", "[Ammonia-loss]@N", "[Methyl]@K,M" },
+        &.{ "[Oxidation]@M", "[Phospho]@S", "[Methyl]@K", "[Deamidated]@N", "[Ammonia-loss]@Q" },
+    };
+    for (plans, 0..) |texts, at| {
+        var plan: Plan = .{};
+        try plan.add(.fixed, "[Carbamidomethyl]@C");
+        for (texts) |text| try plan.add(.variable, text);
+        try plan.finish(3, false);
+        var placer = Placer.init(allocator, &plan);
+        defer placer.deinit();
+        var known: LetterSpread = .of(&plan);
+        defer known.deinit(allocator);
+        for (0..400) |_| {
+            var buffer: [40]u8 = undefined;
+            const residues = buffer[0 .. 1 + random.uintLessThan(usize, buffer.len)];
+            for (residues) |*letter| letter.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+            const base = 1000 * mass.PER_DALTON;
+            const low = base - 60 * mass.PER_DALTON + random.uintLessThan(u64, 120 * mass.PER_DALTON);
+            const high = low + random.uintLessThan(u64, 200 * mass.PER_DALTON);
+            try placer.selectPeptide(residues, false, false);
+            const found = (try known.count(allocator, &placer, residues, base, low, high)) orelse {
+                try std.testing.expectEqual(plans.len - 1, at);
+                continue;
+            };
+            try std.testing.expect(at < plans.len - 1);
+            try std.testing.expectEqual(placer.modifiable(), found.modifiable);
+            try std.testing.expectEqual(try placer.countWithin(base, low, high), found.forms);
+        }
+    }
 }
 
 test "[unit] - [unimod]: Unimod's element table holds every element zpx's table names" {

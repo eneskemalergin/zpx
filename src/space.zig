@@ -1088,6 +1088,7 @@ pub const Space = struct {
             .slice_of = slice_of,
             .read_buffer = read_buffer,
             .placer = expander,
+            .letter_spread = .of(self.modifications),
         };
     }
 };
@@ -1120,6 +1121,7 @@ pub const Iterator = struct {
     run_end: usize = 0,
     peptide_disk: DiskRun = undefined,
     placer: mods.Placer,
+    letter_spread: ?mods.LetterSpread = null,
     spans: ?digest.Spans = null,
     runs: std.ArrayList(Run) = .empty,
     forms: std.ArrayList(Form) = .empty,
@@ -1163,6 +1165,7 @@ pub const Iterator = struct {
         if (self.spans) |*spans| spans.deinit();
         self.runs.deinit(allocator);
         self.forms.deinit(allocator);
+        if (self.letter_spread) |*known| known.deinit(allocator);
         self.emission.deinit(allocator);
         self.order.deinit(allocator);
         self.pairs.deinit(allocator);
@@ -1759,7 +1762,16 @@ pub const Iterator = struct {
         const space = self.space;
         const peptide_run = &self.runs.items[run_index];
         const residues = self.scratch.items[peptide_run.offset..][0..peptide_run.residues_len];
-        if (!space.single_form and space.anywhere_only) {
+        if (!space.single_form and space.anywhere_only) counted: {
+            if (self.mode != .entries and self.large == null) {
+                if (self.letter_spread) |*known| if (try known.count(space.allocator, &self.placer, residues, base, space.entry_min, space.entry_max)) |found| {
+                    if (!found.modifiable) break :counted;
+                    if (self.counted + found.forms > self.form_limit) return error.GroupPastMemory;
+                    self.counted += @intCast(found.forms);
+                    peptide_run.forms_len = @intCast(found.forms);
+                    return;
+                };
+            }
             try self.placer.selectPeptide(residues, false, false);
             if (self.placer.modifiable()) {
                 if (self.mode != .entries and self.large == null) {
