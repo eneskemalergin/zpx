@@ -1,6 +1,6 @@
 # Performance
 
-zpx's time grows with the work it does. In the 3451d86 reports, digest and the reversed decoy database (each protein written backwards) held their peak memory at 1.3 MiB across the Swiss-Prot tiers (nested subsets of the database, defined below), and the check (`zpx check`), the peptide overlap (`zpx decoy --overlap DEFINITION --report PATH`), and the search space (`zpx space`) rose with the database. The current build has a higher floor: its digest peak on the human proteome is about 1.6 MiB, and the peak grows with the longest protein in the input ([Memory and disk](Memory-and-Disk)).
+zpx's time grows with the work it does. In the 3451d86 reports, digest and the reversed decoy database (each protein written backwards) held their peak memory at 1.3 MiB across the Swiss-Prot tiers (nested subsets of the database, defined below), and the check (`zpx check`), the peptide overlap (`zpx decoy --overlap DEFINITION --report PATH`), and the search space (`zpx space`) rose with the database. The current build has a higher floor: its digest peak on the human proteome is about 2.1 MiB, and the peak grows with the longest protein in the input ([Memory and disk](Memory-and-Disk)).
 
 The numbers below are the four benchmark suites' figures from the 3451d86 reports, not from the current build. Each suite times zpx beside other tools on the same inputs, with the zpx settings that reproduce each tool's rule.
 
@@ -11,7 +11,7 @@ The numbers below are the four benchmark suites' figures from the 3451d86 report
 - All tools of a case are timed in one batch, so they see the same machine load. Read the ratios; absolute times move with the machine.
 - zebrac, an external batch runner, starts each command and gives the wall time. zexec, the repository's wrapper (`bench/lib/zexec.zig`), records each run's peak resident memory, the largest the tool's process reached.
 - Time and peak memory come from the same run.
-- The figures were measured with zpx 0.0.1-dev at 3451d86, a commit of this repository, on one AMD Ryzen 9 3950X, one CPU per run, with zebrac 0.6.2. They have not been rerun on the current code, which is later than 3451d86 and whose build reports 0.2.0-dev.
+- The figures were measured with zpx 0.0.1-dev at 3451d86, a commit of this repository, on one AMD Ryzen 9 3950X, one CPU per run, with zebrac 0.6.2. They have not been rerun on the current code, which is later than 3451d86 and whose build reports 0.2.0.
 
 The inputs are the human and mouse UniProt reference proteomes and Swiss-Prot, in nested tiers of 1, 10, and 100 MiB and the whole database, 275 MiB. The published search-space figures use only the 1 and 10 MiB tiers.
 

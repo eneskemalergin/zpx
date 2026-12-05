@@ -10,6 +10,8 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 - `zpx check`, and `zpx decoy` with `--order targets-first` or `--entrapment-copies`, read a named pipe such as `<(zcat db.fa.gz)` as they read standard input: copied to scratch first, so each pass reads the whole input. A second pass used to find the pipe empty, so `decoy` wrote no decoys with exit status 0, and `check` failed on any duplicate as an input that changed between its reads.
 - `zpx decoy --help` states that a restriction changes the sites `pseudo-reverse` keeps, while `reverse-switch` moves the same residues with or without it; the help said a restriction changed neither.
+- `zpx space --help` states the build's memory in MiB.
+- `zpx rules --explain` leaves no space after `note:` when a source has no note.
 
 ## [0.2.0] - 2026-12-04
 

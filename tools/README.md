@@ -19,7 +19,7 @@ Use `python`, `sage`, `openms`, `crux`, `seqkit`, `decoypyrat`, or `cleaver` ins
 
 The installed executables are linked from `tools/bin/`: `sage`, `sage-digest`, `sage-space`, OpenMS's `Digestor`, `DecoyDatabase`, and `FileInfo`, `crux`, `seqkit`, `decoypyrat` (a wrapper that runs its script with the tools Python), and `rpg`.
 
-Python installation needs `uv` and an interpreter with compatible wheels. Sage installation needs Rust/Cargo and `strip`. Native OpenMS installation needs CMake, Ninja, a C++ toolchain, and `patchelf`, which gives the built executable a path relative to its own location. The installer also uses `curl`, `tar`, and `flock`.
+Python installation needs `uv` and an interpreter with compatible wheels. Sage installation needs Rust/Cargo and `strip`. Native OpenMS installation needs CMake, Ninja, a C++ toolchain, and `patchelf`, which gives the built executable a path relative to its own location. The installer also uses `curl`, `tar`, `unzip`, and `flock`.
 
 The default OpenMS dependency recipe requires Fedora 44 x86_64, with `dnf`, `rpmkeys`, `rpm2cpio`, and `cpio`. It verifies downloaded RPM signatures and unpacks dependencies locally. OpenMS 3.6 also needs Apache Arrow and Parquet 23 or newer, linked shared; the build turns off its Bruker and Thermo raw-file readers, which would fetch more code at configure time, and still fetches three pinned header-only libraries (pylmcf, wnet, wnetalign) while it configures. Set `OPENMS_PREFIX` to an existing development-dependency prefix to use another setup. The recipe does not install system packages.
 

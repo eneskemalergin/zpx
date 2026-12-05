@@ -121,7 +121,6 @@ fn isSuite(name: []const u8) bool {
     return false;
 }
 
-/// Whether `zig build test` runs the suite `name`: every suite when none was chosen.
 fn runsSuite(chosen: []const []const u8, name: []const u8) bool {
     if (chosen.len == 0) return true;
     for (chosen) |c| {
