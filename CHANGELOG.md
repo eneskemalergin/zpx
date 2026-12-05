@@ -6,6 +6,10 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Changed
+
+- The library's `FilePeptidoforms` starts without a first pass over the file and gives each form in less time: it places only the peptides whose sites and protein ends allow the mass it is reading. This holds when no residue is open to two variable modifications, no terminal modification is fixed, and none is for a residue at an end; other definitions take the time they took. `FileCandidates` asks for residues before it reaches them. Both give the same results in the same order.
+
 ### Fixed
 
 - `zpx check`, and `zpx decoy` with `--order targets-first` or `--entrapment-copies`, read a named pipe such as `<(zcat db.fa.gz)` as they read standard input: copied to scratch first, so each pass reads the whole input. A second pass used to find the pipe empty, so `decoy` wrote no decoys with exit status 0, and `check` failed on any duplicate as an input that changed between its reads.

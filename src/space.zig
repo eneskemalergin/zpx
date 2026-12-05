@@ -67,12 +67,14 @@
 //! renders the table `--format tsv` writes, and `writeCountLine` the count line. `seek` moves the
 //! entries to another window, one row's forms and decoys for an engine that places a row's forms.
 //!
-//! The file candidates part (`FileCandidates`) gives an engine's mass window: each row in base-mass
-//! order with its residues, mass, site counts, protein ends, collision, and sources, each
-//! target-side row followed by its generated decoy, written into the caller's buffer of
-//! `decoyBound()` bytes. Missed cleavages are left out, so the scan never reads `peptide.missed`;
-//! `FileReader.rowMissed` gives them for the rows a search keeps. `reset` starts the same iterator
-//! on another window. `FileReader.accession` gives the Unimod accession of a placement's mark.
+//! The file candidates part (`FileCandidates`) gives an engine's mass window: each row in
+//! base-mass order with its residues, mass, site counts, protein ends, collision, and sources,
+//! each target-side row followed by its generated decoy, written into the caller's buffer of
+//! `decoyBound()` bytes. The residues a few rows ahead are asked for before the scan reaches them,
+//! since rows in mass order lie anywhere in the residue store. Missed cleavages are left out, so
+//! the scan never reads `peptide.missed`; `FileReader.rowMissed` gives them for the rows a search
+//! keeps. `reset` starts the same iterator on another window. `FileReader.accession` gives the
+//! Unimod accession of a placement's mark.
 //!
 //! The file peptidoforms part (`FilePeptidoforms`) gives the peptidoforms whose own mass is in a
 //! range [low, high), ascending, each named by its key: its row, its rank among the row's forms,
@@ -80,14 +82,18 @@
 //! target's rank. The forms that share a delta (the mass a form's variable and terminal
 //! modifications add to its row's) come in row order, so a lane of entries per distinct delta,
 //! over the rows whose base mass puts that delta in the range, merged by mass and then row, gives
-//! the order in the memory of one mass group a lane; a first pass over the rows the plan's delta
-//! bounds reach finds the deltas. A row's forms of one mass share a delta, so its lane gives them
-//! in rank order. A lane reads the target side alone and makes the decoy of each form it gives, so
-//! the cost is a pass of the reached rows' forms for each delta and one more.
-//! `FileReader.parts` gives the edges of n ranges of about equal work as a `PartCost` weighs a form
-//! and a residue (by default a residue each and nothing a form), from the target-side forms by
-//! their own mass (`form.bin.forms`, `form.bin.residues`), without reading a row; every form of one
-//! mass falls in one part. `FileKeys` resolves a key alone: it places that one row's forms and
+//! the order in the memory of one mass group a lane. A row's forms of one mass share a delta, so
+//! its lane gives them in rank order. A lane reads the target side alone and makes the decoy of
+//! each form it gives. Where no residue takes two variable modifications, each adds one delta
+//! wherever it goes, and none depends on a residue at an end, a row's site counts and protein ends
+//! decide the deltas its forms have (`SiteNeeds`): a lane then places only the rows that hold its
+//! delta, and the unmodified lane places none. Any other plan, or one with more than
+//! `SiteNeeds.LIMIT` count combinations, costs a first pass over the rows the plan's delta bounds
+//! reach, which finds the deltas, and a pass of the reached rows' forms for each.
+//! `FileReader.parts` gives the edges of n ranges of about equal work as a `PartCost` weighs a
+//! form and a residue (by default a residue each and nothing a form), from the target-side forms
+//! by their own mass (`form.bin.forms`, `form.bin.residues`), without reading a row; every form of
+//! one mass falls in one part. `FileKeys` resolves a key alone: it places that one row's forms and
 //! gives the one ranked, or its generated decoy; a key's pair flips the decoy flag. A record gives
 //! its description and its UniProt gene name (`GN=`).
 //!
@@ -4521,6 +4527,8 @@ pub const FileEntry = struct {
     mask: u8,
 };
 
+const PREFETCH_ROWS = 8;
+
 const FileSpread = struct { spread: Spread, occurrences: usize };
 
 // --- File candidates ---
@@ -4562,6 +4570,120 @@ pub const FileKey = struct {
 
     pub fn pair(self: FileKey) FileKey {
         return .{ .row = self.row, .rank = self.rank, .decoy = !self.decoy };
+    }
+};
+
+const SiteNeed = struct { sites: u64 = 0, ends: u8 = ALL_ENDS, marks: u8 = 1 };
+
+const ALL_ENDS: u8 = 0x0f;
+const N_ENDS: u8 = 0x0a;
+const C_ENDS: u8 = 0x0c;
+
+const SiteNeeds = struct {
+    deltas: std.AutoArrayHashMapUnmanaged(i128, std.ArrayList(SiteNeed)) = .empty,
+    listed: usize = 0,
+
+    const LIMIT = 64;
+    const HIGH_BITS: u64 = 0x8080808080808080;
+    const Shifts = [SiteColumns.LANES]mass.Delta;
+
+    fn of(allocator: std.mem.Allocator, plan: *const mods.Plan, columns: *const SiteColumns) error{OutOfMemory}!?SiteNeeds {
+        if (columns.count > SiteColumns.LANES) return null;
+        for (plan.fixed_group) |id| if (id != 0) return null;
+        for (plan.fixed_residue[1..], plan.variable_residue[1..]) |fixed_row, variable_row| {
+            for (fixed_row, variable_row) |id, mask| if (id != 0 or mask != 0) return null;
+        }
+        var known: [SiteColumns.LANES]?mass.Delta = @splat(null);
+        for (plan.variable_residue[0], plan.fixed_residue[0]) |mask, fixed| {
+            if (mask == 0) continue;
+            if (@popCount(mask) > 1) return null;
+            const id = @ctz(mask);
+            const displaced = if (fixed != 0) plan.modification(.fixed(fixed - 1)).delta else 0;
+            const shift = plan.modification(.variable(id)).delta - displaced;
+            const column = &known[columns.column_of[id]];
+            if (column.* != null and column.*.? != shift) return null;
+            column.* = shift;
+        }
+        var shifts: Shifts = @splat(0);
+        for (shifts[0..columns.count], known[0..columns.count]) |*shift, found| shift.* = found.?;
+        var result: SiteNeeds = .{};
+        errdefer result.deinit(allocator);
+        const at_n = plan.variable_group[0] | plan.variable_group[2];
+        const at_c = plan.variable_group[1] | plan.variable_group[3];
+        var n_choice: ?u5 = null;
+        while (true) {
+            var c_choice: ?u5 = null;
+            while (true) {
+                if (!try result.list(allocator, plan, columns, &shifts, n_choice, c_choice)) {
+                    result.deinit(allocator);
+                    return null;
+                }
+                c_choice = after(at_c, c_choice) orelse break;
+            }
+            n_choice = after(at_n, n_choice) orelse break;
+        }
+        return result;
+    }
+
+    fn after(ids: u32, choice: ?u5) ?u5 {
+        const rest = if (choice) |id| ids & ~((@as(u32, 2) << id) -% 1) else ids;
+        return if (rest == 0) null else @intCast(@ctz(rest));
+    }
+
+    fn list(self: *SiteNeeds, allocator: std.mem.Allocator, plan: *const mods.Plan, columns: *const SiteColumns, shifts: *const Shifts, n_choice: ?u5, c_choice: ?u5) error{OutOfMemory}!bool {
+        var limits: [mods.MAX_DECLARATIONS]u8 = undefined;
+        for (0..plan.variable_count) |id| limits[id] = plan.modification(.variable(id)).cap orelse plan.max_variable;
+        var ends = ALL_ENDS;
+        var fixed_part: i128 = 0;
+        var left: u32 = plan.max_variable;
+        for ([_]?u5{ n_choice, c_choice }, [_]u32{ plan.variable_group[0], plan.variable_group[1] }, [_]u8{ N_ENDS, C_ENDS }) |choice, everywhere, protein_ends| {
+            const id = choice orelse continue;
+            if (left == 0 or limits[id] == 0) return true;
+            left -= 1;
+            limits[id] -= 1;
+            fixed_part += plan.modification(.variable(id)).delta;
+            if ((everywhere >> id) & 1 == 0) ends &= protein_ends;
+        }
+        var column_limits: [SiteColumns.LANES]u8 = @splat(0);
+        for (plan.variable_residue[0]) |mask| {
+            if (mask != 0) column_limits[columns.column_of[@ctz(mask)]] = limits[@ctz(mask)];
+        }
+        var counts: [SiteColumns.LANES]u8 = @splat(0);
+        var total: u32 = 0;
+        while (true) {
+            if (self.listed == LIMIT) return false;
+            var delta = fixed_part;
+            for (counts[0..columns.count], shifts[0..columns.count]) |count, shift| delta += @as(i128, count) * shift;
+            const found = try self.deltas.getOrPutValue(allocator, delta, .empty);
+            try found.value_ptr.append(allocator, .{ .sites = std.mem.readInt(u64, &counts, .little), .ends = ends, .marks = @intCast(plan.max_variable - left + total) });
+            self.listed += 1;
+            var column: usize = 0;
+            while (column < columns.count) : (column += 1) {
+                if (total < left and counts[column] < column_limits[column]) {
+                    counts[column] += 1;
+                    total += 1;
+                    break;
+                }
+                total -= counts[column];
+                counts[column] = 0;
+            } else return true;
+        }
+    }
+
+    fn deinit(self: *SiteNeeds, allocator: std.mem.Allocator) void {
+        for (self.deltas.values()) |*needs| needs.deinit(allocator);
+        self.deltas.deinit(allocator);
+    }
+
+    inline fn hold(sites: u64, ends: u8, needs: []const SiteNeed) bool {
+        for (needs) |need| {
+            if ((((sites | HIGH_BITS) - need.sites) | sites) & HIGH_BITS == HIGH_BITS and ends & need.ends != 0) return true;
+        }
+        return false;
+    }
+
+    fn onlyUnmodified(needs: []const SiteNeed) bool {
+        return needs.len == 1 and needs[0].marks == 0;
     }
 };
 
@@ -4781,6 +4903,17 @@ fn FileLayout(comptime wide_rows: bool) type {
 
             pub inline fn rowSources(self: *const Reader, index: usize) u8 {
                 return self.recordOf(index)[11];
+            }
+
+            inline fn prefetchResidues(self: *const Reader, index: usize) void {
+                @prefetch(self.residues.ptr + @min(@as(usize, @intCast(self.rowStart(index))), self.residues.len), .{});
+            }
+
+            inline fn siteWord(self: *const Reader, index: usize) u64 {
+                const count = self.site_columns.count;
+                if (count == 0) return 0;
+                const last = index * self.row_width + ROW_FIXED + count;
+                return std.mem.readInt(u64, self.row_bytes[last - 8 ..][0..8], .little) >> @intCast(8 * (8 - @as(u32, count)));
             }
 
             pub inline fn rowMissed(self: *const Reader, index: usize) u8 {
@@ -5398,6 +5531,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 if (self.row >= self.end) return null;
                 const index = self.row;
                 self.row += 1;
+                if (index + PREFETCH_ROWS < self.end) self.reader.prefetchResidues(index + PREFETCH_ROWS);
                 self.bucket = self.reader.bucketFrom(index, self.bucket);
                 const found = try self.reader.rowIn(index, self.bucket, true, false);
                 if (!found.sources.contains(.decoy) and self.reader.decoy_method != .none) self.pending = index;
@@ -5451,6 +5585,8 @@ fn FileLayout(comptime wide_rows: bool) type {
         const DeltaLane = struct {
             entries: Entries,
             delta: i128,
+            needs: ?[]const SiteNeed = null,
+            rows: RowRange = .{ .start = 0, .end = 0 },
             head: ?FileEntry = null,
             decoy: ?FileEntry = null,
             decoy_residues: std.ArrayList(u8) = .empty,
@@ -5460,14 +5596,55 @@ fn FileLayout(comptime wide_rows: bool) type {
                 self.entries.deinit();
             }
 
+            fn nextHeld(self: *DeltaLane, needs: []const SiteNeed) !?FileEntry {
+                const reader = self.entries.reader;
+                const unmodified = SiteNeeds.onlyUnmodified(needs);
+                while (true) {
+                    if (!unmodified) {
+                        if (try self.entries.nextOfDelta(self.delta)) |entry| return entry;
+                    }
+                    const row = while (self.rows.start < self.rows.end) {
+                        const row = self.rows.start;
+                        self.rows.start += 1;
+                        if (unmodified or SiteNeeds.hold(reader.siteWord(row), reader.rowFlags(row), needs)) break row;
+                    } else return null;
+                    if (unmodified) {
+                        if (row + PREFETCH_ROWS < self.rows.end) reader.prefetchResidues(row + PREFETCH_ROWS);
+                        return try unmodifiedEntry(&self.entries, row);
+                    }
+                    self.entries.row = row;
+                    self.entries.end = row + 1;
+                }
+            }
+
             fn advance(self: *DeltaLane, generated: bool) !void {
                 self.head = null;
                 self.decoy = null;
-                const entry = (try self.entries.nextOfDelta(self.delta)) orelse return;
+                const entry = (if (self.needs) |needs| try self.nextHeld(needs) else try self.entries.nextOfDelta(self.delta)) orelse return;
                 self.head = entry;
                 if (generated and entry.side == .target) self.decoy = try generatedDecoy(&self.entries, &self.decoy_residues, entry);
             }
         };
+
+        inline fn unmodifiedEntry(entries: *Entries, row: usize) error{BadSpaceFile}!FileEntry {
+            const reader = entries.reader;
+            entries.bucket = reader.bucketFrom(row, entries.bucket);
+            const found = try reader.rowIn(row, entries.bucket, true, false);
+            const side: fasta.Side = if (found.sources.contains(.decoy)) .decoy else .target;
+            return .{
+                .id = 0,
+                .side = side,
+                .residues = found.residues,
+                .placement = .{},
+                .mass = found.mass,
+                .base = found.mass,
+                .pair = null,
+                .collision = side == .decoy and found.collision,
+                .row = row,
+                .rank = 0,
+                .mask = found.ends,
+            };
+        }
 
         fn generatedDecoy(entries: *const Entries, buffer: *std.ArrayList(u8), target: FileEntry) !FileEntry {
             const space = entries.space;
@@ -5499,55 +5676,67 @@ fn FileLayout(comptime wide_rows: bool) type {
 
         pub const Peptidoforms = struct {
             allocator: std.mem.Allocator,
-            lanes: []DeltaLane,
+            needs: ?SiteNeeds,
+            lanes: std.ArrayList(DeltaLane) = .empty,
             generated: bool,
             pending: ?usize = null,
             stale: ?usize = null,
 
             pub fn init(allocator: std.mem.Allocator, io: std.Io, reader: *Reader, low: u64, high: u64) !Peptidoforms {
-                const generated = reader.decoy_method != .none;
-                const bounds = reader.set.modifications.deltaBounds();
+                const plan = &reader.set.modifications;
+                var result: Peptidoforms = .{ .allocator = allocator, .needs = try SiteNeeds.of(allocator, plan, &reader.site_columns), .generated = reader.decoy_method != .none };
+                errdefer result.deinit();
+                if (result.needs) |*needs| {
+                    const window = reader.set.mass orelse mass.Window{};
+                    const from = @max(low, window.min);
+                    const to = if (window.max) |most| @min(high, most +| 1) else high;
+                    if (to > from) for (needs.deltas.keys(), needs.deltas.values()) |delta, *held| try result.addLane(io, reader, from, to, delta, held.items);
+                    return result;
+                }
                 var deltas: std.AutoArrayHashMapUnmanaged(i128, void) = .empty;
                 defer deltas.deinit(allocator);
                 {
+                    const bounds = plan.deltaBounds();
                     var entries = try targetSide(allocator, io, reader, baseRows(reader, @as(i128, low) - bounds.up, @as(i128, high) + bounds.down));
                     defer entries.deinit();
                     while (try entries.next()) |entry| {
                         if (entry.mass >= low and entry.mass < high) try deltas.put(allocator, @as(i128, entry.mass) - entry.base, {});
                     }
                 }
-                const lanes = try allocator.alloc(DeltaLane, deltas.count());
-                var made: usize = 0;
-                errdefer {
-                    for (lanes[0..made]) |*lane| lane.deinit();
-                    allocator.free(lanes);
-                }
-                for (deltas.keys(), lanes) |delta, *lane| {
-                    lane.* = .{ .entries = try targetSide(allocator, io, reader, baseRows(reader, @as(i128, low) - delta, @as(i128, high) - delta)), .delta = delta };
-                    made += 1;
-                    try lane.advance(generated);
-                }
-                return .{ .allocator = allocator, .lanes = lanes, .generated = generated };
+                for (deltas.keys()) |delta| try result.addLane(io, reader, low, high, delta, null);
+                return result;
+            }
+
+            fn addLane(self: *Peptidoforms, io: std.Io, reader: *Reader, low: u64, high: u64, delta: i128, needs: ?[]const SiteNeed) !void {
+                const rows = baseRows(reader, @as(i128, low) - delta, @as(i128, high) - delta);
+                if (rows.start == rows.end) return;
+                try self.lanes.ensureUnusedCapacity(self.allocator, 1);
+                var lane: DeltaLane = .{ .entries = try targetSide(self.allocator, io, reader, rows), .delta = delta, .needs = needs, .rows = rows };
+                errdefer lane.deinit();
+                if (needs != null) lane.entries.end = lane.entries.row;
+                try lane.advance(self.generated);
+                if (lane.head == null) lane.deinit() else self.lanes.appendAssumeCapacity(lane);
             }
 
             pub fn deinit(self: *Peptidoforms) void {
-                for (self.lanes) |*lane| lane.deinit();
-                self.allocator.free(self.lanes);
+                for (self.lanes.items) |*lane| lane.deinit();
+                self.lanes.deinit(self.allocator);
+                if (self.needs) |*needs| needs.deinit(self.allocator);
             }
 
             pub fn next(self: *Peptidoforms) !?FilePeptidoform {
                 if (self.stale) |index| {
                     self.stale = null;
-                    try self.lanes[index].advance(self.generated);
+                    try self.lanes.items[index].advance(self.generated);
                 }
                 if (self.pending) |index| {
                     self.pending = null;
                     self.stale = index;
-                    if (self.lanes[index].decoy) |*found| return give(found, true);
+                    if (self.lanes.items[index].decoy) |*found| return give(found, true);
                 }
                 var least: ?*const FileEntry = null;
                 var chosen: usize = 0;
-                for (self.lanes, 0..) |*lane, index| {
+                for (self.lanes.items, 0..) |*lane, index| {
                     const head = if (lane.head) |*found| found else continue;
                     if (least) |best| {
                         if (!peptidoformBefore(head, best)) continue;
@@ -5556,7 +5745,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                     chosen = index;
                 }
                 const head = least orelse return null;
-                if (self.lanes[chosen].decoy != null) self.pending = chosen else self.stale = chosen;
+                if (self.lanes.items[chosen].decoy != null) self.pending = chosen else self.stale = chosen;
                 return give(head, false);
             }
 
@@ -5577,6 +5766,48 @@ fn FileLayout(comptime wide_rows: bool) type {
 }
 
 // --- Tests ---
+
+test "[unit] - [space file]: site counts decide a form's delta only when each modification adds one delta, shares no residue, and needs none at an end" {
+    const allocator = std.testing.allocator;
+    const Case = struct { fixed: []const []const u8 = &.{}, variable: []const []const u8, limit: usize, combinations: ?usize };
+    const cases = [_]Case{
+        .{ .variable = &.{}, .limit = 0, .combinations = 1 },
+        .{ .variable = &.{"[Oxidation]@M"}, .limit = 3, .combinations = 4 },
+        .{ .fixed = &.{"[Carbamidomethyl]@C"}, .variable = &.{ "[Oxidation]@M", "[Phospho]@S,T,Y" }, .limit = 3, .combinations = 10 },
+        .{ .variable = &.{ "[Oxidation]@M^1", "[Phospho]@S,T,Y" }, .limit = 3, .combinations = 7 },
+        .{ .fixed = &.{"[Carbamidomethyl]@C"}, .variable = &.{"[Nethylmaleimide]@C"}, .limit = 2, .combinations = 3 },
+        .{ .fixed = &.{"[Carbamidomethyl]@C"}, .variable = &.{"[Oxidation]@M,C"}, .limit = 2, .combinations = null },
+        .{ .variable = &.{ "[Oxidation]@M", "[Carbamidomethyl]@M" }, .limit = 1, .combinations = null },
+        .{ .variable = &.{"[Acetyl]@Protein-N-term"}, .limit = 1, .combinations = 2 },
+        .{ .variable = &.{ "[Acetyl]@Protein-N-term,K", "[Oxidation]@M" }, .limit = 2, .combinations = 9 },
+        .{ .variable = &.{ "[Acetyl]@N-term,K^1", "[Amidated]@C-term" }, .limit = 3, .combinations = 6 },
+        .{ .variable = &.{"[Gln->pyro-Glu]@N-term:Q"}, .limit = 1, .combinations = null },
+        .{ .fixed = &.{"[TMT6plex]@N-term"}, .variable = &.{"[Oxidation]@M"}, .limit = 1, .combinations = null },
+        .{ .variable = &.{ "[Oxidation]@M", "[Phospho]@S", "[Deamidated]@N", "[Methyl]@K" }, .limit = 5, .combinations = null },
+    };
+    for (cases) |case| {
+        var plan: mods.Plan = .{};
+        for (case.fixed) |text| try plan.add(.fixed, text);
+        for (case.variable) |text| try plan.add(.variable, text);
+        try plan.finish(if (case.variable.len > 0) case.limit else null, false);
+        var needs = try SiteNeeds.of(allocator, &plan, &SiteColumns.of(&plan));
+        defer if (needs) |*found| found.deinit(allocator);
+        var listed: usize = 0;
+        if (needs) |*found| for (found.deltas.values()) |held| {
+            listed += held.items.len;
+        };
+        try std.testing.expectEqual(case.combinations orelse 0, listed);
+        try std.testing.expectEqual(case.combinations != null, needs != null);
+        if (needs) |*found| for (found.deltas.keys(), found.deltas.values()) |delta, held| {
+            try std.testing.expectEqual(delta == 0, SiteNeeds.onlyUnmodified(held.items));
+        };
+    }
+    try std.testing.expect(SiteNeeds.hold(0x02ff, 1, &.{.{ .sites = 0x0201 }}));
+    try std.testing.expect(SiteNeeds.hold(0x0080, 1, &.{ .{ .sites = 0x0100 }, .{ .sites = 0x0005 } }));
+    try std.testing.expect(!SiteNeeds.hold(0x0104, 1, &.{ .{ .sites = 0x0200 }, .{ .sites = 0x0005 } }));
+    try std.testing.expect(SiteNeeds.hold(0, 0x09, &.{.{ .ends = N_ENDS & C_ENDS }}));
+    try std.testing.expect(!SiteNeeds.hold(0, 0x15, &.{.{ .ends = N_ENDS }}));
+}
 
 test "[unit] - [search space]: mass bins tile every peptide mass in order" {
     try std.testing.expectEqual(@as(usize, 0), binOf(0));
