@@ -1933,6 +1933,7 @@ test "[failure] - [space file]: use refuses a damaged row or residue, naming its
     const UseCase = struct { at: u64, value: u64, width: u8, section: u32 };
     for ([_]UseCase{
         .{ .at = start_at, .value = 1 << 30, .width = 4, .section = row_records.index },
+        .{ .at = start_at, .value = std.math.maxInt(u32), .width = 4, .section = row_records.index },
         .{ .at = flags_at, .value = 0x40, .width = 1, .section = row_records.index },
         .{ .at = flags_at, .value = 0x10, .width = 1, .section = row_records.index },
         .{ .at = sources_at, .value = 0x10, .width = 1, .section = row_records.index },

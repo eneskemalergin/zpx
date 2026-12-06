@@ -6273,7 +6273,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 const at = index * self.row_width;
                 if (checked) {
                     if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
-                    if (start + length > self.residues.len) return self.failAt(.rows, at + 4);
+                    if (start > self.residues.len or length > self.residues.len - start) return self.failAt(.rows, at + 4);
                     if (flags & 0x0f == 0) return self.failAt(.rows, at + 10);
                     if (sources & 0xf0 != 0 or sources == 0) return self.failAt(.rows, at + 11);
                     try self.letters(start, length);
@@ -6301,7 +6301,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 const length = self.rowLength(index);
                 const at = index * self.row_width;
                 if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
-                if (start + length > self.residues.len) return self.failAt(.rows, at + 4);
+                if (start > self.residues.len or length > self.residues.len - start) return self.failAt(.rows, at + 4);
                 try self.letters(@intCast(start), length);
                 return self.residues[@intCast(start)..][0..length];
             }
@@ -6317,7 +6317,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 const flags = self.rowFlags(index);
                 const at = index * self.row_width;
                 if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
-                if (start + length > self.residues.len) return self.failAt(.rows, at + 4);
+                if (start > self.residues.len or length > self.residues.len - start) return self.failAt(.rows, at + 4);
                 if (flags & 0x0f == 0) return self.failAt(.rows, at + 10);
                 return self.occurrencesOf(index, start, length, flags & 0x20 != 0);
             }
@@ -6381,7 +6381,7 @@ fn FileLayout(comptime wide_rows: bool) type {
             }
 
             fn recordAt(self: *Reader, start_at: u64, length: u32) error{BadSpaceFile}!Occurrence {
-                const offset: i64 = @intCast(start_at);
+                const offset = std.math.cast(i64, start_at) orelse return self.failAt(.record_offsets, 0);
                 var low: usize = 0;
                 var high: usize = self.record_offsets.len - 1;
                 while (low < high) {
