@@ -2,7 +2,7 @@
 //! what is wrong with it, as one JSON report.
 //!
 //! The first read counts records, residues, and the residue census, logs malformed records, finds
-//! decoy tags, and keeps a 64-bit hash of each identifier and sequence with where it was read.
+//! decoy tags, and keeps a 63-bit hash of each identifier and sequence with where it was read.
 //! Records whose hashes repeat are candidates only: a second read compares their bytes, so a
 //! duplicate is always an exact one, and an input whose bytes differ between the two reads fails
 //! as `InputChangedDuringCheck`. The second read starts at each candidate's byte offset and knows

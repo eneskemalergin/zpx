@@ -1,7 +1,7 @@
 //! Sorting and grouping in memory of fixed size, whatever the input's size.
 //!
-//! - Sorting: in-place radix sorts by unsigned integer keys, a distribution of values into
-//!   numbered parts, and an introsort for wide values.
+//! - Sorting: radix sorts by unsigned integer keys, through a spare buffer as long as the items; an
+//!   in-place distribution of values into numbered parts; and an introsort for wide values.
 //! - Scratch, runs, and merges: sorting, spooling, and grouping in buffers of fixed size. What
 //!   outgrows a buffer goes to a scratch directory, or in memory mode to a run held in memory, and
 //!   records that fit one buffer never leave it. Sorted records come out by key bytes, then value
@@ -9,7 +9,8 @@
 //!   Regions cut one run into parts of sizes known in advance, each filled through its own buffer
 //!   and read back whole with one positional read; a part that fits its buffer never leaves it.
 //!   The scratch directory is removed when its owner is deinitialized. The first scratch failure
-//!   keeps its cause, and `describe` gives it with the parent and the name of the directory made.
+//!   keeps its cause, and `describe` gives it with the parent and the name of the directory made;
+//!   a reader that finds other bytes than were written reports them as such a failure (`damaged`).
 
 const std = @import("std");
 
@@ -255,7 +256,6 @@ pub const Scratch = struct {
         return error.ScratchFailed;
     }
 
-    // What was read back is not what was written.
     pub fn damaged(self: *Scratch) error{ScratchFailed} {
         return self.fail(error.ChecksumMismatch);
     }

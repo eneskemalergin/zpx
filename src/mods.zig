@@ -9,21 +9,21 @@
 //!   positions; Unimod's specificities and a declaration's positions share that type.
 //! - Modifications: Unimod terms, formulas, and mass deltas declared in ProForma 2.1's
 //!   global-modification form (`[TERM]@POSITIONS`, optionally `^N`), compiled into the placement
-//!   rules of one set definition, and the peptidoforms of each span, counted exactly or enumerated
-//!   with their placements and ProForma text. A span has `len + 2` slots: 0 is its N-terminal group, `i + 1` its residue
-//!   `i`, and `len + 1` its C-terminal group. Each slot carries at most one modification. Fixed
-//!   modifications take every slot they match; a variable one may take any slot it matches,
-//!   replacing a fixed one there, at most `max_variable` per peptidoform and at most its cap of
-//!   each capped one. `Placer.spreadWithin` hands a sink the forms a span's placements give, by
-//!   mass, counts exact up to 2^128. For a plan whose modifications all take residues anywhere,
-//!   `spreadLetters` works from the count of each `LetterGroups` group (the letters that take the
-//!   same modifications and displace the same fixed one), and `LetterSpread` remembers each such
-//!   count's forms by delta, for at most four groups below 65,536 residues each and 65,536 deltas
-//!   in all: `spread` hands out a peptide's forms by mass and each group's count, `count` adds up those
-//!   in a mass window, `countOf` does so from the group counts alone, and
-//!   `leavesOf` gives the forms of such counts by delta. `forget` empties the memory of them. `Marks` lists a peptidoform's modifications in
-//!   slot order, one a slot and at most `marksBound(len)`: the placement's and the fixed ones on
-//!   residues anywhere, a placed mark replacing a fixed one on its slot.
+//!   rules of one set definition (`Plan`), and the peptidoforms of each span, counted exactly or
+//!   enumerated with their placements and ProForma text (`Placer`). A span has `len + 2` slots: 0
+//!   is its N-terminal group, `i + 1` its residue `i`, and `len + 1` its C-terminal group. Each
+//!   slot carries at most one modification. Fixed modifications take every slot they match; a
+//!   variable one may take any slot it matches, replacing a fixed one there, at most
+//!   `max_variable` per peptidoform and at most its cap of each capped one. Counts by mass
+//!   (`Placer.spreadWithin`) are exact up to 2^128.
+//! - Counts from letters: where every modification takes residues anywhere, a peptide's forms
+//!   follow from how many letters it has of each group, the letters that take the same
+//!   modifications and displace the same fixed one (`LetterGroups`). `LetterSpread` remembers the
+//!   forms by delta of each such count, for at most four groups below 65,536 residues each, and
+//!   `forget` empties it.
+//! - Marks: `Marks` lists every modification of one peptidoform in slot order, at most
+//!   `marksBound(len)` of them: the placed ones, and the fixed ones on residues anywhere whose
+//!   slot no placed one took.
 //! - The mods job: the compiled table as TSV, one modification's explanation, and the records and
 //!   pairs of records whose delta matches a mass shift.
 

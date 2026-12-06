@@ -12,12 +12,13 @@
 //!   caller's aligned list, which grows with the writer's allocator, so the caller makes and
 //!   frees it with that one. A section shorter than the section align is held in one buffer of
 //!   that size until it ends and is placed at the next 64 bytes; one that reaches the section
-//!   align starts at the next multiple of it and streams to its place. Writes to a file are
-//!   gathered in a 1 MiB buffer, so a section written in small pieces costs one system call a
-//!   mebibyte; each `write` is one update of the section's hash, so callers write pieces of a few
-//!   kibibytes or more. `finish` writes the tables, then the header, and returns the identity; the
-//!   caller publishes the file (`streams.Output`), since a reader must never see it half written.
-//!   Memory is the two buffers and 72 bytes a declared section, whatever the file's size.
+//!   align starts at the next multiple of it and streams to its place. `restart` writes the open
+//!   section over from its beginning, and the bytes a longer first try left past its end are
+//!   cleared, since padding is zero. Each `write` updates the section's hash once, so callers
+//!   write pieces of a few kibibytes or more. `finish` writes the tables, then the header, and
+//!   returns the identity; the caller publishes the file (`streams.Output`), since a reader must
+//!   never see it half written. Memory is two buffers and 72 bytes a declared section, whatever
+//!   the file's size.
 //! - Reader: `open` checks a whole file's bytes, mapped or in memory, before handing out anything,
 //!   with every refusal the format lists; a refusal names its section and file offset in a
 //!   `Diagnostic` where it has one. Entries and parents are decoded from the bytes on request, so
@@ -410,7 +411,6 @@ pub const Writer = struct {
             try writer.put(writer.head[0..current.held], entry.offset);
         }
         writer.position = std.math.add(u64, entry.offset, entry.length) catch return error.FileTooLarge;
-        // Bytes a section left behind when it started over would be padding, which is zero.
         const zeros: [512]u8 = @splat(0);
         var at = @max(writer.position, current.stale.start);
         while (at < current.stale.end) {

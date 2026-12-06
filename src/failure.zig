@@ -5,7 +5,8 @@
 //!   settings, 1 for input, limits, the system, and zpx's own defects. Every error a command can
 //!   return has one row, so no failure prints as a bare error name. A row's text is a template:
 //!   `{name}` prints a fact of the failure, and `{PREFIX name}` prints the prefix and the fact
-//!   only when the fact is known. Five kinds of failure carry a hint, a fix that is known.
+//!   only when the fact is known. A failure whose fix is known carries a hint, and zpx's own
+//!   defects one that asks for a report.
 //! - Failure: the facts of the one failure a job stops on, each filled once by the layer that
 //!   knows it: the option, path, and value it was given, the reader's position and byte, the
 //!   record it was on (counted from 0) and its identifier, a document's field, a message, a

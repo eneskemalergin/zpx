@@ -1,128 +1,83 @@
 //! The search space of one set definition: every distinct target peptidoform with its exact mass,
-//! the proteins it occurs in, its decoy, and whether that decoy collides with a target.
+//! the proteins it occurs in, its decoy, and whether that decoy collides with a target. Entries
+//! come ordered by peptide mass (residues, fixed modifications on residues anywhere, and water),
+//! then role, residues, and placement.
 //!
-//! Built in peptide-mass slices of fixed size, so memory does not grow with the space; what a
-//! slice cannot hold goes to scratch. Entries come ordered by peptide mass (residues, fixed
-//! modifications on residues anywhere, and water), then role, residues, and placement.
+//! Inputs are added, every span is counted exactly, and one of two builds runs: slices, or packed
+//! peptides for the counts and the file of most spaces. Either gives the same counts and bytes,
+//! and neither holds the space in memory.
 //!
-//! One build is read three ways. `iterator` hands out every entry (`next`), or only counts
-//! (`finish`); `peptides` hands out each distinct peptide of the target side and of supplied
-//! decoys that has a form in the mass window (`nextPeptide`), with its peptide mass, the protein
-//! ends its occurrences take, whether it collides (a target's generated decoy, or a supplied decoy
-//! itself), its kept forms and its first occurrence's missed cleavages, and every occurrence,
-//! counting forms as `finish` does and placing none, so it costs a count. A peptide borrows from
-//! the iterator until the next call. When the space writes a file, the collectors give each span
-//! its missed cleavages from a running count of the protein's sites, two loads a span, carried in
-//! the item's spare byte and the scratch header's last byte.
-//!
-//! The file part writes the space as an mzPithos file of kind `zpx.space` (`mzpithos.zig` holds
-//! the frame), with the sections the wiki's output reference lists: a `FileWriter` set on the space
-//! before its inputs are added streams each stored record's residues into the file and keeps 4
-//! bytes of offset and 1 of role a record in memory (the role byte's top bit marks a record whose
-//! initiator M the definition reads), with its identifier and description on scratch; the job
-//! gives it each input's content hash (`streams.openHashed`); `writeFile` then reads the peptides into
-//! column logs on the scratch (64 KiB batches, so a row costs a few stores): mass, first
-//! occurrence, length, flags with the protein ends any occurrence takes, sources, missed
-//! cleavages, site counts (one byte a column, eight columns summed in one 64-bit word); the
-//! target-side forms stay in memory, in bins of `2^shift` nanodaltons of their own mass from shift
-//! 20 (about 1 mDa), coarsened so that at most 16,384 bins cover them. It finishes the file: the
-//! record and input sections, one record a row (the mass as a u32 offset from its bucket's floor,
-//! start, length, flags, sources, then a byte a site column), its mass buckets (the largest
-//! power-of-two width up to 2^32 nanodaltons that keeps at most 512 rows a bucket on average, built
-//! while the masses are copied), the forms by mass, the repeats, and the counts. Decoys and
-//! modified forms are not stored; a reader derives them from the definition the file carries.
-//! That is kind version 3. A space whose residues or planned occurrences pass 2^32 - 1 is written as
-//! version 4 (`chooseWidth`, once the space is planned): a row keeps every version-3 field where
-//! version 3 has it, the low 32 bits of its start included, and the start's high 32 bits after its
-//! site counts; `repeat.peptide`, `repeat.start`, and `peptide.bucket` are 64 bits. Record starts
-//! keep their low 32 bits and the records where the high word rises (`RecordStarts`), so a record
-//! still costs 4 bytes in memory.
-//!
-//! The file reader part is built once for each kind version (`FileLayout`), so a reader of version
-//! 3 runs with version 3's offsets and widths compiled in: `FileReader` and its iterators read
-//! version 3, `wide.Reader` and its iterators version 4, and each refuses the other's file
-//! (`WideSpaceFile`, `NarrowSpaceFile`). A reader opens such a file: `FileReader.openPath` maps a path read-only and shared
-//! with no read-ahead, `openMapped` opens over a read-only map another owner holds (the mzPithos
-//! package's `File.bytes`), and `open` over bytes in memory; the map or the bytes must outlive
-//! the reader. Opening refuses what the frame refuses and what the kind does: another section list,
-//! counts that disagree with each other or with `meta`, an offsets section that does not run from
-//! 0 to its bytes, a shift or a bucket table out of range or falling, a definition that does not
-//! parse; it reads no row, record, or repeat page to do so. The `row...` accessors give a row's
-//! stored fields as they are; `row`, `rowResidues`, `occurrencesAt`, and `record` check every
-//! value they hand out, the residues a page at a time (letters A to Z, so a fault anywhere on a
-//! row's page refuses the row), and name a bad one by section and offset
-//! (`FileReader.diagnostic`). `verify` checks the rest: every section's hash, the masses ascending
-//! and inside their buckets, the repeats in order, and every row, occurrence, and record.
-//! `release` advises the kernel to drop a mapped file's pages from resident memory; a later read
-//! maps them in again. A window by peptide mass is a bucket lookup and a binary search inside one
-//! bucket. A generated decoy's residues need `decoyBound()` bytes, the definition's longest row.
-//! `formMassRange` gives the masses the file's peptidoforms can have, and `identity` the file's
-//! identity, which a file derived from it names as its parent. A borrowed value lives until
-//! `deinit`.
-//!
-//! The file entries part reads a file's rows back as the table's entries (`FileEntries`), one
-//! mass group at a time: the group's rows become the build's runs, and the build's own code
-//! places their forms, generates and orders their decoys, and pairs them, so a form's rank and an
-//! entry's number are the table's. A group's forms are held in memory. `FileReader.writeTable`
-//! renders the table `--format tsv` writes, and `writeCountLine` the count line. `seek` moves the
-//! entries to another window, one row's forms and decoys for an engine that places a row's forms.
-//!
-//! The file candidates part (`FileCandidates`) gives an engine's mass window: each row in
-//! base-mass order with its residues, mass, site counts, protein ends, collision, and sources,
-//! each target-side row followed by its generated decoy, written into the caller's buffer of
-//! `decoyBound()` bytes. The residues a few rows ahead are asked for before the scan reaches them,
-//! since rows in mass order lie anywhere in the residue store. Missed cleavages are left out, so
-//! the scan never reads `peptide.missed`; `FileReader.rowMissed` gives them for the rows a search
-//! keeps. `reset` starts the same iterator on another window. `FileReader.accession` gives the
-//! Unimod accession of a placement's mark.
-//!
-//! The file peptidoforms part (`FilePeptidoforms`) gives the peptidoforms whose own mass is in a
-//! range [low, high), ascending, each named by its key: its row, its rank among the row's forms,
-//! and whether it is the generated decoy of that form, which comes right after its target with its
-//! target's rank. The forms that share a delta (the mass a form's variable and terminal
-//! modifications add to its row's) come in row order, so a lane of entries per distinct delta,
-//! over the rows whose base mass puts that delta in the range, merged by mass and then row, gives
-//! the order in the memory of one mass group a lane. A row's forms of one mass share a delta, so
-//! its lane gives them in rank order. A lane reads the target side alone and makes the decoy of
-//! each form it gives. Where no residue takes two variable modifications, each adds one delta
-//! wherever it goes, and none depends on a residue at an end, a row's site counts and protein ends
-//! decide the deltas its forms have (`SiteNeeds`): a lane then places only the rows that hold its
-//! delta, and the unmodified lane places none. Any other plan, or one with more than
-//! `SiteNeeds.LIMIT` count combinations, costs a first pass over the rows the plan's delta bounds
-//! reach, which finds the deltas, and a pass of the reached rows' forms for each.
-//! `FileReader.parts` gives the edges of n ranges of about equal work as a `PartCost` weighs a
-//! form and a residue (by default a residue each and nothing a form), from the target-side forms
-//! by their own mass (`form.bin.forms`, `form.bin.residues`), without reading a row; every form of
-//! one mass falls in one part. `FileKeys` resolves a key alone: it places that one row's forms and
-//! gives the one ranked, or its generated decoy; a key's pair flips the decoy flag. A record gives
-//! its description and its UniProt gene name (`GN=`).
-//!
-//! The packed peptides part builds a space without slices, for its counts (`Space.counts`) and its
-//! file (`Space.writeFile`) alike: a span is 8 bytes on scratch (its mass within its region of like
-//! masses, its length, whether it starts and ends its protein, and its place), the residues stay
-//! in memory at 5 bits a letter, and a peptide read back is one integer whose order is its
-//! letters', so merging, decoys, and collisions compare integers; past the 25 letters that fit
-//! one, the rest are read from the residues where the first are alike. A region is parted by mass
-//! into splits of about 256 spans, so what is sorted at once stays in the cache. A peptide's forms
-//! follow from its signature (how many letters of each group it has, the letters at its ends that
-//! a rule names, and the protein ends it meets), so they are placed once for each and remembered.
-//! The peptides come in the file's order, so its rows go into the file as they are made; a bit a
-//! residue gives the cleavage sites a row counts. The rows' bucket width depends on how many there
-//! are, so it is foreseen, and rows written under a wrong one are written again. This build is
-//! chosen by itself, from exact counts made first, when scratch is used, no peptide may pass 63
-//! residues, the variable modifications of residues anywhere take at most four groups of letters,
-//! no input holds decoys, the residues and what the file's rows need take at most 28 MiB, and no
-//! bin of 2^30 nDa holds more than a region's 2^19 spans; any other space, and one whose spans
-//! crowd a few masses, is built in slices, with the same counts and bytes. The table is always
-//! built in slices. A region's spans are summed as they are written and as they are read, and each
-//! peptide's mass is added again from its letters, so spans or residues that changed in between
-//! stop the build.
-//!
-//! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
-//! and identity the definition leaves unstated, and writes the table, the count line, or the plan
-//! line, or the space file to the sink its format holds, each input hashed as it is read; it
-//! returns the plan's or the build's counts, or the file's with its identity. When it stops at a
-//! record it names it in its `Failure`, and when a file write fails, the system's cause.
+//! - Slices: ranges of peptide mass, built one at a time in memory of fixed size; what a slice
+//!   cannot hold goes to scratch. A build is read three ways. `iterator` hands out every entry
+//!   (`next`) or only counts (`finish`); `peptides` hands out each distinct peptide of the target
+//!   side and of supplied decoys that has a form in the mass window (`nextPeptide`), counting its
+//!   forms and placing none. What an entry or a peptide borrows from the iterator lasts until the
+//!   next call. Once a slice's records are named, the last four bytes of a span's header hold its
+//!   record's name in place of its length, ends, role, and missed cleavages. A placement compares
+//!   by a key of 15 bits a mark, a slot below 511 and an id; one it cannot hold is `WIDE_KEY`,
+//!   and compares in full. A protein on scratch carries its role and a sum of both, checked
+//!   before the protein is used.
+//! - Packed peptides: a build without slices, for `Space.counts` and `Space.writeFile`.
+//!   - Data: the residues stay in memory at 5 bits a letter. A span on scratch is 8 bytes: from
+//!     its lowest bits its place in the residues, whether it starts and ends its protein, its
+//!     length, and its mass within a region of like masses. In a place of 32 bits those two ends
+//!     are the highest bits. A bit a residue gives the cleavage sites a row counts.
+//!   - Peptides: a region is read back and parted by mass into splits of about 256 spans, so what
+//!     is sorted at once stays in the cache. A peptide is one integer whose order is its letters',
+//!     I read as L, so merging, decoys, and collisions compare integers. It holds 25 letters at
+//!     most; past them, the rest are read from the residues where the first are alike. Spans equal
+//!     so far are told apart by their letters as written, then by place. Most decoys are ruled out
+//!     as collisions by their first four letters, before any is made.
+//!   - Forms: a peptide's forms follow from its signature: how many letters of each group of alike
+//!     modified letters it has, the letters at its ends that a rule names, the protein ends it
+//!     meets, and whether it is one residue. They are placed once for each and remembered.
+//!   - Rows: the peptides come in the file's order, so its rows go into the file as they are made.
+//!     The width of their mass buckets depends on how many there are, so it is foreseen, and rows
+//!     written under a wrong one are written once more.
+//!   - Choice: `begin` returns null for a space it does not take, and `counts` and `writeRows`
+//!     return null when a mass turns out to hold more spans or forms than the tables take; the
+//!     slices build it then. It takes a space with scratch in use, no peptide past 63 residues, at
+//!     most four groups of letters that variable modifications take anywhere, no supplied decoys,
+//!     at most 28 MiB for the residues and what the file's rows need (a bit a residue, 13 bytes a
+//!     protein, and two 8-byte buckets for 512 spans), and no bin of 2^30 nDa with more than a
+//!     region's 2^19 spans.
+//!   - Damage: a region's spans are summed as they are written and as they are read, each mixed
+//!     again after its product so that two spans trading a bit change the sum, and a peptide's
+//!     mass is added again from its letters, so what changed in between stops the build.
+//! - The space job: `run`, what `zpx space` runs, reads its inputs into one space, fills the
+//!   decoys and identity the definition leaves unstated, writes the table, the count line, the
+//!   plan line, or the file, and returns the counts. When it stops at a record it names it in its
+//!   `Failure`, and when a file write fails, the system's cause.
+//! - File: writes the space as an mzPithos file of kind `zpx.space` (`mzpithos.zig` holds the
+//!   frame), whose sections and rows the wiki's output reference describes. A `FileWriter` is set
+//!   on the space before its inputs are added; it streams the residues into the file, keeps 5
+//!   bytes a record in memory, and spools the other columns. Decoys and modified forms are not
+//!   stored: a reader derives them from the definition the file carries. A space whose residues or
+//!   occurrences pass 2^32 - 1 is written as kind version 4, any other as version 3.
+//! - File reader: built once for each kind version, so version 3 is read with its offsets and
+//!   widths compiled in: `FileReader` reads version 3 and `wide.Reader` version 4, and each refuses
+//!   the other's file. `openPath` maps a path read-only, `openMapped` opens over a map another
+//!   owner holds, and `open` over bytes in memory; the map or the bytes must outlive the reader.
+//!   Opening checks the sections against each other and reads no row, record, or repeat to do so.
+//!   The `row...` accessors give a row's stored fields as they are; `row`, `rowResidues`,
+//!   `occurrencesAt`, and `record` check every value they hand out, and `verify` checks the rest;
+//!   `diagnostic` names a bad value by section and offset. `release` lets the kernel drop a mapped
+//!   file's pages. A borrowed value lives until `deinit`.
+//! - File entries: `FileEntries` reads a file's rows back as the table's entries, one mass group
+//!   in memory at a time, through the build's own code, so a form's rank and an entry's number are
+//!   the table's. `FileReader.writeTable` renders the table and `writeCountLine` the count line.
+//! - File candidates: `FileCandidates` gives the rows of a mass window in order, each target-side
+//!   row followed by its generated decoy, written into the caller's buffer of `decoyBound()`
+//!   bytes. It never reads `peptide.missed`; `FileReader.rowMissed` gives that for a row kept.
+//! - File peptidoforms: `FilePeptidoforms` gives the peptidoforms whose own mass is in a range,
+//!   ascending, each named by its key: its row, its rank among the row's forms, and whether it is
+//!   that form's generated decoy, which comes right after it. The forms that share a delta (what
+//!   modifications add to a row's mass) come in row order, so a lane of entries for each delta,
+//!   merged by mass and then row, gives the order in the memory of one mass group a lane. Where a
+//!   row's site counts and protein ends decide its deltas (`SiteNeeds`), a lane places only the
+//!   rows that hold its delta; any other plan costs a first pass over the rows to find the deltas.
+//!   `FileKeys` resolves a key alone, and `FileReader.parts` gives the edges of ranges of about
+//!   equal work, from the forms by mass, without reading a row.
 
 const std = @import("std");
 
@@ -2514,7 +2469,6 @@ const Stored = struct {
     role: fasta.Role,
 };
 
-// A protein on scratch carries its role and a sum of both, checked before the protein is used.
 const PROTEIN_VALUE = 9;
 
 fn proteinSum(residues: []const u8, role: u8) u64 {
@@ -3682,7 +3636,6 @@ const WIDE_KEY = std.math.maxInt(u64);
 // --- Packed peptides ---
 
 pub const PACKED_LETTERS = 63;
-// What a build may hold of the proteins and for its rows, beside buffers of fixed size.
 const PACKED_HELD_BYTES = 28 << 20;
 const PACKED_REGION_SPANS = 1 << 19;
 const PACKED_SPLIT_SPANS = 1 << 16;
@@ -3691,8 +3644,6 @@ const PACKED_SPLIT_BITS = 12;
 const PACKED_SPLIT = 256;
 const PACKED_GROUPS = 4;
 const PACKED_SAMPLES = 4;
-// A span's place, its lowest bits; whether it starts and ends its protein sits above, and in a place of 32
-// bits at the top.
 const OUTER_BITS = 2;
 const OUTER_SHIFT = 32 - OUTER_BITS;
 const PLACE_MASK: u32 = (1 << OUTER_SHIFT) - 1;
@@ -3710,7 +3661,6 @@ const PackedBuild = struct {
 
     const PackedRegion = struct { low: u64, high: u64 = 0, spans: u64, sum: u64 = 0 };
 
-    // The build, its spans on scratch, or null when the definition, the proteins, or a mass is not for it.
     fn begin(space: *Space) !?PackedBuild {
         const tuning = space.tuning;
         if (!tuning.packed_peptides or space.layout != .arena or space.decoy_input) return null;
@@ -3724,7 +3674,6 @@ const PackedBuild = struct {
         const length_bits: u6 = @intCast(std.math.log2_int(usize, longest) + 1);
         const mass_bits: u7 = 64 - OUTER_BITS - @as(u7, length_bits) - place_bits;
         if (mass_bits <= BIN_SHIFT or place_bits > OUTER_SHIFT) return null;
-        // In bins, so that a region's masses fit the span, and its splits of 2^32 the split table.
         const widest = @as(u64, 1) << @intCast(@min(mass_bits, 32 + PACKED_SPLIT_BITS) - BIN_SHIFT);
 
         try space.countBins(false);
@@ -3772,9 +3721,6 @@ const PackedBuild = struct {
         return .{ .space = space, .stream = stream, .region_of = region_of, .regions = regions, .spooled = spooled, .place_bits = place_bits, .length_bits = length_bits, .places = facts };
     }
 
-    // What a file's rows take: a bit a residue for its sites; for each protein 5 bytes of `Places`, and up
-    // to 8 in the file's writer; and 8 for each bucket, at most two for BUCKET_ROWS spans while buckets are
-    // narrower than the widest.
     fn rowsHeld(places: u64, records: usize, spans: u64) u64 {
         return places / 8 + 13 * @as(u64, records) + spans / BUCKET_ROWS * 16;
     }
@@ -3810,15 +3756,11 @@ const PackedBuild = struct {
         if (places) |found| found.close();
     }
 
-    // Null when a mass holds more spans than the fixed tables take.
     fn counts(self: *PackedBuild) !?Built {
         const found = try self.walk(NoRows{}, 0, self.regions.items.len, 1) orelse return null;
         return found.built;
     }
 
-    // The file's rows and what follows from them. The rows' bucket width needs their number, foreseen from
-    // the spans, or from a few regions where that leaves it open; when it proves wrong, the rows are written
-    // once more.
     fn writeRows(self: *PackedBuild, file: *FileWriter) !?Built {
         const regions = self.regions.items;
         var spans: u64 = 0;
@@ -3893,7 +3835,6 @@ const PackedBuild = struct {
             }
             if (sum != region.sum) return space.scratch.damaged();
 
-            // The leading bits of the mass within the region part it into about 256 spans a split.
             const width: u7 = 64 - @as(u7, @clz(top));
             const wanted: u7 = @min(PACKED_SPLIT_BITS, std.math.log2_int_ceil(u64, region.spans / PACKED_SPLIT + 1));
             const down: u6 = @intCast(@min(32, width -| wanted));
@@ -3931,7 +3872,6 @@ const PackedBuild = struct {
     }
 };
 
-// Mixed again after the product: the sum of products alone is the same when two spans trade a bit.
 inline fn spanSum(span: u64) u64 {
     const product = (span ^ span >> 32) *% 0x9e3779b97f4a7c15;
     return product ^ product >> 32;
@@ -3985,8 +3925,6 @@ const SpanWriter = struct {
     }
 };
 
-// What a peptide's place in the residues tells: the cleavage sites inside it, a bit a residue, and its
-// protein's role.
 const Places = struct {
     sites: []u64,
     starts: []u32,
@@ -4066,7 +4004,6 @@ const FileRows = struct {
 
 fn Packed(comptime Key: type, comptime long: bool) type {
     return struct {
-        // The letters a key holds; a longer peptide's key is its first ones, and the rest settle a tie.
         const LETTERS = @bitSizeOf(Key) / 5;
         const LONGEST = if (long) PACKED_LETTERS else LETTERS;
         const TOP = 5 * (LETTERS - 1);
@@ -4092,7 +4029,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
             return if (long) item.len else lengthOf(item.folded);
         }
 
-        // The `len` leading letters of a key.
         inline fn leading(len: usize) Key {
             const all: Key = std.math.maxInt(Key) >> (@bitSizeOf(Key) - 5 * LETTERS);
             return if (len == LETTERS) all else all ^ all >> @intCast(5 * len);
@@ -4107,12 +4043,10 @@ fn Packed(comptime Key: type, comptime long: bool) type {
             return (lead | next) >> (@bitSizeOf(Key) - 5 * LETTERS) & leading(len);
         }
 
-        // The letters from `offset` on that a key holds, none past the peptide's end.
         inline fn block(stream: []const u8, place: u64, len: usize, offset: usize) Key {
             return if (offset >= len) 0 else at(stream, place + offset, @min(len - offset, LETTERS));
         }
 
-        // I read as L: 01001 becomes 01100.
         inline fn foldedKey(key: Key) Key {
             const i = comptime 'I' - 'A' + 1;
             const l = comptime 'L' - 'A' + 1;
@@ -4125,7 +4059,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
             return LETTERS - @as(usize, @ctz(key)) / 5;
         }
 
-        // The `len` leading letters in opposite order.
         inline fn reversed(key: Key, len: usize) Key {
             if (len == 0) return 0;
             const bits = @bitReverse(key) >> (@bitSizeOf(Key) - 5 * LETTERS);
@@ -4133,7 +4066,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
             return letters << @intCast(5 * (LETTERS - len));
         }
 
-        // The decoy's letters, as many as a key holds, of a peptide the key holds whole.
         inline fn decoyOf(key: Key, len: usize, kept: decoy.Kept) Key {
             const first = leading(1);
             switch (kept) {
@@ -4150,8 +4082,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
             }
         }
 
-        // The same of a peptide longer than a key: its first letter where that stays, then its last ones
-        // backwards.
         inline fn longDecoyOf(stream: []const u8, place: u64, len: usize, kept: decoy.Kept) Key {
             const first = leading(1);
             return switch (kept) {
@@ -4165,9 +4095,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
             for (out, 0..) |*letter, index| letter.* = @as(u8, @intCast(at(stream, place + index, 1) >> TOP)) + 'A' - 1;
         }
 
-        // The spans of one mass at a time, merged into peptides in the space's order, counted, and handed to
-        // the sink. Items order by letters with I read as L, the space's first order; spans equal so far are
-        // told apart by their own letters, its second, and then by place.
         fn Masses(comptime Sink: type) type {
             return struct {
                 const Self = @This();
@@ -4194,10 +4121,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
 
                 const Twin = if (long) struct { key: Key, place: u32, len: u32 } else struct { key: Key, place: u32 };
                 const Kept = struct { folded: Key, forms: u64, slots: u64, signature: u64, from: u32, to: u32, len: u16, ends: u8, collision: bool = false };
-                // Two letters' mass, and how many of them each group that takes modifications holds.
                 const Pair = struct { mass: u64 = 0, slots: u64 = 0 };
-                // What a signature gives: its forms, all and at each set of protein ends, and, when there are
-                // few, its forms by delta, for peptide masses in the bounds where that holds.
                 const Forms = struct {
                     signature: u64 = NO_SIGNATURE,
                     low: u64 = 0,
@@ -4212,8 +4136,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 const MAX_LEAVES = 10;
                 const MAX_LEARNED = 1 << 16;
                 const MAX_COLLECTED = 1 << 17;
-                // The forms of one delta: distinct ones, and those each set of protein ends admits, which the
-                // file's bins count apart.
                 const Leaf = struct {
                     delta: i64,
                     forms: u64,
@@ -4226,7 +4148,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 const Collected = struct { delta: i64, ends: u8, placement: mods.Placement };
                 const Tally = struct { peptide: *const Kept, peptides: u64 = 0, residues: u64 = 0 };
                 const TALLIES = 16;
-                // Letters a rule for a peptide's or a protein's end names, by code; 0 for any other.
                 const Edges = struct { first: [32]u8 = @splat(0), last: [32]u8 = @splat(0) };
                 const Tables = struct { pairs: [1024]Pair, edges: Edges, forms: [1024]Forms };
 
@@ -4287,7 +4208,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     }
                 }
 
-                // False, here and below, when a peptide has more forms than can be collected.
                 fn addSplit(self: *Self, items: []Lettered, low: u64) !bool {
                     sortMasses(items, self.spare);
                     var from: usize = 0;
@@ -4387,7 +4307,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                         self.built.occurrences += times;
                         self.built.peptidoforms = try plus(self.built.peptidoforms, std.math.mul(u64, found.count, times) catch return error.CounterOverflow);
                     } else {
-                        // At a protein's end a peptide may take forms it does not take elsewhere.
                         var at_ends: [4]u64 = @splat(0);
                         if (self.space.ends_used == 0) at_ends[0] = times else for (self.places[from..to]) |each| at_ends[each >> OUTER_SHIFT & self.space.ends_used] += 1;
                         peptide.ends = 0;
@@ -4408,8 +4327,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return true;
                 }
 
-                // What decides a peptide's forms under any plan: how many letters of each group, the letters at
-                // its ends that a rule names, and which protein ends it meets.
                 inline fn signatureOf(self: *const Self, peptide: *const Kept, place: u64, len: usize) u64 {
                     const slots = peptide.slots;
                     const counts = (slots & 63) | (slots >> 16 & 63) << 6 | (slots >> 32 & 63) << 12 | (slots >> 48) << 18;
@@ -4420,8 +4337,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 }
 
                 fn addDecoys(self: *Self, kept: []Kept) !void {
-                    // A decoy equal to a target has its first letters, which are read off the peptide's ends:
-                    // most are ruled out by those of the mass's targets, before any decoy is made.
                     if (kept.len == 1) {
                         const peptide = &kept[0];
                         self.built.decoys = try plus(self.built.decoys, peptide.forms);
@@ -4449,12 +4364,10 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return head *% 0x9e3779b1;
                 }
 
-                // The decoy's first letters, I read as L.
                 inline fn decoyHead(self: *const Self, peptide: *const Kept) u32 {
                     const len: usize = peptide.len;
                     const key = peptide.folded;
                     if (len <= HEAD + 1) return @intCast(decoyOf(key, len, self.space.kept) >> HEAD_SHIFT);
-                    // The last letters but one that stays, four of them, the last lowest.
                     const kept_last: usize = @intFromBool(self.space.kept != .first);
                     const until = len - kept_last;
                     const tail: u32 = if (long and len > LETTERS)
@@ -4502,7 +4415,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 }
 
                 inline fn writeMass(self: *Self, kept: []const Kept, base: u64) !void {
-                    // Peptides of one signature have the same forms by mass, so those are added once.
                     var tallies: [TALLIES]Tally = undefined;
                     var used: usize = 0;
                     if (kept.len == 1) {
@@ -4559,7 +4471,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     const signature = tally.peptide.signature;
                     const kept = &self.tables.forms[formsAt(signature)];
                     if (kept.signature == signature and kept.leaves <= MAX_LEAVES and base >= kept.low and base <= kept.high) {
-                        // No form leaves the window, and no product of these passes 64 bits.
                         for (kept.deltas[0..kept.leaves], kept.each[0..kept.leaves]) |delta, forms| {
                             const reached = base +% @as(u64, @bitCast(delta));
                             try file.form_bins.add(file.allocator, reached, forms * tally.peptides, forms * tally.residues);
@@ -4577,7 +4488,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return std.math.add(u64, sum, more) catch error.CounterOverflow;
                 }
 
-                // The peptide's mass, added again from its letters, and its count of each group.
                 inline fn lettersOf(self: *const Self, folded: Key, place: u64, len: usize) Pair {
                     var sum = self.pairsOf(if (self.alike) folded else at(self.stream, place, @min(len, LETTERS)));
                     sum.mass += mass.WATER;
@@ -4642,7 +4552,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return kept;
                 }
 
-                // The signature's forms by delta, learned from its first peptide.
                 fn leavesOf(self: *Self, peptide: *const Kept) !?[]const Leaf {
                     const range = self.learned.get(peptide.signature) orelse (try self.learn(peptide)) orelse return null;
                     return self.leaves.items[range[0]..][0..range[1]];
@@ -4671,7 +4580,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return range;
                 }
 
-                // Places the peptide's forms at each set of protein ends it meets, each distinct form once.
                 fn placeForms(self: *Self, peptide: *const Kept) !bool {
                     const allocator = self.space.allocator;
                     var residues: [LONGEST]u8 = undefined;
@@ -4710,7 +4618,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return true;
                 }
 
-                // By the leading bits in which the masses differ, then by the rest within each part.
                 fn sortMasses(items: []Lettered, room_for: []Lettered) void {
                     if (items.len <= 16) return insertMasses(items);
                     var low = items[0].rest;
@@ -4759,7 +4666,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     }
                 }
 
-                // By the leading letters, then each short run by insertion.
                 fn sort(self: *Self, items: []Lettered) void {
                     if (items.len <= 24) return insertion(items);
                     if (items.len <= 256) self.bucket(1, items) else self.bucket(2, items);
@@ -4808,7 +4714,6 @@ fn Packed(comptime Key: type, comptime long: bool) type {
     };
 }
 
-// In whole vectors, which the compiler may not turn into its own clearing: that goes byte by byte.
 inline fn clearHeads(heads: []u32) void {
     const lanes = 16;
     std.debug.assert(heads.len % lanes == 0);
@@ -5579,8 +5484,6 @@ pub const FileWriter = struct {
         return self.frame.finish() catch |err| return frameFailed(&self.cause, err);
     }
 
-    // Rows handed over in the file's order go into it as they come, under buckets of a width foreseen; a
-    // second pass, under the width the rows turned out to need, writes the rows alone.
     fn beginPacked(self: *FileWriter, buckets: Buckets, again: bool) FileError!void {
         if (self.batch.len == 0) self.batch = try self.allocator.alloc(u8, COLUMN_BATCH + 8);
         self.used = 0;
@@ -5626,7 +5529,6 @@ pub const FileWriter = struct {
         self.used = 0;
     }
 
-    // Forgets the rows handed over, so that another build hands them over again.
     fn abandonRows(self: *FileWriter) FileError!void {
         for ([_]ColumnName{ .missed, .repeat_rows, .repeat_starts }) |name| {
             const column = self.columns.getPtr(name);
@@ -7580,7 +7482,6 @@ const PackedCase = struct {
         };
         var result: PackedCase = .{
             .settings = definition.init(fields, null) catch |err| switch (err) {
-                // A modification of L alone makes I and L weigh differently, which il refuses only when fixed.
                 error.IlMassMismatch => blk: {
                     fields.identity = .exact;
                     break :blk try definition.init(fields, null);
@@ -7743,7 +7644,6 @@ test "[failure] - [packed peptides]: spans that come back from scratch changed, 
         const letters: usize = @intCast(built.plan_counts.residues * 5);
         if (spans.len == 0) continue;
         if (trial % 2 == 0) {
-            // One to three bits anywhere in the spans, or one bit traded between two of them.
             const first = random.uintLessThan(usize, spans.len);
             const second = (first + 8 * random.uintLessThan(usize, spans.len / 8)) % spans.len;
             const differing = spans[first] ^ spans[second];
@@ -7762,7 +7662,6 @@ test "[failure] - [packed peptides]: spans that come back from scratch changed, 
             const bit = random.uintLessThan(usize, letters);
             const before = (try case.counts(allocator, .{ .packed_peptides = false }));
             build.stream[bit / 8] ^= @as(u8, 0x80) >> @intCast(bit % 8);
-            // A letter no span holds changes nothing; any other changes a mass.
             if (build.counts()) |found| {
                 try std.testing.expectEqual(before, found.?);
             } else |err| {
@@ -7821,7 +7720,6 @@ test "[property] - [packed peptides]: masses sort in every size and crowd, and n
     defer allocator.free(seen);
     for (0..300) |trial| {
         const some = items[0 .. ([_]usize{ 16, 64, 300, 1100, items.len })[trial % 5] - random.uintLessThan(usize, 16)];
-        // Up to three crowds, each around one mass, among masses spread over up to all 32 bits.
         const spread: u5 = random.int(u5);
         const crowds = [_]u32{ random.int(u32), random.int(u32) >> spread, random.int(u32) >> spread };
         const crowded = random.uintLessThan(u8, 101);
@@ -7883,7 +7781,7 @@ test "[edge] - [packed peptides]: the limits of the lengths, the masses, and the
     const none = try rules.resolve("no-cleavage");
     const every = ">a\nACDEFGHIKLMNPQRSTVWYUOBJXZAACDEFGHIKLMNPQRSTVWYLLLLIIIILLLL\n>b\nWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\n>c\nIKILKLIKI\n>d\nM\n";
     const long = "W" ** 60;
-    const Case = struct { least: usize, longest: ?usize, text: []const u8 = every, declared: []const definition.Declaration = &.{}, limit: ?usize = null, taken: bool = true };
+    const Case = struct { least: usize, longest: ?usize, text: []const u8 = every, declared: []const definition.Declaration = &.{}, limit: ?usize = null, taken: bool = true, holds: []const u8 = "" };
     const cases = [_]Case{
         .{ .least = 1, .longest = 1 },
         .{ .least = 1, .longest = 2 },
@@ -7896,25 +7794,19 @@ test "[edge] - [packed peptides]: the limits of the lengths, the masses, and the
         .{ .least = 24, .longest = 27 },
         .{ .least = 1, .longest = 63 },
         .{ .least = 50, .longest = 50, .text = ">w\n" ++ "PEPTIDEKLIMNWR" ** 9 ++ "\n>v\n" ++ "PEPTLDEKILMNWR" ** 9 ++ "\n" },
-        // Peptides of one mass that part only past the letters a key holds, some of them twice, and there
-        // first in an I that is another's L.
-        .{ .least = 40, .longest = 40, .text = SAME_START },
-        // One residue that is both ends, which takes one modification where two residues take two.
-        .{ .least = 1, .longest = 3, .text = ">a\nKKGKKK\n", .limit = 2, .declared = &.{ .{ .kind = .variable, .text = "[Carbamyl]@N-term:K" }, .{ .kind = .variable, .text = "[Ethyl]@C-term:K" } } },
-        // Two G weigh one N: peptides of one mass with every number of N from none to 17.
-        .{ .least = 17, .longest = 34, .text = ">a\n" ++ "N" ** 20 ++ "G" ** 44 ++ "\n", .limit = 1, .declared = &.{.{ .kind = .variable, .text = "[Deamidated]@N" }} },
+        .{ .holds = "peptides of one mass that part after 25 letters", .least = 40, .longest = 40, .text = SAME_START },
+        .{ .holds = "one residue that is both ends", .least = 1, .longest = 3, .text = ">a\nKKGKKK\n", .limit = 2, .declared = &.{ .{ .kind = .variable, .text = "[Carbamyl]@N-term:K" }, .{ .kind = .variable, .text = "[Ethyl]@C-term:K" } } },
+        .{ .holds = "one mass with 0 to 17 N, each weighing two G", .least = 17, .longest = 34, .text = ">a\n" ++ "N" ** 20 ++ "G" ** 44 ++ "\n", .limit = 1, .declared = &.{.{ .kind = .variable, .text = "[Deamidated]@N" }} },
         .{ .least = 1, .longest = 64, .taken = false },
         .{ .least = 8, .longest = null, .taken = false },
         .{ .least = 1, .longest = 25, .text = "", .taken = false },
         .{ .least = 1, .longest = 25, .text = ">x\nXXXXXBBBZZZ\n", .taken = false },
         .{ .least = 1, .longest = 25, .text = ">x\nPEPTIDE\n" },
-        // Residues of 1 to 60 kDa: the widest regions, and masses past the bins of equal width.
-        .{ .least = 1, .longest = 25, .text = ">x\nCCGCACCCKC\n>y\n" ++ long, .declared = &.{.{ .kind = .fixed, .text = "[+2500]@C" }} },
-        .{ .least = 1, .longest = 25, .text = ">x\n" ++ "GCA" ** 12 ++ "\n>y\n" ++ long, .declared = &.{.{ .kind = .fixed, .text = "[+5000]@C" }} },
-        .{ .least = 1, .longest = 25, .text = ">x\nCCGCACCCKC\n", .declared = &.{.{ .kind = .fixed, .text = "[+60000]@C" }}, .taken = false },
-        // A residue that weighs almost nothing, and one group too many for the counts.
-        .{ .least = 1, .longest = 25, .declared = &.{.{ .kind = .fixed, .text = "[-57.021]@G" }} },
-        .{ .least = 1, .longest = 9, .limit = 2, .declared = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .variable, .text = "[Phospho]@S" }, .{ .kind = .variable, .text = "[Methyl]@K" }, .{ .kind = .variable, .text = "[Deamidated]@N" }, .{ .kind = .variable, .text = "[Ammonia-loss]@Q" } }, .taken = false },
+        .{ .holds = "residues of 2.6 kDa", .least = 1, .longest = 25, .text = ">x\nCCGCACCCKC\n>y\n" ++ long, .declared = &.{.{ .kind = .fixed, .text = "[+2500]@C" }} },
+        .{ .holds = "residues of 5.1 kDa, in the widest regions", .least = 1, .longest = 25, .text = ">x\n" ++ "GCA" ** 12 ++ "\n>y\n" ++ long, .declared = &.{.{ .kind = .fixed, .text = "[+5000]@C" }} },
+        .{ .holds = "masses past the bins of equal width", .least = 1, .longest = 25, .text = ">x\nCCGCACCCKC\n", .declared = &.{.{ .kind = .fixed, .text = "[+60000]@C" }}, .taken = false },
+        .{ .holds = "a residue that weighs almost nothing", .least = 1, .longest = 25, .declared = &.{.{ .kind = .fixed, .text = "[-57.021]@G" }} },
+        .{ .holds = "five groups of letters", .least = 1, .longest = 9, .limit = 2, .declared = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .variable, .text = "[Phospho]@S" }, .{ .kind = .variable, .text = "[Methyl]@K" }, .{ .kind = .variable, .text = "[Deamidated]@N" }, .{ .kind = .variable, .text = "[Ammonia-loss]@Q" } }, .taken = false },
         .{ .least = 1, .longest = 9, .limit = 1, .declared = &.{.{ .kind = .variable, .text = "[Acetyl]@Protein-N-term" }} },
         .{ .least = 1, .longest = 30, .limit = 3, .declared = &.{ .{ .kind = .variable, .text = "[Acetyl]@Protein-N-term,K" }, .{ .kind = .variable, .text = "[Amidated]@Protein-C-term" }, .{ .kind = .fixed, .text = "[TMT6plex]@N-term" } } },
     };
@@ -7928,11 +7820,11 @@ test "[edge] - [packed peptides]: the limits of the lengths, the masses, and the
                 .max_variable = case.limit,
                 .decoys = .{ .method = method },
             }, case.text, .memory) catch |err| {
-                std.debug.print("case {d}\n", .{at});
+                std.debug.print("case {d} {s}\n", .{ at, case.holds });
                 return err;
             };
             if (found.taken != case.taken) {
-                std.debug.print("case {d} takes the packed build: {}\n", .{ at, found.taken });
+                std.debug.print("case {d} {s}, taken: {}\n", .{ at, case.holds, found.taken });
                 return error.TestUnexpectedResult;
             }
         }
