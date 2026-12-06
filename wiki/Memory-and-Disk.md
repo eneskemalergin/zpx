@@ -105,6 +105,8 @@ Bytes written to scratch per residue of the human proteome (11,456,418 residues)
 | Job                         | Fully tryptic | Semi-specific |
 | --------------------------- | ------------- | ------------- |
 | `space`                     | 9.0           | 160           |
+| `space --format count`      | 2.8           | 32            |
+| `space --format mzpithos`   | 3.3           | 38            |
 | `check --definition`        | 6.4           | 118           |
 | `decoy --overlap`           | 14.9          | 467           |
 | `decoy --entrapment-copies` | 2.0           | n/a           |
@@ -112,7 +114,8 @@ Bytes written to scratch per residue of the human proteome (11,456,418 residues)
 - Scratch is about the bytes per residue times the residues of the input. `space` on the human proteome writes about 103 MB. `decoy --overlap` with semi-specific peptides wrote 5.35 GB.
 - The help gives 9 and 160 for `space` (`space --help`), 6.4 and 118 for `check` (`check --help`), and 15 and 470 for the peptide part of `decoy --overlap`, plus about 2.4 bytes per residue for its duplicate counts (`decoy --help`). Only the `space` help names its settings. The figures above are the ones measured here.
 - The help gives about 1 byte per target-side residue, and 1 to 1.6 bytes per residue for each entrapment copy. The measured 2.0 is for one copy.
-- One pass over the proteins serves up to 1,024 slices of `space`'s build; the constant is in `space.zig`.
+- `space` builds its table in slices, up to 1,024 of them from one pass over the proteins; the constant is in `space.zig`.
+- `space --format count` and `--format mzpithos` build most spaces without slices ([Search space](Search-Space#memory)). They write 8 bytes for each occurrence of a peptide, all in one pass, so their scratch follows the number of occurrences, which `--format plan` gives. With no enzyme, that is 1.25 GB for the human proteome at lengths 12 to 25, and about 4.8 GB at 8 to 63.
 
 ## Keeping it in memory
 

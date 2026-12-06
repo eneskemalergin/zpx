@@ -309,6 +309,15 @@ In the default mode, which spools to scratch disk, three cases take more memory,
 
 The last two also take more memory while their entries are written, as the help says. A long protein also raises the peak ([Memory and disk](Memory-and-Disk#where-memory-can-exceed-the-constant)). [`--in-memory`](Memory-and-Disk#keeping-it-in-memory) holds the proteins in memory instead and writes nothing to disk; it uses another layout for the slices, so the cases above are stated for the default mode.
 
+`--format count` and `--format mzpithos` need no slices for most spaces. They keep the proteins' residues in memory at 5 bits each and write 8 bytes to scratch for each occurrence of a peptide, which takes less time and less scratch and stays under the same 40 MiB. `space` chooses this by itself, and the counts and the file are the same either way. The slices still build:
+
+- the table, and every format under `--in-memory`;
+- a space whose `--length` maximum is above 63 or left open;
+- a space with supplied decoys (`--decoy-input`);
+- variable modifications that split the residues into more than four groups: `[Oxidation]@M` makes one, `[Phospho]@S,T,Y` another;
+- a database of more than about 30 million residues, or fewer when it gives many peptides or its proteins are very short: about 24 million with no enzyme at lengths 12 to 25;
+- a space whose occurrences crowd a few masses, as low-complexity sequence can.
+
 The space holds peptides of at most 65,534 residues ([Limits](Limits)). With an open `--length` maximum, a longer peptide is left out, as if `--length` ended there, so a protein of 70,000 residues with no cleavage site builds, with no peptide in range:
 
 ```console
