@@ -702,8 +702,10 @@ pub const Space = struct {
     }
 
     fn spoolProtein(self: *Space, residues: []const u8, identifier: []const u8, input: u16, number: u32, role: fasta.Role) !void {
-        const role_byte = [1]u8{@intFromEnum(role)};
-        _ = try self.proteins.?.add(&.{residues}, &.{&role_byte});
+        var stored: [PROTEIN_VALUE]u8 = undefined;
+        stored[0] = @intFromEnum(role);
+        std.mem.writeInt(u64, stored[1..9], proteinSum(residues, stored[0]), .little);
+        _ = try self.proteins.?.add(&.{residues}, &.{&stored});
         var value: [7]u8 = undefined;
         std.mem.writeInt(u16, value[0..2], input, .little);
         std.mem.writeInt(u32, value[2..6], number, .little);
@@ -2497,6 +2499,13 @@ const Stored = struct {
     role: fasta.Role,
 };
 
+// A protein on scratch carries its role and a sum of both, checked before the protein is used.
+const PROTEIN_VALUE = 9;
+
+fn proteinSum(residues: []const u8, role: u8) u64 {
+    return std.hash.XxHash3.hash(role, residues);
+}
+
 const ProteinReader = struct {
     space: *const Space,
     index: usize = 0,
@@ -2524,6 +2533,7 @@ const ProteinReader = struct {
         self.index += 1;
         if (self.spooled) |*spooled| {
             const found = try spooled.next() orelse return error.PlanMismatch;
+            if (found.value.len != PROTEIN_VALUE or std.mem.readInt(u64, found.value[1..9], .little) != proteinSum(found.key, found.value[0])) return self.space.scratch.damaged();
             return .{ .index = index, .residues = found.key, .role = @enumFromInt(found.value[0]) };
         }
         return .{ .index = index, .residues = self.space.sequence(index), .role = self.space.records.items[index].role };
@@ -7081,6 +7091,31 @@ test "[failure] - [packed peptides]: a scratch file changed or cut short on disk
         try std.testing.expectError(error.ScratchFailed, build.finish());
         try std.testing.expectEqual(if (damage == 1) error.ChecksumMismatch else error.EndOfStream, scratch.cause.?);
     }
+}
+
+test "[failure] - [search space]: a protein that comes back from scratch changed stops either build" {
+    var prng = std.Random.DefaultPrng.init(0x9e7);
+    const random = prng.random();
+    const allocator = std.testing.allocator;
+    var stopped: usize = 0;
+    for (0..300) |_| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const case = try PackedCase.init(arena.allocator(), random);
+        for ([_]bool{ false, true }) |packed_peptides| {
+            var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+            defer scratch.deinit();
+            var built = try case.space(allocator, &scratch, .{ .packed_peptides = packed_peptides });
+            defer built.deinit();
+            try built.seal();
+            const used: usize = @intCast(built.proteins.?.len);
+            if (used == 0) continue;
+            built.proteins.?.buffer[random.uintLessThan(usize, used)] ^= @as(u8, 1) << random.int(u3);
+            try std.testing.expectError(error.ScratchFailed, built.counts());
+            stopped += 1;
+        }
+    }
+    try std.testing.expect(stopped > 400);
 }
 
 test "[failure] - [packed peptides]: a failed allocation anywhere leaves nothing behind" {
