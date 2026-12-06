@@ -470,6 +470,7 @@ const CAUSES = [_]struct { anyerror, []const u8 }{
     .{ error.PermissionDenied, "permission denied" },
     .{ error.NoSpaceLeft, "no space left on device" },
     .{ error.InputOutput, "input/output error" },
+    .{ error.ChecksumMismatch, "the data read back is not the data written" },
     .{ error.ReadOnlyFileSystem, "read-only file system" },
     .{ error.DiskQuota, "disk quota exceeded" },
     .{ error.FileTooBig, "file too large" },

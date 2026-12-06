@@ -47,7 +47,7 @@ fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, scratc
     if (from.ptr != items.ptr) @memcpy(items, from);
 }
 
-fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: anytype) void {
+pub fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: anytype) void {
     std.debug.assert(scratch.len >= items.len and items.len <= std.math.maxInt(u32));
     const Key = @typeInfo(@TypeOf(keyOf)).@"fn".return_type.?;
     if (items.len < 2) return;
@@ -253,6 +253,11 @@ pub const Scratch = struct {
     fn fail(self: *Scratch, err: anyerror) error{ScratchFailed} {
         if (self.cause == null) self.cause = err;
         return error.ScratchFailed;
+    }
+
+    // What was read back is not what was written.
+    pub fn damaged(self: *Scratch) error{ScratchFailed} {
+        return self.fail(error.ChecksumMismatch);
     }
 
     fn runName(buffer: *[16]u8, id: u32) []const u8 {

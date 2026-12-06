@@ -97,6 +97,18 @@
 //! gives the one ranked, or its generated decoy; a key's pair flips the decoy flag. A record gives
 //! its description and its UniProt gene name (`GN=`).
 //!
+//! The packed peptides part (`Space.counts`) counts a space without slices when its peptides are
+//! short: a span is 8 bytes on scratch (its mass within its region of like masses, its length, and
+//! its place), the residues stay in memory at 5 bits a letter, and a peptide read back is one
+//! integer whose order is its letters', so merging, decoys, and collisions compare integers. It is
+//! chosen by itself, from exact counts made first, when scratch is used, no peptide may pass 25
+//! residues, every modification takes residues anywhere, in at most four groups of letters, no
+//! input holds decoys, the residues take at most 16 MiB, and no bin of 2^30 nDa holds more than a
+//! region's 2^20 spans; any other space, and one whose spans crowd one mass, is built in slices,
+//! and the counts are the same. A region's spans are summed as they are written and as they are
+//! read, and each peptide's mass is added again from its letters, so spans or residues that
+//! changed in between stop the build.
+//!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
 //! line, or the space file to the sink its format holds, each input hashed as it is read; it
@@ -332,6 +344,10 @@ const Tuning = struct {
     layout: ?Layout = null,
     store_bytes: u64 = std.math.maxInt(u32),
     wide_file: bool = false,
+    packed_peptides: bool = true,
+    packed_stream: usize = PACKED_STREAM_BYTES,
+    packed_region: usize = PACKED_REGION_SPANS,
+    packed_split: usize = PACKED_SPLIT_SPANS,
 };
 
 pub const HEADER_BYTES = 20;
@@ -582,8 +598,10 @@ pub const Space = struct {
     bin_residues: []u64 = &.{},
     part_counts: std.ArrayList(u64) = .empty,
     largest_arena: u64 = 0,
+    binned: bool = false,
     planned: bool = false,
     forms_counted: bool = false,
+    decoy_input: bool = false,
     tuning: Tuning,
     identifier: std.ArrayList(u8) = .empty,
     stopped: ?usize = null,
@@ -647,6 +665,7 @@ pub const Space = struct {
     pub fn add(self: *Space, reader: *fasta.Reader, role: fasta.Role) !void {
         if (self.planned or self.sealed) return error.AlreadyPlanned;
         if (role == .decoy and self.decoy_method != .none) return error.DecoyInputWithDecoys;
+        if (role == .decoy) self.decoy_input = true;
         if (self.inputs == std.math.maxInt(u16)) return error.TooManyInputs;
         const input = self.inputs;
         self.inputs += 1;
@@ -770,11 +789,8 @@ pub const Space = struct {
         return self.planWith(true);
     }
 
-    fn planWith(self: *Space, count_forms: bool) !Plan {
-        if (self.planned) {
-            if (count_forms and !self.forms_counted) try self.countForms();
-            return self.plan_counts;
-        }
+    fn countBins(self: *Space, count_forms: bool) !void {
+        if (self.binned) return if (count_forms and !self.forms_counted) self.countForms();
         const allocator = self.allocator;
         try self.seal();
         if (self.layout == .store) try self.indexRecords();
@@ -784,13 +800,33 @@ pub const Space = struct {
             if (self.bin_residues.len == 0) self.bin_residues = try allocator.alloc(u64, BIN_COUNT);
             @memset(self.bin_residues, 0);
         }
+        self.plan_counts = .{ .records = self.plan_counts.records, .residues = self.plan_counts.residues, .rejected = self.plan_counts.rejected };
+        try self.countPass(true, count_forms);
+        self.forms_counted = count_forms;
+        self.binned = true;
+    }
+
+    pub fn counts(self: *Space) !Built {
+        if (try PackedBuild.begin(self)) |build| {
+            var packed_build = build;
+            defer packed_build.deinit();
+            if (try packed_build.finish()) |built| return built;
+        }
+        var entries = try self.iterator();
+        defer entries.deinit();
+        return entries.finish();
+    }
+
+    fn planWith(self: *Space, count_forms: bool) !Plan {
+        if (self.planned) {
+            if (count_forms and !self.forms_counted) try self.countForms();
+            return self.plan_counts;
+        }
+        const allocator = self.allocator;
+        try self.countBins(count_forms);
         self.slices.clearRetainingCapacity();
         self.part_counts.clearRetainingCapacity();
         self.largest = 0;
-        self.plan_counts = .{ .records = self.plan_counts.records, .residues = self.plan_counts.residues, .rejected = self.plan_counts.rejected };
-
-        try self.countPass(true, count_forms);
-        self.forms_counted = count_forms;
 
         var crowded_bins = try CrowdedBins.init(allocator, self.tuning.divide_bins, self.layout == .arena);
         defer crowded_bins.deinit();
@@ -3618,6 +3654,500 @@ inline fn packMarks(slots: anytype, ids: anytype, len: usize) u64 {
 
 const WIDE_KEY = std.math.maxInt(u64);
 
+// --- Packed peptides ---
+
+const PACKED_LETTERS = 25;
+const PACKED_STREAM_BYTES = 16 << 20;
+const PACKED_REGION_SPANS = 1 << 20;
+const PACKED_SPLIT_SPANS = 1 << 17;
+const PACKED_BUFFER_BYTES = 6 << 20;
+const PACKED_LENGTH_BITS = 5;
+const PACKED_SPLIT_BITS = 12;
+const PACKED_GROUPS = 4;
+const NO_REGION = std.math.maxInt(u16);
+
+const PackedBuild = struct {
+    space: *Space,
+    stream: []u8,
+    region_of: []u16,
+    regions: std.ArrayList(PackedRegion),
+    spooled: spill.Regions,
+    place_bits: u6,
+
+    const PackedRegion = struct { low: u64, spans: u64, sum: u64 = 0 };
+
+    // The build, its spans on scratch, or null when the definition, the proteins, or a mass is not for it.
+    fn begin(space: *Space) !?PackedBuild {
+        const tuning = space.tuning;
+        if (!tuning.packed_peptides or space.layout != .arena or !space.anywhere_only or space.decoy_input) return null;
+        const longest = space.definition.length.max orelse return null;
+        if (longest > PACKED_LETTERS or mods.LetterSpread.of(space.modifications).groups.count > PACKED_GROUPS) return null;
+        const places = space.plan_counts.residues + 1;
+        const stream_bytes = places / 8 * 5 + 2 * PACKED_LETTERS;
+        if (stream_bytes > tuning.packed_stream) return null;
+        const place_bits: u6 = @intCast(std.math.log2_int_ceil(u64, places));
+        const mass_bits: u7 = 64 - PACKED_LENGTH_BITS - @as(u7, place_bits);
+        if (mass_bits <= BIN_SHIFT) return null;
+        // In bins, so that a region's masses fit the span, and its splits of 2^32 the split table.
+        const widest = @as(u64, 1) << @intCast(@min(mass_bits, 32 + PACKED_SPLIT_BITS) - BIN_SHIFT);
+
+        try space.countBins(false);
+        const allocator = space.allocator;
+        const region_of = try allocator.alloc(u16, LINEAR_BINS);
+        errdefer allocator.free(region_of);
+        @memset(region_of, NO_REGION);
+        var regions: std.ArrayList(PackedRegion) = .empty;
+        errdefer regions.deinit(allocator);
+        const fits = for (space.bins, 0..) |spans, bin| {
+            if (spans == 0) continue;
+            if (bin >= LINEAR_BINS or spans > tuning.packed_region) break false;
+            const open = if (regions.items.len > 0) &regions.items[regions.items.len - 1] else null;
+            if (open == null or open.?.spans + spans > tuning.packed_region or bin - (open.?.low >> BIN_SHIFT) >= widest) {
+                if (regions.items.len == NO_REGION) break false;
+                try regions.append(allocator, .{ .low = binLow(bin), .spans = 0 });
+            }
+            regions.items[regions.items.len - 1].spans += spans;
+            region_of[bin] = @intCast(regions.items.len - 1);
+        } else true;
+        const buffer_bytes = if (regions.items.len == 0) 0 else @min(PACKED_BUFFER_BYTES / regions.items.len, SLICE_SPOOL_BUFFER_BYTES) / 8 * 8;
+        if (!fits or buffer_bytes < 512) {
+            regions.deinit(allocator);
+            allocator.free(region_of);
+            return null;
+        }
+
+        const stream = try allocator.alloc(u8, stream_bytes);
+        errdefer allocator.free(stream);
+        const sizes = try allocator.alloc(u64, regions.items.len);
+        defer allocator.free(sizes);
+        for (sizes, regions.items) |*size, region| size.* = region.spans * 8;
+        var spooled = try spill.Regions.init(allocator, space.scratch, sizes, buffer_bytes);
+        errdefer spooled.deinit();
+        try writeSpans(space, stream, region_of, regions.items, &spooled, place_bits);
+        if (!try spooled.finish()) return error.PlanMismatch;
+        for (regions.items, 0..) |region, index| if (spooled.len(index) != region.spans * 8) return error.PlanMismatch;
+        return .{ .space = space, .stream = stream, .region_of = region_of, .regions = regions, .spooled = spooled, .place_bits = place_bits };
+    }
+
+    fn deinit(self: *PackedBuild) void {
+        const allocator = self.space.allocator;
+        self.spooled.deinit();
+        self.regions.deinit(allocator);
+        allocator.free(self.region_of);
+        allocator.free(self.stream);
+    }
+
+    fn writeSpans(space: *Space, stream: []u8, region_of: []const u16, regions: []PackedRegion, spooled: *spill.Regions, place_bits: u6) !void {
+        var spans = space.spansWithin(space.span_min, space.span_max);
+        defer spans.deinit();
+        var proteins = try ProteinReader.init(space);
+        defer proteins.deinit();
+        var letters = LetterWriter{ .out = stream };
+        var sink = SpanWriter{ .region_of = region_of, .regions = regions, .spooled = spooled, .place_bits = place_bits };
+        while (try proteins.next()) |stored| {
+            sink.first = letters.count;
+            for (stored.residues) |letter| letters.put(letter);
+            if (stored.residues.len == 0) continue;
+            try spans.prepare(stored.residues);
+            try spans.forEach(&sink);
+        }
+        letters.close();
+    }
+
+    // Null when a mass holds more spans, or the letters more counts, than the fixed tables take.
+    fn finish(self: *PackedBuild) !?Built {
+        const space = self.space;
+        if (space.definition.length.max.? <= Packed(u64).LETTERS) return self.finishWith(Packed(u64));
+        return self.finishWith(Packed(u128));
+    }
+
+    fn finishWith(self: *PackedBuild, comptime Letters: type) !?Built {
+        const space = self.space;
+        const allocator = space.allocator;
+        var most: u64 = 0;
+        for (self.regions.items) |region| most = @max(most, region.spans);
+        const read = try allocator.alloc(u64, @intCast(most));
+        defer allocator.free(read);
+        const split = try allocator.alloc(u64, @intCast(most));
+        defer allocator.free(split);
+        var masses = try Letters.Masses.init(space);
+        defer masses.deinit();
+        const planned = space.plan_counts;
+        masses.built = .{ .records = planned.records, .residues = planned.residues, .skipped = planned.skipped, .rejected = planned.rejected };
+        const heads = try allocator.alloc(u32, (1 << PACKED_SPLIT_BITS) + 2);
+        defer allocator.free(heads);
+        const mass_shift: u6 = self.place_bits + PACKED_LENGTH_BITS;
+        const place_mask = (@as(u64, 1) << self.place_bits) - 1;
+        for (self.regions.items, 0..) |region, index| {
+            const spans = read[0..@intCast(region.spans)];
+            try self.spooled.read(index, std.mem.sliceAsBytes(spans));
+            var sum: u64 = 0;
+            var top: u64 = 0;
+            for (spans) |*span| {
+                span.* = std.mem.littleToNative(u64, span.*);
+                sum +%= spanSum(span.*);
+                top = @max(top, span.* >> mass_shift);
+            }
+            if (sum != region.sum) return space.scratch.damaged();
+
+            // The leading bits of the mass within the region part it into about 2,048 spans a split.
+            const width: u7 = 64 - @as(u7, @clz(top));
+            const wanted: u7 = @min(PACKED_SPLIT_BITS, std.math.log2_int_ceil(u64, region.spans / 2048 + 1));
+            const down: u6 = @intCast(@min(32, width -| wanted));
+            const splits: usize = @intCast((top >> down) + 1);
+            if (splits + 1 > heads.len) return error.PlanMismatch;
+            @memset(heads[0 .. splits + 1], 0);
+            for (spans) |span| heads[@as(usize, @intCast(span >> mass_shift >> down)) + 1] += 1;
+            var largest: usize = 0;
+            for (1..splits + 1) |at| {
+                largest = @max(largest, heads[at]);
+                heads[at] += heads[at - 1];
+            }
+            if (largest > space.tuning.packed_split) return null;
+            try masses.reserve(largest);
+            for (spans) |span| {
+                const head = &heads[@intCast(span >> mass_shift >> down)];
+                split[head.*] = span;
+                head.* += 1;
+            }
+            var from: usize = 0;
+            for (heads[0..splits], 0..) |to, at| {
+                if (to == from) continue;
+                const low = @as(u64, at) << down;
+                const items = masses.items[0 .. to - from];
+                for (split[from..to], items, from..) |span, *item, here| {
+                    if (here + 12 < to) @prefetch(&self.stream[@intCast((split[here + 12] & place_mask) * 5 / 8)], .{});
+                    const len: usize = @intCast(span >> self.place_bits & (1 << PACKED_LENGTH_BITS) - 1);
+                    item.* = .{ .key = Letters.at(self.stream, span & place_mask, len), .rest = (span >> mass_shift) - low };
+                }
+                if (!try masses.addSplit(items, region.low + low)) return null;
+                from = to;
+            }
+        }
+        return masses.built;
+    }
+};
+
+inline fn spanSum(span: u64) u64 {
+    return (span ^ span >> 32) *% 0x9e3779b97f4a7c15;
+}
+
+const LetterWriter = struct {
+    out: []u8,
+    count: u64 = 0,
+    bits: u64 = 0,
+    held: u6 = 0,
+    used: usize = 0,
+
+    inline fn put(self: *LetterWriter, letter: u8) void {
+        self.bits = self.bits << 5 | (letter - 'A' + 1);
+        self.held += 5;
+        self.count += 1;
+        if (self.held < 8) return;
+        self.held -= 8;
+        self.out[self.used] = @truncate(self.bits >> self.held);
+        self.used += 1;
+    }
+
+    fn close(self: *LetterWriter) void {
+        if (self.held > 0) {
+            self.out[self.used] = @truncate(self.bits << (8 - self.held));
+            self.used += 1;
+        }
+        @memset(self.out[self.used..], 0);
+    }
+};
+
+const SpanWriter = struct {
+    region_of: []const u16,
+    regions: []PackedBuild.PackedRegion,
+    spooled: *spill.Regions,
+    place_bits: u6,
+    first: u64 = 0,
+
+    pub inline fn span(self: *SpanWriter, start: usize, end: usize, base: u64) !void {
+        const bin = base >> BIN_SHIFT;
+        const index = if (bin < LINEAR_BINS) self.region_of[@intCast(bin)] else NO_REGION;
+        if (index == NO_REGION or end - start > PACKED_LETTERS) return error.PlanMismatch;
+        const region = &self.regions[index];
+        const packed_span = ((base - region.low) << PACKED_LENGTH_BITS | (end - start)) << self.place_bits | (self.first + start);
+        std.mem.writeInt(u64, (try self.spooled.writable(index, 8))[0..8], packed_span, .little);
+        region.sum +%= spanSum(packed_span);
+    }
+};
+
+fn Packed(comptime Key: type) type {
+    return struct {
+        const LETTERS = @bitSizeOf(Key) / 5;
+        const TOP = 5 * (LETTERS - 1);
+        const ONES = blk: {
+            var every: Key = 0;
+            for (0..LETTERS) |index| every |= @as(Key, 1) << (5 * index);
+            break :blk every;
+        };
+        const Lettered = struct { key: Key, rest: u64 };
+
+        // The first `len` letters of a key.
+        inline fn leading(len: usize) Key {
+            const all: Key = std.math.maxInt(Key) >> (@bitSizeOf(Key) - 5 * LETTERS);
+            return if (len == LETTERS) all else all ^ all >> @intCast(5 * len);
+        }
+
+        inline fn at(stream: []const u8, place: u64, len: usize) Key {
+            const bit = place * 5;
+            const byte: usize = @intCast(bit / 8);
+            const shift: u3 = @intCast(bit % 8);
+            const lead = std.mem.readInt(Key, stream[byte..][0..@sizeOf(Key)], .big) << shift;
+            const next = stream[byte + @sizeOf(Key)] >> 1 >> (7 - shift);
+            return (lead | next) >> (@bitSizeOf(Key) - 5 * LETTERS) & leading(len);
+        }
+
+        // I read as L: 01001 becomes 01100.
+        inline fn foldedKey(key: Key) Key {
+            const i = comptime 'I' - 'A' + 1;
+            const l = comptime 'L' - 'A' + 1;
+            const other = key ^ ONES * i;
+            const is_i = ~(other | other >> 1 | other >> 2 | other >> 3 | other >> 4) & ONES;
+            return key ^ is_i * (i ^ l);
+        }
+
+        inline fn lengthOf(key: Key) usize {
+            return LETTERS - @as(usize, @ctz(key)) / 5;
+        }
+
+        // The `len` leading letters in opposite order.
+        inline fn reversed(key: Key, len: usize) Key {
+            if (len == 0) return 0;
+            const bits = @bitReverse(key) >> (@bitSizeOf(Key) - 5 * LETTERS);
+            const letters = ((bits & ONES) << 4) | ((bits >> 4) & ONES) | ((bits & (ONES << 1)) << 2) | ((bits >> 2) & (ONES << 1)) | (bits & (ONES << 2));
+            return letters << @intCast(5 * (LETTERS - len));
+        }
+
+        inline fn decoyOf(key: Key, len: usize, kept: decoy.Kept) Key {
+            const first = leading(1);
+            switch (kept) {
+                .both => {
+                    if (len < 2) return key;
+                    const ends = first | (@as(Key, 31) << @intCast(5 * (LETTERS - len)));
+                    return (reversed(key, len) & ~ends) | (key & ends);
+                },
+                .last => {
+                    const last = @as(Key, 31) << @intCast(5 * (LETTERS - len));
+                    return reversed(key & ~last, len - 1) | (key & last);
+                },
+                .first => return (key & first) | reversed((key & ~first) << 5, len - 1) >> 5,
+            }
+        }
+
+        // The spans of one mass at a time, merged into peptides and counted.
+        const Masses = struct {
+            space: *Space,
+            built: Built = .{},
+            items: []Lettered = &.{},
+            spare: []Lettered = &.{},
+            keys: []Key = &.{},
+            filter: []u64 = &.{},
+            tables: *Tables,
+            known: mods.LetterSpread,
+            placer: mods.Placer,
+
+            // Two letters' mass, and how many of them each group that takes modifications holds.
+            const Pair = struct { mass: u64 = 0, slots: u64 = 0 };
+            // The forms of a letter count while no form leaves the mass window: how many, and the bounds
+            // of the peptide mass within which that holds.
+            const Forms = struct { slots: u64 = NO_SLOTS, count: u64 = 0, low: u64 = 0, high: u64 = 0 };
+            const NO_SLOTS = std.math.maxInt(u64);
+            const Tables = struct { pairs: [1024]Pair, forms: [1024]Forms };
+
+            fn init(space: *Space) !Masses {
+                const tables = try space.allocator.create(Tables);
+                const known: mods.LetterSpread = .of(space.modifications);
+                const residue_masses = &space.definition.residue_masses;
+                for (&tables.pairs, 0..) |*pair, two| {
+                    pair.* = .{};
+                    for ([_]usize{ two >> 5, two & 31 }) |letter| {
+                        if (letter < 1 or letter > 26) continue;
+                        pair.mass += residue_masses.of(@intCast('A' + letter - 1));
+                        for (known.groups.letters[0..known.groups.count], 0..) |members, index| {
+                            if (members >> @intCast(letter - 1) & 1 != 0) pair.slots += @as(u64, 1) << @intCast(16 * index);
+                        }
+                    }
+                }
+                @memset(&tables.forms, .{});
+                return .{ .space = space, .tables = tables, .known = known, .placer = mods.Placer.init(space.allocator, space.modifications) };
+            }
+
+            fn deinit(self: *Masses) void {
+                const allocator = self.space.allocator;
+                allocator.free(self.items);
+                allocator.free(self.spare);
+                allocator.free(self.keys);
+                allocator.free(self.filter);
+                allocator.destroy(self.tables);
+                self.known.deinit(allocator);
+                self.placer.deinit();
+            }
+
+            fn reserve(self: *Masses, spans: usize) !void {
+                if (spans <= self.items.len) return;
+                const allocator = self.space.allocator;
+                const room = std.math.ceilPowerOfTwoAssert(usize, @max(spans, 1024));
+                inline for (.{ "items", "spare", "keys", "filter" }) |name| {
+                    allocator.free(@field(self, name));
+                    @field(self, name) = &.{};
+                    @field(self, name) = try allocator.alloc(std.meta.Elem(@TypeOf(@field(self, name))), room);
+                }
+            }
+
+            fn addSplit(self: *Masses, items: []Lettered, low: u64) !bool {
+                spill.radixSpread(Lettered, items, self.spare, struct {
+                    inline fn of(item: Lettered) u32 {
+                        return @intCast(item.rest);
+                    }
+                }.of);
+                var from: usize = 0;
+                while (from < items.len) {
+                    const rest = items[from].rest;
+                    var to = from + 1;
+                    while (to < items.len and items[to].rest == rest) to += 1;
+                    if (!try self.addMass(items[from..to], low + rest)) return false;
+                    from = to;
+                }
+                return true;
+            }
+
+            fn addMass(self: *Masses, items: []Lettered, base: u64) !bool {
+                const space = self.space;
+                self.sort(items);
+                var peptides: usize = 0;
+                const kept = self.spare[0..items.len];
+                var from: usize = 0;
+                while (from < items.len) {
+                    const key = items[from].key;
+                    var to = from + 1;
+                    while (to < items.len and items[to].key == key) to += 1;
+                    const letters = self.lettersOf(key);
+                    if (letters.mass != base) return error.PlanMismatch;
+                    const forms = try self.formsOf(letters.slots, base) orelse return false;
+                    if (forms > 0) {
+                        const times: u64 = to - from;
+                        self.built.occurrences += times;
+                        self.built.peptidoforms = try plus(self.built.peptidoforms, std.math.mul(u64, forms, times) catch return error.CounterOverflow);
+                        self.built.targets = try plus(self.built.targets, forms);
+                        kept[peptides] = .{ .key = key, .rest = forms };
+                        peptides += 1;
+                    }
+                    from = to;
+                }
+                if (space.decoy_method == .none or peptides == 0) return true;
+                const il = space.policy == .il;
+                const words = std.math.ceilPowerOfTwoAssert(usize, @max(4, peptides / 4 + 1));
+                const shift: u6 = @intCast(64 - 6 - @as(u7, @ctz(words)));
+                const filter = self.filter[0..@min(words, self.filter.len)];
+                std.debug.assert(filter.len == words);
+                @memset(filter, 0);
+                for (kept[0..peptides], self.keys[0..peptides]) |item, *key| {
+                    key.* = if (il) foldedKey(item.key) else item.key;
+                    const bit = hashOf(key.*) >> shift;
+                    filter[@intCast(bit >> 6)] |= @as(u64, 1) << @intCast(bit & 63);
+                }
+                for (kept[0..peptides]) |item| {
+                    self.built.decoys = try plus(self.built.decoys, item.rest);
+                    const made = decoyOf(item.key, lengthOf(item.key), space.kept);
+                    const wanted = if (il) foldedKey(made) else made;
+                    const bit = hashOf(wanted) >> shift;
+                    if (filter[@intCast(bit >> 6)] >> @intCast(bit & 63) & 1 == 0) continue;
+                    if (std.mem.indexOfScalar(Key, self.keys[0..peptides], wanted) != null) self.built.collisions = try plus(self.built.collisions, item.rest);
+                }
+                return true;
+            }
+
+            inline fn plus(sum: u64, more: u64) error{CounterOverflow}!u64 {
+                return std.math.add(u64, sum, more) catch error.CounterOverflow;
+            }
+
+            // The peptide's mass, added again from its letters, and its count of each group.
+            inline fn lettersOf(self: *const Masses, key: Key) Pair {
+                var sum: Pair = .{ .mass = mass.WATER };
+                comptime var index = 0;
+                inline while (index < LETTERS) : (index += 2) {
+                    const two = if (index + 1 < LETTERS) key >> (TOP - 5 - 5 * index) else key << 5;
+                    const pair = &self.tables.pairs[@as(usize, @intCast(two & 1023))];
+                    sum.mass += pair.mass;
+                    sum.slots += pair.slots;
+                }
+                return sum;
+            }
+
+            inline fn formsOf(self: *Masses, slots: u64, base: u64) !?u64 {
+                const kept = &self.tables.forms[@intCast(slots *% 0x9e3779b97f4a7c15 >> 54)];
+                if (kept.slots == slots and base >= kept.low and base <= kept.high) return kept.count;
+                return self.formsAnew(slots, base, kept);
+            }
+
+            noinline fn formsAnew(self: *Masses, slots: u64, base: u64, kept: *Forms) !?u64 {
+                const space = self.space;
+                const allocator = space.allocator;
+                const here = (try self.known.countOf(allocator, &self.placer, slots, base, space.entry_min, space.entry_max) orelse return null).forms;
+                const bounds = space.modifications.deltaBounds();
+                const low = space.entry_min +| bounds.down;
+                const high = space.entry_max -| bounds.up;
+                if (base >= low and base <= high) kept.* = .{ .slots = slots, .count = here, .low = low, .high = high };
+                return here;
+            }
+
+            inline fn hashOf(key: Key) u64 {
+                const word: u64 = if (Key == u64) key else @as(u64, @truncate(key)) ^ @as(u64, @truncate(key >> 64)) *% 0xff51afd7ed558ccd;
+                return (word ^ word >> 31) *% 0x9e3779b97f4a7c15;
+            }
+
+            // By the leading letters, then each short run by insertion.
+            fn sort(self: *Masses, items: []Lettered) void {
+                if (items.len <= 24) return insertion(items);
+                if (items.len <= 256) self.bucket(1, items) else self.bucket(2, items);
+            }
+
+            inline fn bucket(self: *Masses, comptime letters: usize, items: []Lettered) void {
+                var heads: [1 << 5 * letters]u32 = @splat(0);
+                const shift = 5 * (LETTERS - letters);
+                for (items) |item| heads[@intCast(item.key >> shift)] += 1;
+                var sum: u32 = 0;
+                for (&heads) |*head| {
+                    const here = head.*;
+                    head.* = sum;
+                    sum += here;
+                }
+                const spare = self.spare[0..items.len];
+                for (items) |item| {
+                    const head = &heads[@intCast(item.key >> shift)];
+                    spare[head.*] = item;
+                    head.* += 1;
+                }
+                @memcpy(items, spare);
+                var from: usize = 0;
+                for (heads) |to| {
+                    if (to - from > 48) std.sort.pdq(Lettered, items[from..to], {}, before) else insertion(items[from..to]);
+                    from = to;
+                }
+            }
+
+            fn before(_: void, a: Lettered, b: Lettered) bool {
+                return a.key < b.key;
+            }
+
+            inline fn insertion(items: []Lettered) void {
+                if (items.len < 2) return;
+                for (1..items.len) |index| {
+                    const item = items[index];
+                    var to = index;
+                    while (to > 0 and items[to - 1].key > item.key) : (to -= 1) items[to] = items[to - 1];
+                    items[to] = item;
+                }
+            }
+        };
+    };
+}
+
 // --- The space job ---
 
 pub const Format = union(enum) {
@@ -3693,12 +4223,15 @@ fn writeOutput(built: *Space, format: Format, writer: *std.Io.Writer) !Summary {
         try writeCounts(writer, planned, built.definition);
         return .{ .plan = planned };
     }
+    if (format == .count) {
+        const totals = try built.counts();
+        try writeCounts(writer, totals, built.definition);
+        return .{ .built = totals };
+    }
     var entries = try built.iterator();
     defer entries.deinit();
-    if (format == .tsv) try writeTable(&entries, writer);
-    const totals = try entries.finish();
-    if (format == .count) try writeCounts(writer, totals, built.definition);
-    return .{ .built = totals };
+    try writeTable(&entries, writer);
+    return .{ .built = try entries.finish() };
 }
 
 fn writeCounts(writer: *std.Io.Writer, counts: anytype, set: *const Definition) !void {
@@ -6236,6 +6769,333 @@ fn testCounts(allocator: std.mem.Allocator, settings: *const Definition, test_in
     defer entries.deinit();
     const counts = try entries.finish();
     return .{ counts.occurrences, counts.peptidoforms, counts.targets, counts.decoys, counts.collisions };
+}
+
+const PackedCase = struct {
+    settings: Definition,
+    texts: [3]std.ArrayList(u8) = @splat(.empty),
+    inputs: [3]TestInput = undefined,
+    len: usize = 1,
+
+    const VARIABLE = [_][]const u8{ "[Oxidation]@M", "[Phospho]@S,T,Y", "[Deamidated]@N,Q^1", "[Ammonia-loss]@N", "[Dioxidation]@M,C", "[Methyl]@L", "[Acetyl]@K" };
+
+    fn init(allocator: std.mem.Allocator, random: std.Random) !PackedCase {
+        var declared: std.ArrayList(definition.Declaration) = .empty;
+        if (random.boolean()) try declared.append(allocator, .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" });
+        var variable = false;
+        for (VARIABLE) |text| if (random.uintLessThan(u8, 4) == 0) {
+            try declared.append(allocator, .{ .kind = .variable, .text = text });
+            variable = true;
+        };
+        const least = 1 + random.uintLessThan(usize, 14);
+        const longest = least + random.uintAtMost(usize, PACKED_LETTERS - least);
+        const low = random.uintLessThan(u64, 1500) * mass.PER_DALTON;
+        const specificity: digest.Specificity = switch (random.uintLessThan(u8, 4)) {
+            0 => .full,
+            1 => .semi,
+            else => .none,
+        };
+        var fields: definition.Fields = .{
+            .rule = try rules.resolve(([_][]const u8{ "trypsin", "asp-n", "lys-c" })[random.uintLessThan(usize, 3)]),
+            .specificity = specificity,
+            .missed = if (specificity == .none) null else random.uintLessThan(usize, 3),
+            .length = .{ .min = least, .max = longest },
+            .initiator_met = random.boolean(),
+            .ambiguity = if (random.boolean()) .skip else .reject,
+            .mass = if (random.boolean()) null else .{ .min = low, .max = low + random.uintLessThan(u64, 2000) * mass.PER_DALTON },
+            .modifications = declared.items,
+            .max_variable = if (variable) random.uintAtMost(usize, 3) else null,
+            .decoys = .{ .method = random.enumValue(definition.Decoys.Method) },
+            .identity = if (random.boolean()) .il else .exact,
+        };
+        var result: PackedCase = .{
+            .settings = definition.init(fields, null) catch |err| switch (err) {
+                // A modification of L alone makes I and L weigh differently, which il refuses only when fixed.
+                error.IlMassMismatch => blk: {
+                    fields.identity = .exact;
+                    break :blk try definition.init(fields, null);
+                },
+                else => return err,
+            },
+        };
+        result.len = 1 + random.uintLessThan(usize, 3);
+        const supplied = result.settings.decoys.?.method == .none and random.boolean();
+        const roles = [_]fasta.Role{ .target, if (supplied) .decoy else .contaminant, .entrapment };
+        for (0..result.len) |input| {
+            try appendRandomRecords(allocator, random, &result.texts[input], input, 1 + random.uintLessThan(usize, 5), if (random.boolean()) "MSTYKRPCAGLIENQDXU" else "ILK");
+            result.inputs[input] = .{ .role = roles[input], .text = result.texts[input].items };
+        }
+        return result;
+    }
+
+    fn space(self: *const PackedCase, allocator: std.mem.Allocator, scratch: *spill.Scratch, tuning: Tuning) !Space {
+        var arena = tuning;
+        arena.layout = .arena;
+        var built = try Space.initTuned(allocator, &self.settings, scratch, arena);
+        errdefer built.deinit();
+        for (self.inputs[0..self.len]) |input| try addText(&built, allocator, input.text, input.role);
+        return built;
+    }
+
+    fn counts(self: *const PackedCase, allocator: std.mem.Allocator, tuning: Tuning) !Built {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var built = try self.space(allocator, &scratch, tuning);
+        defer built.deinit();
+        return built.counts();
+    }
+};
+
+test "[property] - [packed peptides]: letters, order, folding, and decoys agree with the plain functions at every length and place" {
+    var prng = std.Random.DefaultPrng.init(0x5b175);
+    const random = prng.random();
+    var residues: [400]u8 = undefined;
+    for (&residues) |*letter| letter.* = 'A' + random.uintLessThan(u8, 26);
+    for (0..40) |at| residues[random.uintLessThan(usize, residues.len)] = "IL"[at % 2];
+    var stream: [residues.len * 5 / 8 + 1 + 2 * PACKED_LETTERS]u8 = undefined;
+    var writer = LetterWriter{ .out = &stream };
+    for (residues) |letter| writer.put(letter);
+    writer.close();
+    inline for (.{ u64, u128 }) |Key| {
+        const Letters = Packed(Key);
+        const spell = struct {
+            fn of(key: Key, out: *[PACKED_LETTERS]u8) []const u8 {
+                const len = Letters.lengthOf(key);
+                for (out[0..len], 0..) |*letter, index| letter.* = 'A' - 1 + @as(u8, @intCast(key >> @intCast(5 * (Letters.LETTERS - 1 - index)) & 31));
+                return out[0..len];
+            }
+        }.of;
+        var text: [PACKED_LETTERS]u8 = undefined;
+        for (1..Letters.LETTERS + 1) |len| {
+            var before: ?struct { key: Key, residues: []const u8 } = null;
+            for (0..residues.len - len + 1) |place| {
+                const plain = residues[place..][0..len];
+                const key = Letters.at(&stream, place, len);
+                try std.testing.expectEqualStrings(plain, spell(key, &text));
+                if (before) |other| try std.testing.expectEqual(std.mem.order(u8, other.residues, plain), std.math.order(other.key, key));
+                before = .{ .key = key, .residues = plain };
+                var wanted: [PACKED_LETTERS]u8 = undefined;
+                for (plain, wanted[0..len]) |letter, *out| out.* = if (letter == 'I') 'L' else letter;
+                try std.testing.expectEqualStrings(wanted[0..len], spell(Letters.foldedKey(key), &text));
+                for (std.enums.values(decoy.Kept)) |kept| {
+                    decoy.peptideDecoy(wanted[0..len], plain, kept);
+                    try std.testing.expectEqualStrings(wanted[0..len], spell(Letters.decoyOf(key, len, kept), &text));
+                }
+            }
+        }
+    }
+}
+
+test "[property] - [packed peptides]: every count equals the sliced build's, whatever the regions, and when a limit gives the build up" {
+    var prng = std.Random.DefaultPrng.init(0x9acced);
+    const random = prng.random();
+    var taken: usize = 0;
+    var given_up: usize = 0;
+    var crowded: usize = 0;
+    for (0..600) |_| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const case = try PackedCase.init(arena.allocator(), random);
+        const allocator = std.testing.allocator;
+        const sliced = try case.counts(allocator, .{ .packed_peptides = false });
+        const tunings = [_]Tuning{ .{}, .{ .packed_region = 40 }, .{ .packed_region = 1 << 12, .packed_split = 6 } };
+        for (tunings) |tuning| {
+            try std.testing.expectEqual(sliced, try case.counts(allocator, tuning));
+            var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+            defer scratch.deinit();
+            var built = try case.space(allocator, &scratch, tuning);
+            defer built.deinit();
+            const begun = try PackedBuild.begin(&built);
+            try std.testing.expect(begun == null or !built.decoy_input);
+            var build = begun orelse {
+                given_up += 1;
+                continue;
+            };
+            defer {
+                const planned = built.plan() catch unreachable;
+                std.debug.assert(planned.occurrences == sliced.occurrences and planned.peptidoforms == sliced.peptidoforms);
+            }
+            defer build.deinit();
+            if (try build.finish() == null) {
+                given_up += 1;
+                crowded += 1;
+            } else taken += 1;
+        }
+    }
+    try std.testing.expect(taken > 600 and given_up > 100 and crowded > 50);
+}
+
+test "[failure] - [packed peptides]: spans that come back from scratch changed, and letters changed in memory, stop the build" {
+    var prng = std.Random.DefaultPrng.init(0xbadb17);
+    const random = prng.random();
+    const allocator = std.testing.allocator;
+    var spans_changed: usize = 0;
+    var letters_changed: usize = 0;
+    for (0..400) |trial| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const case = try PackedCase.init(arena.allocator(), random);
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var built = try case.space(allocator, &scratch, .{});
+        defer built.deinit();
+        var build = (try PackedBuild.begin(&built)) orelse continue;
+        defer build.deinit();
+        const spans = build.spooled.buffers;
+        const letters: usize = @intCast(built.plan_counts.residues * 5);
+        if (spans.len == 0) continue;
+        if (trial % 2 == 0) {
+            // One to three bits anywhere in the spans.
+            for (0..1 + random.uintLessThan(usize, 3)) |_| spans[random.uintLessThan(usize, spans.len)] ^= @as(u8, 1) << random.int(u3);
+            if (build.finish()) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| try std.testing.expectEqual(error.ScratchFailed, err);
+            try std.testing.expectEqual(error.ChecksumMismatch, scratch.cause.?);
+            spans_changed += 1;
+        } else {
+            const bit = random.uintLessThan(usize, letters);
+            const before = (try case.counts(allocator, .{ .packed_peptides = false }));
+            build.stream[bit / 8] ^= @as(u8, 0x80) >> @intCast(bit % 8);
+            // A letter no span holds changes nothing; any other changes a mass.
+            if (build.finish()) |found| {
+                try std.testing.expectEqual(before, found.?);
+            } else |err| {
+                try std.testing.expectEqual(error.PlanMismatch, err);
+                letters_changed += 1;
+            }
+        }
+    }
+    try std.testing.expect(spans_changed > 100 and letters_changed > 60);
+}
+
+fn packedText(allocator: std.mem.Allocator, fields: definition.Fields, text: []const u8, place: spill.Place) !struct { taken: bool, counts: Built } {
+    const settings = try definition.init(fields, null);
+    var results: [2]Built = undefined;
+    var taken = false;
+    for (&results, [_]bool{ false, true }) |*result, packed_peptides| {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, place);
+        defer scratch.deinit();
+        var built = try Space.initTuned(allocator, &settings, &scratch, .{ .layout = .arena, .packed_peptides = packed_peptides });
+        defer built.deinit();
+        try addText(&built, allocator, text, .target);
+        if (packed_peptides) if (try PackedBuild.begin(&built)) |build| {
+            var made = build;
+            defer made.deinit();
+            taken = try made.finish() != null;
+        };
+        result.* = try built.counts();
+    }
+    try std.testing.expectEqual(results[0], results[1]);
+    return .{ .taken = taken, .counts = results[1] };
+}
+
+test "[edge] - [packed peptides]: the limits of the lengths, the masses, and the letters choose the build, and either counts alike" {
+    const allocator = std.testing.allocator;
+    const none = try rules.resolve("no-cleavage");
+    const every = ">a\nACDEFGHIKLMNPQRSTVWYUOBJXZAACDEFGHIKLMNPQRSTVWYLLLLIIIILLLL\n>b\nWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\n>c\nIKILKLIKI\n>d\nM\n";
+    const long = "W" ** 60;
+    const Case = struct { least: usize, longest: ?usize, text: []const u8 = every, declared: []const definition.Declaration = &.{}, limit: ?usize = null, taken: bool = true };
+    const cases = [_]Case{
+        .{ .least = 1, .longest = 1 },
+        .{ .least = 1, .longest = 2 },
+        .{ .least = 1, .longest = 12 },
+        .{ .least = 12, .longest = 12 },
+        .{ .least = 1, .longest = 13 },
+        .{ .least = 1, .longest = 25 },
+        .{ .least = 25, .longest = 25 },
+        .{ .least = 1, .longest = 26, .taken = false },
+        .{ .least = 8, .longest = null, .taken = false },
+        .{ .least = 1, .longest = 25, .text = "", .taken = false },
+        .{ .least = 1, .longest = 25, .text = ">x\nXXXXXBBBZZZ\n", .taken = false },
+        .{ .least = 1, .longest = 25, .text = ">x\nPEPTIDE\n" },
+        // Residues of 1 to 60 kDa: the widest regions, and masses past the bins of equal width.
+        .{ .least = 1, .longest = 25, .text = ">x\nCCGCACCCKC\n>y\n" ++ long, .declared = &.{.{ .kind = .fixed, .text = "[+2500]@C" }} },
+        .{ .least = 1, .longest = 25, .text = ">x\n" ++ "GCA" ** 12 ++ "\n>y\n" ++ long, .declared = &.{.{ .kind = .fixed, .text = "[+5000]@C" }} },
+        .{ .least = 1, .longest = 25, .text = ">x\nCCGCACCCKC\n", .declared = &.{.{ .kind = .fixed, .text = "[+60000]@C" }}, .taken = false },
+        // A residue that weighs almost nothing, and one group too many for the counts.
+        .{ .least = 1, .longest = 25, .declared = &.{.{ .kind = .fixed, .text = "[-57.021]@G" }} },
+        .{ .least = 1, .longest = 9, .limit = 2, .declared = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .variable, .text = "[Phospho]@S" }, .{ .kind = .variable, .text = "[Methyl]@K" }, .{ .kind = .variable, .text = "[Deamidated]@N" }, .{ .kind = .variable, .text = "[Ammonia-loss]@Q" } }, .taken = false },
+        .{ .least = 1, .longest = 9, .limit = 1, .declared = &.{.{ .kind = .variable, .text = "[Acetyl]@Protein-N-term" }}, .taken = false },
+    };
+    for (cases, 0..) |case, at| {
+        for ([_]definition.Decoys.Method{ .none, .@"both-ends-reverse" }) |method| {
+            const found = packedText(allocator, .{
+                .rule = none,
+                .specificity = .none,
+                .length = .{ .min = case.least, .max = case.longest },
+                .modifications = case.declared,
+                .max_variable = case.limit,
+                .decoys = .{ .method = method },
+            }, case.text, .memory) catch |err| {
+                std.debug.print("case {d}\n", .{at});
+                return err;
+            };
+            if (found.taken != case.taken) {
+                std.debug.print("case {d} takes the packed build: {}\n", .{ at, found.taken });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "[failure] - [packed peptides]: a scratch file changed or cut short on disk stops the build, naming scratch" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    var prng = std.Random.DefaultPrng.init(0xd15c);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    try text.appendSlice(allocator, ">p\n");
+    for (0..40_000) |_| try text.append(allocator, "ACDEFGHIKLMNPQRSTVWY"[random.uintLessThan(usize, 20)]);
+    const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none, .length = .{ .min = 8, .max = 12 }, .decoys = .{ .method = .@"both-ends-reverse" } }, null);
+    for (0..3) |damage| {
+        var scratch = spill.Scratch.init(allocator, io, .{ .disk = parent });
+        defer scratch.deinit();
+        var built = try Space.init(allocator, &settings, &scratch);
+        defer built.deinit();
+        try addText(&built, allocator, text.items, .target);
+        var build = (try PackedBuild.begin(&built)).?;
+        defer build.deinit();
+        const file = build.spooled.file.?;
+        const size = try file.length(io);
+        try std.testing.expect(size > 1 << 20);
+        switch (damage) {
+            0 => {},
+            1 => {
+                var byte: [1]u8 = undefined;
+                const at = random.uintLessThan(u64, size);
+                _ = try file.readPositionalAll(io, &byte, at);
+                byte[0] ^= 0x10;
+                try file.writePositionalAll(io, &byte, at);
+            },
+            else => try file.setLength(io, size - 4096),
+        }
+        if (damage == 0) {
+            try std.testing.expect(try build.finish() != null);
+            continue;
+        }
+        try std.testing.expectError(error.ScratchFailed, build.finish());
+        try std.testing.expectEqual(if (damage == 1) error.ChecksumMismatch else error.EndOfStream, scratch.cause.?);
+    }
+}
+
+test "[failure] - [packed peptides]: a failed allocation anywhere leaves nothing behind" {
+    var prng = std.Random.DefaultPrng.init(0xa110c);
+    const random = prng.random();
+    for (0..4) |_| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const case = try PackedCase.init(arena.allocator(), random);
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+            fn build(allocator: std.mem.Allocator, given: *const PackedCase) !void {
+                _ = try given.counts(allocator, .{});
+            }
+        }.build, .{&case});
+    }
 }
 
 test "[property] - [search space]: groups past the forms memory holds, built again on scratch, give the same entries and counts" {

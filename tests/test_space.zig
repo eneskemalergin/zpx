@@ -122,6 +122,10 @@ fn buildWith(allocator: std.mem.Allocator, memory: std.mem.Allocator, settings: 
     }
     try std.testing.expect(planned.slices >= @intFromBool(planned.occurrences > 0));
     try std.testing.expect(planned.passes <= planned.slices);
+    var counted = try space.Space.init(memory, settings, &scratch);
+    defer counted.deinit();
+    for (inputs) |input| try addText(&counted, memory, input.text, input.role);
+    try std.testing.expectEqualDeep(built_counts, try counted.counts());
     return .{ .rows = rows.items, .counts = built_counts };
 }
 
