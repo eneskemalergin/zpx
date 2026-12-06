@@ -373,3 +373,38 @@ test "[failure] - [mzpithos]: open names the refusal and the section of a frame 
     reseal(longer);
     try std.testing.expectError(error.TrailingBytes, mzpithos.open(allocator, longer, &diagnostic));
 }
+
+test "[unit] - [mzpithos]: a section started over holds only what is written after, in memory and in a file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const long: [70_000]u8 = @splat(7);
+    var identities: [4]u64 = undefined;
+    for (&identities, 0..) |*identity, trial| {
+        var bytes: mzpithos.Bytes = .empty;
+        defer bytes.deinit(allocator);
+        const file = try directory.dir.createFile(io, "restarted", .{ .read = true });
+        defer file.close(io);
+        const sink: mzpithos.Sink = if (trial % 2 == 0) .{ .memory = &bytes } else .{ .file = .{ .file = file, .io = io } };
+        var writer = try mzpithos.Writer.init(allocator, sink, .{ .kind = "test.kind", .kind_version = 1, .section_count = 2 });
+        defer writer.deinit();
+        try std.testing.expectError(error.SectionOutOfTurn, writer.restart());
+        try writer.begin("rows", .bytes, 1, .none);
+        if (trial >= 2) {
+            try writer.write(long[0..100]);
+            try writer.write(&long);
+            try writer.restart();
+        }
+        try writer.write("abcdef");
+        try writer.write(long[0..69_000]);
+        try writer.end();
+        try writer.section("rest", .bytes, 1, .none, "xyz");
+        identity.* = try writer.finish();
+        if (sink == .file) try bytes.resize(allocator, @intCast(try file.length(io)));
+        if (sink == .file) try std.testing.expectEqual(bytes.items.len, try file.readPositionalAll(io, bytes.items, 0));
+        var diagnostic: mzpithos.Diagnostic = .{};
+        try mzpithos.verify(try mzpithos.open(allocator, bytes.items, &diagnostic), &diagnostic);
+    }
+    for (identities[1..]) |identity| try std.testing.expectEqual(identities[0], identity);
+}

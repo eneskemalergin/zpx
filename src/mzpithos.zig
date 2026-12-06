@@ -264,6 +264,7 @@ pub const Writer = struct {
         start: ?u64 = null,
         written: u64 = 0,
         last: u8 = 0,
+        stale: struct { start: u64 = 0, end: u64 = 0 } = .{},
     };
 
     pub fn init(allocator: std.mem.Allocator, sink: Sink, options: WriterOptions) WriteError!Writer {
@@ -329,6 +330,13 @@ pub const Writer = struct {
             try writer.put(bytes, start + current.held);
             current.written = current.held + bytes.len;
         }
+    }
+
+    pub fn restart(writer: *Writer) WriteError!void {
+        const current = &(writer.current orelse return error.SectionOutOfTurn);
+        var stale = current.stale;
+        if (current.start) |start| stale = .{ .start = start, .end = @max(stale.end, start + current.written) };
+        current.* = .{ .entry = current.entry, .hasher = std.hash.XxHash3.init(0), .stale = stale };
     }
 
     pub fn end(writer: *Writer) WriteError!void {
@@ -402,6 +410,14 @@ pub const Writer = struct {
             try writer.put(writer.head[0..current.held], entry.offset);
         }
         writer.position = std.math.add(u64, entry.offset, entry.length) catch return error.FileTooLarge;
+        // Bytes a section left behind when it started over would be padding, which is zero.
+        const zeros: [512]u8 = @splat(0);
+        var at = @max(writer.position, current.stale.start);
+        while (at < current.stale.end) {
+            const len: usize = @intCast(@min(zeros.len, current.stale.end - at));
+            try writer.put(zeros[0..len], at);
+            at += len;
+        }
         writer.entries[writer.done] = entry;
         writer.done += 1;
         writer.current = null;

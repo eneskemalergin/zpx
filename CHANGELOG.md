@@ -8,6 +8,7 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ### Changed
 
+- `zpx space --format mzpithos` and `--format count` take about half the CPU time for a space of peptides of at most 25 residues, as HLA searches use, and write about a fifth to a third of the scratch. The bytes and the counts are the same. It applies by itself when every modification takes residues anywhere, no input holds decoys, and the proteins have at most about 20 million residues.
 - The library's `FilePeptidoforms` starts without a first pass over the file and gives each form in less time: it places only the peptides whose sites and protein ends allow the mass it is reading. This holds when no residue is open to two variable modifications, no terminal modification is fixed, and none is for a residue at an end; other definitions take the time they took. `FileCandidates` asks for residues before it reaches them. Both give the same results in the same order.
 
 ### Fixed

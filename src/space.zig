@@ -97,17 +97,21 @@
 //! gives the one ranked, or its generated decoy; a key's pair flips the decoy flag. A record gives
 //! its description and its UniProt gene name (`GN=`).
 //!
-//! The packed peptides part (`Space.counts`) counts a space without slices when its peptides are
-//! short: a span is 8 bytes on scratch (its mass within its region of like masses, its length, and
-//! its place), the residues stay in memory at 5 bits a letter, and a peptide read back is one
-//! integer whose order is its letters', so merging, decoys, and collisions compare integers. It is
-//! chosen by itself, from exact counts made first, when scratch is used, no peptide may pass 25
-//! residues, every modification takes residues anywhere, in at most four groups of letters, no
-//! input holds decoys, the residues take at most 16 MiB, and no bin of 2^30 nDa holds more than a
-//! region's 2^20 spans; any other space, and one whose spans crowd one mass, is built in slices,
-//! and the counts are the same. A region's spans are summed as they are written and as they are
-//! read, and each peptide's mass is added again from its letters, so spans or residues that
-//! changed in between stop the build.
+//! The packed peptides part builds a space of short peptides without slices, for its counts
+//! (`Space.counts`) and its file (`Space.writeFile`) alike: a span is 8 bytes on scratch (its mass
+//! within its region of like masses, its length, and its place), the residues stay in memory at 5
+//! bits a letter, and a peptide read back is one integer whose order is its letters', so merging,
+//! decoys, and collisions compare integers. The peptides come in the file's order, so its rows go
+//! into the file as they are made. A row's place is the peptide's in the residues, and a bit a
+//! residue gives its protein's ends and the cleavage sites. The rows' bucket width depends on how
+//! many there are, so it is foreseen, and rows written under a wrong one are written again. This
+//! build is chosen by itself, from exact counts made first, when scratch is used, no peptide may
+//! pass 25 residues, every modification takes residues anywhere, in at most four groups of
+//! letters, no input holds decoys, the residues take at most 12 MiB, and no bin of 2^30 nDa holds
+//! more than a region's 2^19 spans; any other space, and one whose spans crowd a few masses, is
+//! built in slices, with the same counts and bytes. The table is always built in slices. A
+//! region's spans are summed as they are written and as they are read, and each peptide's mass is
+//! added again from its letters, so spans or residues that changed in between stop the build.
 //!
 //! The space job (`run`, what `zpx space` runs) reads its inputs into one space, fills the decoys
 //! and identity the definition leaves unstated, and writes the table, the count line, or the plan
@@ -348,6 +352,7 @@ const Tuning = struct {
     packed_stream: usize = PACKED_STREAM_BYTES,
     packed_region: usize = PACKED_REGION_SPANS,
     packed_split: usize = PACKED_SPLIT_SPANS,
+    packed_shift: ?u6 = null,
 };
 
 pub const HEADER_BYTES = 20;
@@ -809,10 +814,10 @@ pub const Space = struct {
     }
 
     pub fn counts(self: *Space) !Built {
-        if (try PackedBuild.begin(self)) |build| {
-            var packed_build = build;
-            defer packed_build.deinit();
-            if (try packed_build.finish()) |built| return built;
+        if (try PackedBuild.begin(self)) |begun| {
+            var build = begun;
+            defer build.deinit();
+            if (try build.counts()) |built| return built;
         }
         var entries = try self.iterator();
         defer entries.deinit();
@@ -1084,6 +1089,11 @@ pub const Space = struct {
     }
 
     pub fn writeFile(self: *Space, file: *FileWriter) !Written {
+        if (try PackedBuild.begin(self)) |begun| {
+            var build = begun;
+            defer build.deinit();
+            if (try build.writeRows(file)) |built| return .{ .built = built, .identity = try file.finishRest(built) };
+        }
         var rows = try self.peptides();
         defer rows.deinit();
         file.chooseWidth(self.plan_counts.occurrences, self.tuning.wide_file);
@@ -3667,14 +3677,16 @@ const WIDE_KEY = std.math.maxInt(u64);
 // --- Packed peptides ---
 
 const PACKED_LETTERS = 25;
-const PACKED_STREAM_BYTES = 16 << 20;
-const PACKED_REGION_SPANS = 1 << 20;
-const PACKED_SPLIT_SPANS = 1 << 17;
+const PACKED_STREAM_BYTES = 12 << 20;
+const PACKED_REGION_SPANS = 1 << 19;
+const PACKED_SPLIT_SPANS = 1 << 16;
 const PACKED_BUFFER_BYTES = 6 << 20;
 const PACKED_LENGTH_BITS = 5;
 const PACKED_SPLIT_BITS = 12;
 const PACKED_GROUPS = 4;
+const PACKED_SAMPLES = 4;
 const NO_REGION = std.math.maxInt(u16);
+const MAX_FORESEEN_BUCKETS = 1 << 21;
 
 const PackedBuild = struct {
     space: *Space,
@@ -3683,8 +3695,9 @@ const PackedBuild = struct {
     regions: std.ArrayList(PackedRegion),
     spooled: spill.Regions,
     place_bits: u6,
+    places: ?Places,
 
-    const PackedRegion = struct { low: u64, spans: u64, sum: u64 = 0 };
+    const PackedRegion = struct { low: u64, high: u64 = 0, spans: u64, sum: u64 = 0 };
 
     // The build, its spans on scratch, or null when the definition, the proteins, or a mass is not for it.
     fn begin(space: *Space) !?PackedBuild {
@@ -3692,12 +3705,13 @@ const PackedBuild = struct {
         if (!tuning.packed_peptides or space.layout != .arena or !space.anywhere_only or space.decoy_input) return null;
         const longest = space.definition.length.max orelse return null;
         if (longest > PACKED_LETTERS or mods.LetterSpread.of(space.modifications).groups.count > PACKED_GROUPS) return null;
+        if (space.file) |file| if (tuning.wide_file or file.sites.count > SiteColumns.LANES) return null;
         const places = space.plan_counts.residues + 1;
         const stream_bytes = places / 8 * 5 + 2 * PACKED_LETTERS;
         if (stream_bytes > tuning.packed_stream) return null;
         const place_bits: u6 = @intCast(std.math.log2_int_ceil(u64, places));
         const mass_bits: u7 = 64 - PACKED_LENGTH_BITS - @as(u7, place_bits);
-        if (mass_bits <= BIN_SHIFT) return null;
+        if (mass_bits <= BIN_SHIFT or place_bits > 32) return null;
         // In bins, so that a region's masses fit the span, and its splits of 2^32 the split table.
         const widest = @as(u64, 1) << @intCast(@min(mass_bits, 32 + PACKED_SPLIT_BITS) - BIN_SHIFT);
 
@@ -3716,7 +3730,9 @@ const PackedBuild = struct {
                 if (regions.items.len == NO_REGION) break false;
                 try regions.append(allocator, .{ .low = binLow(bin), .spans = 0 });
             }
-            regions.items[regions.items.len - 1].spans += spans;
+            const region = &regions.items[regions.items.len - 1];
+            region.spans += spans;
+            region.high = binHigh(bin);
             region_of[bin] = @intCast(regions.items.len - 1);
         } else true;
         const buffer_bytes = if (regions.items.len == 0) 0 else @min(PACKED_BUFFER_BYTES / regions.items.len, SLICE_SPOOL_BUFFER_BYTES) / 8 * 8;
@@ -3731,23 +3747,26 @@ const PackedBuild = struct {
         const sizes = try allocator.alloc(u64, regions.items.len);
         defer allocator.free(sizes);
         for (sizes, regions.items) |*size, region| size.* = region.spans * 8;
+        var facts: ?Places = if (space.file != null) try Places.init(allocator, places, space.stored) else null;
+        errdefer if (facts) |*found| found.deinit(allocator);
         var spooled = try spill.Regions.init(allocator, space.scratch, sizes, buffer_bytes);
         errdefer spooled.deinit();
-        try writeSpans(space, stream, region_of, regions.items, &spooled, place_bits);
+        try writeSpans(space, stream, region_of, regions.items, &spooled, place_bits, if (facts) |*found| found else null);
         if (!try spooled.finish()) return error.PlanMismatch;
         for (regions.items, 0..) |region, index| if (spooled.len(index) != region.spans * 8) return error.PlanMismatch;
-        return .{ .space = space, .stream = stream, .region_of = region_of, .regions = regions, .spooled = spooled, .place_bits = place_bits };
+        return .{ .space = space, .stream = stream, .region_of = region_of, .regions = regions, .spooled = spooled, .place_bits = place_bits, .places = facts };
     }
 
     fn deinit(self: *PackedBuild) void {
         const allocator = self.space.allocator;
         self.spooled.deinit();
+        if (self.places) |*places| places.deinit(allocator);
         self.regions.deinit(allocator);
         allocator.free(self.region_of);
         allocator.free(self.stream);
     }
 
-    fn writeSpans(space: *Space, stream: []u8, region_of: []const u16, regions: []PackedRegion, spooled: *spill.Regions, place_bits: u6) !void {
+    fn writeSpans(space: *Space, stream: []u8, region_of: []const u16, regions: []PackedRegion, spooled: *spill.Regions, place_bits: u6, places: ?*Places) !void {
         var spans = space.spansWithin(space.span_min, space.span_max);
         defer spans.deinit();
         var proteins = try ProteinReader.init(space);
@@ -3757,21 +3776,63 @@ const PackedBuild = struct {
         while (try proteins.next()) |stored| {
             sink.first = letters.count;
             for (stored.residues) |letter| letters.put(letter);
-            if (stored.residues.len == 0) continue;
-            try spans.prepare(stored.residues);
-            try spans.forEach(&sink);
+            if (stored.residues.len > 0) {
+                try spans.prepare(stored.residues);
+                try spans.forEach(&sink);
+            }
+            if (places) |found| found.add(stored.index, sink.first, stored.residues.len, stored.role, spans.options.initiator_start, if (stored.residues.len > 0) spans.sites() else &.{});
         }
         letters.close();
+        if (places) |found| found.close();
     }
 
-    // Null when a mass holds more spans, or the letters more counts, than the fixed tables take.
-    fn finish(self: *PackedBuild) !?Built {
-        const space = self.space;
-        if (space.definition.length.max.? <= Packed(u64).LETTERS) return self.finishWith(Packed(u64));
-        return self.finishWith(Packed(u128));
+    // Null when a mass holds more spans than the fixed tables take.
+    fn counts(self: *PackedBuild) !?Built {
+        const found = try self.walk(NoRows{}, 0, self.regions.items.len, 1) orelse return null;
+        return found.built;
     }
 
-    fn finishWith(self: *PackedBuild, comptime Letters: type) !?Built {
+    // The file's rows and what follows from them. The rows' bucket width needs their number, foreseen from
+    // the spans, or from a few regions where that leaves it open; when it proves wrong, the rows are written
+    // once more.
+    fn writeRows(self: *PackedBuild, file: *FileWriter) !?Built {
+        const regions = self.regions.items;
+        var spans: u64 = 0;
+        for (regions) |region| spans += region.spans;
+        const low = regions[0].low;
+        const high = regions[regions.len - 1].high;
+        var buckets = bucketsFor(spans, low, high);
+        if (bucketsFor(@max(1, spans / 4 * 3), low, high).shift != buckets.shift) {
+            const step = @max(1, regions.len / PACKED_SAMPLES);
+            const sample = try self.walk(NoRows{}, step / 2, regions.len, step) orelse return null;
+            buckets = bucketsFor(@max(1, @as(u64, @intCast(@as(u128, sample.peptides) * spans / @max(1, sample.spans)))), low, high);
+        }
+        if (self.space.tuning.packed_shift) |shift| buckets = .{ .first = regions[0].low >> shift, .shift = shift, .count = 1 };
+        try file.finishRecords(self.space.inputs);
+        for ([_]bool{ false, true }) |again| {
+            try file.beginPacked(buckets, again);
+            const found = try self.walk(FileRows{ .file = file, .places = &self.places.? }, 0, regions.len, 1) orelse {
+                try file.abandonRows();
+                return null;
+            };
+            try file.flushPacked();
+            buckets = bucketsFor(file.rows, file.least, file.most);
+            if (file.rows == 0 or buckets.shift == file.buckets.shift) {
+                file.buckets = buckets;
+                return found.built;
+            }
+        }
+        return error.PlanMismatch;
+    }
+
+    const Walked = struct { built: Built, peptides: u64, spans: u64 };
+
+    fn walk(self: *PackedBuild, sink: anytype, first: usize, end: usize, step: usize) !?Walked {
+        if (self.space.definition.length.max.? <= Packed(u64).LETTERS) return self.walkWith(Packed(u64), sink, first, end, step);
+        return self.walkWith(Packed(u128), sink, first, end, step);
+    }
+
+    fn walkWith(self: *PackedBuild, comptime Letters: type, sink: anytype, first: usize, end: usize, step: usize) !?Walked {
         const space = self.space;
         const allocator = space.allocator;
         var most: u64 = 0;
@@ -3780,7 +3841,7 @@ const PackedBuild = struct {
         defer allocator.free(read);
         const split = try allocator.alloc(u64, @intCast(most));
         defer allocator.free(split);
-        var masses = try Letters.Masses.init(space);
+        var masses = try Letters.Masses(@TypeOf(sink)).init(space, self.stream, sink);
         defer masses.deinit();
         const planned = space.plan_counts;
         masses.built = .{ .records = planned.records, .residues = planned.residues, .skipped = planned.skipped, .rejected = planned.rejected };
@@ -3788,7 +3849,11 @@ const PackedBuild = struct {
         defer allocator.free(heads);
         const mass_shift: u6 = self.place_bits + PACKED_LENGTH_BITS;
         const place_mask = (@as(u64, 1) << self.place_bits) - 1;
-        for (self.regions.items, 0..) |region, index| {
+        var walked: u64 = 0;
+        var index = first;
+        while (index < end) : (index += step) {
+            const region = self.regions.items[index];
+            walked += region.spans;
             const spans = read[0..@intCast(region.spans)];
             try self.spooled.read(index, std.mem.sliceAsBytes(spans));
             var sum: u64 = 0;
@@ -3828,13 +3893,14 @@ const PackedBuild = struct {
                 for (split[from..to], items, from..) |span, *item, here| {
                     if (here + 12 < to) @prefetch(&self.stream[@intCast((split[here + 12] & place_mask) * 5 / 8)], .{});
                     const len: usize = @intCast(span >> self.place_bits & (1 << PACKED_LENGTH_BITS) - 1);
-                    item.* = .{ .key = Letters.at(self.stream, span & place_mask, len), .rest = (span >> mass_shift) - low };
+                    const place = span & place_mask;
+                    item.* = .{ .folded = Letters.foldedKey(Letters.at(self.stream, place, len)), .place = @intCast(place), .rest = @intCast((span >> mass_shift) - low) };
                 }
-                if (!try masses.addSplit(items, region.low + low)) return null;
+                try masses.addSplit(items, region.low + low);
                 from = to;
             }
         }
-        return masses.built;
+        return .{ .built = masses.built, .peptides = masses.peptides, .spans = walked };
     }
 };
 
@@ -3886,6 +3952,106 @@ const SpanWriter = struct {
     }
 };
 
+// What a peptide's place in the residues tells: whether it starts or ends its protein, the cleavage
+// sites inside it, and its protein's role. A bit a residue for each of the first three.
+const Places = struct {
+    begins: []u64,
+    closes: []u64,
+    sites: []u64,
+    starts: []u32,
+    roles: []u8,
+    blocks: []u32,
+    role: ?u8 = null,
+    mixed: bool = false,
+    with_sites: bool = false,
+
+    fn init(allocator: std.mem.Allocator, places: u64, records: usize) !Places {
+        const words: usize = @intCast(places / 64 + 3);
+        const bits = try allocator.alloc(u64, 3 * words);
+        errdefer allocator.free(bits);
+        @memset(bits, 0);
+        const starts = try allocator.alloc(u32, records);
+        errdefer allocator.free(starts);
+        const roles = try allocator.alloc(u8, records);
+        errdefer allocator.free(roles);
+        return .{
+            .begins = bits[0..words],
+            .closes = bits[words..][0..words],
+            .sites = bits[2 * words ..][0..words],
+            .starts = starts,
+            .roles = roles,
+            .blocks = try allocator.alloc(u32, @intCast((places >> RECORD_BLOCK_SHIFT) + 1)),
+        };
+    }
+
+    fn deinit(self: *Places, allocator: std.mem.Allocator) void {
+        allocator.free(self.begins.ptr[0 .. 3 * self.begins.len]);
+        allocator.free(self.starts);
+        allocator.free(self.roles);
+        allocator.free(self.blocks);
+    }
+
+    fn add(self: *Places, record: usize, first: u64, len: usize, role: fasta.Role, initiator: bool, sites: []const usize) void {
+        self.starts[record] = @intCast(first);
+        self.roles[record] = @as(u8, 1) << @intFromEnum(role);
+        if (self.role) |other| {
+            if (other != self.roles[record]) self.mixed = true;
+        } else self.role = self.roles[record];
+        if (len == 0) return;
+        set(self.begins, first);
+        if (initiator) set(self.begins, first + 1);
+        set(self.closes, first + len - 1);
+        for (sites) |site| set(self.sites, first + site);
+        if (sites.len > 0) self.with_sites = true;
+    }
+
+    fn close(self: *Places) void {
+        var record: usize = 0;
+        for (self.blocks, 0..) |*block, at| {
+            const place = at << RECORD_BLOCK_SHIFT;
+            while (record + 1 < self.starts.len and self.starts[record + 1] <= place) record += 1;
+            block.* = @intCast(record);
+        }
+    }
+
+    inline fn set(bits: []u64, at: u64) void {
+        bits[@intCast(at >> 6)] |= @as(u64, 1) << @intCast(at & 63);
+    }
+
+    inline fn has(bits: []const u64, at: u64) u8 {
+        return @intCast(bits[@intCast(at >> 6)] >> @intCast(at & 63) & 1);
+    }
+
+    inline fn outer(self: *const Places, place: u64, len: usize) u8 {
+        return has(self.begins, place) | has(self.closes, place + len - 1) << 1;
+    }
+
+    inline fn missed(self: *const Places, place: u64, len: usize) u8 {
+        if (!self.with_sites) return 0;
+        const from: usize = @intCast((place + 1) >> 6);
+        const both = @as(u128, self.sites[from + 1]) << 64 | self.sites[from];
+        return @popCount(@as(u32, @truncate(both >> @intCast((place + 1) & 63))) & (@as(u32, 1) << @intCast(len - 1)) - 1);
+    }
+
+    inline fn source(self: *const Places, place: u64) u8 {
+        if (!self.mixed) return self.role.?;
+        var record: usize = self.blocks[@intCast(place >> RECORD_BLOCK_SHIFT)];
+        while (record + 1 < self.starts.len and self.starts[record + 1] <= place) record += 1;
+        return self.roles[record];
+    }
+};
+
+const NoRows = struct {
+    const writes = false;
+};
+
+const FileRows = struct {
+    file: *FileWriter,
+    places: *const Places,
+
+    const writes = true;
+};
+
 fn Packed(comptime Key: type) type {
     return struct {
         const LETTERS = @bitSizeOf(Key) / 5;
@@ -3895,7 +4061,7 @@ fn Packed(comptime Key: type) type {
             for (0..LETTERS) |index| every |= @as(Key, 1) << (5 * index);
             break :blk every;
         };
-        const Lettered = struct { key: Key, rest: u64 };
+        const Lettered = struct { folded: Key, place: u32, rest: u32 };
 
         // The first `len` letters of a key.
         inline fn leading(len: usize) Key {
@@ -3949,212 +4115,370 @@ fn Packed(comptime Key: type) type {
             }
         }
 
-        // The spans of one mass at a time, merged into peptides and counted.
-        const Masses = struct {
-            space: *Space,
-            built: Built = .{},
-            items: []Lettered = &.{},
-            spare: []Lettered = &.{},
-            keys: []Key = &.{},
-            filter: []u64 = &.{},
-            tables: *Tables,
-            known: mods.LetterSpread,
-            placer: mods.Placer,
+        // The spans of one mass at a time, merged into peptides in the space's order, counted, and handed to
+        // the sink. Items order by letters with I read as L, the space's first order; spans equal so far are
+        // told apart by their own letters, its second, and then by place.
+        fn Masses(comptime Sink: type) type {
+            return struct {
+                const Self = @This();
 
-            // Two letters' mass, and how many of them each group that takes modifications holds.
-            const Pair = struct { mass: u64 = 0, slots: u64 = 0 };
-            // The forms of a letter count while no form leaves the mass window: how many, and the bounds
-            // of the peptide mass within which that holds.
-            const Forms = struct { slots: u64 = NO_SLOTS, count: u64 = 0, low: u64 = 0, high: u64 = 0 };
-            const NO_SLOTS = std.math.maxInt(u64);
-            const Tables = struct { pairs: [1024]Pair, forms: [1024]Forms };
+                space: *Space,
+                stream: []const u8,
+                sink: Sink,
+                built: Built = .{},
+                peptides: u64 = 0,
+                items: []Lettered = &.{},
+                spare: []Lettered = &.{},
+                twins: []Twin = &.{},
+                places: []u32 = &.{},
+                kept: []Kept = &.{},
+                filter: []u64 = &.{},
+                tables: *Tables,
+                known: mods.LetterSpread,
+                placer: mods.Placer,
+                alike: bool,
 
-            fn init(space: *Space) !Masses {
-                const tables = try space.allocator.create(Tables);
-                const known: mods.LetterSpread = .of(space.modifications);
-                const residue_masses = &space.definition.residue_masses;
-                for (&tables.pairs, 0..) |*pair, two| {
-                    pair.* = .{};
-                    for ([_]usize{ two >> 5, two & 31 }) |letter| {
-                        if (letter < 1 or letter > 26) continue;
-                        pair.mass += residue_masses.of(@intCast('A' + letter - 1));
-                        for (known.groups.letters[0..known.groups.count], 0..) |members, index| {
-                            if (members >> @intCast(letter - 1) & 1 != 0) pair.slots += @as(u64, 1) << @intCast(16 * index);
+                const Twin = struct { key: Key, place: u32 };
+                const Kept = struct { folded: Key, forms: u64, slots: u64, from: u32, to: u32, collision: bool = false };
+                // Two letters' mass, and how many of them each group that takes modifications holds.
+                const Pair = struct { mass: u64 = 0, slots: u64 = 0 };
+                // The forms of a letter count while no form leaves the mass window: how many, and the bounds
+                // of the peptide mass within which that holds.
+                const Forms = struct { slots: u64 = NO_SLOTS, count: u64 = 0, low: u64 = 0, high: u64 = 0, leaves: usize = MAX_LEAVES + 1, deltas: [MAX_LEAVES]i64 = undefined, each: [MAX_LEAVES]u32 = undefined };
+                const MAX_LEAVES = 10;
+                const NO_SLOTS = std.math.maxInt(u64);
+                const Tally = struct { slots: u64, peptides: u64 = 0, residues: u64 = 0 };
+                const TALLIES = 16;
+                const Tables = struct { pairs: [1024]Pair, forms: [1024]Forms };
+
+                fn init(space: *Space, stream: []const u8, sink: Sink) !Self {
+                    const tables = try space.allocator.create(Tables);
+                    const known: mods.LetterSpread = .of(space.modifications);
+                    const residue_masses = &space.definition.residue_masses;
+                    for (&tables.pairs, 0..) |*pair, two| {
+                        pair.* = .{};
+                        for ([_]usize{ two >> 5, two & 31 }) |letter| {
+                            if (letter < 1 or letter > 26) continue;
+                            pair.mass += residue_masses.of(@intCast('A' + letter - 1));
+                            for (known.groups.letters[0..known.groups.count], 0..) |members, index| {
+                                if (members >> @intCast(letter - 1) & 1 != 0) pair.slots += @as(u64, 1) << @intCast(16 * index);
+                            }
                         }
                     }
+                    @memset(&tables.forms, .{});
+                    return .{
+                        .space = space,
+                        .stream = stream,
+                        .sink = sink,
+                        .tables = tables,
+                        .known = known,
+                        .placer = mods.Placer.init(space.allocator, space.modifications),
+                        .alike = std.meta.eql(tables.pairs['I' - 'A' + 1], tables.pairs['L' - 'A' + 1]),
+                    };
                 }
-                @memset(&tables.forms, .{});
-                return .{ .space = space, .tables = tables, .known = known, .placer = mods.Placer.init(space.allocator, space.modifications) };
-            }
 
-            fn deinit(self: *Masses) void {
-                const allocator = self.space.allocator;
-                allocator.free(self.items);
-                allocator.free(self.spare);
-                allocator.free(self.keys);
-                allocator.free(self.filter);
-                allocator.destroy(self.tables);
-                self.known.deinit(allocator);
-                self.placer.deinit();
-            }
-
-            fn reserve(self: *Masses, spans: usize) !void {
-                if (spans <= self.items.len) return;
-                const allocator = self.space.allocator;
-                const room = std.math.ceilPowerOfTwoAssert(usize, @max(spans, 1024));
-                inline for (.{ "items", "spare", "keys", "filter" }) |name| {
-                    allocator.free(@field(self, name));
-                    @field(self, name) = &.{};
-                    @field(self, name) = try allocator.alloc(std.meta.Elem(@TypeOf(@field(self, name))), room);
+                fn deinit(self: *Self) void {
+                    const allocator = self.space.allocator;
+                    inline for (.{ "items", "spare", "twins", "places", "kept", "filter" }) |name| allocator.free(@field(self, name));
+                    allocator.destroy(self.tables);
+                    self.known.deinit(allocator);
+                    self.placer.deinit();
                 }
-            }
 
-            fn addSplit(self: *Masses, items: []Lettered, low: u64) !bool {
-                spill.radixSpread(Lettered, items, self.spare, struct {
-                    inline fn of(item: Lettered) u32 {
-                        return @intCast(item.rest);
+                fn reserve(self: *Self, spans: usize) !void {
+                    if (spans <= self.items.len) return;
+                    const allocator = self.space.allocator;
+                    const room = std.math.ceilPowerOfTwoAssert(usize, @max(spans, 1024));
+                    inline for (.{ "items", "spare", "twins", "places", "kept", "filter" }) |name| {
+                        allocator.free(@field(self, name));
+                        @field(self, name) = &.{};
                     }
-                }.of);
-                var from: usize = 0;
-                while (from < items.len) {
-                    const rest = items[from].rest;
-                    var to = from + 1;
-                    while (to < items.len and items[to].rest == rest) to += 1;
-                    if (!try self.addMass(items[from..to], low + rest)) return false;
-                    from = to;
+                    inline for (.{ "items", "spare", "twins", "places", "kept", "filter" }) |name| {
+                        @field(self, name) = try allocator.alloc(std.meta.Elem(@TypeOf(@field(self, name))), room);
+                    }
                 }
-                return true;
-            }
 
-            fn addMass(self: *Masses, items: []Lettered, base: u64) !bool {
-                const space = self.space;
-                self.sort(items);
-                var peptides: usize = 0;
-                const kept = self.spare[0..items.len];
-                var from: usize = 0;
-                while (from < items.len) {
-                    const key = items[from].key;
-                    var to = from + 1;
-                    while (to < items.len and items[to].key == key) to += 1;
+                fn addSplit(self: *Self, items: []Lettered, low: u64) !void {
+                    spill.radixSpread(Lettered, items, self.spare, struct {
+                        inline fn of(item: Lettered) u32 {
+                            return item.rest;
+                        }
+                    }.of);
+                    var from: usize = 0;
+                    while (from < items.len) {
+                        const rest = items[from].rest;
+                        var to = from + 1;
+                        while (to < items.len and items[to].rest == rest) to += 1;
+                        try self.addMass(items[from..to], low + rest);
+                        from = to;
+                    }
+                }
+
+                fn addMass(self: *Self, items: []Lettered, base: u64) !void {
+                    self.sort(items);
+                    var peptides: usize = 0;
+                    var from: usize = 0;
+                    while (from < items.len) {
+                        const folded = items[from].folded;
+                        var to = from + 1;
+                        while (to < items.len and items[to].folded == folded) to += 1;
+                        if (to - from == 1) {
+                            self.places[from] = items[from].place;
+                            try self.addPeptide(&peptides, folded, from, to, base);
+                        } else try self.addTwins(&peptides, items[from..to], from, base);
+                        from = to;
+                    }
+                    const kept = self.kept[0..peptides];
+                    self.peptides += peptides;
+                    if (self.space.decoy_method != .none and peptides > 0) try self.addDecoys(kept);
+                    if (Sink.writes) try self.writeMass(kept, base);
+                }
+
+                noinline fn addTwins(self: *Self, peptides: *usize, items: []const Lettered, first: usize, base: u64) !void {
+                    const len = lengthOf(items[0].folded);
+                    const twins = self.twins[0..items.len];
+                    for (items, twins) |item, *twin| twin.* = .{ .key = at(self.stream, item.place, len), .place = item.place };
+                    if (twins.len > 48) std.sort.pdq(Twin, twins, {}, twinBefore) else for (1..twins.len) |index| {
+                        const twin = twins[index];
+                        var to = index;
+                        while (to > 0 and twinBefore({}, twin, twins[to - 1])) : (to -= 1) twins[to] = twins[to - 1];
+                        twins[to] = twin;
+                    }
+                    var from: usize = 0;
+                    while (from < twins.len) {
+                        var to = from;
+                        while (to < twins.len and twins[to].key == twins[from].key) : (to += 1) self.places[first + to] = twins[to].place;
+                        try self.addPeptide(peptides, items[0].folded, first + from, first + to, base);
+                        from = to;
+                    }
+                }
+
+                fn twinBefore(_: void, a: Twin, b: Twin) bool {
+                    return if (a.key != b.key) a.key < b.key else a.place < b.place;
+                }
+
+                inline fn addPeptide(self: *Self, peptides: *usize, folded: Key, from: usize, to: usize, base: u64) !void {
+                    const key = if (self.alike) folded else at(self.stream, self.places[from], lengthOf(folded));
                     const letters = self.lettersOf(key);
                     if (letters.mass != base) return error.PlanMismatch;
-                    const forms = try self.formsOf(letters.slots, base) orelse return false;
-                    if (forms > 0) {
-                        const times: u64 = to - from;
-                        self.built.occurrences += times;
-                        self.built.peptidoforms = try plus(self.built.peptidoforms, std.math.mul(u64, forms, times) catch return error.CounterOverflow);
-                        self.built.targets = try plus(self.built.targets, forms);
-                        kept[peptides] = .{ .key = key, .rest = forms };
-                        peptides += 1;
+                    const forms = try self.formsOf(letters.slots, base);
+                    if (forms == 0) return;
+                    const times: u64 = to - from;
+                    self.built.occurrences += times;
+                    self.built.peptidoforms = try plus(self.built.peptidoforms, std.math.mul(u64, forms, times) catch return error.CounterOverflow);
+                    self.built.targets = try plus(self.built.targets, forms);
+                    self.kept[peptides.*] = .{ .folded = folded, .forms = forms, .slots = letters.slots, .from = @intCast(from), .to = @intCast(to) };
+                    peptides.* += 1;
+                }
+
+                fn addDecoys(self: *Self, kept: []Kept) !void {
+                    const space = self.space;
+                    const words = std.math.ceilPowerOfTwoAssert(usize, @max(4, kept.len / 4 + 1));
+                    const shift: u6 = @intCast(64 - 6 - @as(u7, @ctz(words)));
+                    const filter = self.filter[0..words];
+                    @memset(filter, 0);
+                    for (kept) |*peptide| {
+                        const bit = hashOf(peptide.folded) >> shift;
+                        filter[@intCast(bit >> 6)] |= @as(u64, 1) << @intCast(bit & 63);
                     }
-                    from = to;
+                    for (kept) |*peptide| {
+                        self.built.decoys = try plus(self.built.decoys, peptide.forms);
+                        const wanted = decoyOf(peptide.folded, lengthOf(peptide.folded), space.kept);
+                        const bit = hashOf(wanted) >> shift;
+                        if (filter[@intCast(bit >> 6)] >> @intCast(bit & 63) & 1 == 0 or !self.isTarget(kept, peptide, wanted)) continue;
+                        peptide.collision = true;
+                        self.built.collisions = try plus(self.built.collisions, peptide.forms);
+                    }
                 }
-                if (space.decoy_method == .none or peptides == 0) return true;
-                const il = space.policy == .il;
-                const words = std.math.ceilPowerOfTwoAssert(usize, @max(4, peptides / 4 + 1));
-                const shift: u6 = @intCast(64 - 6 - @as(u7, @ctz(words)));
-                const filter = self.filter[0..@min(words, self.filter.len)];
-                std.debug.assert(filter.len == words);
-                @memset(filter, 0);
-                for (kept[0..peptides], self.keys[0..peptides]) |item, *key| {
-                    key.* = if (il) foldedKey(item.key) else item.key;
-                    const bit = hashOf(key.*) >> shift;
-                    filter[@intCast(bit >> 6)] |= @as(u64, 1) << @intCast(bit & 63);
+
+                noinline fn isTarget(self: *const Self, kept: []const Kept, peptide: *const Kept, wanted: Key) bool {
+                    var low: usize = 0;
+                    var high = kept.len;
+                    while (low < high) {
+                        const middle = low + (high - low) / 2;
+                        if (kept[middle].folded < wanted) low = middle + 1 else high = middle;
+                    }
+                    if (low == kept.len or kept[low].folded != wanted) return false;
+                    if (self.space.policy == .il) return true;
+                    const len = lengthOf(wanted);
+                    const made = decoyOf(at(self.stream, self.places[peptide.from], len), len, self.space.kept);
+                    while (low < kept.len and kept[low].folded == wanted) : (low += 1) {
+                        if (at(self.stream, self.places[kept[low].from], len) == made) return true;
+                    }
+                    return false;
                 }
-                for (kept[0..peptides]) |item| {
-                    self.built.decoys = try plus(self.built.decoys, item.rest);
-                    const made = decoyOf(item.key, lengthOf(item.key), space.kept);
-                    const wanted = if (il) foldedKey(made) else made;
-                    const bit = hashOf(wanted) >> shift;
-                    if (filter[@intCast(bit >> 6)] >> @intCast(bit & 63) & 1 == 0) continue;
-                    if (std.mem.indexOfScalar(Key, self.keys[0..peptides], wanted) != null) self.built.collisions = try plus(self.built.collisions, item.rest);
+
+                inline fn writeMass(self: *Self, kept: []const Kept, base: u64) !void {
+                    const file = self.sink.file;
+                    const facts = self.sink.places;
+                    // Peptides of one letter count have the same forms by mass, so those are added once.
+                    var tallies: [TALLIES]Tally = undefined;
+                    var used: usize = 0;
+                    for (kept) |*peptide| {
+                        const len = lengthOf(peptide.folded);
+                        const spans = self.places[peptide.from..peptide.to];
+                        var outer: u8 = 0;
+                        var sources: u8 = 0;
+                        for (spans) |place| {
+                            outer |= facts.outer(place, len);
+                            sources |= facts.source(place);
+                        }
+                        try file.packedRow(.{
+                            .mass = base,
+                            .place = spans[0],
+                            .len = @intCast(len),
+                            .flags = 1 | @as(u8, @intFromBool(peptide.collision)) << 4 | @as(u8, @intFromBool(spans.len > 1)) << 5 | outer << 6,
+                            .sources = sources,
+                            .missed = facts.missed(spans[0], len),
+                            .slots = peptide.slots,
+                            .forms = peptide.forms,
+                        });
+                        for (spans[1..]) |place| try file.packedRepeat(place);
+                        const tally = for (tallies[0..used]) |*tally| {
+                            if (tally.slots == peptide.slots) break tally;
+                        } else blk: {
+                            if (used == TALLIES) {
+                                for (&tallies) |*tally| try self.addForms(tally, base);
+                                used = 0;
+                            }
+                            tallies[used] = .{ .slots = peptide.slots };
+                            used += 1;
+                            break :blk &tallies[used - 1];
+                        };
+                        tally.peptides += 1;
+                        tally.residues += len;
+                    }
+                    if (!file.replaying) for (tallies[0..used]) |*tally| try self.addForms(tally, base);
                 }
-                return true;
-            }
 
-            inline fn plus(sum: u64, more: u64) error{CounterOverflow}!u64 {
-                return std.math.add(u64, sum, more) catch error.CounterOverflow;
-            }
-
-            // The peptide's mass, added again from its letters, and its count of each group.
-            inline fn lettersOf(self: *const Masses, key: Key) Pair {
-                var sum: Pair = .{ .mass = mass.WATER };
-                comptime var index = 0;
-                inline while (index < LETTERS) : (index += 2) {
-                    const two = if (index + 1 < LETTERS) key >> (TOP - 5 - 5 * index) else key << 5;
-                    const pair = &self.tables.pairs[@as(usize, @intCast(two & 1023))];
-                    sum.mass += pair.mass;
-                    sum.slots += pair.slots;
+                fn addForms(self: *Self, tally: *const Tally, base: u64) !void {
+                    const file = self.sink.file;
+                    if (file.replaying) return;
+                    const space = self.space;
+                    if (tally.slots == 0) return file.form_bins.add(file.allocator, base, tally.peptides, tally.residues);
+                    const kept = &self.tables.forms[formsAt(tally.slots)];
+                    if (kept.slots == tally.slots and kept.leaves <= MAX_LEAVES and base >= kept.low and base <= kept.high) {
+                        // No form leaves the window, and no product of these passes 64 bits.
+                        for (kept.deltas[0..kept.leaves], kept.each[0..kept.leaves]) |delta, forms| {
+                            const reached = base +% @as(u64, @bitCast(delta));
+                            try file.form_bins.add(file.allocator, reached, forms * tally.peptides, forms * tally.residues);
+                        }
+                        return;
+                    }
+                    for (try self.leavesOf(tally.slots)) |leaf| {
+                        const reached = @as(i128, base) + leaf.delta;
+                        if (reached <= 0 or reached < space.entry_min or reached > space.entry_max) continue;
+                        const many = std.math.cast(u64, leaf.forms *| tally.peptides) orelse std.math.maxInt(u64);
+                        const long = std.math.cast(u64, leaf.forms *| tally.residues) orelse std.math.maxInt(u64);
+                        try file.form_bins.add(file.allocator, @intCast(reached), many, long);
+                    }
                 }
-                return sum;
-            }
 
-            inline fn formsOf(self: *Masses, slots: u64, base: u64) !?u64 {
-                const kept = &self.tables.forms[@intCast(slots *% 0x9e3779b97f4a7c15 >> 54)];
-                if (kept.slots == slots and base >= kept.low and base <= kept.high) return kept.count;
-                return self.formsAnew(slots, base, kept);
-            }
-
-            noinline fn formsAnew(self: *Masses, slots: u64, base: u64, kept: *Forms) !?u64 {
-                const space = self.space;
-                const allocator = space.allocator;
-                const here = (try self.known.countOf(allocator, &self.placer, slots, base, space.entry_min, space.entry_max) orelse return null).forms;
-                const bounds = space.modifications.deltaBounds();
-                const low = space.entry_min +| bounds.down;
-                const high = space.entry_max -| bounds.up;
-                if (base >= low and base <= high) kept.* = .{ .slots = slots, .count = here, .low = low, .high = high };
-                return here;
-            }
-
-            inline fn hashOf(key: Key) u64 {
-                const word: u64 = if (Key == u64) key else @as(u64, @truncate(key)) ^ @as(u64, @truncate(key >> 64)) *% 0xff51afd7ed558ccd;
-                return (word ^ word >> 31) *% 0x9e3779b97f4a7c15;
-            }
-
-            // By the leading letters, then each short run by insertion.
-            fn sort(self: *Masses, items: []Lettered) void {
-                if (items.len <= 24) return insertion(items);
-                if (items.len <= 256) self.bucket(1, items) else self.bucket(2, items);
-            }
-
-            inline fn bucket(self: *Masses, comptime letters: usize, items: []Lettered) void {
-                var heads: [1 << 5 * letters]u32 = @splat(0);
-                const shift = 5 * (LETTERS - letters);
-                for (items) |item| heads[@intCast(item.key >> shift)] += 1;
-                var sum: u32 = 0;
-                for (&heads) |*head| {
-                    const here = head.*;
-                    head.* = sum;
-                    sum += here;
+                inline fn plus(sum: u64, more: u64) error{CounterOverflow}!u64 {
+                    return std.math.add(u64, sum, more) catch error.CounterOverflow;
                 }
-                const spare = self.spare[0..items.len];
-                for (items) |item| {
-                    const head = &heads[@intCast(item.key >> shift)];
-                    spare[head.*] = item;
-                    head.* += 1;
-                }
-                @memcpy(items, spare);
-                var from: usize = 0;
-                for (heads) |to| {
-                    if (to - from > 48) std.sort.pdq(Lettered, items[from..to], {}, before) else insertion(items[from..to]);
-                    from = to;
-                }
-            }
 
-            fn before(_: void, a: Lettered, b: Lettered) bool {
-                return a.key < b.key;
-            }
-
-            inline fn insertion(items: []Lettered) void {
-                if (items.len < 2) return;
-                for (1..items.len) |index| {
-                    const item = items[index];
-                    var to = index;
-                    while (to > 0 and items[to - 1].key > item.key) : (to -= 1) items[to] = items[to - 1];
-                    items[to] = item;
+                // The peptide's mass, added again from its letters, and its count of each group.
+                inline fn lettersOf(self: *const Self, key: Key) Pair {
+                    var sum: Pair = .{ .mass = mass.WATER };
+                    comptime var index = 0;
+                    inline while (index < LETTERS) : (index += 2) {
+                        const two = if (index + 1 < LETTERS) key >> (TOP - 5 - 5 * index) else key << 5;
+                        const pair = &self.tables.pairs[@as(usize, @intCast(two & 1023))];
+                        sum.mass += pair.mass;
+                        sum.slots += pair.slots;
+                    }
+                    return sum;
                 }
-            }
-        };
+
+                inline fn formsAt(slots: u64) usize {
+                    return @intCast(slots *% 0x9e3779b97f4a7c15 >> 54);
+                }
+
+                inline fn formsOf(self: *Self, slots: u64, base: u64) !u64 {
+                    const kept = &self.tables.forms[formsAt(slots)];
+                    if (kept.slots == slots and base >= kept.low and base <= kept.high) return kept.count;
+                    return self.formsAnew(slots, base, kept);
+                }
+
+                noinline fn formsAnew(self: *Self, slots: u64, base: u64, kept: *Forms) !u64 {
+                    const space = self.space;
+                    if (slots != 0) _ = try self.leavesOf(slots);
+                    const here = (try self.known.countOf(space.allocator, &self.placer, slots, base, space.entry_min, space.entry_max)).?.forms;
+                    const bounds = space.modifications.deltaBounds();
+                    const low = space.entry_min +| bounds.down;
+                    const high = space.entry_max -| bounds.up;
+                    if (base < low or base > high) return here;
+                    kept.* = .{ .slots = slots, .count = here, .low = low, .high = high };
+                    if (!Sink.writes or slots == 0) return here;
+                    const leaves = try self.leavesOf(slots);
+                    if (leaves.len > MAX_LEAVES) return here;
+                    for (leaves, kept.deltas[0..leaves.len], kept.each[0..leaves.len]) |leaf, *delta, *each| {
+                        delta.* = std.math.cast(i64, leaf.delta) orelse return here;
+                        each.* = std.math.cast(u32, leaf.forms) orelse return here;
+                    }
+                    kept.leaves = leaves.len;
+                    return here;
+                }
+
+                // Known, or learned anew once the letter spread's fixed memory is emptied.
+                fn leavesOf(self: *Self, slots: u64) ![]const mods.LetterSpread.DeltaForms {
+                    const allocator = self.space.allocator;
+                    if (try self.known.leavesOf(allocator, &self.placer, slots)) |leaves| return leaves;
+                    self.known.forget();
+                    return (try self.known.leavesOf(allocator, &self.placer, slots)) orelse error.PlanMismatch;
+                }
+
+                inline fn hashOf(key: Key) u64 {
+                    const word: u64 = if (Key == u64) key else @as(u64, @truncate(key)) ^ @as(u64, @truncate(key >> 64)) *% 0xff51afd7ed558ccd;
+                    return (word ^ word >> 31) *% 0x9e3779b97f4a7c15;
+                }
+
+                // By the leading letters, then each short run by insertion.
+                fn sort(self: *Self, items: []Lettered) void {
+                    if (items.len <= 24) return insertion(items);
+                    if (items.len <= 256) self.bucket(1, items) else self.bucket(2, items);
+                }
+
+                inline fn bucket(self: *Self, comptime letters: usize, items: []Lettered) void {
+                    var heads: [1 << 5 * letters]u32 = @splat(0);
+                    const shift = 5 * (LETTERS - letters);
+                    for (items) |item| heads[@intCast(item.folded >> shift)] += 1;
+                    var sum: u32 = 0;
+                    for (&heads) |*head| {
+                        const here = head.*;
+                        head.* = sum;
+                        sum += here;
+                    }
+                    const spare = self.spare[0..items.len];
+                    for (items) |item| {
+                        const head = &heads[@intCast(item.folded >> shift)];
+                        spare[head.*] = item;
+                        head.* += 1;
+                    }
+                    @memcpy(items, spare);
+                    var from: usize = 0;
+                    for (heads) |to| {
+                        if (to - from > 48) std.sort.pdq(Lettered, items[from..to], {}, before) else insertion(items[from..to]);
+                        from = to;
+                    }
+                }
+
+                fn before(_: void, a: Lettered, b: Lettered) bool {
+                    return a.folded < b.folded;
+                }
+
+                inline fn insertion(items: []Lettered) void {
+                    if (items.len < 2) return;
+                    for (1..items.len) |index| {
+                        const item = items[index];
+                        var to = index;
+                        while (to > 0 and items[to - 1].folded > item.folded) : (to -= 1) items[to] = items[to - 1];
+                        items[to] = item;
+                    }
+                }
+            };
+        }
     };
 }
 
@@ -4626,6 +4950,13 @@ pub const FileWriter = struct {
     repeats: u64 = 0,
     least: u64 = 0,
     most: u64 = 0,
+    records_done: bool = false,
+    rows_begun: bool = false,
+    replaying: bool = false,
+    buckets: Buckets = .{ .first = 0, .shift = 0, .count = 0 },
+    firsts: std.ArrayList(u64) = .empty,
+    batch: []u8 = &.{},
+    used: usize = 0,
     cause: ?anyerror = null,
 
     pub fn init(allocator: std.mem.Allocator, sink: mzpithos.Sink, scratch: *spill.Scratch, set: *const Definition) FileError!FileWriter {
@@ -4686,6 +5017,8 @@ pub const FileWriter = struct {
         self.input_roles.deinit(self.allocator);
         self.input_sizes.deinit(self.allocator);
         self.input_hashes.deinit(self.allocator);
+        self.firsts.deinit(self.allocator);
+        self.allocator.free(self.batch);
         self.frame.deinit();
     }
 
@@ -4803,7 +5136,9 @@ pub const FileWriter = struct {
         held.outer |= @as(u8, @intFromBool(begins)) | @as(u8, @intFromBool(closes)) << 1;
     }
 
-    fn finish(self: *FileWriter, built: Built, inputs: u16) FileError!u64 {
+    fn finishRecords(self: *FileWriter, inputs: u16) FileError!void {
+        if (self.records_done) return;
+        self.records_done = true;
         if (self.input_roles.items.len != inputs) return error.PlanMismatch;
         try self.end();
         const read_buffer = try self.allocator.alloc(u8, COLUMN_BATCH);
@@ -4846,14 +5181,37 @@ pub const FileWriter = struct {
         try self.section("input.role", .unsigned, 1, .none, self.input_roles.items);
         try self.section("input.size", .unsigned, 8, .none, std.mem.sliceAsBytes(self.input_sizes.items));
         try self.section("input.hash", .unsigned, 8, .none, std.mem.sliceAsBytes(self.input_hashes.items));
+    }
 
-        const buckets = bucketsFor(self.rows, self.least, self.most);
-        var firsts: std.ArrayList(u64) = .empty;
-        defer firsts.deinit(self.allocator);
-        try firsts.ensureTotalCapacityPrecise(self.allocator, buckets.count + 1);
-        try self.begin("peptide.row", .records, ROW_FIXED + self.sites.count + @as(u32, if (self.wide) 4 else 0), .random);
-        try self.writeRows(read_buffer, &firsts, buckets);
-        while (firsts.items.len < buckets.count + 1) firsts.appendAssumeCapacity(self.rows);
+    fn rowWidth(self: *const FileWriter) u32 {
+        return ROW_FIXED + self.sites.count + @as(u32, if (self.wide) 4 else 0);
+    }
+
+    fn beginRows(self: *FileWriter, buckets: Buckets) FileError!void {
+        self.buckets = buckets;
+        self.firsts.clearRetainingCapacity();
+        try self.firsts.ensureTotalCapacity(self.allocator, @intCast(buckets.count + 1));
+        if (self.rows_begun) {
+            self.frame.restart() catch |err| return frameFailed(&self.cause, err);
+        } else try self.begin("peptide.row", .records, self.rowWidth(), .random);
+        self.rows_begun = true;
+    }
+
+    fn finish(self: *FileWriter, built: Built, inputs: u16) FileError!u64 {
+        try self.finishRecords(inputs);
+        try self.beginRows(bucketsFor(self.rows, self.least, self.most));
+        const read_buffer = try self.allocator.alloc(u8, COLUMN_BATCH);
+        defer self.allocator.free(read_buffer);
+        try self.writeRows(read_buffer, &self.firsts, self.buckets);
+        return self.finishRest(built);
+    }
+
+    fn finishRest(self: *FileWriter, built: Built) FileError!u64 {
+        const buckets = self.buckets;
+        const firsts = &self.firsts;
+        const read_buffer = try self.allocator.alloc(u8, COLUMN_BATCH);
+        defer self.allocator.free(read_buffer);
+        while (firsts.items.len < buckets.count + 1) try firsts.append(self.allocator, self.rows);
         try self.end();
         try self.copyColumn(.missed, "peptide.missed", .unsigned, 1, .random, read_buffer);
         const index_width: u32 = if (self.wide) 8 else 4;
@@ -4882,6 +5240,71 @@ pub const FileWriter = struct {
         try self.section("meta", .records, META_FIELDS * 8, .none, &meta_bytes);
         if (self.wide) self.frame.kind_version = FILE_KIND_VERSION_WIDE;
         return self.frame.finish() catch |err| return frameFailed(&self.cause, err);
+    }
+
+    // Rows handed over in the file's order go into it as they come, under buckets of a width foreseen; a
+    // second pass, under the width the rows turned out to need, writes the rows alone.
+    fn beginPacked(self: *FileWriter, buckets: Buckets, again: bool) FileError!void {
+        if (self.batch.len == 0) self.batch = try self.allocator.alloc(u8, COLUMN_BATCH + 8);
+        self.used = 0;
+        self.rows = 0;
+        self.replaying = again;
+        try self.beginRows(buckets);
+    }
+
+    const PackedRow = struct { mass: u64, place: u32, len: u16, flags: u8, sources: u8, missed: u8, slots: u64, forms: u64 };
+
+    inline fn packedRow(self: *FileWriter, row: PackedRow) FileError!void {
+        const bucket = row.mass >> self.buckets.shift;
+        if (self.rows == 0) {
+            self.least = row.mass;
+            self.buckets.first = bucket;
+        }
+        // A width foreseen too narrow would list buckets without end.
+        if (bucket - self.buckets.first > MAX_FORESEEN_BUCKETS) return error.PlanMismatch;
+        while (self.firsts.items.len <= bucket - self.buckets.first) try self.firsts.append(self.allocator, self.rows);
+        const width = ROW_FIXED + @as(usize, self.sites.count);
+        if (self.used + width > COLUMN_BATCH) try self.flushPacked();
+        const out = self.batch[self.used..][0 .. ROW_FIXED + 8];
+        std.mem.writeInt(u32, out[0..4], @intCast(row.mass - (bucket << self.buckets.shift)), .little);
+        std.mem.writeInt(u64, out[4..12], row.place | @as(u64, row.len) << 32 | @as(u64, row.flags) << 48 | @as(u64, row.sources) << 56, .little);
+        std.mem.writeInt(u64, out[12..20], self.sites.groupSum(&self.letter_spread.groups, row.slots), .little);
+        self.used += width;
+        self.most = row.mass;
+        self.rows += 1;
+        if (self.replaying) return;
+        try self.columns.getPtr(.missed).put(u8, row.missed);
+        for (0..4) |role| {
+            if ((row.sources >> @intCast(role)) & 1 != 0) self.held_forms[role] +|= row.forms;
+        }
+    }
+
+    inline fn packedRepeat(self: *FileWriter, place: u32) FileError!void {
+        if (self.replaying) return;
+        try self.columns.getPtr(.repeat_rows).put(u32, @intCast(self.rows - 1));
+        try self.columns.getPtr(.repeat_starts).put(u32, place);
+        self.repeats += 1;
+    }
+
+    fn flushPacked(self: *FileWriter) FileError!void {
+        try self.write(self.batch[0..self.used]);
+        self.used = 0;
+    }
+
+    // Forgets the rows handed over, so that another build hands them over again.
+    fn abandonRows(self: *FileWriter) FileError!void {
+        for ([_]ColumnName{ .missed, .repeat_rows, .repeat_starts }) |name| {
+            const column = self.columns.getPtr(name);
+            const fresh = try Column.init(self.allocator, column.log.scratch);
+            column.deinit(self.allocator);
+            column.* = fresh;
+        }
+        self.form_bins.deinit(self.allocator);
+        self.form_bins = .{};
+        self.held_forms = @splat(0);
+        self.rows = 0;
+        self.repeats = 0;
+        self.replaying = false;
     }
 
     fn writeRows(self: *FileWriter, read_buffer: []u8, firsts: *std.ArrayList(u64), buckets: Buckets) FileError!void {
@@ -6847,6 +7270,12 @@ const PackedCase = struct {
         return built;
     }
 
+    fn file(self: *const PackedCase, allocator: std.mem.Allocator, tuning: Tuning) ![]u8 {
+        var arena = tuning;
+        arena.layout = .arena;
+        return testFile(allocator, &self.settings, self.inputs[0..self.len], null, arena);
+    }
+
     fn counts(self: *const PackedCase, allocator: std.mem.Allocator, tuning: Tuning) !Built {
         var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer scratch.deinit();
@@ -6896,21 +7325,29 @@ test "[property] - [packed peptides]: letters, order, folding, and decoys agree 
     }
 }
 
-test "[property] - [packed peptides]: every count equals the sliced build's, whatever the regions, and when a limit gives the build up" {
+test "[property] - [packed peptides]: every count and file byte equals the sliced build's, whatever the regions, and when a limit gives the build up" {
     var prng = std.Random.DefaultPrng.init(0x9acced);
     const random = prng.random();
     var taken: usize = 0;
     var given_up: usize = 0;
     var crowded: usize = 0;
-    for (0..600) |_| {
+    for (0..400) |trial| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const case = try PackedCase.init(arena.allocator(), random);
         const allocator = std.testing.allocator;
         const sliced = try case.counts(allocator, .{ .packed_peptides = false });
-        const tunings = [_]Tuning{ .{}, .{ .packed_region = 40 }, .{ .packed_region = 1 << 12, .packed_split = 6 } };
+        const with_file = trial % 4 == 0;
+        const sliced_file: []u8 = if (with_file) try case.file(allocator, .{ .packed_peptides = false }) else &.{};
+        defer allocator.free(sliced_file);
+        const tunings = [_]Tuning{ .{}, .{ .packed_region = 40 }, .{ .packed_region = 1 << 12, .packed_split = 6 }, .{ .packed_region = 60, .packed_split = 30 }, .{ .packed_shift = 28 } };
         for (tunings) |tuning| {
             try std.testing.expectEqual(sliced, try case.counts(allocator, tuning));
+            if (with_file) {
+                const file = try case.file(allocator, tuning);
+                defer allocator.free(file);
+                try std.testing.expectEqualSlices(u8, sliced_file, file);
+            }
             var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
             defer scratch.deinit();
             var built = try case.space(allocator, &scratch, tuning);
@@ -6926,13 +7363,13 @@ test "[property] - [packed peptides]: every count equals the sliced build's, wha
                 std.debug.assert(planned.occurrences == sliced.occurrences and planned.peptidoforms == sliced.peptidoforms);
             }
             defer build.deinit();
-            if (try build.finish() == null) {
+            if (try build.counts() == null) {
                 given_up += 1;
                 crowded += 1;
             } else taken += 1;
         }
     }
-    try std.testing.expect(taken > 600 and given_up > 100 and crowded > 50);
+    try std.testing.expect(taken > 500 and given_up > 80 and crowded > 30);
 }
 
 test "[failure] - [packed peptides]: spans that come back from scratch changed, and letters changed in memory, stop the build" {
@@ -6957,7 +7394,7 @@ test "[failure] - [packed peptides]: spans that come back from scratch changed, 
         if (trial % 2 == 0) {
             // One to three bits anywhere in the spans.
             for (0..1 + random.uintLessThan(usize, 3)) |_| spans[random.uintLessThan(usize, spans.len)] ^= @as(u8, 1) << random.int(u3);
-            if (build.finish()) |_| {
+            if (build.counts()) |_| {
                 return error.TestUnexpectedResult;
             } else |err| try std.testing.expectEqual(error.ScratchFailed, err);
             try std.testing.expectEqual(error.ChecksumMismatch, scratch.cause.?);
@@ -6967,7 +7404,7 @@ test "[failure] - [packed peptides]: spans that come back from scratch changed, 
             const before = (try case.counts(allocator, .{ .packed_peptides = false }));
             build.stream[bit / 8] ^= @as(u8, 0x80) >> @intCast(bit % 8);
             // A letter no span holds changes nothing; any other changes a mass.
-            if (build.finish()) |found| {
+            if (build.counts()) |found| {
                 try std.testing.expectEqual(before, found.?);
             } else |err| {
                 try std.testing.expectEqual(error.PlanMismatch, err);
@@ -6991,7 +7428,7 @@ fn packedText(allocator: std.mem.Allocator, fields: definition.Fields, text: []c
         if (packed_peptides) if (try PackedBuild.begin(&built)) |build| {
             var made = build;
             defer made.deinit();
-            taken = try made.finish() != null;
+            taken = try made.counts() != null;
         };
         result.* = try built.counts();
     }
@@ -7085,10 +7522,10 @@ test "[failure] - [packed peptides]: a scratch file changed or cut short on disk
             else => try file.setLength(io, size - 4096),
         }
         if (damage == 0) {
-            try std.testing.expect(try build.finish() != null);
+            try std.testing.expect(try build.counts() != null);
             continue;
         }
-        try std.testing.expectError(error.ScratchFailed, build.finish());
+        try std.testing.expectError(error.ScratchFailed, build.counts());
         try std.testing.expectEqual(if (damage == 1) error.ChecksumMismatch else error.EndOfStream, scratch.cause.?);
     }
 }

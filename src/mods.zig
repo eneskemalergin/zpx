@@ -20,7 +20,8 @@
 //!   same modifications and displace the same fixed one), and `LetterSpread` remembers each such
 //!   count's forms by delta, for at most four groups below 65,536 residues each and 65,536 deltas
 //!   in all: `spread` hands out a peptide's forms by mass and each group's count, `count` adds up those
-//!   in a mass window, and `countOf` does so from the group counts alone. `Marks` lists a peptidoform's modifications in
+//!   in a mass window, `countOf` does so from the group counts alone, and
+//!   `leavesOf` gives the forms of such counts by delta. `forget` empties the memory of them. `Marks` lists a peptidoform's modifications in
 //!   slot order, one a slot and at most `marksBound(len)`: the placement's and the fixed ones on
 //!   residues anywhere, a placed mark replacing a fixed one on its slot.
 //! - The mods job: the compiled table as TSV, one modification's explanation, and the records and
@@ -1465,7 +1466,7 @@ pub const LetterSpread = struct {
     known: std.HashMapUnmanaged(u64, [2]u32, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
     deltas: std.ArrayList(DeltaForms) = .empty,
 
-    const DeltaForms = struct { delta: i128, forms: u128 };
+    pub const DeltaForms = struct { delta: i128, forms: u128 };
 
     const KeyContext = struct {
         pub fn hash(_: KeyContext, key: u64) u64 {
@@ -1542,7 +1543,12 @@ pub const LetterSpread = struct {
         return key;
     }
 
-    inline fn leavesOf(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, key: u64) error{OutOfMemory}!?[]const DeltaForms {
+    pub fn forget(self: *LetterSpread) void {
+        self.known.clearRetainingCapacity();
+        self.deltas.clearRetainingCapacity();
+    }
+
+    pub inline fn leavesOf(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, key: u64) error{OutOfMemory}!?[]const DeltaForms {
         const range = self.known.get(key) orelse (try self.learn(allocator, placer, key)) orelse return null;
         return self.deltas.items[range[0]..][0..range[1]];
     }
