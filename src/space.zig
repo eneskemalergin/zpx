@@ -2969,14 +2969,14 @@ const LargeGroup = struct {
 
     fn readForm(self: *LargeGroup, iterator: *const Iterator, peptide_run: Run) !Form {
         if (self.decoy_stage) {
-            const record = (try self.decoy_reader.?.next()).?;
+            const record = (try self.decoy_reader.?.next()) orelse return error.PlanMismatch;
             var form = formFrom(record.value[8..]);
             form.pair = iterator.large_runs.items[peptide_run.partner].first + std.mem.readInt(u64, record.value[0..8], .little);
             return form;
         }
-        var form = formFrom((try self.form_reader.?.next()).?.value);
+        var form = formFrom(((try self.form_reader.?.next()) orelse return error.PlanMismatch).value);
         if (peptide_run.partner != NO_PARTNER) {
-            const rank = (try self.rank_reader.?.next()).?;
+            const rank = (try self.rank_reader.?.next()) orelse return error.PlanMismatch;
             form.pair = iterator.large_runs.items[peptide_run.partner].first + std.mem.readInt(u64, rank.value[0..8], .little);
         }
         return form;
@@ -4811,7 +4811,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
 // In whole vectors, which the compiler may not turn into its own clearing: that goes byte by byte.
 inline fn clearHeads(heads: []u32) void {
     const lanes = 16;
-    comptime std.debug.assert(1 << 5 >= lanes);
+    std.debug.assert(heads.len % lanes == 0);
     var at: usize = 0;
     while (at < heads.len) : (at += lanes) {
         heads[at..][0..lanes].* = @as(@Vector(lanes, u32), @splat(0));
@@ -8268,6 +8268,35 @@ fn buildLargeGroups(allocator: std.mem.Allocator, layout: Layout) !void {
     var count: usize = 0;
     while (try entries.next()) |_| count += 1;
     try std.testing.expect(count > 20);
+}
+
+test "[failure] - [search space]: forms on scratch that end before the plan's count stop the build" {
+    const allocator = std.testing.allocator;
+    const plan = [_]definition.Declaration{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .variable, .text = "[Phospho]@S,T,Y" } };
+    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &plan, .max_variable = 3 }, null);
+    for ([_]enum { forms, ranks, decoys }{ .forms, .ranks, .decoys }) |short| {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var built = try Space.initTuned(allocator, &settings, &scratch, .{ .group_forms = 2, .sort_bytes = 1024, .spool_buffer = 64 });
+        defer built.deinit();
+        try addText(&built, allocator, ">a\nMSTYMSTYK\n", .target);
+        var entries = try built.iterator();
+        defer entries.deinit();
+        const reader = while (try entries.next()) |_| {
+            const large = if (entries.large) |*found| found else continue;
+            const wanted = switch (short) {
+                .forms => &large.form_reader,
+                .ranks => &large.rank_reader,
+                .decoys => &large.decoy_reader,
+            };
+            if (wanted.*) |*found| if (large.left > 2) break found;
+        } else return error.TestUnexpectedResult;
+        reader.cursor.fixed.end = reader.cursor.fixed.seek;
+        const drained: anyerror!void = while (entries.next()) |entry| {
+            if (entry == null) break;
+        } else |err| err;
+        try std.testing.expectError(error.PlanMismatch, drained);
+    }
 }
 
 test "[failure] - [search space]: a plan and build failing at any allocation free what they made" {

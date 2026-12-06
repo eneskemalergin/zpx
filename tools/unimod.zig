@@ -114,6 +114,10 @@ pub fn main(init: std.process.Init) !void {
         }
         try records.append(arena, .{ .accession = accession, .name = name, .tabulated = tabulated, .atoms = atoms.items, .sites = sites.items });
     }
+    if (records.items.len == 0) {
+        std.debug.print("{s}: holds no modification\n", .{args[1]});
+        return error.InvalidRecord;
+    }
     std.mem.sort(Record, records.items, {}, Record.lessThan);
     for (records.items[1..], records.items[0 .. records.items.len - 1]) |record, previous| {
         if (record.accession == previous.accession) return fail(record.accession, "repeated accession");

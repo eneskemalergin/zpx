@@ -439,7 +439,7 @@ pub const Options = struct {
     }
 };
 
-pub const MAX_ENTRAPMENT_COPIES = 16;
+pub const MAX_ENTRAPMENT_COPIES: u8 = 16;
 pub const ENTRAPMENT_FILTER_BYTES = Entrapper.BLOOM_MAX_BITS / 8;
 
 pub const RoleCounts = struct {
