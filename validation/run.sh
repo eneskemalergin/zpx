@@ -98,11 +98,17 @@ input() { # tier-or-shape
     fi
 }
 
+# The settings of a search for HLA-presented peptides, which no single enzyme cuts: every span of a
+# protein within a length window, here 8 to 12 residues for class I and 12 to 25 for class II.
+HLA="--digest no-cleavage --specificity none --mass 500:5000 --variable [Oxidation]@M --max-variable 1 --decoys both-ends-reverse"
+
 # One job per case, as `name|traits|MiB|arguments`. {in} is the input, {def}
 # the definition file, and {out} the file a `file` job writes. Traits: `spills`
 # for a job that takes --in-memory, `stdin` for one that reads its input once
 # and so takes `-`, `file` for one that writes a file instead of standard
-# output, which the stages that compare outputs read back (`run_file`). MiB is the peak
+# output, which the stages that compare outputs read back (`run_file`), and `dense`
+# for one with several peptides a residue, which skips whole Swiss-Prot, where its
+# Debug build would run for hours (`runs_on`). MiB is the peak
 # memory the job may reach on any input: what its --help states, or for a job
 # that holds one protein at a time and states no figure, 8.
 CASES=(
@@ -124,7 +130,15 @@ CASES=(
     "space|spills,stdin|40|space {in} --definition {def}"
     "space-semi|spills,stdin|40|space {in} --digest trypsin --specificity semi --missed 1 --length 7:30 --format count"
     "space-file|spills,stdin,file|40|space {in} --definition {def} --format mzpithos --output {out}"
+    "space-hla1|spills,stdin,dense|40|space {in} $HLA --length 8:12 --format count"
+    "space-hla2|spills,stdin,dense|40|space {in} $HLA --length 12:25 --format count"
+    "space-hla1-file|spills,stdin,file,dense|40|space {in} $HLA --length 8:12 --format mzpithos --output {out}"
 )
+
+# Whether a case with these traits runs on an input.
+runs_on() { # tier-or-shape traits
+    [[ "$1" != swissprot || ",$2," != *,dense,* ]]
+}
 
 # Fills ARGV with a case's arguments for one input.
 case_argv() { # arguments input

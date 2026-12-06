@@ -12,6 +12,7 @@ stage_determinism() {
         input "$tier" || continue
         for spec in "${CASES[@]}"; do
             IFS='|' read -r name traits _ args <<<"$spec"
+            runs_on "$tier" "$traits" || continue
             case_begin
             case_argv "$args" "$INPUT"
             base=("${ARGV[@]}")

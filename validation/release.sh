@@ -9,6 +9,7 @@ stage_release() {
         input "$tier" || continue
         for spec in "${CASES[@]}"; do
             IFS='|' read -r name traits _ args <<<"$spec"
+            runs_on "$tier" "$traits" || continue
             case_begin
             case_argv "$args" "$INPUT"
             debug=("$DEBUG") release=("$RELEASE")

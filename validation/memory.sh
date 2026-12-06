@@ -2,13 +2,14 @@
 # on every input. The limit is the same for the human proteome and for whole
 # Swiss-Prot: a job that grows with its input fails here.
 stage_memory() {
-    local tier spec name limit args status peak SHAPE_TIER=xsmall
+    local tier spec name traits limit args status peak SHAPE_TIER=xsmall
     [[ -x /usr/bin/time ]] || { report skip "peak memory" "needs GNU time at /usr/bin/time"; return 0; }
     for tier in "${INPUTS[@]}"; do
         input "$tier" || continue
         case_begin
         for spec in "${CASES[@]}"; do
-            IFS='|' read -r name _ _ args <<<"$spec"
+            IFS='|' read -r name traits _ args <<<"$spec"
+            runs_on "$tier" "$traits" || continue
             case_argv "$args" "$INPUT"
             while (($(jobs -rp | wc -l) >= JOBS)); do wait -n || true; done
             (
@@ -19,7 +20,8 @@ stage_memory() {
         done
         wait
         for spec in "${CASES[@]}"; do
-            IFS='|' read -r name _ limit _ <<<"$spec"
+            IFS='|' read -r name traits limit _ <<<"$spec"
+            runs_on "$tier" "$traits" || continue
             status="$(cat -- "$CASE_WORK/status.$name")"
             if [[ "$status" != 0 ]]; then
                 report fail "$tier $name" "exits $status: $(head -c 200 -- "$CASE_WORK/err.$name")"
