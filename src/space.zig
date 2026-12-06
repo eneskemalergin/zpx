@@ -3644,6 +3644,7 @@ const PackedBuild = struct {
     stream: []u8,
     region_of: []u16,
     regions: std.ArrayList(PackedRegion),
+    spans: u64,
     spooled: spill.Regions,
     place_bits: u6,
     length_bits: u6,
@@ -3708,7 +3709,7 @@ const PackedBuild = struct {
         try writeSpans(space, stream, region_of, regions.items, &spooled, place_bits, length_bits, if (facts) |*found| found else null);
         if (!try spooled.finish()) return error.PlanMismatch;
         for (regions.items, 0..) |region, index| if (spooled.len(index) != region.spans * 8) return error.PlanMismatch;
-        return .{ .space = space, .stream = stream, .region_of = region_of, .regions = regions, .spooled = spooled, .place_bits = place_bits, .length_bits = length_bits, .places = facts };
+        return .{ .space = space, .stream = stream, .region_of = region_of, .regions = regions, .spans = spans, .spooled = spooled, .place_bits = place_bits, .length_bits = length_bits, .places = facts };
     }
 
     fn rowsHeld(places: u64, records: usize, spans: u64) u64 {
@@ -3753,8 +3754,7 @@ const PackedBuild = struct {
 
     fn writeRows(self: *PackedBuild, file: *FileWriter) !?Built {
         const regions = self.regions.items;
-        var spans: u64 = 0;
-        for (regions) |region| spans += region.spans;
+        const spans = self.spans;
         const low = regions[0].low;
         const high = regions[regions.len - 1].high;
         var buckets = bucketsFor(spans, low, high);
@@ -5545,8 +5545,8 @@ pub const FileWriter = struct {
         defer mass_reader.deinit();
         var row_reader = try rows.log.reader(row_buffer);
         defer row_reader.deinit();
-        const rest: usize = ROW_FIXED - 4 + @as(usize, self.sites.count) + @as(usize, if (self.wide) 4 else 0);
-        const width = 4 + rest;
+        const width: usize = self.rowWidth();
+        const rest = width - 4;
         const batch = try self.allocator.alloc(u8, COLUMN_BATCH - COLUMN_BATCH % width);
         defer self.allocator.free(batch);
         var used: usize = 0;

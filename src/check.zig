@@ -94,24 +94,17 @@ const Checker = struct {
     decoy_tag: ?[]const u8,
 
     fn init(allocator: std.mem.Allocator, extra_tags: []const []const u8, decoy_tag: ?[]const u8, analysis: ?*overlap.Analysis, scratch: *spill.Scratch) error{TooManyTags}!Checker {
-        var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch), .hashed = .init(allocator, scratch), .analysis = analysis, .decoy_tag = decoy_tag };
-        for (COMMON_TAGS) |tag| checker.addTag(tag);
-        for (extra_tags) |tag| {
-            if (checker.tag_count == MAX_TAGS and !checker.holds(.{ .text = tag })) return error.TooManyTags;
-            checker.addTag(.{ .text = tag });
-        }
+        var checker = Checker{ .allocator = allocator, .duplicates = .init(allocator, scratch, EXACT_BUFFER_BYTES), .hashed = .init(allocator, scratch), .analysis = analysis, .decoy_tag = decoy_tag };
+        for (COMMON_TAGS) |tag| try checker.addTag(tag);
+        for (extra_tags) |tag| try checker.addTag(.{ .text = tag });
         return checker;
     }
 
-    fn holds(self: *const Checker, tag: Tag) bool {
+    fn addTag(self: *Checker, tag: Tag) error{TooManyTags}!void {
         for (self.tags[0..self.tag_count]) |existing| {
-            if (existing.position == tag.position and std.mem.eql(u8, existing.text, tag.text)) return true;
+            if (existing.position == tag.position and std.mem.eql(u8, existing.text, tag.text)) return;
         }
-        return false;
-    }
-
-    fn addTag(self: *Checker, tag: Tag) void {
-        if (self.holds(tag)) return;
+        if (self.tag_count == MAX_TAGS) return error.TooManyTags;
         const bit = @as(u64, 1) << @intCast(self.tag_count);
         switch (tag.position) {
             .prefix => self.starting[tag.text[0]] |= bit,
@@ -202,10 +195,10 @@ fn censusWide(sequence: []const u8) [26]u64 {
     return letters;
 }
 
+const EXACT_BUFFER_BYTES = 2 << 20;
+
 const Hashed = struct {
     pairs: spill.PairSorter,
-
-    const EXACT_BUFFER_BYTES = 2 << 20;
 
     fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Hashed {
         return .{ .pairs = .init(allocator, scratch) };
@@ -378,8 +371,6 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     defer if (analysis) |*found| found.deinit();
     var checker = try Checker.init(allocator, request.extra_tags, request.decoy_tag, if (analysis) |*found| found else null, scratch);
     defer checker.deinit();
-    checker.duplicates.names.capacity = Hashed.EXACT_BUFFER_BYTES;
-    checker.duplicates.sequences.capacity = Hashed.EXACT_BUFFER_BYTES;
     var copies = try streams.spoolStreams(allocator, io, job_inputs, scratch, failure);
     defer copies.deinit();
     const buffer = try allocator.alloc(u8, streams.READ_BYTES);

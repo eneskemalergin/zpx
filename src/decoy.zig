@@ -920,9 +920,7 @@ fn targetSideBytes(io: std.Io, list: *const streams.Inputs, spooled: ?*const str
                 continue;
             }
         }
-        const file = std.Io.Dir.cwd().openFile(io, input.path, .{}) catch return std.math.maxInt(u64);
-        defer file.close(io);
-        const stat = file.stat(io) catch return std.math.maxInt(u64);
+        const stat = std.Io.Dir.cwd().statFile(io, input.path, .{}) catch return std.math.maxInt(u64);
         total +|= stat.size;
     }
     return total;

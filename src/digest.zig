@@ -1061,7 +1061,7 @@ pub const Spans = struct {
         switch (self.options.specificity) {
             .full => {
                 var windows = self.massWindowCursor();
-                while (windows.next()) |span| try visitor.span(span.start, span.end, running[span.end] - running[span.start] + mass.WATER);
+                while (windows.next()) |span| try visitor.span(span.start, span.end, self.peptideMass(span));
             },
             .none => {
                 var ends = MassEndCursor.init(self.boundaries, self.options);

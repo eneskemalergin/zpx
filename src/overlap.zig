@@ -458,8 +458,11 @@ pub const Duplicates = struct {
     names: spill.Sorter,
     sequences: spill.Sorter,
 
-    pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch) Duplicates {
-        return .{ .allocator = allocator, .names = .init(allocator, scratch), .sequences = .init(allocator, scratch) };
+    pub fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch, buffer_bytes: usize) Duplicates {
+        var result: Duplicates = .{ .allocator = allocator, .names = .init(allocator, scratch), .sequences = .init(allocator, scratch) };
+        result.names.capacity = buffer_bytes;
+        result.sequences.capacity = buffer_bytes;
+        return result;
     }
 
     pub fn deinit(self: *Duplicates) void {
@@ -651,7 +654,7 @@ test "[failure] - [overlap]: duplicates finished with any allocation failing fre
         fn run(allocator: std.mem.Allocator) !void {
             var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
             defer scratch.deinit();
-            var duplicates = Duplicates.init(allocator, &scratch);
+            var duplicates = Duplicates.init(allocator, &scratch, 1 << 10);
             defer duplicates.deinit();
             const both = Duplicates.KIND_IDENTIFIER | Duplicates.KIND_SEQUENCE;
             for ([_][2][]const u8{ .{ "a", "MKR" }, .{ "a", "MKR" }, .{ "b", "PEK" }, .{ "b", "PEK" } }, 0..) |record, at| {
