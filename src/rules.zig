@@ -868,32 +868,9 @@ const MAX_RULE_FILE_ALTERNATIVES: usize = 64;
 const MAX_RULE_FILE_PATTERNS: usize = 128;
 const MAX_RULE_FILE_WIDTH: usize = 8;
 
-const RULE_FILE_POCKET_KEYS = [_][]const u8{
-    "schema",
-    "name",
-    "kind",
-    "alphabet",
-    "boundary",
-    "direction",
-    "cut",
-    "restrict",
-};
-const RULE_FILE_CONTEXT_KEYS = [_][]const u8{
-    "schema",
-    "name",
-    "kind",
-    "alphabet",
-    "boundary",
-    "accept",
-    "reject",
-};
-const RULE_FILE_NO_CLEAVAGE_KEYS = [_][]const u8{
-    "schema",
-    "name",
-    "kind",
-    "alphabet",
-    "boundary",
-};
+const RULE_FILE_KEYS = [_][]const u8{ "schema", "name", "kind", "alphabet", "boundary" };
+const RULE_FILE_POCKET_KEYS = RULE_FILE_KEYS ++ [_][]const u8{ "direction", "cut", "restrict" };
+const RULE_FILE_CONTEXT_KEYS = RULE_FILE_KEYS ++ [_][]const u8{ "accept", "reject" };
 
 const RuleDocument = struct {
     label: []const u8,
@@ -925,7 +902,7 @@ fn compileRuleDocument(
     try validateRuleFileKeys(&object, switch (kind) {
         .pockets => &RULE_FILE_POCKET_KEYS,
         .context => &RULE_FILE_CONTEXT_KEYS,
-        .no_cleavage => &RULE_FILE_NO_CLEAVAGE_KEYS,
+        .no_cleavage => &RULE_FILE_KEYS,
     }, diagnostic);
     const rule: Rule = switch (kind) {
         .pockets => try parsePocketRule(&object, diagnostic),

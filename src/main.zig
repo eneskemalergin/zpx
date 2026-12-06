@@ -240,15 +240,19 @@ pub const cli = struct {
         return result;
     }
 
+    fn unknownOption(given: []const u8, names: []const []const u8, failure: *Failure) error{UnknownOption} {
+        var suggestion: zpx.failure.Suggestion = .{ .given = given };
+        for (names) |name| suggestion.consider(name);
+        failure.* = .{ .value = given, .suggestion = suggestion.best };
+        return error.UnknownOption;
+    }
+
     pub fn parse(comptime grammar: Grammar, allocator: std.mem.Allocator, args: *Args, request: anytype, failure: *Failure) !void {
         var positionals: usize = 0;
         while (args.next()) |arg| {
             if (arg.len > 0 and arg[0] == '-' and !std.mem.eql(u8, arg, "-")) {
                 if (!try takeOption(grammar.options, allocator, arg, args, request, failure)) {
-                    var suggestion: zpx.failure.Suggestion = .{ .given = arg };
-                    for (comptime optionNames(grammar.options)) |name| suggestion.consider(name);
-                    failure.* = .{ .value = arg, .suggestion = suggestion.best };
-                    return error.UnknownOption;
+                    return unknownOption(arg, &comptime optionNames(grammar.options), failure);
                 }
                 continue;
             }
@@ -424,11 +428,13 @@ pub const cli = struct {
         .{ .name = "--decoy-input", .value = .{ .input = .decoy }, .field = "inputs" },
     };
 
-    fn ruleArgument(comptime options: []const cli.Option, args: *const cli.Args) ?[2][]const u8 {
+    fn nameRule(comptime options: []const cli.Option, args: *const cli.Args, failure: *Failure) void {
         inline for (RuleOptions.OPTIONS) |option| {
-            if (cli.valueGiven(options, args.values, option.name)) |value| return .{ option.name, value };
+            if (cli.valueGiven(options, args.values, option.name)) |value| {
+                failure.* = .{ .option = option.name, .value = value };
+                return;
+            }
         }
-        return null;
     }
 
     pub const RuleOptions = struct {
@@ -810,12 +816,7 @@ pub const rules_command = struct {
         }
         if (std.mem.eql(u8, request, "--explain")) return explain(allocator, io, args, writer, failure);
         if (std.mem.eql(u8, request, "--compare")) return compareRules(allocator, io, args, writer, failure);
-        if (request.len > 0 and request[0] == '-') {
-            var suggestion: zpx.failure.Suggestion = .{ .given = request };
-            for ([_][]const u8{ "--list", "--explain", "--compare" }) |name| suggestion.consider(name);
-            failure.* = .{ .value = request, .suggestion = suggestion.best };
-            return error.UnknownOption;
-        }
+        if (request.len > 0 and request[0] == '-') return cli.unknownOption(request, &.{ "--list", "--explain", "--compare" }, failure);
         return error.UnexpectedArgument;
     }
 
@@ -920,9 +921,7 @@ pub const decoy_command = struct {
         decoy.validate(request.options, &request.inputs, failure) catch |err| {
             if (err == error.InvalidTag) failure.option = if (failure.value != null and failure.value.?.ptr == request.options.tag.ptr) "--tag" else "--entrapment-tag";
             if (err == error.InvalidEntrapmentCopies) failure.* = .{ .option = "--entrapment-copies", .value = cli.valueGiven(GRAMMAR.options, args.values, "--entrapment-copies") };
-            if (err == error.RuleWithoutCleavageSide) if (cli.ruleArgument(GRAMMAR.options, args)) |rule_given| {
-                failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
-            };
+            if (err == error.RuleWithoutCleavageSide) cli.nameRule(GRAMMAR.options, args, failure);
             return err;
         };
         var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, request.in_memory));
@@ -1317,9 +1316,7 @@ pub const space_command = struct {
         const summary = space.run(allocator, io, job, writer, failure) catch |err| {
             if (err == error.WriteFailed and output != null) failure.path = arguments.output;
             if (err == error.StatedInDefinition) failure.option = if (arguments.decoys != null and job.definition.decoys != null) "--decoys" else "--identity";
-            if (err == error.RuleWithoutCleavageSide) if (cli.ruleArgument(GRAMMAR.options, args)) |rule_given| {
-                failure.* = .{ .option = rule_given[0], .value = rule_given[1] };
-            };
+            if (err == error.RuleWithoutCleavageSide) cli.nameRule(GRAMMAR.options, args, failure);
             return err;
         };
         if (output) |*file| file.publish(io) catch |err| {

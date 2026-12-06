@@ -355,8 +355,6 @@ fn inputChanged(job_inputs: *const streams.Inputs, input: u16, failure: *Failure
     return error.InputChangedDuringCheck;
 }
 
-const SECOND_READ_BYTES = 64 << 10;
-
 pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
     return runJob(allocator, io, request, writer, failure) catch |err| {
         if (err == error.ScratchFailed) request.scratch.describe(failure);
@@ -368,14 +366,8 @@ pub const SettingsError = error{ RepeatedStandardInput, InvalidTag };
 
 pub fn validate(job_inputs: *const streams.Inputs, extra_tags: []const []const u8, decoy_tag: ?[]const u8, failure: *Failure) SettingsError!void {
     if (job_inputs.standardInputCount() > 1) return error.RepeatedStandardInput;
-    if (decoy_tag) |tag| decoy.checkTag(tag) catch |err| {
-        failure.value = tag;
-        return err;
-    };
-    for (extra_tags) |tag| decoy.checkTag(tag) catch |err| {
-        failure.value = tag;
-        return err;
-    };
+    if (decoy_tag) |tag| try decoy.requireTag(tag, failure);
+    for (extra_tags) |tag| try decoy.requireTag(tag, failure);
 }
 
 fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *std.Io.Writer, failure: *Failure) !Summary {
@@ -390,7 +382,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     checker.duplicates.sequences.capacity = Hashed.EXACT_BUFFER_BYTES;
     var copies = try streams.spoolStreams(allocator, io, job_inputs, scratch, failure);
     defer copies.deinit();
-    const buffer = try allocator.alloc(u8, SECOND_READ_BYTES);
+    const buffer = try allocator.alloc(u8, streams.READ_BYTES);
     defer allocator.free(buffer);
     var counts: [streams.MAX_INPUTS]InputCounts = undefined;
     for (job_inputs.items(), 0..) |input, index| {
@@ -562,7 +554,7 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     var candidates = spill.PairSorter.init(allocator, &spill_area);
     defer candidates.deinit();
     try checker.hashed.collect(&candidates);
-    var read_buffer: [SECOND_READ_BYTES]u8 = undefined;
+    var read_buffer: [streams.READ_BYTES]u8 = undefined;
     const no_copies: streams.Spools = .{};
     try std.testing.expectError(error.InputChangedDuringCheck, confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &no_copies, &read_buffer, &failure));
 }
@@ -619,7 +611,7 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
         defer candidates.deinit();
         try checker.hashed.collect(&candidates);
         var failure: Failure = .{};
-        var read_buffer: [SECOND_READ_BYTES]u8 = undefined;
+        var read_buffer: [streams.READ_BYTES]u8 = undefined;
         try confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &copies, &read_buffer, &failure);
         var report = try checker.finish(&.{.{ .path = "-", .role = .target }});
         defer report.deinit(allocator);

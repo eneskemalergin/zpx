@@ -647,7 +647,7 @@ const ParentKinds = struct {
     }
 };
 
-fn fail(diagnostic: *Diagnostic, err: OpenError, section_index: ?u32, offset: u64) OpenError {
+fn fail(diagnostic: *Diagnostic, err: anytype, section_index: ?u32, offset: u64) @TypeOf(err) {
     diagnostic.* = .{ .section = section_index, .offset = offset };
     return err;
 }
@@ -668,12 +668,12 @@ pub fn verify(file: File, diagnostic: *Diagnostic) VerifyError!void {
         const index: u32 = @intCast(position);
         const found = file.entry(index);
         if (std.mem.indexOfNone(u8, file.bytes[@intCast(previous_end)..@intCast(found.offset)], &.{0})) |at| {
-            return verifyFail(diagnostic, error.Padding, index, previous_end + at);
+            return fail(diagnostic, error.Padding, index, previous_end + at);
         }
         const bytes = file.sectionBytes(index);
-        if (hash(bytes) != found.check) return verifyFail(diagnostic, error.SectionCheck, index, found.offset);
+        if (hash(bytes) != found.check) return fail(diagnostic, error.SectionCheck, index, found.offset);
         if (found.layout == .bitmap and found.count % 8 != 0 and bytes[bytes.len - 1] >> @intCast(found.count % 8) != 0) {
-            return verifyFail(diagnostic, error.BitmapBits, index, found.offset + found.length - 1);
+            return fail(diagnostic, error.BitmapBits, index, found.offset + found.length - 1);
         }
         previous_end = found.offset + found.length;
     }
@@ -684,45 +684,40 @@ pub fn verify(file: File, diagnostic: *Diagnostic) VerifyError!void {
         if (found.layout == .offsets) try checkOffsets(file, index, found, text, diagnostic);
         if (std.mem.endsWith(u8, text, ".valid")) try checkValid(file, index, found, text, diagnostic);
         if (std.mem.endsWith(u8, text, ".q") and (found.layout != .float or found.width != 8 or found.count != 2)) {
-            return verifyFail(diagnostic, error.Quantization, index, entryAt(index));
+            return fail(diagnostic, error.Quantization, index, entryAt(index));
         }
     }
 }
 
 fn checkOffsets(file: File, index: u32, found: Entry, text: []const u8, diagnostic: *Diagnostic) VerifyError!void {
-    if (!std.mem.endsWith(u8, text, ".offsets")) return verifyFail(diagnostic, error.Offsets, index, found.offset);
+    if (!std.mem.endsWith(u8, text, ".offsets")) return fail(diagnostic, error.Offsets, index, found.offset);
     var paired: [NAME_BYTES]u8 = undefined;
     const stem = text[0 .. text.len - ".offsets".len];
-    const bytes_name = std.fmt.bufPrint(&paired, "{s}.bytes", .{stem}) catch return verifyFail(diagnostic, error.Offsets, index, found.offset);
-    const bytes_index = file.find(bytes_name) orelse return verifyFail(diagnostic, error.Offsets, index, found.offset);
+    const bytes_name = std.fmt.bufPrint(&paired, "{s}.bytes", .{stem}) catch return fail(diagnostic, error.Offsets, index, found.offset);
+    const bytes_index = file.find(bytes_name) orelse return fail(diagnostic, error.Offsets, index, found.offset);
     const bytes_entry = file.entry(bytes_index);
-    if (bytes_entry.layout != .bytes) return verifyFail(diagnostic, error.Offsets, index, found.offset);
+    if (bytes_entry.layout != .bytes) return fail(diagnostic, error.Offsets, index, found.offset);
     if (found.count == 0) {
-        if (bytes_entry.length != 0) return verifyFail(diagnostic, error.Offsets, index, found.offset);
+        if (bytes_entry.length != 0) return fail(diagnostic, error.Offsets, index, found.offset);
         return;
     }
     const values = file.sectionBytes(index);
     var previous: i64 = 0;
     for (0..@intCast(found.count)) |at| {
         const value: i64 = if (found.width == 8) int(i64, values, at * 8) else int(i32, values, at * 4);
-        if ((at == 0 and value != 0) or value < previous) return verifyFail(diagnostic, error.Offsets, index, found.offset + at * found.width);
+        if ((at == 0 and value != 0) or value < previous) return fail(diagnostic, error.Offsets, index, found.offset + at * found.width);
         previous = value;
     }
-    if (previous != bytes_entry.length) return verifyFail(diagnostic, error.Offsets, index, found.offset + found.length - found.width);
+    if (previous != bytes_entry.length) return fail(diagnostic, error.Offsets, index, found.offset + found.length - found.width);
 }
 
 fn checkValid(file: File, index: u32, found: Entry, text: []const u8, diagnostic: *Diagnostic) VerifyError!void {
     const column_name = text[0 .. text.len - ".valid".len];
     const column_index = file.find(column_name) orelse return;
-    if (found.layout != .bitmap) return verifyFail(diagnostic, error.Valid, index, entryAt(index) + 32);
-    if (found.count != file.entry(column_index).count) return verifyFail(diagnostic, error.Valid, index, entryAt(index) + 40);
+    if (found.layout != .bitmap) return fail(diagnostic, error.Valid, index, entryAt(index) + 32);
+    if (found.count != file.entry(column_index).count) return fail(diagnostic, error.Valid, index, entryAt(index) + 40);
 }
 
 fn entryAt(index: u32) u64 {
     return HEADER_BYTES + @as(u64, index) * ENTRY_BYTES;
-}
-
-fn verifyFail(diagnostic: *Diagnostic, err: VerifyError, section_index: u32, offset: u64) VerifyError {
-    diagnostic.* = .{ .section = section_index, .offset = offset };
-    return err;
 }

@@ -1185,26 +1185,31 @@ pub const Placer = struct {
         return 0;
     }
 
-    pub fn countWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
-        var batches: [MAX_BATCHES]Batch = undefined;
+    fn batchCandidates(self: *const Placer, room: *[MAX_BATCHES]Batch) []Batch {
         var len: usize = 0;
-        var single = true;
         for (self.candidates.items) |candidate| {
-            single = single and @popCount(candidate.mask) == 1;
-            for (batches[0..len]) |*batch| {
+            for (room[0..len]) |*batch| {
                 if (batch.mask == candidate.mask and batch.displaced == candidate.displaced) {
                     batch.slots += 1;
                     break;
                 }
             } else {
-                batches[len] = .{ .mask = candidate.mask, .displaced = candidate.displaced, .slots = 1 };
+                room[len] = .{ .mask = candidate.mask, .displaced = candidate.displaced, .slots = 1 };
                 len += 1;
             }
         }
+        return room[0..len];
+    }
+
+    pub fn countWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass) error{CounterOverflow}!u64 {
+        var room: [MAX_BATCHES]Batch = undefined;
+        const batches = self.batchCandidates(&room);
         const start = @as(i128, base) + self.conditional_delta;
         var lowest: i128 = 0;
         var highest: i128 = 0;
-        for (batches[0..len]) |batch| {
+        var single = true;
+        for (batches) |batch| {
+            single = single and @popCount(batch.mask) == 1;
             var ids = batch.mask;
             while (ids != 0) : (ids &= ids - 1) {
                 const delta = self.plan.entries[@ctz(ids)].delta - batch.displaced;
@@ -1219,32 +1224,21 @@ pub const Placer = struct {
         if (single and !self.plan.capped and low > 0 and low >= min and high <= max and self.candidates.items.len <= SHORT_SPAN) {
             return binomialSum(u64, self.candidates.items.len, self.plan.max_variable);
         }
-        if (len == 0) return @intFromBool(start > 0 and start >= min and start <= max);
-        return self.walk(batches[0..len], batches[0].mask, batches[0].slots, self.plan.max_variable, start, min, max);
+        if (batches.len == 0) return @intFromBool(start > 0 and start >= min and start <= max);
+        return self.walk(batches, batches[0].mask, batches[0].slots, self.plan.max_variable, start, min, max);
     }
 
     const MAX_BATCHES = 26 + 4;
 
     pub fn spreadWithin(self: *Placer, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !void {
-        var batches: [MAX_BATCHES]Batch = undefined;
-        var len: usize = 0;
-        for (self.candidates.items) |candidate| {
-            for (batches[0..len]) |*batch| {
-                if (batch.mask == candidate.mask and batch.displaced == candidate.displaced) {
-                    batch.slots += 1;
-                    break;
-                }
-            } else {
-                batches[len] = .{ .mask = candidate.mask, .displaced = candidate.displaced, .slots = 1 };
-                len += 1;
-            }
-        }
+        var room: [MAX_BATCHES]Batch = undefined;
+        const batches = self.batchCandidates(&room);
         const start = @as(i128, base) + self.conditional_delta;
-        if (len == 0) {
+        if (batches.len == 0) {
             if (start > 0 and start >= min and start <= max) try sink.add(@intCast(start), 1);
             return;
         }
-        try self.spreadWalk(batches[0..len], batches[0].mask, batches[0].slots, self.plan.max_variable, start, min, max, 1, sink);
+        try self.spreadWalk(batches, batches[0].mask, batches[0].slots, self.plan.max_variable, start, min, max, 1, sink);
     }
 
     fn spreadLetters(self: *Placer, groups: *const LetterGroups, letters: *const [26]u32, base: mass.Mass, min: mass.Mass, max: mass.Mass, sink: anytype) !void {

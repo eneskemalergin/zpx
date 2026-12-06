@@ -297,6 +297,11 @@ pub const Scratch = struct {
         return id;
     }
 
+    fn openRunFile(self: *Scratch, id: u32, mode: std.Io.File.OpenMode) error{ScratchFailed}!std.Io.File {
+        var name: [16]u8 = undefined;
+        return self.dir.?.openFile(self.io, runName(&name, id), .{ .mode = mode }) catch |err| return self.fail(err);
+    }
+
     fn freeRun(self: *Scratch, id: u32) void {
         if (self.place == .memory) {
             self.memory_runs.items[id].clearAndFree(self.allocator);
@@ -548,9 +553,8 @@ pub const Reader = struct {
             if (scratch.place == .memory) {
                 cursor.fixed = .fixed(scratch.memory_runs.items[cursor.id].items);
             } else {
-                var name: [16]u8 = undefined;
                 cursor.buffer = try allocator.alloc(u8, READ_BYTES);
-                cursor.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, cursor.id), .{}) catch |err| return scratch.fail(err);
+                cursor.file = try scratch.openRunFile(cursor.id, .read_only);
                 cursor.file_reader = cursor.file.?.readerStreaming(scratch.io, cursor.buffer);
             }
             try cursor.advance(allocator, scratch);
@@ -749,9 +753,8 @@ pub const PairReader = struct {
             if (scratch.place == .memory) {
                 cursor.fixed = .fixed(scratch.memory_runs.items[id].items);
             } else {
-                var name: [16]u8 = undefined;
                 cursor.buffer = try allocator.alloc(u8, PAIR_READ_BYTES);
-                cursor.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, id), .{}) catch |err| return scratch.fail(err);
+                cursor.file = try scratch.openRunFile(id, .read_only);
                 cursor.file_reader = cursor.file.?.readerStreaming(scratch.io, cursor.buffer);
             }
             try cursor.advance(scratch);
@@ -875,8 +878,7 @@ pub const Spool = struct {
         if (scratch.place == .memory) {
             cursor.fixed = .fixed(scratch.memory_runs.items[id].items[@intCast(offset)..]);
         } else {
-            var name: [16]u8 = undefined;
-            cursor.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, id), .{}) catch |err| return scratch.fail(err);
+            cursor.file = try scratch.openRunFile(id, .read_only);
             cursor.file_reader = cursor.file.?.reader(scratch.io, buffer);
             cursor.file_reader.seekTo(offset) catch |err| {
                 cursor.file.?.close(scratch.io);
@@ -944,8 +946,7 @@ pub const Log = struct {
         const scratch = self.scratch;
         const id = if (self.run) |*run| run.id else return .{ .scratch = scratch, .fixed = .fixed(self.buffer[0..@intCast(self.len)]) };
         if (scratch.place == .memory) return .{ .scratch = scratch, .fixed = .fixed(scratch.memory_runs.items[id].items) };
-        var name: [16]u8 = undefined;
-        const file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, id), .{}) catch |err| return scratch.fail(err);
+        const file = try scratch.openRunFile(id, .read_only);
         return .{ .scratch = scratch, .file = file, .file_reader = std.Io.File.reader(file, scratch.io, buffer) };
     }
 };
@@ -1127,8 +1128,7 @@ pub const Regions = struct {
         const id = try scratch.newRun();
         self.run_id = id;
         if (scratch.place == .memory) return scratch.memory_runs.items[id].resize(scratch.allocator, @intCast(self.total));
-        var name: [16]u8 = undefined;
-        self.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, id), .{ .mode = .read_write }) catch |err| return scratch.fail(err);
+        self.file = try scratch.openRunFile(id, .read_write);
     }
 };
 
@@ -1585,8 +1585,7 @@ const Partitions = struct {
         if (self.scratch.place == .memory) {
             result.memory = self.scratch.memory_runs.items[id].items;
         } else {
-            var name: [16]u8 = undefined;
-            result.file = self.scratch.dir.?.openFile(self.scratch.io, Scratch.runName(&name, id), .{}) catch |err| return self.scratch.fail(err);
+            result.file = try self.scratch.openRunFile(id, .read_only);
         }
         return result;
     }
@@ -1795,8 +1794,7 @@ const RunWriter = struct {
         if (scratch.place == .memory) {
             run.allocating = .fromArrayList(scratch.allocator, &scratch.memory_runs.items[run.id]);
         } else {
-            var name: [16]u8 = undefined;
-            run.file = scratch.dir.?.openFile(scratch.io, Scratch.runName(&name, run.id), .{ .mode = .write_only }) catch |err| return scratch.fail(err);
+            run.file = try scratch.openRunFile(run.id, .write_only);
             run.file_writer = run.file.?.writerStreaming(scratch.io, buffer);
         }
         return run;

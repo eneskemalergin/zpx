@@ -294,7 +294,7 @@ pub fn openInput(allocator: std.mem.Allocator, io: std.Io, path: []const u8, ind
     };
 }
 
-const READ_BYTES = 64 << 10;
+pub const READ_BYTES = 64 << 10;
 
 // --- Outputs ---
 

@@ -698,7 +698,7 @@ const Entrapper = struct {
         for (2..ATTEMPTS + 1) |attempt| {
             self.redraw(piece, target, protein_seed, k, @intCast(attempt));
             var folded: [CHECKED_LEN]u8 = undefined;
-            if (!hasBit(self.fives, fiveNumber(fold(&folded, piece)).?)) return;
+            if (!hasBit(self.fives, fiveNumber(fasta.foldInto(&folded, piece)).?)) return;
         }
         @memcpy(piece, target);
         self.counts.pieces_kept += 1;
@@ -707,7 +707,7 @@ const Entrapper = struct {
     fn drawAttempts(self: *Entrapper, target: []const u8, first: []const u8, protein_seed: u64, position: [POSITION_LEN]u8, found: Pending) !void {
         const len = target.len;
         try self.drawn.resize(self.allocator, len);
-        _ = fold(self.drawn.items[0..len], target);
+        _ = fasta.foldInto(self.drawn.items[0..len], target);
         try self.attempt.resize(self.allocator, 2 * len);
         const piece = self.attempt.items[0..len];
         var place: [8]u8 = undefined;
@@ -717,7 +717,7 @@ const Entrapper = struct {
         attempt: for (1..ATTEMPTS + 1) |attempt| {
             const folded = if (attempt == 1) first else blk: {
                 self.redraw(piece, target, protein_seed, found.k, @intCast(attempt));
-                break :blk fold(self.attempt.items[len..][0..len], piece);
+                break :blk fasta.foldInto(self.attempt.items[len..][0..len], piece);
             };
             var earlier: usize = 0;
             while (earlier < self.drawn.items.len) : (earlier += len) {
@@ -866,11 +866,6 @@ const Entrapper = struct {
         return position;
     }
 
-    fn fold(out: []u8, piece: []const u8) []u8 {
-        for (out, piece) |*into, letter| into.* = fasta.foldLetter(letter);
-        return out;
-    }
-
     fn fiveNumber(piece: []const u8) ?u32 {
         var number: u32 = 0;
         for (piece[0..CHECKED_LEN]) |byte| {
@@ -940,6 +935,13 @@ pub fn checkTag(tag: []const u8) error{InvalidTag}!void {
     for (tag) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidTag;
     }
+}
+
+pub fn requireTag(tag: []const u8, failure: *Failure) error{InvalidTag}!void {
+    checkTag(tag) catch |err| {
+        failure.value = tag;
+        return err;
+    };
 }
 
 pub const Tag = struct {
@@ -1093,19 +1095,13 @@ pub const SettingsError = error{ InvalidEntrapmentCopies, InvalidTag, Conflictin
 pub fn validate(settings: Options, job_inputs: *const streams.Inputs, failure: *Failure) SettingsError!void {
     if (settings.entrapment) |entrapment| {
         if (entrapment.copies == 0 or entrapment.copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
-        checkTag(entrapment.tag) catch |err| {
-            failure.value = entrapment.tag;
-            return err;
-        };
+        try requireTag(entrapment.tag, failure);
         const same_rule = if (settings.method.rule()) |profile| sameProfile(profile, entrapment.rule) else true;
         const same_seed = if (settings.method.seed()) |method_seed| method_seed == entrapment.seed else true;
         if (!same_rule or !same_seed) return error.ConflictingDecoySettings;
     }
     if (job_inputs.standardInputCount() > 1) return error.RepeatedStandardInput;
-    checkTag(settings.tag) catch |err| {
-        failure.value = settings.tag;
-        return err;
-    };
+    try requireTag(settings.tag, failure);
     if (settings.method.rule()) |profile| {
         if (cleavageOf(profile.rule) == null) return error.RuleWithoutCleavageSide;
     }

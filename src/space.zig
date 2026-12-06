@@ -362,6 +362,12 @@ fn headerPlace(arena: []const u8, offset: usize) u64 {
     return @as(u64, headerRecord(arena, offset)) << 32 | headerStart(arena, offset);
 }
 
+fn skipTo(identifiers: *spill.SpoolReader, next_record: *usize, index: usize) !spill.Record {
+    while (next_record.* < index) : (next_record.* += 1) _ = try identifiers.next() orelse return error.PlanMismatch;
+    next_record.* += 1;
+    return try identifiers.next() orelse error.PlanMismatch;
+}
+
 fn identifierView(value: []const u8, identifier: []const u8) RecordView {
     return .{
         .input = std.mem.readInt(u16, value[0..2], .little),
@@ -478,11 +484,12 @@ fn sitesBefore(allocator: std.mem.Allocator, out: *std.ArrayList(u32), boundarie
 }
 
 inline fn missedIn(before: []const u32, start: usize, end: usize) u8 {
+    if (before.len == 0) return 0;
     return @intCast(@min(before[end] - before[start + 1], std.math.maxInt(u8)));
 }
 
-inline fn endsOf(protein_n: bool, protein_c: bool, used: u8) u8 {
-    return (@as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1) & used;
+inline fn endsOf(protein_n: bool, protein_c: bool) u8 {
+    return @as(u8, @intFromBool(protein_n)) | @as(u8, @intFromBool(protein_c)) << 1;
 }
 
 fn bucketOf(slice: Slice, value: u64) usize {
@@ -589,7 +596,7 @@ pub const Space = struct {
             .span_max = if (window.max) |limit| limit +| bounds.down else unbounded,
             .entry_min = window.min,
             .entry_max = max,
-            .ends_used = @as(u8, @intFromBool(protein_ends.n)) | @as(u8, @intFromBool(protein_ends.c)) << 1,
+            .ends_used = endsOf(protein_ends.n, protein_ends.c),
             .single_form = modifications.onlyResidueFixed(),
             .anywhere_only = modifications.anywhereOnly(),
             .layout = tuning.layout orelse if (scratch.place == .memory) .store else .arena,
@@ -696,8 +703,8 @@ pub const Space = struct {
         defer self.allocator.free(buffer);
         var reader = try self.identifiers.?.reader(0, buffer);
         defer reader.deinit();
-        for (0..index) |_| _ = try reader.next() orelse return error.PlanMismatch;
-        const found = try reader.next() orelse return error.PlanMismatch;
+        var next_record: usize = 0;
+        const found = try skipTo(&reader, &next_record, index);
         self.identifier.clearRetainingCapacity();
         try self.identifier.appendSlice(self.allocator, found.key);
         return identifierView(found.value, self.identifier.items);
@@ -1196,6 +1203,19 @@ pub const Iterator = struct {
         }
     }
 
+    fn sitesOf(self: *Iterator, spans: *const digest.Spans, len: usize) ![]const u32 {
+        if (self.space.file == null) return &.{};
+        return sitesBefore(self.space.allocator, &self.sites_before, spans.boundaries, len);
+    }
+
+    fn advanceSlice(self: *Iterator) !bool {
+        if (self.next_slice == self.space.slices.items.len) return false;
+        try self.buildSlice(self.next_slice);
+        self.next_slice += 1;
+        self.generation += 1;
+        return true;
+    }
+
     fn nextPeptide(self: *Iterator) !?Peptide {
         std.debug.assert(self.mode == .peptides);
         while (true) {
@@ -1214,11 +1234,7 @@ pub const Iterator = struct {
                 try self.buildGroup();
                 self.run_at = 0;
                 self.run_end = self.runs.items.len - self.order.items.len;
-            } else if (self.next_slice < self.space.slices.items.len) {
-                try self.buildSlice(self.next_slice);
-                self.next_slice += 1;
-                self.generation += 1;
-            } else return null;
+            } else if (!try self.advanceSlice()) return null;
         }
     }
 
@@ -1300,11 +1316,7 @@ pub const Iterator = struct {
                 try self.nextBatch();
             } else if (self.position < self.items.items.len) {
                 try self.buildGroup();
-            } else if (self.next_slice < self.space.slices.items.len) {
-                try self.buildSlice(self.next_slice);
-                self.next_slice += 1;
-                self.generation += 1;
-            } else return false;
+            } else if (!try self.advanceSlice()) return false;
         }
         return true;
     }
@@ -1405,7 +1417,7 @@ pub const Iterator = struct {
                 .protein = protein,
                 .side = fasta.sideOf(stored.role),
                 .initiator = spans.options.initiator_start,
-                .sites_before = if (space.file != null) try sitesBefore(space.allocator, &self.sites_before, spans.boundaries, protein.len) else &.{},
+                .sites_before = try self.sitesOf(spans, protein.len),
             };
             try spans.forEach(&collector);
         }
@@ -1451,7 +1463,7 @@ pub const Iterator = struct {
                 .protein = stored.residues,
                 .role = stored.role,
                 .initiator = spans.options.initiator_start,
-                .sites_before = if (space.file != null) try sitesBefore(space.allocator, &self.sites_before, spans.boundaries, stored.residues.len) else &.{},
+                .sites_before = try self.sitesOf(&spans, stored.residues.len),
             };
             try spans.forEach(&distributor);
         }
@@ -1533,9 +1545,7 @@ pub const Iterator = struct {
             const offset = at + HEADER_BYTES;
             const index = headerRecord(arena, offset);
             if (self.holders.items.len == 0 or index != last) {
-                while (next_record < index) : (next_record += 1) _ = try reader.next() orelse return error.PlanMismatch;
-                const found = try reader.next() orelse return error.PlanMismatch;
-                next_record += 1;
+                const found = try skipTo(&reader, &next_record, index);
                 const named = identifierView(found.value, found.key);
                 try self.holders.append(allocator, .{
                     .input = named.input,
@@ -1611,15 +1621,15 @@ pub const Iterator = struct {
         };
         try self.countOccurrences();
         const position = try self.placeGroup(target_runs);
-        const target_forms = if (target_runs == 0) 0 else blk: {
-            var forms: u64 = 0;
-            for (self.runs.items[0..target_runs]) |peptide_run| forms += peptide_run.forms_len;
-            break :blk forms;
-        };
+        var target_forms: u64 = 0;
+        for (self.runs.items[0..target_runs]) |peptide_run| target_forms += peptide_run.forms_len;
+        self.finishGroup(position, target_forms, target_runs);
+    }
 
-        self.next_id += position;
+    fn finishGroup(self: *Iterator, forms: u64, target_forms: u64, target_runs: usize) void {
+        self.next_id += forms;
         self.built.targets += target_forms;
-        self.built.decoys += position - target_forms;
+        self.built.decoys += forms - target_forms;
         self.collision_target = 0;
         if (self.runs.items.len > target_runs) self.flagCollisions(target_runs);
     }
@@ -1872,11 +1882,7 @@ pub const Iterator = struct {
             self.large_runs.items[peptide_run].first = position;
             position += self.large_runs.items[peptide_run].forms;
         }
-        self.next_id += position;
-        self.built.targets += target_forms;
-        self.built.decoys += position - target_forms;
-        self.collision_target = 0;
-        if (self.runs.items.len > target_runs) self.flagCollisions(target_runs);
+        self.finishGroup(position, target_forms, target_runs);
 
         const large = &self.large.?;
         large.real_runs = self.runs.items.len;
@@ -2026,7 +2032,7 @@ pub const Iterator = struct {
                 .role = stored.role,
                 .initiator = spans.options.initiator_start,
                 .ends_used = space.ends_used,
-                .sites_before = if (space.file != null) try sitesBefore(space.allocator, &self.sites_before, spans.boundaries, stored.residues.len) else &.{},
+                .sites_before = try self.sitesOf(&spans, stored.residues.len),
             };
             try spans.forEach(&sorter);
         }
@@ -2116,16 +2122,14 @@ pub const Iterator = struct {
         defer identifiers.deinit();
         var by_run = crowded.newSorter();
         defer by_run.deinit();
-        var next_record: u64 = 0;
+        var next_record: usize = 0;
         var named: ?u32 = null;
         var found: std.ArrayList(u8) = .empty;
         defer found.deinit(space.allocator);
         while (try reader.next()) |record| {
             const index = std.mem.readInt(u32, record.key[0..4], .big);
             if (named != index) {
-                while (next_record < index) : (next_record += 1) _ = try identifiers.next() orelse return error.PlanMismatch;
-                const stored = try identifiers.next() orelse return error.PlanMismatch;
-                next_record += 1;
+                const stored = try skipTo(&identifiers, &next_record, index);
                 found.clearRetainingCapacity();
                 try found.appendSlice(space.allocator, stored.value[0..7]);
                 try found.appendSlice(space.allocator, stored.key);
@@ -2645,8 +2649,8 @@ const Collector = struct {
             .key = itemKey(@intCast(base - bucketLow(slice, bucket)), self.side, self.protein[start..end]),
             .offset = self.offset + @as(u32, @intCast(start)),
             .len = @intCast(end - start),
-            .ends = endsOf(protein_n, protein_c, iterator.space.ends_used),
-            .missed = if (self.sites_before.len > 0) missedIn(self.sites_before, start, end) else 0,
+            .ends = endsOf(protein_n, protein_c) & iterator.space.ends_used,
+            .missed = missedIn(self.sites_before, start, end),
         };
         iterator.cursors[bucket] += 1;
     }
@@ -2671,8 +2675,8 @@ const Distributor = struct {
         if (at < iterator.pass_first or at >= iterator.pass_end or base < self.slices[at].min or base > self.slices[at].max) return error.PlanMismatch;
         const protein_n = digest.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
-        const ends = endsOf(protein_n, protein_c, iterator.space.ends_used);
-        const missed = if (self.sites_before.len > 0) missedIn(self.sites_before, start, end) else 0;
+        const ends = endsOf(protein_n, protein_c) & iterator.space.ends_used;
+        const missed = missedIn(self.sites_before, start, end);
         const residues = self.protein[start..end];
         const len = HEADER_BYTES + residues.len;
         const out = if (at == iterator.pass_first) blk: {
@@ -2733,6 +2737,12 @@ const LargeRun = struct {
     forms_by_ends: [4]u64 = @splat(0),
 };
 
+fn tunedSorter(allocator: std.mem.Allocator, scratch: *spill.Scratch, tuning: Tuning) spill.Sorter {
+    var sorter = spill.Sorter.init(allocator, scratch);
+    sorter.capacity = tuning.sort_bytes;
+    return sorter;
+}
+
 const LargeGroup = struct {
     allocator: std.mem.Allocator,
     scratch: *spill.Scratch,
@@ -2787,11 +2797,7 @@ const LargeGroup = struct {
     }
 
     fn sorter(self: *LargeGroup, slot: *?spill.Sorter) *spill.Sorter {
-        if (slot.* == null) {
-            var made = spill.Sorter.init(self.allocator, self.scratch);
-            made.capacity = self.tuning.sort_bytes;
-            slot.* = made;
-        }
+        if (slot.* == null) slot.* = tunedSorter(self.allocator, self.scratch, self.tuning);
         return &slot.*.?;
     }
 
@@ -3219,8 +3225,8 @@ const CrowdedSorter = struct {
         std.mem.writeInt(u32, room[6 + 2 * len ..][0..4], @intCast(start), .big);
         const protein_n = digest.startsProtein(start, self.initiator);
         const protein_c = end == self.protein.len;
-        room[key_len] = endsOf(protein_n, protein_c, self.ends_used) | @as(u8, @intFromEnum(self.role)) << 2;
-        room[key_len + 1] = if (self.sites_before.len > 0) missedIn(self.sites_before, start, end) else 0;
+        room[key_len] = endsOf(protein_n, protein_c) & self.ends_used | @as(u8, @intFromEnum(self.role)) << 2;
+        room[key_len + 1] = missedIn(self.sites_before, start, end);
         try self.sorter.commit(key_len, 2);
     }
 };
@@ -3261,8 +3267,7 @@ const CrowdedMass = struct {
 
     fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch, tuning: Tuning, emit: bool) !CrowdedMass {
         const written_before = scratch.written;
-        var sorter = spill.Sorter.init(allocator, scratch);
-        sorter.capacity = tuning.sort_bytes;
+        var sorter = tunedSorter(allocator, scratch, tuning);
         errdefer sorter.deinit();
         var occurrences = try spill.Spool.init(allocator, scratch, tuning.spool_buffer);
         errdefer occurrences.deinit();
@@ -3322,9 +3327,7 @@ const CrowdedMass = struct {
     }
 
     fn newSorter(self: *const CrowdedMass) spill.Sorter {
-        var sorter = spill.Sorter.init(self.allocator, self.scratch);
-        sorter.capacity = self.tuning.sort_bytes;
-        return sorter;
+        return tunedSorter(self.allocator, self.scratch, self.tuning);
     }
 };
 
@@ -3905,7 +3908,7 @@ const SpanWriter = struct {
         const index = if (bin < LINEAR_BINS) self.region_of[@intCast(bin)] else NO_REGION;
         if (index == NO_REGION or end - start > PACKED_LETTERS) return error.PlanMismatch;
         const region = &self.regions[index];
-        const outer = @as(u64, @intFromBool(digest.startsProtein(start, self.initiator))) | @as(u64, @intFromBool(end == self.len)) << 1;
+        const outer: u64 = endsOf(digest.startsProtein(start, self.initiator), end == self.len);
         const packed_span = (((base - region.low) << self.length_bits | (end - start)) << OUTER_BITS | outer) << self.place_bits | (self.first + start);
         std.mem.writeInt(u64, (try self.spooled.writable(index, 8))[0..8], packed_span, .little);
         region.sum +%= spanSum(packed_span);
@@ -4606,7 +4609,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 }
 
                 fn sortMasses(items: []Lettered, room_for: []Lettered) void {
-                    if (items.len <= 16) return insertMasses(items);
+                    if (items.len <= 16) return insertBy("rest", items);
                     var low = items[0].rest;
                     var high = low;
                     for (items) |*item| {
@@ -4637,24 +4640,24 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     var from: usize = 0;
                     for (heads) |to| {
                         const part = items[from..to];
-                        if (part.len > 64) sortMasses(part, room_for) else insertMasses(part);
+                        if (part.len > 64) sortMasses(part, room_for) else insertBy("rest", part);
                         from = to;
                     }
                 }
 
-                inline fn insertMasses(items: []Lettered) void {
+                inline fn insertBy(comptime key: []const u8, items: []Lettered) void {
                     if (items.len < 2) return;
                     for (1..items.len) |index| {
                         const item = items[index];
-                        if (items[index - 1].rest <= item.rest) continue;
+                        if (@field(items[index - 1], key) <= @field(item, key)) continue;
                         var to = index;
-                        while (to > 0 and items[to - 1].rest > item.rest) : (to -= 1) items[to] = items[to - 1];
+                        while (to > 0 and @field(items[to - 1], key) > @field(item, key)) : (to -= 1) items[to] = items[to - 1];
                         items[to] = item;
                     }
                 }
 
                 fn sort(self: *Self, items: []Lettered) void {
-                    if (items.len <= 24) return insertion(items);
+                    if (items.len <= 24) return insertBy("folded", items);
                     if (items.len <= 256) self.bucket(1, items) else self.bucket(2, items);
                 }
 
@@ -4678,23 +4681,13 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     @memcpy(items, spare);
                     var from: usize = 0;
                     for (heads) |to| {
-                        if (to - from > 48) std.sort.pdq(Lettered, items[from..to], {}, before) else insertion(items[from..to]);
+                        if (to - from > 48) std.sort.pdq(Lettered, items[from..to], {}, before) else insertBy("folded", items[from..to]);
                         from = to;
                     }
                 }
 
                 fn before(_: void, a: Lettered, b: Lettered) bool {
                     return a.folded < b.folded;
-                }
-
-                inline fn insertion(items: []Lettered) void {
-                    if (items.len < 2) return;
-                    for (1..items.len) |index| {
-                        const item = items[index];
-                        var to = index;
-                        while (to > 0 and items[to - 1].folded > item.folded) : (to -= 1) items[to] = items[to - 1];
-                        items[to] = item;
-                    }
                 }
             };
         }
@@ -4818,34 +4811,43 @@ pub fn writeFileLine(writer: *std.Io.Writer, written: Written, set: *const Defin
 const TABLE_HEADER = "entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend\n";
 
 fn writeTable(entries: *Iterator, writer: *std.Io.Writer) !void {
-    const built = entries.space;
-    var wrote_header = false;
-    var spread: Spread = undefined;
+    var rows = TableRows{ .built = entries.space, .writer = writer };
     var last: ?Occurrences = null;
-    var tail: [TAIL_CAPACITY]u8 = undefined;
-    var tail_len: ?usize = null;
     while (try entries.next()) |entry| {
-        if (!wrote_header) {
-            try writeTableHead(built, writer);
-            wrote_header = true;
+        if (last == null) try writeTableHead(entries.space, writer);
+        if (last == null or !last.?.same(entry.occurrences)) {
+            last = entry.occurrences;
+            rows.hold(entry.occurrences.spread(), entry.occurrences.len());
         }
-        const occurrences = entry.occurrences;
-        if (last == null or !last.?.same(occurrences)) {
-            spread = occurrences.spread();
-            last = occurrences;
-            tail_len = if (TAIL_FIELDS_BYTES + spread.holder.identifier.len <= tail.len) renderTail(spread, occurrences.len(), &tail) else null;
-        }
-        if (tail_len) |len| {
-            const bound = HEAD_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + len;
-            if (bound <= writer.buffer.len) {
-                writer.advance(renderRow(built, entry, tail[0..len], try writer.writableSliceGreedy(bound)));
-                continue;
+        try rows.write(entry);
+    }
+    if (last == null) try writeTableHead(entries.space, writer);
+}
+
+const TableRows = struct {
+    built: *const Space,
+    writer: *std.Io.Writer,
+    spread: Spread = undefined,
+    occurrences: usize = 0,
+    tail: [TAIL_CAPACITY]u8 = undefined,
+    tail_len: ?usize = null,
+
+    fn hold(self: *TableRows, spread: Spread, occurrences: usize) void {
+        self.spread = spread;
+        self.occurrences = occurrences;
+        self.tail_len = if (TAIL_FIELDS_BYTES + spread.holder.identifier.len <= self.tail.len) renderTail(spread, occurrences, &self.tail) else null;
+    }
+
+    fn write(self: *TableRows, entry: anytype) !void {
+        if (self.tail_len) |len| {
+            const bound = HEAD_FIELDS_BYTES + mods.peptidoformBound(self.built.modifications, entry.residues.len) + len;
+            if (bound <= self.writer.buffer.len) {
+                return self.writer.advance(renderRow(self.built, entry, self.tail[0..len], try self.writer.writableSliceGreedy(bound)));
             }
         }
-        try writeRow(built, entry, spread, entry.occurrences.len(), writer);
+        try writeRow(self.built, entry, self.spread, self.occurrences, self.writer);
     }
-    if (!wrote_header) try writeTableHead(built, writer);
-}
+};
 
 fn writeTableHead(built: *const Space, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try definition.writeLine(built.definition, writer);
@@ -6272,8 +6274,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 const sources = fields[3];
                 const at = index * self.row_width;
                 if (checked) {
-                    if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
-                    if (start > self.residues.len or length > self.residues.len - start) return self.failAt(.rows, at + 4);
+                    try self.checkSpan(at, start, length);
                     if (flags & 0x0f == 0) return self.failAt(.rows, at + 10);
                     if (sources & 0xf0 != 0 or sources == 0) return self.failAt(.rows, at + 11);
                     try self.letters(start, length);
@@ -6295,13 +6296,17 @@ fn FileLayout(comptime wide_rows: bool) type {
                 };
             }
 
+            inline fn checkSpan(self: *Reader, at: usize, start: Index, length: u32) error{BadSpaceFile}!void {
+                if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
+                if (start > self.residues.len or length > self.residues.len - start) return self.failAt(.rows, at + 4);
+            }
+
             pub fn rowResidues(self: *Reader, index: usize) error{BadSpaceFile}![]const u8 {
                 std.debug.assert(index < self.row_count);
                 const start = self.rowStart(index);
                 const length = self.rowLength(index);
                 const at = index * self.row_width;
-                if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
-                if (start > self.residues.len or length > self.residues.len - start) return self.failAt(.rows, at + 4);
+                try self.checkSpan(at, start, length);
                 try self.letters(@intCast(start), length);
                 return self.residues[@intCast(start)..][0..length];
             }
@@ -6316,8 +6321,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 const length = self.rowLength(index);
                 const flags = self.rowFlags(index);
                 const at = index * self.row_width;
-                if (length == 0 or length > self.max_length) return self.failAt(.rows, at + 8);
-                if (start > self.residues.len or length > self.residues.len - start) return self.failAt(.rows, at + 4);
+                try self.checkSpan(at, start, length);
                 if (flags & 0x0f == 0) return self.failAt(.rows, at + 10);
                 return self.occurrencesOf(index, start, length, flags & 0x20 != 0);
             }
@@ -6649,7 +6653,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 while (try each.next()) |occurrence| {
                     const holder = try reader.record(occurrence.record);
                     const protein_n = digest.startsProtein(occurrence.start, digest.initiatorStart(space.definition.initiator_met, holder.residues));
-                    const ends = endsOf(protein_n, occurrence.end == holder.residues.len, space.ends_used);
+                    const ends = endsOf(protein_n, occurrence.end == holder.residues.len) & space.ends_used;
                     if ((found.mask >> @intCast(ends)) & 1 == 0) continue;
                     result.occurrences += 1;
                     if (result.spread.records != 0 and occurrence.record == last) continue;
@@ -6666,27 +6670,17 @@ fn FileLayout(comptime wide_rows: bool) type {
             }
 
             fn writeTable(self: *Entries, writer: *std.Io.Writer) !void {
-                const built = self.space;
-                try writeTableHead(built, writer);
-                var held: FileSpread = undefined;
+                try writeTableHead(self.space, writer);
+                var rows = TableRows{ .built = self.space, .writer = writer };
                 var last: ?struct { usize, u8 } = null;
-                var tail: [TAIL_CAPACITY]u8 = undefined;
-                var tail_len: ?usize = null;
                 while (try self.next()) |entry| {
                     const same = if (last) |seen| seen[0] == entry.row and seen[1] == entry.mask else false;
                     if (!same) {
-                        held = try self.spread(entry);
                         last = .{ entry.row, entry.mask };
-                        tail_len = if (TAIL_FIELDS_BYTES + held.spread.holder.identifier.len <= tail.len) renderTail(held.spread, held.occurrences, &tail) else null;
+                        const held = try self.spread(entry);
+                        rows.hold(held.spread, held.occurrences);
                     }
-                    if (tail_len) |len| {
-                        const bound = HEAD_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + len;
-                        if (bound <= writer.buffer.len) {
-                            writer.advance(renderRow(built, entry, tail[0..len], try writer.writableSliceGreedy(bound)));
-                            continue;
-                        }
-                    }
-                    try writeRow(built, entry, held.spread, held.occurrences, writer);
+                    try rows.write(entry);
                 }
             }
         };
