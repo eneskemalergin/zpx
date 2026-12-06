@@ -1491,10 +1491,7 @@ pub const LetterSpread = struct {
     pub const Count = struct { forms: u64, modifiable: bool };
 
     pub inline fn count(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, residues: []const u8, base: mass.Mass, min: mass.Mass, max: mass.Mass) error{ OutOfMemory, CounterOverflow }!?Count {
-        return self.countOf(allocator, placer, self.keyOf(residues) orelse return null, base, min, max);
-    }
-
-    pub inline fn countOf(self: *LetterSpread, allocator: std.mem.Allocator, placer: *Placer, key: u64, base: mass.Mass, min: mass.Mass, max: mass.Mass) error{ OutOfMemory, CounterOverflow }!?Count {
+        const key = self.keyOf(residues) orelse return null;
         if (key == 0) return .{ .forms = @intFromBool(base > 0 and base >= min and base <= max), .modifiable = false };
         const leaves = (try self.leavesOf(allocator, placer, key)) orelse return null;
         var sum: u128 = 0;

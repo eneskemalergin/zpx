@@ -508,15 +508,6 @@ fn keptFor(method: definition.Decoys.Method, rule: rules.Rule) decoy.Kept {
     };
 }
 
-fn decoyPrefix(kept: decoy.Kept, residues: []const u8) u32 {
-    var prefix: u32 = 0;
-    for (0..4) |index| {
-        const letter: u32 = if (index < residues.len) fasta.foldLetter(residues[decoy.peptideReverse(kept, index, residues.len)]) else 0;
-        prefix = prefix << 8 | letter;
-    }
-    return prefix;
-}
-
 const Slice = struct {
     min: u64,
     max: u64,
@@ -1671,7 +1662,7 @@ pub const Iterator = struct {
             var generated = source;
             generated.side = .decoy;
             generated.offset = @intCast(offset);
-            generated.prefix = decoyPrefix(space.kept, self.scratch.items[source.offset..][0..source.residues_len]);
+            generated.prefix = prefixOf(out);
             generated.partner = @intCast(target);
             self.runs.items[target].partner = @intCast(self.runs.items.len);
             self.order.appendAssumeCapacity(@intCast(self.runs.items.len));
@@ -3475,7 +3466,7 @@ fn sortSameKey(items: []Item, order: ItemOrder, budget: usize) void {
     var index: usize = 0;
     var greater = items.len;
     while (index < greater) {
-        switch (orderPeptides(order.residues[items[index].offset..][0..items[index].len], residues)) {
+        switch (overlap.orderFoldedThenBytes(order.residues[items[index].offset..][0..items[index].len], residues)) {
             .lt => {
                 std.mem.swap(Item, &items[less], &items[index]);
                 less += 1;
@@ -3524,17 +3515,13 @@ fn samePeptide(store: []const u8, a: *const Item, b: *const Item) bool {
     return a.prefixKey() == b.prefixKey() and a.len == b.len and std.mem.eql(u8, store[a.offset..][0..a.len], store[b.offset..][0..b.len]);
 }
 
-fn orderPeptides(a: []const u8, b: []const u8) std.math.Order {
-    return overlap.orderFoldedThenBytes(a, b);
-}
-
 const ItemOrder = struct {
     residues: []const u8,
     layout: Layout,
 
     pub fn lessThan(self: ItemOrder, a: *const Item, b: *const Item) bool {
         if (a.key != b.key) return a.key < b.key;
-        switch (orderPeptides(self.residues[a.offset..][0..a.len], self.residues[b.offset..][0..b.len])) {
+        switch (overlap.orderFoldedThenBytes(self.residues[a.offset..][0..a.len], self.residues[b.offset..][0..b.len])) {
             .lt => return true,
             .gt => return false,
             .eq => return self.place(a) < self.place(b),
@@ -3574,7 +3561,7 @@ const DecoyRunOrder = struct {
         const x = self.runs[a.*].prefix;
         const y = self.runs[b.*].prefix;
         if (x != y) return x < y;
-        return orderPeptides(self.residues(a.*), self.residues(b.*)) == .lt;
+        return overlap.orderFoldedThenBytes(self.residues(a.*), self.residues(b.*)) == .lt;
     }
 };
 
@@ -5202,8 +5189,7 @@ pub const FileWriter = struct {
     cause: ?anyerror = null,
 
     pub fn init(allocator: std.mem.Allocator, sink: mzpithos.Sink, scratch: *spill.Scratch, set: *const Definition) FileError!FileWriter {
-        var cause: ?anyerror = null;
-        var frame = mzpithos.Writer.init(allocator, sink, .{ .kind = FILE_KIND, .kind_version = FILE_KIND_VERSION, .section_count = FILE_SECTIONS }) catch |err| return frameFailed(&cause, err);
+        var frame = mzpithos.Writer.init(allocator, sink, .{ .kind = FILE_KIND, .kind_version = FILE_KIND_VERSION, .section_count = FILE_SECTIONS }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PlanMismatch;
         errdefer frame.deinit();
         var columns: std.EnumArray(ColumnName, Column) = undefined;
         var made: usize = 0;
@@ -6501,32 +6487,26 @@ fn FileLayout(comptime wide_rows: bool) type {
                 errdefer allocator.destroy(space);
                 space.* = try Space.init(allocator, &reader.set, scratch);
                 errdefer space.deinit();
-                const starts = try allocator.alloc(u32, 0);
-                errdefer allocator.free(starts);
-                const cursors = try allocator.alloc(u32, 0);
-                errdefer allocator.free(cursors);
-                const slice_of = try allocator.alloc(u32, 0);
-                errdefer allocator.free(slice_of);
-                const read_buffer = try allocator.alloc(u8, 0);
-                return .{
+                var result: Entries = .{
                     .reader = reader,
                     .space = space,
                     .scratch = scratch,
                     .groups = .{
                         .space = space,
                         .items = .empty,
-                        .starts = starts,
-                        .cursors = cursors,
+                        .starts = &.{},
+                        .cursors = &.{},
                         .arena = .empty,
-                        .slice_of = slice_of,
-                        .read_buffer = read_buffer,
+                        .slice_of = &.{},
+                        .read_buffer = &.{},
                         .placer = mods.Placer.init(allocator, space.modifications),
                         .form_limit = std.math.maxInt(usize),
                     },
-                    .row = @min(rows.start, reader.rowCount()),
-                    .end = @min(@max(rows.start, rows.end), reader.rowCount()),
-                    .bucket = if (rows.start < reader.rowCount()) reader.bucketOf(rows.start) else 0,
+                    .row = 0,
+                    .end = 0,
                 };
+                result.seek(rows);
+                return result;
             }
 
             pub fn deinit(self: *Entries) void {
@@ -7101,21 +7081,6 @@ test "[property] - [search space]: occurrences of one key, many copies of peptid
         sortByComparison(expected[0..count], order);
         sortItems(items[0..count], order);
         for (expected[0..count], items[0..count]) |want, got| try std.testing.expectEqual(want.offset, got.offset);
-    }
-}
-
-test "[property] - [search space]: a decoy's sort prefix is the prefix of its residues" {
-    var prng = std.Random.DefaultPrng.init(0x9f1e);
-    const random = prng.random();
-    var residues: [20]u8 = undefined;
-    var out: [20]u8 = undefined;
-    for (0..2000) |_| {
-        const len = 1 + random.uintLessThan(usize, residues.len);
-        for (residues[0..len]) |*residue| residue.* = 'A' + random.uintLessThan(u8, 26);
-        for ([_]decoy.Kept{ .last, .first, .both }) |kept| {
-            decoy.peptideDecoy(out[0..len], residues[0..len], kept);
-            try std.testing.expectEqual(prefixOf(out[0..len]), decoyPrefix(kept, residues[0..len]));
-        }
     }
 }
 

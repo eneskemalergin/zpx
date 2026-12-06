@@ -48,7 +48,7 @@ fn radix(comptime T: type, comptime digit_bits: comptime_int, items: []T, scratc
     if (from.ptr != items.ptr) @memcpy(items, from);
 }
 
-pub fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: anytype) void {
+fn radixSpread(comptime T: type, items: []T, scratch: []T, comptime keyOf: anytype) void {
     std.debug.assert(scratch.len >= items.len and items.len <= std.math.maxInt(u32));
     const Key = @typeInfo(@TypeOf(keyOf)).@"fn".return_type.?;
     if (items.len < 2) return;
