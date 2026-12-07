@@ -20,11 +20,6 @@ const mods = @import("zpx").mods;
 const oracle = @import("oracle");
 const mass = @import("zpx").mass;
 
-fn rowsOf(output: []const u8) []const u8 {
-    if (output.len == 0 or output[0] != '#') return output;
-    return output[std.mem.indexOfScalar(u8, output, '\n').? + 1 ..];
-}
-
 fn digestText(allocator: std.mem.Allocator, input: []const u8, set: *const definition.Definition, format: digest.Format, writer: *std.Io.Writer) !digest.Summary {
     var reader = std.Io.Reader.fixed(input);
     var fasta_reader = fasta.Reader.init(allocator, &reader, 0, .strict);
@@ -116,7 +111,7 @@ test "[integration] - [digest]: TSV rows and FASTA records give the same accepte
             "0\tprotein\t3\t4\t0\tR\n" ++
             "0\tprotein\t3\t5\t1\tRR\n" ++
             "0\tprotein\t4\t5\t0\tR\n",
-        rowsOf(tsv_writer.buffered()),
+        command.rowsOf(tsv_writer.buffered()),
     );
     try std.testing.expect(std.mem.startsWith(u8, tsv_writer.buffered(), "#{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin-no-proline\",\"specificity\":\"full\",\"missed\":1,\"length\":{\"min\":1,\"max\":5},\"initiator_met\":false,\"ambiguity\":\"skip\",\"mass\":null,\"fixed\":[],\"variable\":[],\"max_variable\":null,\"strict_sites\":false,\"decoys\":null,\"identity\":null}\nrecord\t"));
 
@@ -190,7 +185,7 @@ test "[edge] - [digest]: without a mass window, residues with no mass are writte
         "record\tidentifier\tstart\tend\tmissed\tpeptide\n" ++
             "0\tp\t0\t3\t0\tAXK\n" ++
             "0\tp\t3\t5\t0\tAK\n",
-        rowsOf(writer.buffered()),
+        command.rowsOf(writer.buffered()),
     );
 
     var counted: [128]u8 = undefined;
@@ -228,7 +223,7 @@ test "[integration] - [no-cleavage]: emits records without allocating site scrat
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tprotein\t0\t4\t0\tAKRP\n",
             .fasta => ">protein\nAKRP\n",
         };
-        try std.testing.expectEqualStrings(expected, rowsOf(writer.buffered()));
+        try std.testing.expectEqualStrings(expected, command.rowsOf(writer.buffered()));
         try std.testing.expectEqual(format == .tsv, writer.buffered()[0] == '#');
     }
 }
@@ -338,7 +333,7 @@ test "[integration] - [digest]: specificity and initiator rows match the reviewe
         var row_buffer: [4096]u8 = undefined;
         var row_writer = std.Io.Writer.fixed(&row_buffer);
         const rows = try digest.run(std.testing.allocator, std.testing.io, .{ .input = "tests/data/digest.fa", .definition = &set }, &row_writer, &failure);
-        try std.testing.expectEqualStrings(case.golden, rowsOf(row_writer.buffered()));
+        try std.testing.expectEqualStrings(case.golden, command.rowsOf(row_writer.buffered()));
         try std.testing.expect(std.mem.startsWith(u8, row_writer.buffered(), case.definition));
 
         var count_buffer: [128]u8 = undefined;
@@ -898,7 +893,7 @@ test "[integration] - [digest]: a definition file reproduces the rows of the equ
     var command_writer = std.Io.Writer.fixed(&command_buffer);
     var failure: Failure = .{};
     _ = try digest_command.run(std.testing.allocator, std.testing.io, &args, &command_writer, &failure);
-    try std.testing.expectEqualStrings(@embedFile("golden/digest/semi.tsv"), rowsOf(command_writer.buffered()));
+    try std.testing.expectEqualStrings(@embedFile("golden/digest/semi.tsv"), command.rowsOf(command_writer.buffered()));
     try std.testing.expect(std.mem.startsWith(u8, command_writer.buffered(), "#{\"schema\":\"zpx.definition.v3\",\"rule\":{\"schema\":\"zpx.rule.v1\",\"name\":\"after-k\",\"kind\":\"pockets\","));
 
     var set = try definition.parse(std.testing.allocator, document, null);
@@ -948,7 +943,7 @@ test "[integration] - [digest]: preserves duplicate records and normalizes seque
             "2\tlowercase\t3\t5\t0\tRP\n" ++
             "3\tlowercase\t0\t3\t0\tAAK\n" ++
             "3\tlowercase\t3\t5\t0\tRP\n",
-        rowsOf(writer.buffered()),
+        command.rowsOf(writer.buffered()),
     );
 }
 
@@ -1115,7 +1110,7 @@ test "[integration] - [digest]: propagates a read failure after a complete recor
             .fasta => ">first\nAK\n",
             .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
         };
-        try std.testing.expectEqualStrings(expected, rowsOf(writer.buffered()));
+        try std.testing.expectEqualStrings(expected, command.rowsOf(writer.buffered()));
         try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 3, .byte = null }, fasta_reader.failedAt().?);
     }
 }
@@ -1145,7 +1140,7 @@ test "[integration] - [digest]: a malformed later record fails the run and write
                     .fasta => ">first\nAK\n",
                     .tsv => "record\tidentifier\tstart\tend\tmissed\tpeptide\n0\tfirst\t0\t2\t0\tAK\n",
                 };
-                try std.testing.expectEqualStrings(expected, rowsOf(writer.buffered()));
+                try std.testing.expectEqualStrings(expected, command.rowsOf(writer.buffered()));
             }
         }
     }
@@ -1453,7 +1448,7 @@ test "[failure] - [mass window]: refuses proteins too heavy to sum exactly, and 
 }
 
 fn filterRowsByMass(tsv: []const u8, window: mass.Window, residues: mass.Residues, out: *std.Io.Writer, skipped: *usize) !usize {
-    var lines = std.mem.splitScalar(u8, rowsOf(tsv), '\n');
+    var lines = std.mem.splitScalar(u8, command.rowsOf(tsv), '\n');
     try out.print("{s}\n", .{lines.next().?});
     var rows: usize = 0;
     skipped.* = 0;
@@ -1512,7 +1507,7 @@ test "[integration] - [mass window]: rows are the unfiltered rows whose summed m
         var buffer: [16384]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         const counts = try digest.run(std.testing.allocator, std.testing.io, .{ .input = fasta_path, .definition = &set }, &writer, &failure);
-        try std.testing.expectEqualStrings(expected_writer.buffered(), rowsOf(writer.buffered()));
+        try std.testing.expectEqualStrings(expected_writer.buffered(), command.rowsOf(writer.buffered()));
         try std.testing.expectEqual(rows, counts.occurrences);
 
         var count_buffer: [128]u8 = undefined;
@@ -1900,8 +1895,8 @@ test "[property] - [digest]: under reject, records holding ambiguity codes give 
         const reference = try writeLayout(allocator, random, emptied, .wrapped);
         for ([_]digest.Format{ .tsv, .fasta }) |format| {
             try std.testing.expectEqualStrings(
-                rowsOf(try digestFile(allocator, directory.dir, "emptied.fa", reference, &set, format)),
-                rowsOf(try digestFile(allocator, directory.dir, "all.fa", text, &rejecting, format)),
+                command.rowsOf(try digestFile(allocator, directory.dir, "emptied.fa", reference, &set, format)),
+                command.rowsOf(try digestFile(allocator, directory.dir, "all.fa", text, &rejecting, format)),
             );
         }
         const count = try digestFile(allocator, directory.dir, "all.fa", text, &rejecting, .count);

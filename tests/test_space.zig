@@ -55,11 +55,6 @@ const OXIDATION_AND_CARBAMIDOMETHYL = [_]definition.Declaration{
     .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" },
 };
 
-fn rowsOf(output: []const u8) []const u8 {
-    if (output.len == 0 or output[0] != '#') return output;
-    return output[std.mem.indexOfScalar(u8, output, '\n').? + 1 ..];
-}
-
 const Built = struct {
     rows: []Row,
     counts: space.Built,
@@ -2533,7 +2528,7 @@ test "[integration] - [space job]: writes the reviewed rows, counts, and plan of
             "7\tdecoy\tWK\t332.184840641\t6\t1\t1\t1\ttarget\t0\t0\talpha\t2\t4\n" ++
             "8\ttarget\tRPAAK\t541.333630126\t9\t\t1\t1\ttarget\t0\t0\talpha\t4\t9\n" ++
             "9\tdecoy\tAAPRK\t541.333630126\t8\t0\t1\t1\ttarget\t0\t0\talpha\t4\t9\n",
-        rowsOf(rows),
+        command.rowsOf(rows),
     );
     try std.testing.expect(std.mem.startsWith(u8, rows, "#{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"specificity\":\"full\",\"missed\":0,\"length\":{\"min\":1,\"max\":null},\"initiator_met\":false,\"ambiguity\":\"skip\",\"mass\":null,\"fixed\":[],\"variable\":[],\"max_variable\":null,\"strict_sites\":false," ++
         "\"decoys\":{\"method\":\"enzyme-reverse\",\"collisions\":\"flag\"},\"identity\":\"il\"}\nentry\t"));
@@ -2552,7 +2547,7 @@ test "[integration] - [space job]: a protein input given as target and contamina
     var failure: Failure = .{};
     const rows = try spaceOutput(allocator, &input, &set, null, null, .tsv, &failure);
     defer allocator.free(rows);
-    var lines = std.mem.splitScalar(u8, rowsOf(rows), '\n');
+    var lines = std.mem.splitScalar(u8, command.rowsOf(rows), '\n');
     try std.testing.expectEqualStrings("entry\trole\tpeptidoform\tmass\tpair\tcollision\trecords\toccurrences\tsources\tinput\trecord\tidentifier\tstart\tend", lines.next().?);
     var count: usize = 0;
     while (lines.next()) |line| {
@@ -2629,8 +2624,8 @@ test "[integration] - [space job]: the fixture's rows match their reviewed golde
     for (cases) |case| {
         const output = try spaceOutput(allocator, case.inputs, case.set, case.decoys, case.identity, .tsv, &failure);
         defer allocator.free(output);
-        try std.testing.expectEqualStrings(case.golden, rowsOf(output));
-        const line = output[0 .. output.len - rowsOf(output).len + "entry\t".len];
+        try std.testing.expectEqualStrings(case.golden, command.rowsOf(output));
+        const line = output[0 .. output.len - command.rowsOf(output).len + "entry\t".len];
         try std.testing.expect(std.mem.startsWith(u8, line, "#{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\","));
         try std.testing.expect(std.mem.endsWith(u8, line, case.settings));
     }
@@ -2810,22 +2805,11 @@ test "[property] - [search space]: under reject, records holding ambiguity codes
     }
 }
 
-fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
-    const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
-    const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
-    try directory.writeFile(std.testing.io, .{ .sub_path = "first.fa", .data = first });
-    try directory.writeFile(std.testing.io, .{ .sub_path = "second.fa", .data = second });
-    try directory.writeFile(std.testing.io, .{ .sub_path = "both.fa", .data = first ++ second });
-    var paths: [3][:0]u8 = undefined;
-    for (&paths, [_][]const u8{ "first.fa", "second.fa", "both.fa" }) |*path, name| path.* = try directory.realPathFileAlloc(std.testing.io, name, allocator);
-    return paths;
-}
-
 test "[integration] - [space job]: two target inputs give the entries of their concatenation, each occurrence naming its input" {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    const paths = try writeSplitTargets(allocator, directory.dir);
+    const paths = try command.writeSplitTargets(allocator, directory.dir);
     defer for (paths) |path| allocator.free(path);
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1 }, null);
     const split_inputs = [_]streams.Input{ .{ .path = paths[0], .role = .target }, .{ .path = paths[1], .role = .target } };
@@ -2836,10 +2820,10 @@ test "[integration] - [space job]: two target inputs give the entries of their c
     const whole = try spaceOutput(allocator, &whole_inputs, &set, null, null, .tsv, &failure);
     defer allocator.free(whole);
 
-    try std.testing.expectEqualStrings(whole[0 .. whole.len - rowsOf(whole).len], split[0 .. split.len - rowsOf(split).len]);
+    try std.testing.expectEqualStrings(whole[0 .. whole.len - command.rowsOf(whole).len], split[0 .. split.len - command.rowsOf(split).len]);
     try std.testing.expect(whole[0] == '#');
-    var split_lines = std.mem.splitScalar(u8, rowsOf(split), '\n');
-    var whole_lines = std.mem.splitScalar(u8, rowsOf(whole), '\n');
+    var split_lines = std.mem.splitScalar(u8, command.rowsOf(split), '\n');
+    var whole_lines = std.mem.splitScalar(u8, command.rowsOf(whole), '\n');
     var rows: usize = 0;
     var second_input: usize = 0;
     while (whole_lines.next()) |whole_line| {

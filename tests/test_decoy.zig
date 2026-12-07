@@ -1013,22 +1013,11 @@ test "[edge] - [decoy job]: a tag that is not UTF-8 is written into the report a
     try std.testing.expect(std.mem.indexOf(u8, report_out.written(), "    \"tag\": \"\\\\xff\",\n") != null);
 }
 
-fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
-    const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
-    const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
-    try directory.writeFile(std.testing.io, .{ .sub_path = "first.fa", .data = first });
-    try directory.writeFile(std.testing.io, .{ .sub_path = "second.fa", .data = second });
-    try directory.writeFile(std.testing.io, .{ .sub_path = "both.fa", .data = first ++ second });
-    var paths: [3][:0]u8 = undefined;
-    for (&paths, [_][]const u8{ "first.fa", "second.fa", "both.fa" }) |*path, name| path.* = try directory.realPathFileAlloc(std.testing.io, name, allocator);
-    return paths;
-}
-
 test "[integration] - [decoy job]: two target inputs give what their concatenation gives, each listed in the report" {
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    const paths = try writeSplitTargets(allocator, directory.dir);
+    const paths = try command.writeSplitTargets(allocator, directory.dir);
     defer for (paths) |path| allocator.free(path);
     var set = try definition.parse(allocator, @embedFile("data/decoy-overlap.json"), null);
     defer set.deinit();

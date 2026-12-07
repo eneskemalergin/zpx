@@ -7168,14 +7168,33 @@ fn addText(built: *Space, allocator: std.mem.Allocator, text: []const u8, role: 
 
 const TestInput = struct { role: fasta.Role, text: []const u8 };
 
-fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
-    var scratch = spill.Scratch.init(allocator, std.testing.io, if (parent) |path| .{ .disk = path } else .memory);
-    defer scratch.deinit();
-    var built = try Space.initTuned(allocator, settings, &scratch, tuning);
-    defer built.deinit();
-    for (test_inputs) |input| {
-        try addText(&built, allocator, input.text, input.role);
+const TestSpace = struct {
+    scratch: spill.Scratch,
+    built: Space,
+
+    fn open(self: *TestSpace, allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) !void {
+        self.scratch = spill.Scratch.init(allocator, std.testing.io, if (parent) |path| .{ .disk = path } else .memory);
+        errdefer self.scratch.deinit();
+        self.built = try Space.initTuned(allocator, settings, &self.scratch, tuning);
+        errdefer self.built.deinit();
+        for (test_inputs) |input| try addText(&self.built, allocator, input.text, input.role);
     }
+
+    fn deinit(self: *TestSpace) void {
+        self.built.deinit();
+        self.scratch.deinit();
+    }
+
+    fn expectScratch(self: *const TestSpace, counts: Built) !void {
+        if (self.scratch.place == .disk) try std.testing.expectEqual(self.built.plan_counts.scratch_bytes + counts.scratch_bytes, self.scratch.written);
+    }
+};
+
+fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
+    var made: TestSpace = undefined;
+    try made.open(allocator, settings, test_inputs, parent, tuning);
+    defer made.deinit();
+    const built = &made.built;
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const writer = &out.writer;
@@ -7196,18 +7215,15 @@ fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inp
     }
     const counts = try entries.finish();
     try writer.print("{d} {d} {d} {d} {d}\n", .{ counts.occurrences, counts.peptidoforms, counts.targets, counts.decoys, counts.collisions });
-    if (parent != null) try std.testing.expectEqual(built.plan_counts.scratch_bytes + counts.scratch_bytes, scratch.written);
+    try made.expectScratch(counts);
     return out.toOwnedSlice();
 }
 
 fn testPeptides(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
-    var scratch = spill.Scratch.init(allocator, std.testing.io, if (parent) |path| .{ .disk = path } else .memory);
-    defer scratch.deinit();
-    var built = try Space.initTuned(allocator, settings, &scratch, tuning);
-    defer built.deinit();
-    for (test_inputs) |input| {
-        try addText(&built, allocator, input.text, input.role);
-    }
+    var made: TestSpace = undefined;
+    try made.open(allocator, settings, test_inputs, parent, tuning);
+    defer made.deinit();
+    const built = &made.built;
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const writer = &out.writer;
@@ -7221,7 +7237,7 @@ fn testPeptides(allocator: std.mem.Allocator, settings: *const Definition, test_
     }
     const counts = peptides.built;
     try writer.print("{d} {d} {d} {d} {d}\n", .{ counts.occurrences, counts.peptidoforms, counts.targets, counts.decoys, counts.collisions });
-    if (parent != null) try std.testing.expectEqual(built.plan_counts.scratch_bytes + counts.scratch_bytes, scratch.written);
+    try made.expectScratch(counts);
     return out.toOwnedSlice();
 }
 
@@ -7407,13 +7423,10 @@ test "[property] - [space file]: a wide file reads back as the narrow file of th
 }
 
 fn testCounts(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, tuning: Tuning) ![5]u64 {
-    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
-    defer scratch.deinit();
-    var built = try Space.initTuned(allocator, settings, &scratch, tuning);
-    defer built.deinit();
-    for (test_inputs) |input| {
-        try addText(&built, allocator, input.text, input.role);
-    }
+    var made: TestSpace = undefined;
+    try made.open(allocator, settings, test_inputs, null, tuning);
+    defer made.deinit();
+    const built = &made.built;
     var entries = try built.iterator();
     defer entries.deinit();
     const counts = try entries.finish();

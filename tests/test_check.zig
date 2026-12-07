@@ -492,17 +492,6 @@ test "[edge] - [check]: a common tag among the extra tags is accepted, also when
     _ = try check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &tags, .scratch = &spill_area }, &discard.writer, &failure);
 }
 
-fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
-    const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
-    const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
-    try directory.writeFile(std.testing.io, .{ .sub_path = "first.fa", .data = first });
-    try directory.writeFile(std.testing.io, .{ .sub_path = "second.fa", .data = second });
-    try directory.writeFile(std.testing.io, .{ .sub_path = "both.fa", .data = first ++ second });
-    var paths: [3][:0]u8 = undefined;
-    for (&paths, [_][]const u8{ "first.fa", "second.fa", "both.fa" }) |*path, name| path.* = try directory.realPathFileAlloc(std.testing.io, name, allocator);
-    return paths;
-}
-
 test "[edge] - [check job]: what nothing was counted for is null, and a real zero stays zero" {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
@@ -554,7 +543,7 @@ test "[integration] - [check job]: two target inputs give what their concatenati
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    const paths = try writeSplitTargets(allocator, directory.dir);
+    const paths = try command.writeSplitTargets(allocator, directory.dir);
     defer for (paths) |path| allocator.free(path);
     var split_buffer: [16384]u8 = undefined;
     var whole_buffer: [16384]u8 = undefined;

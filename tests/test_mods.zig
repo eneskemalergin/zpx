@@ -22,11 +22,6 @@ const rules = @import("zpx").rules;
 const space = @import("zpx").space;
 const spill = @import("zpx").spill;
 
-fn rowsOf(output: []const u8) []const u8 {
-    if (output.len == 0 or output[0] != '#') return output;
-    return output[std.mem.indexOfScalar(u8, output, '\n').? + 1 ..];
-}
-
 fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
     var failure: Failure = .{};
     var output: std.Io.Writer.Allocating = .init(allocator);
@@ -311,7 +306,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
         var expected: std.Io.Writer.Allocating = .init(allocator);
         var expected_forms: usize = 0;
         var expected_occurrences: usize = 0;
-        var rows = std.mem.splitScalar(u8, rowsOf(spans_tsv), '\n');
+        var rows = std.mem.splitScalar(u8, command.rowsOf(spans_tsv), '\n');
         _ = rows.next();
         while (rows.next()) |row| {
             if (row.len == 0) continue;
@@ -338,7 +333,7 @@ test "[property] - [forms]: rows and counts equal the spans' reference peptidofo
             expected_occurrences += @intFromBool(kept > 0);
         }
         const raw = try digestJob(allocator, path, &set, .forms);
-        const got = rowsOf(raw);
+        const got = command.rowsOf(raw);
         const header = "record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n";
         if (expected_forms == 0) {
             try std.testing.expectEqualStrings("", raw);
@@ -370,7 +365,7 @@ test "[edge] - [forms]: a declaration on several end positions keeps its forms i
     const fixed = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+100]@N-term,N-term:Q,C-term,C-term:K" }};
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .mass = .{ .min = 740 * mass.PER_DALTON, .max = 750 * mass.PER_DALTON }, .modifications = &fixed }, null);
     const forms = try digestJob(allocator, path, &set, .forms);
-    try std.testing.expectEqualStrings("record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n0\tq\t0\t3\t0\t[+100]-Q[+100]AK[+100]-[+100]\t745.201218979\n", rowsOf(forms));
+    try std.testing.expectEqualStrings("record\tidentifier\tstart\tend\tmissed\tpeptidoform\tmass\n0\tq\t0\t3\t0\t[+100]-Q[+100]AK[+100]-[+100]\t745.201218979\n", command.rowsOf(forms));
     const count = try digestJob(allocator, path, &set, .count);
     try std.testing.expect(std.mem.indexOf(u8, count, "\tpeptidoforms=1\t") != null);
 }
@@ -442,7 +437,7 @@ test "[integration] - [forms]: the fixture's peptidoforms equal their reviewed g
     const library = try digestJob(std.testing.allocator, "tests/data/mods.fa", &set, .forms);
     defer std.testing.allocator.free(library);
     try std.testing.expectEqualStrings(forms, library);
-    try std.testing.expectEqualStrings(@embedFile("golden/mods/forms.tsv"), rowsOf(forms));
+    try std.testing.expectEqualStrings(@embedFile("golden/mods/forms.tsv"), command.rowsOf(forms));
     try std.testing.expect(std.mem.startsWith(u8, forms, "#{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\",\"specificity\":\"full\",\"missed\":1,\"length\":{\"min\":1,\"max\":null},\"initiator_met\":false,\"ambiguity\":\"skip\",\"mass\":null," ++
         "\"fixed\":[\"[Carbamidomethyl]@C\"],\"variable\":[\"[Oxidation]@M\",\"[Phospho]@S,T,Y\",\"[Acetyl]@Protein-N-term\",\"[Gln->pyro-Glu]@N-term:Q\"],\"max_variable\":2,\"strict_sites\":false,\"decoys\":null,\"identity\":null}\nrecord\t"));
 }

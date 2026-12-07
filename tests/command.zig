@@ -5,6 +5,8 @@
 //! files. `pipe` gives a path that names a pipe holding the given bytes, as a shell's `<(...)`
 //! does: a second open of the path finds the pipe already read. The bytes fit the pipe's buffer
 //! (64 KiB on Linux), so no second process writes them.
+//! `rowsOf` gives a table without the definition line above its header, and `writeSplitTargets`
+//! writes four proteins as two files and as one, and returns the three paths.
 
 const std = @import("std");
 
@@ -77,4 +79,20 @@ pub fn expectNames(dir: *const std.Io.Dir, expected: []const []const u8) !void {
         names += 1;
     }
     try std.testing.expectEqual(expected.len, names);
+}
+
+pub fn rowsOf(output: []const u8) []const u8 {
+    if (output.len == 0 or output[0] != '#') return output;
+    return output[std.mem.indexOfScalar(u8, output, '\n').? + 1 ..];
+}
+
+pub fn writeSplitTargets(allocator: std.mem.Allocator, directory: std.Io.Dir) ![3][:0]u8 {
+    const first = ">p1 first\nMKWKRPAAKDEFK\n>p2\nAAKRPGGKLMR\n";
+    const second = ">p3\nGGKLMRSTVWK\n>p4 last\nMKWKRPAAKDEFK\n";
+    try directory.writeFile(std.testing.io, .{ .sub_path = "first.fa", .data = first });
+    try directory.writeFile(std.testing.io, .{ .sub_path = "second.fa", .data = second });
+    try directory.writeFile(std.testing.io, .{ .sub_path = "both.fa", .data = first ++ second });
+    var paths: [3][:0]u8 = undefined;
+    for (&paths, [_][]const u8{ "first.fa", "second.fa", "both.fa" }) |*path, name| path.* = try directory.realPathFileAlloc(std.testing.io, name, allocator);
+    return paths;
 }
