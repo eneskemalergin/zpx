@@ -714,10 +714,11 @@ test "[property] - [definition]: the canonical text writes every field, and read
     try std.testing.expectEqualStrings(try canonicalText(allocator, &open), line.written()[1 .. line.written().len - 1]);
 }
 
-test "[property] - [definition]: options, a file, and fields give the same definition or the same refusal" {
+test "[property] - [definition]: options, a file, and fields give the same definition or the same refusal, but for the longest peptide that only the options need" {
     var prng = std.Random.DefaultPrng.init(0xdef1);
     const random = prng.random();
     var refused: usize = 0;
+    var unbounded: usize = 0;
     var accepted: usize = 0;
     for (0..3000) |_| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -835,7 +836,10 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         var diagnostic: DocumentDiagnostic = .{};
         const from_file = definition.parse(allocator, json.written(), &diagnostic);
 
-        if (without_these) |made| {
+        if (without_these) |made| if (made.specificity == .none and made.length.max == null) {
+            try std.testing.expectError(error.NonSpecificWithoutMaximum, request);
+            unbounded += 1;
+        } else {
             const optioned = (try request).definition;
             try expectSameDefinition(&made, optioned);
             try std.testing.expect(optioned.decoys == null and optioned.identity == null);
@@ -875,6 +879,7 @@ test "[property] - [definition]: options, a file, and fields give the same defin
         std.debug.print("refused {d}, accepted {d}\n", .{ refused, accepted });
         return err;
     };
+    try std.testing.expect(unbounded > 10);
 }
 
 test "[integration] - [digest]: a definition file reproduces the rows of the equivalent options" {

@@ -174,7 +174,7 @@ These are usage errors: the command line as given cannot run. Each has status 2.
 $ zpx digest
 zpx: usage error: no FASTA input given [usage.missing-input]
 $ zpx digest example.fasta
-zpx: usage error: no rule given; use --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES [usage.missing-rule]
+zpx: usage error: no rule given; use --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES; without an enzyme, use --specificity none [usage.missing-rule]
 $ zpx digest example.fasta --digest
 zpx: usage error: --digest needs a value [usage.missing-value]
 $ zpx digest example.fasta --digest trypsin --digest trypsin
@@ -253,7 +253,7 @@ Status 2. The command has no input. Give the FASTA file, or `-` for standard inp
 
 ### `usage.missing-rule`
 
-Status 2. `digest` and `space` need a rule: a profile (a named rule listed by `zpx rules --list`), a rule file, or residues to cut after or before. `decoy` has its own form of this message, such as `--method pseudo-reverse needs a rule`, and needs a rule only for `reverse-switch`, `pseudo-reverse`, and `--entrapment-copies`. The message then names that option.
+Status 2. `digest` and `space` need a rule: a profile (a named rule listed by `zpx rules --list`), a rule file, or residues to cut after or before. Only `--specificity none`, which cuts nowhere, does without one. `decoy` has its own form of this message, such as `--method pseudo-reverse needs a rule`, and needs a rule only for `reverse-switch`, `pseudo-reverse`, and `--entrapment-copies`. The message then names that option, and for `--entrapment-copies` the rule to give.
 
 ### `usage.mode`
 
@@ -310,6 +310,8 @@ $ zpx digest example.fasta --digest trypsin --length abc
 zpx: --length abc: settings error: expected MIN:MAX, such as 7:50 or 7: [settings.length]
 $ zpx digest example.fasta --digest trypsin --length 5:2
 zpx: --length 5:2: settings error: the minimum is above the maximum [settings.length]
+$ zpx digest example.fasta --specificity none
+zpx: --specificity none: settings error: a set without an enzyme needs a longest peptide, such as --length 8:12 for HLA class I or 12:25 for class II [settings.length]
 $ zpx digest example.fasta --digest trypsin --mass 1:2:3
 zpx: --mass 1:2:3: settings error: expected MIN:MAX in daltons, with at most nine decimals [settings.mass-text]
 $ zpx mods --mass abc
@@ -394,7 +396,7 @@ Status 2. A number option is outside its range. `--max-variable` takes 0 to 5, t
 
 ### `settings.length`
 
-Status 2. `--length` is `MIN:MAX`, with MIN at least 1. An empty MAX is unbounded, so `--length 1:` is valid. Text that is not `MIN:MAX` gets `expected MIN:MAX, such as 7:50 or 7:`. A MIN of 0 gets `expected a positive integer`, and a MIN above MAX gets `the minimum is above the maximum`. For `space` and peptidoforms, a MAX above 65,534 gets `peptidoforms and the search space hold peptides of at most 65,534 residues`, and an empty MAX ends there.
+Status 2. `--length` is `MIN:MAX`, with MIN at least 1. An empty MAX is unbounded, so `--length 1:` is valid. Text that is not `MIN:MAX` gets `expected MIN:MAX, such as 7:50 or 7:`. A MIN of 0 gets `expected a positive integer`, and a MIN above MAX gets `the minimum is above the maximum`. `--specificity none` needs a MAX, since every substring of a protein is then a peptide. For `space` and peptidoforms, a MAX above 65,534 gets `peptidoforms and the search space hold peptides of at most 65,534 residues`, and an empty MAX ends there.
 
 ### `settings.mass-text`
 

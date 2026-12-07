@@ -231,9 +231,21 @@ $ zpx digest example.fasta --digest trypsin --specificity full --missed 2 --leng
 occurrences=11
 $ zpx digest example.fasta --digest trypsin --specificity semi --missed 2 --length 5: --format count | tr '\t' '\n' | tail -n 1
 occurrences=101
-$ zpx digest example.fasta --digest trypsin --specificity none --length 5: --format count | tr '\t' '\n' | tail -n 1
+$ zpx digest example.fasta --specificity none --length 5:31 --format count | tr '\t' '\n' | tail -n 1
 occurrences=378
 ```
+
+`none` cuts nowhere, so it needs no rule. Without one, the set records the profile `no-cleavage`; a rule given with it is recorded and changes no peptide. It needs a longest peptide, because every substring of a protein is a peptide:
+
+```console
+$ zpx digest example.fasta --specificity none --format count; echo $?
+zpx: --specificity none: settings error: a set without an enzyme needs a longest peptide, such as --length 8:12 for HLA class I or 12:25 for class II [settings.length]
+2
+$ zpx digest example.fasta --specificity none --length 8:12 | grep -m 1 -o '"rule":"[a-z-]*"'
+"rule":"no-cleavage"
+```
+
+A [definition file](Definition-Files) that states `none` with no maximum length is still read as it is.
 
 The UniProt human reference proteome (UP000005640, release 2026_03, 20,652 proteins; [References](References)) is not shipped with the wiki, so the three commands below are not run here. At 7 to 50 residues, they count 2.5 million occurrences for full with `--missed 2`, 45 million for semi with `--missed 2`, and 479 million for none, which takes no `--missed`:
 
@@ -243,7 +255,7 @@ $ zpx digest human.fasta --digest trypsin --specificity full --missed 2 --length
 occurrences=2531396
 $ zpx digest human.fasta --digest trypsin --specificity semi --missed 2 --length 7:50 --format count | tail -n 1
 occurrences=44922080
-$ zpx digest human.fasta --digest trypsin --specificity none --length 7:50 --format count | tail -n 1
+$ zpx digest human.fasta --specificity none --length 7:50 --format count | tail -n 1
 occurrences=479167736
 ```
 

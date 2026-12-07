@@ -24,6 +24,7 @@ Cuts every protein at a rule's sites and writes the peptides the options admit. 
 
 ```text
 zpx digest INPUT RULE [options]
+zpx digest INPUT --specificity none --length MIN:MAX [options]
 zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]
 ```
 
@@ -44,7 +45,7 @@ zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]
 | `--format tsv\|fasta\|count\|forms` | what to write                                      | `tsv`                      |
 
 - A cleavage site is a bond the rule cuts. `--missed` counts the cleavage sites inside a peptide, not at its ends.
-- `--specificity full` keeps a peptide whose two ends are each a cleavage site or a protein end. `semi` needs one such end. `none` keeps every substring, and `--missed` is refused with it (exit 2).
+- `--specificity full` keeps a peptide whose two ends are each a cleavage site or a protein end. `semi` needs one such end. `none` keeps every substring. It needs no RULE, needs a MAX in `--length`, and refuses `--missed` (exit 2).
 - `--initiator-met` also starts peptides at the protein's second residue, and only when the first residue is M. Those starts are not cleavage sites. With `--missed N` they take up to N internal sites, like other peptides.
 - `--length` and `--mass` take `MIN:MAX` with the colon and need a MIN. An empty MAX is unbounded, and a MAX below MIN is refused. The MIN of `--length` is at least 1.
 - A peptide holding B, J, X, or Z has no mass.
@@ -174,6 +175,7 @@ Builds the target-decoy search space of one set definition: its rule, digestion 
 
 ```text
 zpx space INPUT... RULE [options]
+zpx space INPUT... --specificity none --length MIN:MAX [options]
 zpx space INPUT --definition PATH [options]
 ```
 

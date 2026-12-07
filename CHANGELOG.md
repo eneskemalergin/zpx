@@ -6,9 +6,14 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
-One change needs action:
+Two changes need action:
 
+- **Give `--length` a maximum with `--specificity none`.** `zpx digest` and `zpx space` stop with status 2 without one, because every substring of a protein is then a peptide. A definition file that leaves it open is read as before.
 - **Write decoy databases again that 0.2.0 made from a named pipe.** With `--order targets-first` or `--entrapment-copies`, a pipe such as `<(zcat db.fa.gz)` gave a file without decoys or entrapment proteins, and exit status 0.
+
+### Added
+
+- **Sets without an enzyme** (`--specificity none`): `zpx digest` and `zpx space` need no rule with it. The set records the profile `no-cleavage`, and its peptides are the same as with any rule.
 
 ### Changed
 

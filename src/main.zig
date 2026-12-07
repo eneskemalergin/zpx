@@ -599,7 +599,8 @@ pub const cli = struct {
             }
             var owned_rule: ?rules.OwnedRule = null;
             errdefer if (owned_rule) |*rule| rule.deinit();
-            const profile = try self.rule.load(allocator, io, &owned_rule, failure) orelse return error.MissingDigest;
+            const without_enzyme = self.specificity == .none;
+            const profile = try self.rule.load(allocator, io, &owned_rule, failure) orelse if (without_enzyme) try rules.resolve(rules.NO_CLEAVAGE) else return error.MissingDigest;
             var fault: definition.Fault = .{};
             owned.* = definition.init(.{
                 .rule = profile,
@@ -628,6 +629,10 @@ pub const cli = struct {
                 return err;
             };
             owned_rule = null;
+            if (without_enzyme and owned.*.?.length.max == null) {
+                failure.* = .{ .option = "--specificity", .value = "none" };
+                return error.NonSpecificWithoutMaximum;
+            }
             return .{ .definition = &owned.*.?, .from_file = false };
         }
 
@@ -746,6 +751,7 @@ pub const digest_command = struct {
         "Usage: zpx digest INPUT RULE [--specificity full|semi|none] [--missed N] [--length MIN:MAX] [--initiator-met] [--mass MIN:MAX]\n" ++
         "                  [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
         "                  [--format tsv|fasta|count|forms]\n" ++
+        "       zpx digest INPUT --specificity none --length MIN:MAX, and any option above but --missed\n" ++
         "       zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]\n" ++
         "\n" ++
         "Cuts every protein of INPUT at the rule's sites and writes the peptides the options admit.\n" ++
@@ -753,9 +759,9 @@ pub const digest_command = struct {
         "RULE is --digest NAME (a catalog profile; zpx rules --list shows them, zpx rules --explain NAME one of them), --cut-after RESIDUES or --cut-before RESIDUES with optional --restrict RESIDUES, or --rule-file PATH.\n" ++
         "Defaults: --specificity full --missed 0 --length 1: --ambiguity skip --format tsv\n" ++
         "\n" ++
-        "--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring.\n" ++
+        "--specificity full keeps peptides whose both ends are cleavage sites or protein ends; semi needs one such end; none keeps every substring, as in HLA searches. It needs no RULE and records the profile no-cleavage when none is given.\n" ++
         "--missed N includes peptides with 0 through N internal cleavage sites; it is refused with --specificity none.\n" ++
-        "--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded.\n" ++
+        "--length MIN:MAX is inclusive; MIN is at least 1, and an empty MAX is unbounded. --specificity none needs a MAX, such as 8:12 for HLA class I or 12:25 for class II.\n" ++
         "--initiator-met also starts peptides after a protein-initial M; that bond is not a cleavage site and never counts as missed.\n" ++
         "--mass MIN:MAX keeps peptides whose neutral monoisotopic mass, residues plus water, is MIN to MAX daltons inclusive; an empty MAX is unbounded. Peptides holding B, J, X, or Z have no mass and are left out.\n" ++
         "--ambiguity skip leaves out only the peptides that need a mass and hold B, J, X, or Z; reject leaves out every record holding one, with or without --mass.\n" ++
@@ -982,7 +988,7 @@ pub const decoy_command = struct {
         "--order interleaved writes each target-side record, then its decoy; targets-first writes every target-side record, then every decoy; decoys-only writes the decoys alone. Decoy-input records come last in every order.\n" ++
         "Records are written as >IDENTIFIER, a space and the description when there is one, then the uppercase sequence on one line.\n" ++
         "\n" ++
-        "--entrapment-copies N (1 to " ++ cli.number(zpx.decoy.MAX_ENTRAPMENT_COPIES) ++ ") writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag), each with its decoy. It needs a RULE: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 draws in all, else left as the target's.\n" ++
+        "--entrapment-copies N (1 to " ++ cli.number(zpx.decoy.MAX_ENTRAPMENT_COPIES) ++ ") writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag), each with its decoy. It needs the RULE of the search, and --digest no-cleavage for a search without an enzyme: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 draws in all, else left as the target's.\n" ++
         "--order targets-first and --entrapment-copies read the target-side inputs more than once: standard input and any named pipe, such as <(zcat db.fa.gz), are first copied to scratch disk, as many bytes as each holds (in memory with --in-memory), and each pass reads the copy.\n" ++
         "Entrapment generation sorts the target side's pieces, and the shuffles that may equal one, on scratch disk in under 55 MiB of memory on a typical proteome, less for a small target side (its filter of the target side's pieces takes two bits per input byte, up to " ++ cli.number(zpx.decoy.ENTRAPMENT_FILTER_BYTES >> 20) ++ " MiB), and more with one very long protein: about 1 byte per target-side residue, and 1 to 1.6 bytes per target residue for each copy, in a directory under $TMPDIR, else /var/tmp, removed at exit (a killed job leaves it behind); --in-memory keeps them in memory instead.\n" ++
         "\n" ++
@@ -1060,7 +1066,8 @@ pub const decoy_command = struct {
             return error.UnexpectedDecoyRule;
         }
         if (!has_rule and (uses_rule or generates_entrapment)) {
-            failure.* = if (uses_rule) .{ .option = "--method", .value = @tagName(chosen) } else .{ .option = "--entrapment-copies" };
+            if (!uses_rule) return error.EntrapmentWithoutRule;
+            failure.* = .{ .option = "--method", .value = @tagName(chosen) };
             return error.MissingDecoyRule;
         }
         if (arguments.seed != null and chosen != .shuffle and !generates_entrapment) return error.SeedWithoutShuffle;
@@ -1352,6 +1359,7 @@ pub const space_command = struct {
         "                 [--fixed MOD]... [--variable MOD]... [--max-variable N] [--strict-sites] [--ambiguity skip|reject]\n" ++
         "                 [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
         "                 [--decoys enzyme-reverse|both-ends-reverse|none] [--identity il|exact] [--format tsv|count|plan|mzpithos] [--output PATH] [--in-memory]\n" ++
+        "       zpx space INPUT... --specificity none --length MIN:MAX, and any option above but --missed\n" ++
         "       zpx space INPUT --definition PATH [--contaminants PATH]... [--entrapment PATH]... [--decoy-input PATH]...\n" ++
         "                 [--decoys enzyme-reverse|both-ends-reverse|none] [--identity il|exact] [--format tsv|count|plan|mzpithos] [--output PATH] [--in-memory]\n" ++
         "\n" ++

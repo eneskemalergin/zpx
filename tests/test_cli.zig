@@ -87,10 +87,11 @@ test "[cli] - [usage]: each syntax error exits 2 with its own text" {
         .{ .args = &.{ "rules", "--lst" }, .stderr = "zpx: usage error: unknown option --lst; did you mean --list? [usage.unknown-option]\n" },
         .{ .args = &.{ "rules", "--bogus" }, .stderr = "zpx: usage error: unknown option --bogus [usage.unknown-option]\n" },
         .{ .args = &.{ "rules", "--explain", "--digest", "trypsin", "--missed", "1" }, .stderr = "zpx: usage error: --explain takes a rule alone, or a definition file [usage.not-applicable]\n" },
-        .{ .args = &.{ "digest", fa }, .stderr = "zpx: usage error: no rule given; use --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES [usage.missing-rule]\n" },
+        .{ .args = &.{ "digest", fa }, .stderr = "zpx: usage error: no rule given; use --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES; without an enzyme, use --specificity none [usage.missing-rule]\n" },
         .{ .args = &.{ "digest", fa, "--digest", "trypsin", "--cut-after", "K" }, .stderr = "zpx: usage error: --digest and --cut-after given together; choose one rule [usage.conflict]\n" },
         .{ .args = &.{ "digest", fa, "--definition", "tests/data/digest-definition.json", "--missed", "1" }, .stderr = "zpx: usage error: --missed given with --definition; the file states the settings [usage.conflict]\n" },
         .{ .args = &.{ "decoy", fa, "--digest", "trypsin" }, .stderr = "zpx: usage error: --method reverse takes no rule; got --digest [usage.not-applicable]\n" },
+        .{ .args = &.{ "decoy", fa, "--entrapment-copies", "1" }, .stderr = "zpx: usage error: --entrapment-copies needs the rule of the search, such as --digest trypsin; for a search without an enzyme, use --digest no-cleavage [usage.missing-rule]\n" },
         .{ .args = &.{ "decoy", fa, "--method", "reverse-switch" }, .stderr = "zpx: usage error: --method reverse-switch needs a rule [usage.missing-rule]\n" },
         .{ .args = &.{ "decoy", fa, "--seed", "1" }, .stderr = "zpx: usage error: --seed applies only to --method shuffle and entrapment [usage.not-applicable]\n" },
         .{ .args = &.{ "decoy", fa, "--method", "pseudo-reverse", "--digest", "trypsin", "--keep-initiator" }, .stderr = "zpx: usage error: --keep-initiator applies only to reverse and shuffle; got pseudo-reverse [usage.not-applicable]\n" },
@@ -167,6 +168,10 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "digest", "%seq.fa", "--definition", "--digest", "--missed", "1" }, .status = .usage, .stderr = "zpx: usage error: --missed given with --definition; the file states the settings [usage.conflict]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--definition", "%def.json", "--length", "7:", "--digest", "trypsin" }, .status = .usage, .stderr = "zpx: usage error: --length given with --definition; the file states the settings [usage.conflict]\n" },
         .{ .args = &.{ "decoy", "%seq.fa", "--digest", "formic-acid", "--method", "reverse-switch", "--tag", "--digest" }, .status = .usage, .stderr = "zpx: --digest formic-acid: settings error: needs a rule whose cuts sit on one side [settings.cleavage-side]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--specificity", "none" }, .status = .usage, .stderr = "zpx: --specificity none: settings error: a set without an enzyme needs a longest peptide, such as --length 8:12 for HLA class I or 12:25 for class II [settings.length]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--specificity", "none", "--length", "8:", "--format", "count" }, .status = .usage, .stderr = "zpx: --specificity none: settings error: a set without an enzyme needs a longest peptide, such as --length 8:12 for HLA class I or 12:25 for class II [settings.length]\n" },
+        .{ .args = &.{ "space", "%seq.fa", "--length", "8:", "--specificity", "none" }, .status = .usage, .stderr = "zpx: --specificity none: settings error: a set without an enzyme needs a longest peptide, such as --length 8:12 for HLA class I or 12:25 for class II [settings.length]\n" },
+        .{ .args = &.{ "space", "%seq.fa", "--specificity", "semi", "--length", "8:12" }, .status = .usage, .stderr = "zpx: usage error: no rule given; use --digest NAME, --rule-file PATH, --cut-after RESIDUES, or --cut-before RESIDUES; without an enzyme, use --specificity none [usage.missing-rule]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--specificity", "none", "--missed", "1" }, .status = .usage, .stderr = "zpx: --missed 1: settings error: missed cleavages do not apply to --specificity none [settings.missed]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]M", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Oxidation]M: settings error: expected [TERM]@POSITIONS, such as [Oxidation]@M [settings.modification]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Formula:C2H3NQ]@K", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Formula:C2H3NQ]@K: settings error: expected elements with counts, such as Formula:C2H3NO [settings.formula]\n" },
@@ -295,6 +300,28 @@ test "[cli] - [errors]: a failed output write names the cause its writer kept" {
     const status = cli.run(std.testing.allocator, std.testing.io, &.{ "digest", "tests/data/digest.fa", "--digest", "trypsin" }, "/nonexistent/zpx-scratch-parent", &stdout, &kept, &stderr);
     try std.testing.expectEqual(cli.Status.failure, status);
     try std.testing.expectEqualStrings("zpx: system error: cannot write the output: no space left on device [system.write]\n", stderr.buffered());
+}
+
+test "[cli] - [options]: --specificity none without a rule writes the bytes of --digest no-cleavage, and a definition file may leave the longest peptide open" {
+    var buffers: [2][16 << 10]u8 = undefined;
+    var stderr_buffer: [512]u8 = undefined;
+    const fa = "tests/data/digest.fa";
+    const jobs = [_][3][]const u8{ .{ "digest", "--format", "tsv" }, .{ "digest", "--format", "fasta" }, .{ "digest", "--format", "count" }, .{ "digest", "--format", "forms" }, .{ "space", "--format", "tsv" }, .{ "space", "--format", "count" }, .{ "space", "--format", "plan" } };
+    for (jobs) |job| {
+        const plain = try command.run(&.{ job[0], fa, job[1], job[2], "--specificity", "none", "--length", "2:4" }, &buffers[0], &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.success, plain.exit_code);
+        const named = try command.run(&.{ job[0], fa, job[1], job[2], "--digest", "no-cleavage", "--specificity", "none", "--length", "2:4" }, &buffers[1], &stderr_buffer);
+        try std.testing.expect(plain.stdout.len > 0);
+        try std.testing.expectEqualStrings(named.stdout, plain.stdout);
+    }
+
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "open.json", .data = "{\"schema\":\"zpx.definition.v3\",\"rule\":\"no-cleavage\",\"specificity\":\"none\",\"length\":{\"min\":1,\"max\":null}}" });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "open.json", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const open = try command.run(&.{ "digest", fa, "--definition", path, "--format", "count" }, &buffers[0], &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, open.exit_code);
 }
 
 test "[cli] - [options]: the digest, space, and mods options given here reach the library as the requests they name" {

@@ -164,6 +164,7 @@ pub fn catalogIds() []const []const u8 {
 
 pub const MAX_BYTES: usize = 1 << 20;
 pub const MAX_LISTED_RESIDUES = 26;
+pub const NO_CLEAVAGE = "no-cleavage";
 
 pub const Source = union(enum) {
     profile: []const u8,
