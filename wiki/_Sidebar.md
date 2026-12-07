@@ -18,6 +18,7 @@
 - [Checking a database](Checking-a-Database)
 - [Decoys](Decoys)
 - [The search space](Search-Space)
+- [HLA search spaces](HLA-Spaces)
 - [Definition files](Definition-Files)
 
 **Look things up**

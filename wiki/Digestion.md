@@ -245,7 +245,7 @@ $ zpx digest example.fasta --specificity none --length 8:12 | grep -m 1 -o '"rul
 "rule":"no-cleavage"
 ```
 
-A [definition file](Definition-Files) that states `none` with no maximum length is still read as it is.
+A [definition file](Definition-Files) that states `none` with no maximum length is still read as it is. [HLA search spaces](HLA-Spaces) builds sets like this for a search.
 
 The UniProt human reference proteome (UP000005640, release 2026_03, 20,652 proteins; [References](References)) is not shipped with the wiki, so the three commands below are not run here. At 7 to 50 residues, they count 2.5 million occurrences for full with `--missed 2`, 45 million for semi with `--missed 2`, and 479 million for none, which takes no `--missed`:
 

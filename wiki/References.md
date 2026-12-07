@@ -24,6 +24,10 @@ Cite the repository and the version you used, which `zpx --version` prints. The 
 
 - The UniProt Consortium. UniProt: the Universal Protein Knowledgebase in 2025. *Nucleic Acids Research* 53, D609-D617 (2025). doi:10.1093/nar/gkae1010
 
+**An HLA epitope.** [HLA search spaces](HLA-Spaces) uses influenza A matrix protein 1, UniProt P03485, and its peptide `GILGFVFTL`, residues 58 to 66, epitope 20354 of the Immune Epitope Database. The paper below shows it bound to HLA-A\*02:01 (PDB 1HHI).
+
+- Madden DR, Garboczi DN, Wiley DC. The antigenic identity of peptide-MHC complexes: a comparison of the conformations of five viral peptides presented by HLA-A2. *Cell* 75, 693-708 (1993). doi:10.1016/0092-8674(93)90490-H
+
 ## Enzyme rules
 
 Each enzyme profile, a named cleavage rule such as `trypsin`, names the source its rule comes from. `zpx rules --list` lists the profiles, [Enzyme rules](Enzyme-Rules) explains them, and `zpx rules --explain NAME` prints the evidence for one. The sources are:

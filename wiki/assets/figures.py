@@ -165,6 +165,33 @@ def specificity(out, theme):
     save(fig, out, "specificity", theme)
 
 
+# Residues 1 to 81 of influenza A matrix protein 1 (UniProt P03485). GILGFVFTL, offsets 57 to 66, is
+# the peptide HLA-A*02:01 presents; trypsin cuts at 47 and 57, before it, and at 72, after it.
+MATRIX = "MSLLTEVETYVLSIIPSGPLKAEIAQRLEDVFAGKNTDLEVLMEWLKTRPILSPLTKGILGFVFTLTVPSERGLQRRRFVQ"
+EPITOPE = (57, 66)
+
+
+def hla_windows(out, theme):
+    """Trypsin's two peptides around an HLA peptide, and fifteen windows of nine residues around it."""
+    t, fig, ax = canvas(theme, 7.6, 4.1, (39.5, 75.5), (-7.6, 3.4))
+    first, last = 47, 75
+    residues(ax, first, 2.5, MATRIX[first:last], t, marked="KR")
+    for x in (47, 57, 72):
+        cut(ax, x, -7.3, 2.0, t)
+    label(ax, 39.5, 1.2, "trypsin", t, fontfamily=MONO, fontweight="bold", fontsize=10)
+    for start, end in ((47, 57), (57, 72)):
+        ax.plot([start + 0.08, end - 0.08], [1.2, 1.2], color=t["blue"], linewidth=5.5, solid_capstyle="butt", zorder=3)
+    label(ax, 39.5, -3.2, "none,\nlength 9", t, fontfamily=MONO, fontweight="bold", fontsize=10, linespacing=1.3)
+    starts = range(50, 65)
+    for row, start in enumerate(starts):
+        hit = start == EPITOPE[0]
+        y = 0.1 - 0.5 * row
+        ax.plot([start + 0.08, start + 8.92], [y, y], color=t["orange"] if hit else t["pale"], linewidth=5.5 if hit else 3.5, solid_capstyle="butt", zorder=3)
+        if hit:
+            label(ax, start + 9.4, y, "GILGFVFTL", t, fontfamily=MONO, fontweight="bold", fontsize=9)
+    save(fig, out, "hla-windows", theme)
+
+
 def decoy_methods(out, theme):
     """The example protein and the decoy each method makes of it, trypsin's cleavage residues marked."""
     t, fig, ax = canvas(theme, 7.6, 3.2, (-10.6, 31.4), (-4.95, 1.2))
@@ -475,8 +502,8 @@ def command_options(out, theme):
     save(fig, out, "command-options", theme)
 
 
-FIGURES = (cleavage, specificity, decoy_methods, trypsin_variants, peptidoforms, entrapment, search_space, scratch_sort,
-           mass_sum, messy_file, coordinates, command_options)
+FIGURES = (cleavage, specificity, hla_windows, decoy_methods, trypsin_variants, peptidoforms, entrapment, search_space,
+           scratch_sort, mass_sum, messy_file, coordinates, command_options)
 
 
 def main():

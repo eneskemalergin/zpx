@@ -281,7 +281,7 @@ role=contaminant	peptides=2	only=0
 The contaminant holds two peptides, `SIEK` and `TLDER`, and neither is its own: both proteins hold `TLDER`, and `SIEK` is in the first. `two.fasta` holds five peptides as written and four here, because `SIEK` and `SLEK` differ only in I and L, which weigh the same. `--identity il`, the default, counts such spellings as one peptide, and `--identity exact` keeps them apart.
 
 - **Entrapment:** a peptide that entrapment shares with a target or a contaminant can be a correct match, so it is no false discovery. `only` on the `role=entrapment` line is the number that can be counted.
-- **A non-canonical catalog** beside the canonical proteome: `only` on its line is how many of its peptides no canonical protein holds.
+- **A non-canonical catalog** beside the canonical proteome: `only` on its line is how many of its peptides no canonical protein holds ([an example](HLA-Spaces#a-non-canonical-catalog)).
 - An input holds a peptide when the peptide is in the space and occurs in it. Peptides, not peptidoforms, are counted, so a peptide with many modified forms counts once.
 - Decoy inputs are compared with each other, and the target side with itself.
 - The counts are of all lengths together. For one length, build it alone, as with `--length 9:9`.

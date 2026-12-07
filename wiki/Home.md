@@ -34,6 +34,7 @@ New here? [Install zpx](Installation), then follow [Getting started](Getting-Sta
 - [Checking a database](Checking-a-Database): malformed records, duplicates, decoy tags, and the report.
 - [Decoys](Decoys): four decoy methods, contaminants, and entrapment proteins.
 - [The search space](Search-Space): distinct peptidoforms, their proteins, their decoys, and collisions, as a table or one file.
+- [HLA search spaces](HLA-Spaces): spaces without an enzyme, their entrapment, and what a non-canonical catalog adds.
 - [Definition files](Definition-Files): one file that makes the commands that take it agree on a peptide set.
 
 **Look things up**
