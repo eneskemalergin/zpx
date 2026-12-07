@@ -514,7 +514,7 @@ pub const cli = struct {
         fn describeResidues(self: RuleOptions, err: anyerror, failure: *Failure) void {
             for ([_]struct { []const u8, ?[]const u8 }{ .{ "--cut-after", self.cut_after }, .{ "--cut-before", self.cut_before }, .{ "--restrict", self.restrict } }) |set| {
                 const text = set[1] orelse continue;
-                if (err == error.RuleTooLong and text.len > 26) failure.* = .{ .option = set[0], .value = text };
+                if (err == error.RuleTooLong and text.len > zpx.rules.MAX_LISTED_RESIDUES) failure.* = .{ .option = set[0], .value = text };
                 if (err != error.InvalidRuleResidue) continue;
                 for (text) |byte| {
                     if (byte >= 'A' and byte <= 'Z') continue;

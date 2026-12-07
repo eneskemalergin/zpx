@@ -505,14 +505,14 @@ pub const Duplicates = struct {
         var sequence_examples: std.ArrayList(Example) = .empty;
         defer sequence_examples.deinit(self.allocator);
         errdefer for (sequence_examples.items) |example| self.allocator.free(example.identifier);
-        result.identifiers = try countGroups(self.allocator, &self.names, max_examples, &identifier_examples, false);
-        result.sequences = try countGroups(self.allocator, &self.sequences, max_examples, &sequence_examples, true);
+        result.identifiers = try countGroups(self.allocator, &self.names, max_examples, &identifier_examples, .key);
+        result.sequences = try countGroups(self.allocator, &self.sequences, max_examples, &sequence_examples, .first_record);
         result.identifier_examples = try identifier_examples.toOwnedSlice(self.allocator);
         result.sequence_examples = try sequence_examples.toOwnedSlice(self.allocator);
         return result;
     }
 
-    fn countGroups(allocator: std.mem.Allocator, sorter: *spill.Sorter, max_examples: usize, examples: *std.ArrayList(Example), label_by_identifier: bool) spill.Error!u64 {
+    fn countGroups(allocator: std.mem.Allocator, sorter: *spill.Sorter, max_examples: usize, examples: *std.ArrayList(Example), named_by: enum { key, first_record }) spill.Error!u64 {
         var sorted = try sorter.finish();
         defer sorted.deinit();
         var reader = try sorted.reader();
@@ -526,7 +526,7 @@ pub const Duplicates = struct {
             const first = (try groups.next()).?;
             var size: u64 = 1;
             const listed = examples.items.len < max_examples;
-            if (listed and label_by_identifier) {
+            if (listed and named_by == .first_record) {
                 label.clearRetainingCapacity();
                 try label.appendSlice(allocator, first.value[8..]);
             }
@@ -534,7 +534,7 @@ pub const Duplicates = struct {
             if (size < 2) continue;
             duplicates += size - 1;
             if (listed) {
-                const text = try allocator.dupe(u8, if (label_by_identifier) label.items else groups.key.items);
+                const text = try allocator.dupe(u8, if (named_by == .first_record) label.items else groups.key.items);
                 errdefer allocator.free(text);
                 try examples.append(allocator, .{ .identifier = text, .records = size });
             }

@@ -312,7 +312,7 @@ fn fromValue(
             .object => |length| length,
             else => return invalid(diagnostic, "length", "expected an object"),
         };
-        try rejectUnknownKeys(&length, LENGTH_KEYS[0..], "length", diagnostic);
+        try rejectUnknownKeys(&length, RANGE_KEYS[0..], "length", diagnostic);
         if (length.get("min")) |min| {
             const zero = min == .number_string and std.mem.eql(u8, min.number_string, "0");
             fields.length.min = if (zero) 0 else try unsigned(min, "length", "min", 1, diagnostic);
@@ -331,7 +331,7 @@ fn fromValue(
             .object => |bounds| bounds,
             else => return invalid(diagnostic, "mass", "expected an object"),
         };
-        try rejectUnknownKeys(&bounds, MASS_KEYS[0..], "mass", diagnostic);
+        try rejectUnknownKeys(&bounds, RANGE_KEYS[0..], "mass", diagnostic);
         var window = mass.Window{};
         if (bounds.get("min")) |min| window.min = try daltons(min, "min", diagnostic);
         if (bounds.get("max")) |max| {
@@ -399,8 +399,7 @@ fn modificationMessage(err: mods.Plan.AddError) []const u8 {
 const KEYS_V2 = [_][]const u8{ "schema", "rule", "specificity", "missed", "length", "initiator_met", "mass", "fixed", "variable", "max_variable", "strict_sites", "ambiguity" };
 const KEYS = KEYS_V2 ++ [_][]const u8{ "decoys", "identity" };
 const DECOYS_KEYS = [_][]const u8{ "method", "collisions" };
-const LENGTH_KEYS = [_][]const u8{ "min", "max" };
-const MASS_KEYS = LENGTH_KEYS;
+const RANGE_KEYS = [_][]const u8{ "min", "max" };
 
 fn parseModifications(
     allocator: std.mem.Allocator,

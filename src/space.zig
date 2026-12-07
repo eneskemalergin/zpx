@@ -311,7 +311,7 @@ const Tuning = struct {
     packed_peptides: bool = true,
     packed_held: usize = PACKED_HELD_BYTES,
     packed_region: usize = PACKED_REGION_SPANS,
-    packed_split: usize = PACKED_SPLIT_SPANS,
+    packed_split: usize = PACKED_SPLIT_LIMIT,
     packed_shift: ?u6 = null,
 };
 
@@ -1693,7 +1693,7 @@ pub const Iterator = struct {
         const space = self.space;
         const allocator = space.allocator;
         const first = self.forms.items.len;
-        if (space.anywhere_only and !source.wide and source.residues_len < 511) {
+        if (space.anywhere_only and !source.wide and source.residues_len < KEY_SLOTS) {
             try self.pairs.resize(allocator, source.forms_len);
             const pairs = self.pairs.items;
             for (pairs, 0..) |*pair, at| {
@@ -3351,8 +3351,8 @@ const KeyPairOrder = struct {
 
 fn decodeKey(key: u64) mods.Placement {
     var result: mods.Placement = .{};
-    for (0..4) |at| {
-        const field: u32 = @intCast((key >> @intCast(15 * (3 - at))) & 0x7fff);
+    for (0..KEY_MARKS) |at| {
+        const field: u32 = @intCast((key >> @intCast(15 * (KEY_MARKS - 1 - at))) & 0x7fff);
         if (field == 0) break;
         result.push((field >> 6) - 1, @enumFromInt(field & 0x3f));
     }
@@ -3360,9 +3360,9 @@ fn decodeKey(key: u64) mods.Placement {
 }
 
 fn mirroredKey(marks: *const mods.Placement, len: u32, kept: decoy.Kept) u64 {
-    if (marks.len > 4) return WIDE_KEY;
-    var slots: [4]u32 = undefined;
-    var ids: [4]mods.Id = undefined;
+    if (marks.len > KEY_MARKS) return WIDE_KEY;
+    var slots: [KEY_MARKS]u32 = undefined;
+    var ids: [KEY_MARKS]mods.Id = undefined;
     var count: usize = 0;
     const kept_first = kept != .last and marks.len > 0 and marks.slots[0] == 1;
     const kept_last = kept != .first and marks.len > @intFromBool(kept_first) and marks.slots[marks.len - 1] == len;
@@ -3618,30 +3618,33 @@ fn placementKey(placement_value: *const mods.Placement) u64 {
 }
 
 inline fn packMarks(slots: anytype, ids: anytype, len: usize) u64 {
-    if (len > 4) return WIDE_KEY;
+    if (len > KEY_MARKS) return WIDE_KEY;
     var key: u64 = 0;
-    for (0..4) |index| {
+    for (0..KEY_MARKS) |index| {
         key <<= 15;
         if (index >= len) continue;
-        if (slots[index] >= 511) return WIDE_KEY;
+        if (slots[index] >= KEY_SLOTS) return WIDE_KEY;
         key |= (@as(u64, slots[index]) + 1) << 6 | @intFromEnum(ids[index]);
     }
     return key;
 }
 
 const WIDE_KEY = std.math.maxInt(u64);
+const KEY_MARKS = 4;
+const KEY_SLOTS = 511;
 
 // --- Packed peptides ---
 
 pub const PACKED_LETTERS = 63;
 const PACKED_HELD_BYTES = 28 << 20;
 const PACKED_REGION_SPANS = 1 << 19;
-const PACKED_SPLIT_SPANS = 1 << 16;
+const PACKED_SPLIT_LIMIT = 1 << 16;
 const PACKED_BUFFER_BYTES = 6 << 20;
 const PACKED_SPLIT_BITS = 12;
-const PACKED_SPLIT = 256;
+const PACKED_SPLIT_TARGET = 256;
 const PACKED_GROUPS = 4;
 const PACKED_SAMPLES = 4;
+const PACKED_AHEAD = 12;
 const OUTER_BITS = 2;
 const OUTER_SHIFT = 32 - OUTER_BITS;
 const PLACE_MASK: u32 = (1 << OUTER_SHIFT) - 1;
@@ -3833,7 +3836,7 @@ const PackedBuild = struct {
             if (sum != region.sum) return space.scratch.damaged();
 
             const width: u7 = 64 - @as(u7, @clz(top));
-            const wanted: u7 = @min(PACKED_SPLIT_BITS, std.math.log2_int_ceil(u64, region.spans / PACKED_SPLIT + 1));
+            const wanted: u7 = @min(PACKED_SPLIT_BITS, std.math.log2_int_ceil(u64, region.spans / PACKED_SPLIT_TARGET + 1));
             const down: u6 = @intCast(@min(32, width -| wanted));
             const splits: usize = @intCast((top >> down) + 1);
             if (splits + 1 > heads.len) return error.PlanMismatch;
@@ -3857,7 +3860,7 @@ const PackedBuild = struct {
                 const low = @as(u64, at) << down;
                 const items = masses.items[0 .. to - from];
                 for (split[from..to], items, from..) |span, *item, here| {
-                    if (here + 12 < to) @prefetch(&self.stream[@intCast((split[here + 12] & place_mask) * 5 / 8)], .{});
+                    if (here + PACKED_AHEAD < to) @prefetch(&self.stream[@intCast((split[here + PACKED_AHEAD] & place_mask) * 5 / 8)], .{});
                     const len: usize = @intCast(span >> length_shift & (@as(u64, 1) << self.length_bits) - 1);
                     item.* = Letters.lettered(self.stream, span & place_mask, span >> outer_shift & (1 << OUTER_BITS) - 1, len, (span >> mass_shift) - low);
                 }
@@ -4026,7 +4029,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
             return if (long) item.len else lengthOf(item.folded);
         }
 
-        inline fn leading(len: usize) Key {
+        inline fn leadingMask(len: usize) Key {
             const all: Key = std.math.maxInt(Key) >> (@bitSizeOf(Key) - 5 * LETTERS);
             return if (len == LETTERS) all else all ^ all >> @intCast(5 * len);
         }
@@ -4037,10 +4040,10 @@ fn Packed(comptime Key: type, comptime long: bool) type {
             const shift: u3 = @intCast(bit % 8);
             const lead = std.mem.readInt(Key, stream[byte..][0..@sizeOf(Key)], .big) << shift;
             const next = stream[byte + @sizeOf(Key)] >> 1 >> (7 - shift);
-            return (lead | next) >> (@bitSizeOf(Key) - 5 * LETTERS) & leading(len);
+            return (lead | next) >> (@bitSizeOf(Key) - 5 * LETTERS) & leadingMask(len);
         }
 
-        inline fn block(stream: []const u8, place: u64, len: usize, offset: usize) Key {
+        inline fn lettersFrom(stream: []const u8, place: u64, len: usize, offset: usize) Key {
             return if (offset >= len) 0 else at(stream, place + offset, @min(len - offset, LETTERS));
         }
 
@@ -4064,7 +4067,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
         }
 
         inline fn decoyOf(key: Key, len: usize, kept: decoy.Kept) Key {
-            const first = leading(1);
+            const first = leadingMask(1);
             switch (kept) {
                 .both => {
                     if (len < 2) return key;
@@ -4079,8 +4082,8 @@ fn Packed(comptime Key: type, comptime long: bool) type {
             }
         }
 
-        inline fn longDecoyOf(stream: []const u8, place: u64, len: usize, kept: decoy.Kept) Key {
-            const first = leading(1);
+        inline fn longDecoyStart(stream: []const u8, place: u64, len: usize, kept: decoy.Kept) Key {
+            const first = leadingMask(1);
             return switch (kept) {
                 .both => (at(stream, place, 1) & first) | reversed(at(stream, place + len - LETTERS, LETTERS - 1), LETTERS - 1) >> 5,
                 .last => reversed(at(stream, place + len - 1 - LETTERS, LETTERS), LETTERS),
@@ -4106,7 +4109,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 spare: []Lettered = &.{},
                 twins: []Twin = &.{},
                 places: []u32 = &.{},
-                kept: []Kept = &.{},
+                merged: []Merged = &.{},
                 filter: []u64 = &.{},
                 tables: *Tables,
                 known: mods.LetterSpread,
@@ -4117,8 +4120,8 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 alike: bool,
 
                 const Twin = if (long) struct { key: Key, place: u32, len: u32 } else struct { key: Key, place: u32 };
-                const Kept = struct { folded: Key, forms: u64, slots: u64, signature: u64, from: u32, to: u32, len: u16, ends: u8, collision: bool = false };
-                const Pair = struct { mass: u64 = 0, slots: u64 = 0 };
+                const Merged = struct { folded: Key, forms: u64, slots: u64, signature: u64, from: u32, to: u32, len: u16, ends: u8, collision: bool = false };
+                const LetterSums = struct { mass: u64 = 0, slots: u64 = 0 };
                 const Forms = struct {
                     signature: u64 = NO_SIGNATURE,
                     low: u64 = 0,
@@ -4143,16 +4146,16 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     }
                 };
                 const Collected = struct { delta: i64, ends: u8, placement: mods.Placement };
-                const Tally = struct { peptide: *const Kept, peptides: u64 = 0, residues: u64 = 0 };
+                const Tally = struct { peptide: *const Merged, peptides: u64 = 0, residues: u64 = 0 };
                 const TALLIES = 16;
                 const Edges = struct { first: [32]u8 = @splat(0), last: [32]u8 = @splat(0) };
-                const Tables = struct { pairs: [1024]Pair, edges: Edges, forms: [1024]Forms };
+                const Tables = struct { two_letters: [1024]LetterSums, edges: Edges, forms: [1024]Forms };
 
                 fn init(space: *Space, stream: []const u8, facts: ?*const Places, sink: Sink) !Self {
                     const tables = try space.allocator.create(Tables);
                     const known: mods.LetterSpread = .of(space.modifications);
                     const residue_masses = &space.definition.residue_masses;
-                    for (&tables.pairs, 0..) |*pair, two| {
+                    for (&tables.two_letters, 0..) |*pair, two| {
                         pair.* = .{};
                         for ([_]usize{ two >> 5, two & 31 }) |letter| {
                             if (letter < 1 or letter > 26) continue;
@@ -4177,13 +4180,13 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     @memset(&tables.forms, .{});
                     const i = 'I' - 'A' + 1;
                     const l = 'L' - 'A' + 1;
-                    const alike = std.meta.eql(tables.pairs[i], tables.pairs[l]) and tables.edges.first[i] + tables.edges.first[l] + tables.edges.last[i] + tables.edges.last[l] == 0;
+                    const alike = std.meta.eql(tables.two_letters[i], tables.two_letters[l]) and tables.edges.first[i] + tables.edges.first[l] + tables.edges.last[i] + tables.edges.last[l] == 0;
                     return .{ .space = space, .stream = stream, .facts = facts, .sink = sink, .tables = tables, .known = known, .placer = mods.Placer.init(space.allocator, space.modifications), .alike = alike };
                 }
 
                 fn deinit(self: *Self) void {
                     const allocator = self.space.allocator;
-                    inline for (.{ "items", "spare", "twins", "places", "kept", "filter" }) |name| allocator.free(@field(self, name));
+                    inline for (.{ "items", "spare", "twins", "places", "merged", "filter" }) |name| allocator.free(@field(self, name));
                     allocator.destroy(self.tables);
                     self.known.deinit(allocator);
                     self.placer.deinit();
@@ -4196,11 +4199,11 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     if (spans <= self.items.len) return;
                     const allocator = self.space.allocator;
                     const room = std.math.ceilPowerOfTwoAssert(usize, @max(spans, 1024));
-                    inline for (.{ "items", "spare", "twins", "places", "kept", "filter" }) |name| {
+                    inline for (.{ "items", "spare", "twins", "places", "merged", "filter" }) |name| {
                         allocator.free(@field(self, name));
                         @field(self, name) = &.{};
                     }
-                    inline for (.{ "items", "spare", "twins", "places", "kept", "filter" }) |name| {
+                    inline for (.{ "items", "spare", "twins", "places", "merged", "filter" }) |name| {
                         @field(self, name) = try allocator.alloc(std.meta.Elem(@TypeOf(@field(self, name))), room);
                     }
                 }
@@ -4231,10 +4234,10 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                         } else try self.addTwins(&peptides, items[from..to], from, base);
                         from = to;
                     }
-                    const kept = self.kept[0..peptides];
+                    const merged = self.merged[0..peptides];
                     self.peptides += peptides;
-                    if (self.space.decoy_method != .none and peptides > 0) try self.addDecoys(kept);
-                    if (Sink.writes) try self.writeMass(kept, base);
+                    if (self.space.decoy_method != .none and peptides > 0) try self.addDecoys(merged);
+                    if (Sink.writes) try self.writeMass(merged, base);
                 }
 
                 noinline fn addTwins(self: *Self, peptides: *usize, items: []const Lettered, first: usize, base: u64) !void {
@@ -4267,8 +4270,8 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                             if (!fold and a.key != b.key) return a.key < b.key;
                             var offset: usize = LETTERS;
                             while (offset < longer) : (offset += LETTERS) {
-                                const x = block(stream, a.place, a.len, offset);
-                                const y = block(stream, b.place, b.len, offset);
+                                const x = lettersFrom(stream, a.place, a.len, offset);
+                                const y = lettersFrom(stream, b.place, b.len, offset);
                                 if (x == y) continue;
                                 if (!fold) return x < y;
                                 if (foldedKey(x) != foldedKey(y)) return foldedKey(x) < foldedKey(y);
@@ -4284,16 +4287,16 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     if (!long) return true;
                     if (a.len != b.len) return false;
                     var offset: usize = LETTERS;
-                    while (offset < a.len) : (offset += LETTERS) if (block(stream, a.place, a.len, offset) != block(stream, b.place, b.len, offset)) return false;
+                    while (offset < a.len) : (offset += LETTERS) if (lettersFrom(stream, a.place, a.len, offset) != lettersFrom(stream, b.place, b.len, offset)) return false;
                     return true;
                 }
 
                 inline fn addPeptide(self: *Self, peptides: *usize, folded: Key, len: usize, from: usize, to: usize, base: u64) !void {
                     const place = self.places[from];
-                    const letters = self.lettersOf(folded, place, len);
+                    const letters = self.sumPeptide(folded, place, len);
                     if (letters.mass != base) return error.PlanMismatch;
                     const times: u64 = to - from;
-                    var peptide: Kept = .{ .folded = folded, .forms = 0, .slots = letters.slots, .signature = letters.slots, .from = @intCast(from), .to = @intCast(to), .len = @intCast(len), .ends = 1 };
+                    var peptide: Merged = .{ .folded = folded, .forms = 0, .slots = letters.slots, .signature = letters.slots, .from = @intCast(from), .to = @intCast(to), .len = @intCast(len), .ends = 1 };
                     if (self.space.anywhere_only) {
                         const found = try self.formsOf(&peptide, base);
                         if (found.count == 0) return;
@@ -4316,11 +4319,11 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                         }
                     }
                     self.built.targets = try plus(self.built.targets, peptide.forms);
-                    self.kept[peptides.*] = peptide;
+                    self.merged[peptides.*] = peptide;
                     peptides.* += 1;
                 }
 
-                inline fn signatureOf(self: *const Self, peptide: *const Kept, place: u64, len: usize) u64 {
+                inline fn signatureOf(self: *const Self, peptide: *const Merged, place: u64, len: usize) u64 {
                     const slots = peptide.slots;
                     const counts = (slots & 63) | (slots >> 16 & 63) << 6 | (slots >> 32 & 63) << 12 | (slots >> 48) << 18;
                     const first = self.tables.edges.first[@intCast(at(self.stream, place, 1) >> TOP)];
@@ -4329,25 +4332,25 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return counts | @as(u64, peptide.ends) << 24 | @as(u64, first) << 28 | @as(u64, last) << 33 | alone << 38;
                 }
 
-                fn addDecoys(self: *Self, kept: []Kept) !void {
-                    if (kept.len == 1) {
-                        const peptide = &kept[0];
+                fn addDecoys(self: *Self, peptides: []Merged) !void {
+                    if (peptides.len == 1) {
+                        const peptide = &peptides[0];
                         self.built.decoys = try plus(self.built.decoys, peptide.forms);
-                        if (self.decoyHead(peptide) == @as(u32, @intCast(peptide.folded >> HEAD_SHIFT))) try self.addDecoy(kept, peptide);
+                        if (self.decoyStart(peptide) == @as(u32, @intCast(peptide.folded >> HEAD_SHIFT))) try self.addDecoy(peptides, peptide);
                         return;
                     }
-                    const words = std.math.ceilPowerOfTwoAssert(usize, kept.len / 4 + 1);
+                    const words = std.math.ceilPowerOfTwoAssert(usize, peptides.len / 4 + 1);
                     const shift: u5 = @intCast(32 - 6 - @as(u7, @ctz(words)));
                     const filter = self.filter[0..words];
                     for (filter) |*word| word.* = 0;
-                    for (kept) |*peptide| {
+                    for (peptides) |*peptide| {
                         const bit = mixed(@intCast(peptide.folded >> HEAD_SHIFT)) >> shift;
                         filter[bit >> 6] |= @as(u64, 1) << @intCast(bit & 63);
                     }
-                    for (kept) |*peptide| {
+                    for (peptides) |*peptide| {
                         self.built.decoys = try plus(self.built.decoys, peptide.forms);
-                        const bit = mixed(self.decoyHead(peptide)) >> shift;
-                        if (filter[bit >> 6] >> @intCast(bit & 63) & 1 != 0) try self.addDecoy(kept, peptide);
+                        const bit = mixed(self.decoyStart(peptide)) >> shift;
+                        if (filter[bit >> 6] >> @intCast(bit & 63) & 1 != 0) try self.addDecoy(peptides, peptide);
                     }
                 }
 
@@ -4357,7 +4360,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return head *% 0x9e3779b1;
                 }
 
-                inline fn decoyHead(self: *const Self, peptide: *const Kept) u32 {
+                inline fn decoyStart(self: *const Self, peptide: *const Merged) u32 {
                     const len: usize = peptide.len;
                     const key = peptide.folded;
                     if (len <= HEAD + 1) return @intCast(decoyOf(key, len, self.space.kept) >> HEAD_SHIFT);
@@ -4372,33 +4375,33 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return @as(u32, @intCast(key >> TOP)) << 15 | back >> 5;
                 }
 
-                noinline fn addDecoy(self: *Self, kept: []const Kept, peptide: *Kept) !void {
+                noinline fn addDecoy(self: *Self, peptides: []const Merged, peptide: *Merged) !void {
                     const wanted = if (long and peptide.len > LETTERS)
-                        foldedKey(longDecoyOf(self.stream, self.places[peptide.from] & PLACE_MASK, peptide.len, self.space.kept))
+                        foldedKey(longDecoyStart(self.stream, self.places[peptide.from] & PLACE_MASK, peptide.len, self.space.kept))
                     else
                         decoyOf(peptide.folded, peptide.len, self.space.kept);
-                    if (!self.isTarget(kept, peptide, wanted)) return;
+                    if (!self.isTarget(peptides, peptide, wanted)) return;
                     peptide.collision = true;
                     self.built.collisions = try plus(self.built.collisions, peptide.forms);
                 }
 
-                noinline fn isTarget(self: *const Self, kept: []const Kept, peptide: *const Kept, wanted: Key) bool {
+                noinline fn isTarget(self: *const Self, peptides: []const Merged, peptide: *const Merged, wanted: Key) bool {
                     var low: usize = 0;
-                    var high = kept.len;
+                    var high = peptides.len;
                     while (low < high) {
                         const middle = low + (high - low) / 2;
-                        if (kept[middle].folded < wanted) low = middle + 1 else high = middle;
+                        if (peptides[middle].folded < wanted) low = middle + 1 else high = middle;
                     }
-                    if (low == kept.len or kept[low].folded != wanted) return false;
+                    if (low == peptides.len or peptides[low].folded != wanted) return false;
                     const il = self.space.policy == .il;
                     if (il and peptide.len <= LETTERS and !long) return true;
                     var letters: [3][LONGEST]u8 = undefined;
                     const len: usize = peptide.len;
                     spell(self.stream, self.places[peptide.from], letters[0][0..len]);
                     decoy.peptideDecoy(letters[1][0..len], letters[0][0..len], self.space.kept);
-                    while (low < kept.len and kept[low].folded == wanted) : (low += 1) {
-                        if (kept[low].len != len) continue;
-                        spell(self.stream, self.places[kept[low].from], letters[2][0..len]);
+                    while (low < peptides.len and peptides[low].folded == wanted) : (low += 1) {
+                        if (peptides[low].len != len) continue;
+                        spell(self.stream, self.places[peptides[low].from], letters[2][0..len]);
                         const same = for (letters[1][0..len], letters[2][0..len]) |a, b| {
                             if (a != b and !(il and fasta.foldLetter(a) == fasta.foldLetter(b))) break false;
                         } else true;
@@ -4407,14 +4410,14 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return false;
                 }
 
-                inline fn writeMass(self: *Self, kept: []const Kept, base: u64) !void {
+                inline fn writeMass(self: *Self, peptides: []const Merged, base: u64) !void {
                     var tallies: [TALLIES]Tally = undefined;
                     var used: usize = 0;
-                    if (kept.len == 1) {
-                        try self.writePeptide(&kept[0], base);
-                        return self.addForms(&.{ .peptide = &kept[0], .peptides = 1, .residues = kept[0].len }, base);
+                    if (peptides.len == 1) {
+                        try self.writePeptide(&peptides[0], base);
+                        return self.addForms(&.{ .peptide = &peptides[0], .peptides = 1, .residues = peptides[0].len }, base);
                     }
-                    for (kept) |*peptide| {
+                    for (peptides) |*peptide| {
                         try self.writePeptide(peptide, base);
                         const tally = for (tallies[0..used]) |*tally| {
                             if (tally.peptide.signature == peptide.signature) break tally;
@@ -4433,7 +4436,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     for (tallies[0..used]) |*tally| try self.addForms(tally, base);
                 }
 
-                inline fn writePeptide(self: *Self, peptide: *const Kept, base: u64) !void {
+                inline fn writePeptide(self: *Self, peptide: *const Merged, base: u64) !void {
                     const file = self.sink.file;
                     const facts = self.facts.?;
                     const spans = self.places[peptide.from..peptide.to];
@@ -4448,7 +4451,13 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                         .mass = base,
                         .place = first,
                         .len = peptide.len,
-                        .flags = peptide.ends | @as(u8, @intFromBool(peptide.collision)) << 4 | @as(u8, @intFromBool(spans.len > 1)) << 5 | outer << 6,
+                        .flags = @bitCast(RowFlags{
+                            .ends = @intCast(peptide.ends),
+                            .collision = peptide.collision,
+                            .repeated = spans.len > 1,
+                            .starts_protein = outer & 1 != 0,
+                            .ends_protein = outer & 2 != 0,
+                        }),
                         .sources = sources,
                         .missed = facts.missed(first, peptide.len),
                         .slots = peptide.slots,
@@ -4481,13 +4490,13 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return std.math.add(u64, sum, more) catch error.CounterOverflow;
                 }
 
-                inline fn lettersOf(self: *const Self, folded: Key, place: u64, len: usize) Pair {
-                    var sum = self.pairsOf(if (self.alike) folded else at(self.stream, place, @min(len, LETTERS)));
+                inline fn sumPeptide(self: *const Self, folded: Key, place: u64, len: usize) LetterSums {
+                    var sum = self.sumLetters(if (self.alike) folded else at(self.stream, place, @min(len, LETTERS)));
                     sum.mass += mass.WATER;
                     if (long) {
                         var offset: usize = LETTERS;
                         while (offset < len) : (offset += LETTERS) {
-                            const more = self.pairsOf(block(self.stream, place, len, offset));
+                            const more = self.sumLetters(lettersFrom(self.stream, place, len, offset));
                             sum.mass += more.mass;
                             sum.slots += more.slots;
                         }
@@ -4495,12 +4504,12 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return sum;
                 }
 
-                inline fn pairsOf(self: *const Self, key: Key) Pair {
-                    var sum: Pair = .{};
+                inline fn sumLetters(self: *const Self, key: Key) LetterSums {
+                    var sum: LetterSums = .{};
                     comptime var index = 0;
                     inline while (index < LETTERS) : (index += 2) {
                         const two = if (index + 1 < LETTERS) key >> (TOP - 5 - 5 * index) else key << 5;
-                        const pair = &self.tables.pairs[@as(usize, @intCast(two & 1023))];
+                        const pair = &self.tables.two_letters[@as(usize, @intCast(two & 1023))];
                         sum.mass += pair.mass;
                         sum.slots += pair.slots;
                     }
@@ -4511,13 +4520,13 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return @intCast(signature *% 0x9e3779b97f4a7c15 >> 54);
                 }
 
-                inline fn formsOf(self: *Self, peptide: *const Kept, base: u64) !*const Forms {
+                inline fn formsOf(self: *Self, peptide: *const Merged, base: u64) !*const Forms {
                     const kept = &self.tables.forms[formsAt(peptide.signature)];
                     if (kept.signature == peptide.signature and base >= kept.low and base <= kept.high) return kept;
                     return self.formsAnew(peptide, base);
                 }
 
-                noinline fn formsAnew(self: *Self, peptide: *const Kept, base: u64) !*const Forms {
+                noinline fn formsAnew(self: *Self, peptide: *const Merged, base: u64) !*const Forms {
                     const space = self.space;
                     const leaves = try self.leavesOf(peptide);
                     var found: Forms = .{ .signature = peptide.signature, .low = base, .high = base };
@@ -4545,12 +4554,12 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return kept;
                 }
 
-                fn leavesOf(self: *Self, peptide: *const Kept) ![]const Leaf {
+                fn leavesOf(self: *Self, peptide: *const Merged) ![]const Leaf {
                     const range = self.learned.get(peptide.signature) orelse try self.learn(peptide);
                     return self.leaves.items[range[0]..][0..range[1]];
                 }
 
-                noinline fn learn(self: *Self, peptide: *const Kept) ![2]u32 {
+                noinline fn learn(self: *Self, peptide: *const Merged) ![2]u32 {
                     const allocator = self.space.allocator;
                     if (self.leaves.items.len >= MAX_LEARNED) {
                         self.leaves.clearRetainingCapacity();
@@ -4573,7 +4582,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return range;
                 }
 
-                fn placeForms(self: *Self, peptide: *const Kept) !void {
+                fn placeForms(self: *Self, peptide: *const Merged) !void {
                     const allocator = self.space.allocator;
                     var residues: [LONGEST]u8 = undefined;
                     spell(self.stream, self.places[peptide.from], residues[0..peptide.len]);
@@ -4607,7 +4616,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     }
                 }
 
-                fn sortMasses(items: []Lettered, room_for: []Lettered) void {
+                fn sortMasses(items: []Lettered, spare_room: []Lettered) void {
                     if (items.len <= 16) return insertBy("rest", items);
                     var low = items[0].rest;
                     var high = low;
@@ -4618,8 +4627,8 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     if (low == high) return;
                     const digit_bits: u6 = if (items.len > 1024) 11 else 8;
                     const down: u5 = @intCast((32 - @clz(high - low)) -| digit_bits);
-                    var room: [1 << 11]u32 = undefined;
-                    const heads = room[0 .. @as(usize, 1) << @intCast(digit_bits)];
+                    var counts: [1 << 11]u32 = undefined;
+                    const heads = counts[0 .. @as(usize, 1) << @intCast(digit_bits)];
                     clearHeads(heads);
                     for (items) |*item| heads[(item.rest - low) >> down] += 1;
                     var sum: u32 = 0;
@@ -4628,7 +4637,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                         head.* = sum;
                         sum += here;
                     }
-                    const spare = room_for[0..items.len];
+                    const spare = spare_room[0..items.len];
                     for (items) |*item| {
                         const head = &heads[(item.rest - low) >> down];
                         spare[head.*] = item.*;
@@ -4639,7 +4648,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     var from: usize = 0;
                     for (heads) |to| {
                         const part = items[from..to];
-                        if (part.len > 64) sortMasses(part, room_for) else insertBy("rest", part);
+                        if (part.len > 64) sortMasses(part, spare_room) else insertBy("rest", part);
                         from = to;
                     }
                 }
@@ -5075,6 +5084,8 @@ const ColumnName = enum { identifiers, identifier_ends, record_inputs, ordinals,
 const RECORD_ROLE: u8 = 3;
 const RECORD_INITIATOR: u8 = 0x80;
 
+const RowFlags = packed struct(u8) { ends: u4, collision: bool, repeated: bool, starts_protein: bool, ends_protein: bool };
+
 const SiteColumns = struct {
     count: u8 = 0,
     column_of: [mods.MAX_DECLARATIONS]u8 = @splat(0),
@@ -5303,7 +5314,13 @@ pub const FileWriter = struct {
             }
             self.repeats += 1;
         }
-        const flags: u8 = (found.ends & 0x0f) | @as(u8, @intFromBool(found.collision)) << 4 | @as(u8, @intFromBool(repeated)) << 5 | held.outer << 6;
+        const flags = RowFlags{
+            .ends = @truncate(found.ends),
+            .collision = found.collision,
+            .repeated = repeated,
+            .starts_protein = held.outer & 1 != 0,
+            .ends_protein = held.outer & 2 != 0,
+        };
         var group_slots: ?u64 = null;
         if (found.side == .target) {
             const sink = FormSink{ .writer = self, .residues = found.residues.len };
@@ -5322,7 +5339,7 @@ pub const FileWriter = struct {
         const start = self.startOf(first.record) + first.start;
         const rows = self.columns.getPtr(.rows);
         const low = start & std.math.maxInt(u32);
-        const fixed = low | @as(u64, @as(u16, @intCast(found.residues.len))) << 32 | @as(u64, flags) << 48 | @as(u64, held.sources) << 56;
+        const fixed = low | @as(u64, @as(u16, @intCast(found.residues.len))) << 32 | @as(u64, @as(u8, @bitCast(flags))) << 48 | @as(u64, held.sources) << 56;
         if (self.sites.inLanes(found.residues.len)) {
             const counts = if (group_slots) |slots| self.sites.groupSum(&self.letter_spread.groups, slots) else self.sites.laneSum(found.residues);
             try rows.words(fixed, counts, 8 + self.sites.count);
@@ -6081,30 +6098,34 @@ fn FileLayout(comptime wide_rows: bool) type {
                 return self.row_count;
             }
 
-            inline fn recordOf(self: *const Reader, index: usize) *const [ROW_FIXED]u8 {
+            inline fn rowBytes(self: *const Reader, index: usize) *const [ROW_FIXED]u8 {
                 return self.row_bytes[index * self.row_width ..][0..ROW_FIXED];
             }
 
             inline fn massOffset(self: *const Reader, index: usize) u32 {
-                return std.mem.readInt(u32, self.recordOf(index)[0..4], .little);
+                return std.mem.readInt(u32, self.rowBytes(index)[0..4], .little);
             }
 
             pub inline fn rowStart(self: *const Reader, index: usize) Index {
-                const low = std.mem.readInt(u32, self.recordOf(index)[4..8], .little);
+                const low = std.mem.readInt(u32, self.rowBytes(index)[4..8], .little);
                 if (!wide_rows) return low;
                 return @as(u64, std.mem.readInt(u32, self.row_bytes[(index + 1) * self.row_width - 4 ..][0..4], .little)) << 32 | low;
             }
 
             pub inline fn rowLength(self: *const Reader, index: usize) u16 {
-                return std.mem.readInt(u16, self.recordOf(index)[8..10], .little);
+                return std.mem.readInt(u16, self.rowBytes(index)[8..10], .little);
             }
 
             pub inline fn rowFlags(self: *const Reader, index: usize) u8 {
-                return self.recordOf(index)[10];
+                return self.rowBytes(index)[10];
+            }
+
+            inline fn flagsOf(self: *const Reader, index: usize) RowFlags {
+                return @bitCast(self.rowFlags(index));
             }
 
             pub inline fn rowSources(self: *const Reader, index: usize) u8 {
-                return self.recordOf(index)[11];
+                return self.rowBytes(index)[11];
             }
 
             inline fn prefetchResidues(self: *const Reader, index: usize) void {
@@ -6243,7 +6264,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                 const index_width = @sizeOf(Index);
                 for (0..self.repeat_rows.len) |at| {
                     const repeat_row = self.repeat_rows[at];
-                    if (repeat_row >= self.row_count or self.rowFlags(@intCast(repeat_row)) & 0x20 == 0) return self.failAt(.repeat_rows, at * index_width);
+                    if (repeat_row >= self.row_count or !self.flagsOf(@intCast(repeat_row)).repeated) return self.failAt(.repeat_rows, at * index_width);
                     if (at > 0 and repeat_row < self.repeat_rows[at - 1]) return self.failAt(.repeat_rows, at * index_width);
                 }
                 for (0..self.repeat_rows.len) |at| {
@@ -6267,14 +6288,14 @@ fn FileLayout(comptime wide_rows: bool) type {
             inline fn rowIn(self: *Reader, index: usize, bucket: usize, comptime checked: bool, comptime with_missed: bool) error{BadSpaceFile}!FileRow {
                 std.debug.assert(index < self.row_count);
                 const start = self.rowStart(index);
-                const fields = self.recordOf(index)[8..12];
+                const fields = self.rowBytes(index)[8..12];
                 const length = std.mem.readInt(u16, fields[0..2], .little);
-                const flags = fields[2];
+                const flags: RowFlags = @bitCast(fields[2]);
                 const sources = fields[3];
                 const at = index * self.row_width;
                 if (checked) {
                     try self.checkSpan(at, start, length);
-                    if (flags & 0x0f == 0) return self.failAt(.rows, at + 10);
+                    if (flags.ends == 0) return self.failAt(.rows, at + 10);
                     if (sources & 0xf0 != 0 or sources == 0) return self.failAt(.rows, at + 11);
                     try self.letters(start, length);
                 }
@@ -6284,11 +6305,11 @@ fn FileLayout(comptime wide_rows: bool) type {
                     .residues = self.residues[start..][0..length],
                     .mass = self.massIn(index, bucket),
                     .start = start,
-                    .ends = flags & 0x0f,
-                    .collision = flags & 0x10 != 0,
-                    .repeated = flags & 0x20 != 0,
-                    .starts_protein = flags & 0x40 != 0,
-                    .ends_protein = flags & 0x80 != 0,
+                    .ends = flags.ends,
+                    .collision = flags.collision,
+                    .repeated = flags.repeated,
+                    .starts_protein = flags.starts_protein,
+                    .ends_protein = flags.ends_protein,
                     .sources = roles,
                     .missed = if (with_missed) self.missed[index] else 0,
                     .sites = self.row_bytes[at + ROW_FIXED ..][0..self.site_columns.count],
@@ -6318,11 +6339,11 @@ fn FileLayout(comptime wide_rows: bool) type {
                 std.debug.assert(index < self.row_count);
                 const start = self.rowStart(index);
                 const length = self.rowLength(index);
-                const flags = self.rowFlags(index);
+                const flags = self.flagsOf(index);
                 const at = index * self.row_width;
                 try self.checkSpan(at, start, length);
-                if (flags & 0x0f == 0) return self.failAt(.rows, at + 10);
-                return self.occurrencesOf(index, start, length, flags & 0x20 != 0);
+                if (flags.ends == 0) return self.failAt(.rows, at + 10);
+                return self.occurrencesOf(index, start, length, flags.repeated);
             }
 
             fn occurrencesOf(self: *Reader, index: usize, start: Index, length: u32, repeated: bool) error{BadSpaceFile}!OccurrenceList {
@@ -6842,7 +6863,7 @@ fn FileLayout(comptime wide_rows: bool) type {
             result.side = .decoy;
             result.residues = buffer.items;
             result.placement = mirror(target.placement, @intCast(target.residues.len), space.kept);
-            result.collision = entries.reader.rowFlags(target.row) & 0x10 != 0;
+            result.collision = entries.reader.flagsOf(target.row).collision;
             return result;
         }
 
@@ -7524,11 +7545,11 @@ test "[property] - [packed peptides]: letters, order, folding, and decoys agree 
             try std.testing.expectEqualStrings(plain, made[0..len]);
             var offset: usize = 0;
             while (offset < len + Letters.LETTERS) : (offset += Letters.LETTERS) {
-                try std.testing.expectEqualStrings(plain[@min(offset, len)..@min(offset + Letters.LETTERS, len)], spell(Letters.block(&stream, place, len, offset), &text));
+                try std.testing.expectEqualStrings(plain[@min(offset, len)..@min(offset + Letters.LETTERS, len)], spell(Letters.lettersFrom(&stream, place, len, offset), &text));
             }
             for (std.enums.values(decoy.Kept)) |kept| {
                 decoy.peptideDecoy(made[0..len], plain, kept);
-                try std.testing.expectEqualStrings(made[0..Letters.LETTERS], spell(Letters.longDecoyOf(&stream, place, len, kept), &text));
+                try std.testing.expectEqualStrings(made[0..Letters.LETTERS], spell(Letters.longDecoyStart(&stream, place, len, kept), &text));
             }
         };
     }

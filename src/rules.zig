@@ -163,6 +163,7 @@ pub fn catalogIds() []const []const u8 {
 }
 
 pub const MAX_BYTES: usize = 1 << 20;
+pub const MAX_LISTED_RESIDUES = 26;
 
 pub const Source = union(enum) {
     profile: []const u8,
@@ -234,7 +235,7 @@ const CATALOG_IDS = ids: {
 };
 
 fn validateResidues(bytes: []const u8) error{ RuleTooLong, InvalidRuleResidue }!void {
-    if (bytes.len > 26) return error.RuleTooLong;
+    if (bytes.len > MAX_LISTED_RESIDUES) return error.RuleTooLong;
     for (bytes) |byte| {
         if (byte < 'A' or byte > 'Z') return error.InvalidRuleResidue;
     }
