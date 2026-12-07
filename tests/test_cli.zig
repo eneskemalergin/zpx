@@ -298,6 +298,7 @@ test "[cli] - [errors]: a failed output write names the cause its writer kept" {
 }
 
 test "[cli] - [options]: the digest, space, and mods options given here reach the library as the requests they name" {
+    var failure: Failure = .{};
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const trypsin = try zpx.rules.resolve("trypsin");
@@ -305,7 +306,7 @@ test "[cli] - [options]: the digest, space, and mods options given here reach th
     var digested: std.Io.Writer.Allocating = .init(allocator);
     defer digested.deinit();
     var digest_args = cli.Args.init(&.{ "tests/data/digest.fa", "--digest", "trypsin", "--specificity", "semi", "--missed", "1", "--length", "2:5", "--initiator-met", "--mass", "100:2000" });
-    _ = try digest_command.run(allocator, io, &digest_args, &digested.writer, null);
+    _ = try digest_command.run(allocator, io, &digest_args, &digested.writer, &failure);
     const set = try zpx.definition.init(.{
         .rule = trypsin,
         .specificity = .semi,
@@ -316,7 +317,7 @@ test "[cli] - [options]: the digest, space, and mods options given here reach th
     }, null);
     var expected_digest: std.Io.Writer.Allocating = .init(allocator);
     defer expected_digest.deinit();
-    var failure: Failure = .{};
+    failure = .{};
     _ = try zpx.digest.run(allocator, io, .{ .input = "tests/data/digest.fa", .definition = &set, .format = .tsv }, &expected_digest.writer, &failure);
     try std.testing.expectEqualStrings(expected_digest.written(), digested.written());
 
@@ -327,7 +328,7 @@ test "[cli] - [options]: the digest, space, and mods options given here reach th
     var spaced: std.Io.Writer.Allocating = .init(allocator);
     defer spaced.deinit();
     var space_args = cli.Args.init(&.{ "tests/data/digest.fa", "--digest", "trypsin", "--contaminants", "tests/data/decoy.fa", "--decoys", "none", "--identity", "exact", "--format", "count" });
-    try space_command.run(allocator, io, &space_args, parent, &spaced.writer, null);
+    try space_command.run(allocator, io, &space_args, parent, &spaced.writer, &failure);
     const plain = try zpx.definition.init(.{ .rule = trypsin }, null);
     const inputs = try zpx.streams.Inputs.init(&.{ .{ .path = "tests/data/digest.fa", .role = .target }, .{ .path = "tests/data/decoy.fa", .role = .contaminant } });
     var scratch = zpx.spill.Scratch.init(allocator, io, .memory);
@@ -340,7 +341,7 @@ test "[cli] - [options]: the digest, space, and mods options given here reach th
     var listed: std.Io.Writer.Allocating = .init(allocator);
     defer listed.deinit();
     var list_args = cli.Args.init(&.{"--list"});
-    try mods_command.run(allocator, io, &list_args, &listed.writer, null);
+    try mods_command.run(allocator, io, &list_args, &listed.writer, &failure);
     var expected_list: std.Io.Writer.Allocating = .init(allocator);
     defer expected_list.deinit();
     try zpx.mods.writeTable(&expected_list.writer);
@@ -349,7 +350,7 @@ test "[cli] - [options]: the digest, space, and mods options given here reach th
     var matched: std.Io.Writer.Allocating = .init(allocator);
     defer matched.deinit();
     var mass_args = cli.Args.init(&.{ "--mass", "15.994915", "--tolerance", "0.01", "--combinations", "2" });
-    try mods_command.run(allocator, io, &mass_args, &matched.writer, null);
+    try mods_command.run(allocator, io, &mass_args, &matched.writer, &failure);
     var expected_matches: std.Io.Writer.Allocating = .init(allocator);
     defer expected_matches.deinit();
     try zpx.mods.writeMatches(allocator, &expected_matches.writer, 15_994_915_000, 10_000_000, true);
@@ -371,19 +372,21 @@ test "[unit] - [arguments]: an option and its value are found by the grammar, in
 }
 
 fn runRuleFileCommand(allocator: std.mem.Allocator, input_path: []const u8, rule_path: []const u8, format: []const u8) !void {
+    var failure: Failure = .{};
     const explain = std.mem.eql(u8, format, "explain");
     var args = cli.Args.init(if (explain) &.{ "--explain", "--rule-file", rule_path } else &.{ input_path, "--rule-file", rule_path, "--format", format });
     var output_buffer: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output_buffer);
     if (explain) {
-        try rules_command.run(allocator, std.testing.io, &args, &writer, null);
+        try rules_command.run(allocator, std.testing.io, &args, &writer, &failure);
     } else {
-        _ = try digest_command.run(allocator, std.testing.io, &args, &writer, null);
+        _ = try digest_command.run(allocator, std.testing.io, &args, &writer, &failure);
     }
     try std.testing.expect(writer.buffered().len != 0);
 }
 
 test "[integration] - [custom rule file]: a command run through a rule file passes allocation failures on, frees its state, and counts a pockets rule's sites" {
+    var failure: Failure = .{};
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">protein\nAKPAKAA\n>empty\n>second\nMRKP\n" });
@@ -412,7 +415,7 @@ test "[integration] - [custom rule file]: a command run through a rule file pass
     var pockets_args = cli.Args.init(&.{ pockets_input, "--rule-file", pockets_rule, "--format", "count" });
     var counts_buffer: [256]u8 = undefined;
     var counts = std.Io.Writer.fixed(&counts_buffer);
-    _ = try digest_command.run(std.testing.allocator, std.testing.io, &pockets_args, &counts, null);
+    _ = try digest_command.run(std.testing.allocator, std.testing.io, &pockets_args, &counts, &failure);
     try std.testing.expectEqualStrings("records=1\tresidues=5\tsites=2\toccurrences=3\n", counts.buffered());
 }
 

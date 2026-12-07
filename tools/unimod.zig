@@ -160,7 +160,7 @@ pub fn main(init: std.process.Init) !void {
         if (spaced) try out.writeAll(" ");
         for (record.atoms, 0..) |atom, index| {
             if (index > 0) try out.writeAll(", ");
-            try out.print(".{{ .element = {f}, .count = {d} }}", .{ enumLiteral(atom.element), atom.count });
+            try out.print(".{{ .element = .{f}, .count = {d} }}", .{ std.zig.fmtId(@tagName(atom.element)), atom.count });
         }
         try out.writeAll(if (spaced) " }, &.{" else "}, &.{");
         const sites_spaced = record.sites.len > 1;
@@ -183,7 +183,7 @@ pub fn main(init: std.process.Init) !void {
     );
     for (std.enums.values(mass.Element)) |element| {
         const text = unimod_masses.get(element) orelse continue;
-        try out.print("    .{{ {f}, \"{s}\" }},\n", .{ enumLiteral(element), text });
+        try out.print("    .{{ .{f}, \"{s}\" }},\n", .{ std.zig.fmtId(@tagName(element)), text });
     }
     try out.writeAll("};\n");
     try out.flush();
@@ -192,23 +192,6 @@ pub fn main(init: std.process.Init) !void {
 fn fail(accession: u16, reason: []const u8) error{InvalidRecord} {
     std.debug.print("record {d}: {s}\n", .{ accession, reason });
     return error.InvalidRecord;
-}
-
-const EnumLiteral = struct {
-    element: mass.Element,
-
-    pub fn format(self: EnumLiteral, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const name = @tagName(self.element);
-        if (std.ascii.isDigit(name[0])) {
-            try writer.print(".@\"{s}\"", .{name});
-        } else {
-            try writer.print(".{s}", .{name});
-        }
-    }
-};
-
-fn enumLiteral(element: mass.Element) EnumLiteral {
-    return .{ .element = element };
 }
 
 const Tags = struct {

@@ -993,11 +993,6 @@ fn matchingTag(tag: []const u8, identifier: []const u8) ?[]const u8 {
     return null;
 }
 
-const TaggedRecord = struct {
-    record: u32 = 0,
-    tag: []const u8 = "",
-};
-
 const Sink = struct {
     writer: *std.Io.Writer,
     counts: *Counts,
@@ -1015,7 +1010,7 @@ fn writeReader(
     role: fasta.Role,
     pass: Pass,
     output: Sink,
-    failed: ?*TaggedRecord,
+    failure: *Failure,
 ) !void {
     std.debug.assert(role != .decoy);
     const options = decoyer.options;
@@ -1027,7 +1022,7 @@ fn writeReader(
         if (counting) try counts.add(role, .read, record.sequence.len);
         if (matchingTag(options.tag, record.identifier)) |found| {
             if (options.tagged == .fail) {
-                if (failed) |slot| slot.* = .{ .record = record.number, .tag = found };
+                failure.* = .{ .record = record.number, .identifier = .init(record.identifier), .value = found };
                 return error.TaggedInput;
             }
             if (counting) {
@@ -1160,9 +1155,8 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, outputs: O
             if (input.role == .decoy) continue;
             var opened = try streams.open(allocator, io, job_inputs, index, .strict, spooled, failure);
             defer opened.deinit();
-            var failed: TaggedRecord = .{};
-            writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, &failed) catch |err| {
-                if (err == error.TaggedInput) failure.* = .{ .path = input.path, .record = failed.record, .identifier = .init(opened.reader.identifier()), .value = failed.tag };
+            writeReader(&decoyer, if (entrapper) |*generator| generator else null, &opened.reader, input.role, pass, output, failure) catch |err| {
+                if (err == error.TaggedInput) failure.path = input.path;
                 if (opened.failure()) |found| failure.* = found;
                 return err;
             };
@@ -1744,6 +1738,7 @@ test "[edge] - [decoy job]: an entrapment generator under settings without entra
     var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     var counts: Counts = .{};
-    try writeReader(&decoyer, &entrapper, &reader, .target, .interleaved, .{ .writer = &writer, .counts = &counts }, null);
+    var failure: Failure = .{};
+    try writeReader(&decoyer, &entrapper, &reader, .target, .interleaved, .{ .writer = &writer, .counts = &counts }, &failure);
     try std.testing.expectEqualStrings(">P1\nMAARKAAGGLLIIKR\n>rev_P1\nRKIILLGGAAKRAAM\n", writer.buffered());
 }

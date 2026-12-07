@@ -716,11 +716,8 @@ pub const digest_command = struct {
         io: std.Io,
         args: *cli.Args,
         writer: *std.Io.Writer,
-        failure_out: ?*Failure,
+        failure: *Failure,
     ) !digest.Summary {
-        var unused: Failure = .{};
-        const failure = failure_out orelse &unused;
-        failure.* = .{};
         var owned_definition: ?definition.Definition = null;
         defer if (owned_definition) |*parsed| parsed.deinit();
 
@@ -803,11 +800,8 @@ pub const rules_command = struct {
         io: std.Io,
         args: *cli.Args,
         writer: *std.Io.Writer,
-        failure_out: ?*Failure,
+        failure: *Failure,
     ) !void {
-        var unused: Failure = .{};
-        const failure = failure_out orelse &unused;
-        failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
         const request = args.next() orelse return error.MissingRulesMode;
         if (std.mem.eql(u8, request, "--list")) {
@@ -907,11 +901,8 @@ pub const decoy_command = struct {
         args: *cli.Args,
         scratch_parent: []const u8,
         writer: *std.Io.Writer,
-        failure_out: ?*Failure,
+        failure: *Failure,
     ) !void {
-        var unused: Failure = .{};
-        const failure = failure_out orelse &unused;
-        failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
 
         var owned_rule: ?rules.OwnedRule = null;
@@ -1120,11 +1111,8 @@ pub const check_command = struct {
         args: *cli.Args,
         scratch_parent: []const u8,
         writer: *std.Io.Writer,
-        failure_out: ?*Failure,
+        failure: *Failure,
     ) !bool {
-        var unused: Failure = .{};
-        const failure = failure_out orelse &unused;
-        failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return true;
 
         var arguments: Arguments = .{};
@@ -1197,11 +1185,8 @@ pub const mods_command = struct {
         _: std.Io,
         args: *cli.Args,
         writer: *std.Io.Writer,
-        failure_out: ?*Failure,
+        failure: *Failure,
     ) !void {
-        var unused: Failure = .{};
-        const failure = failure_out orelse &unused;
-        failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
         var arguments: Arguments = .{};
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
@@ -1282,11 +1267,8 @@ pub const space_command = struct {
         args: *cli.Args,
         scratch_parent: []const u8,
         writer: *std.Io.Writer,
-        failure_out: ?*Failure,
+        failure: *Failure,
     ) !void {
-        var unused: Failure = .{};
-        const failure = failure_out orelse &unused;
-        failure.* = .{};
         if (try args.help(writer, HELP_TEXT)) return;
 
         var owned_definition: ?definition.Definition = null;

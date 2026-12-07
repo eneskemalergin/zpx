@@ -294,7 +294,7 @@ pub const SiteFinder = struct {
             .after_k => findSitesAfterLetters("K", sequence, out),
             .after_kr => findSitesAfterLetters("KR", sequence, out),
             .residue_sets => |sets| findSitesSimdSets(self.rule.pockets, sets.cut, sets.restrict, sequence, out),
-            .residue => findSitesResidueGeneric(self.rule.pockets, sequence, out, 0, 0),
+            .residue => scanResidueSets(self.rule.pockets, sequence, out, 0, 0),
             .context_vector => |*vector| findSitesVectorContext(self.rule.context, vector, sequence, out),
             .context_anchored => |anchor| findSitesAnchoredContext(self.rule.context, anchor, sequence, out),
             .context => findSitesGenericContext(self.rule.context, sequence, out, 1, 0),
@@ -621,10 +621,6 @@ fn patternMatches(pattern: Pattern, sequence: []const u8, bond: usize) bool {
     return true;
 }
 
-fn findSitesResidueGeneric(rule: PocketRule, sequence: []const u8, out: []usize, from: usize, count: usize) usize {
-    return scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence, out, from, count);
-}
-
 const ResidueList = struct {
     const capacity = 10;
 
@@ -686,12 +682,14 @@ fn findSitesSimdSets(rule: PocketRule, cut: ResidueList, restrict: ResidueList, 
             }
         },
     }
-    return findSitesResidueGeneric(rule, sequence, out, pos, count);
+    return scanResidueSets(rule, sequence, out, pos, count);
 }
 
-fn scanResidueSets(direction: Direction, cut: fasta.Set, restrict: fasta.Set, sequence: []const u8, out: []usize, from: usize, already: usize) usize {
+fn scanResidueSets(rule: PocketRule, sequence: []const u8, out: []usize, from: usize, already: usize) usize {
+    const cut = rule.cut;
+    const restrict = rule.restrict;
     var count = already;
-    switch (direction) {
+    switch (rule.direction) {
         .after => {
             var index = from;
             while (index < sequence.len) : (index += 1) {
@@ -1581,7 +1579,7 @@ test "[property] - [residue kernel]: chunked set scans match the scalar scan" {
             .cut = fasta.Set.init(cut_bytes[0..cut_len]),
             .restrict = fasta.Set.init(restrict_bytes[0..restrict_len]),
         };
-        const want = scanResidueSets(rule.direction, rule.cut, rule.restrict, sequence[0..len], &expected, 0, 0);
+        const want = scanResidueSets(rule, sequence[0..len], &expected, 0, 0);
         const got = findSites(.{ .pockets = rule }, sequence[0..len], &actual);
         try std.testing.expectEqualSlices(usize, expected[0..want], actual[0..got]);
     }

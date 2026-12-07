@@ -1150,7 +1150,8 @@ test "[cli] - [decoy]: --report and --overlap write the library's records and re
     var records: std.Io.Writer.Allocating = .init(allocator);
     defer records.deinit();
     var cursor = cli.Args.init(&.{ FIXTURE_PATH, "--method", "shuffle", "--seed", "7", "--report", report_path, "--overlap", overlap_path });
-    try decoy_command.run(allocator, io, &cursor, dir, &records.writer, null);
+    var failure: Failure = .{};
+    try decoy_command.run(allocator, io, &cursor, dir, &records.writer, &failure);
     const report = try directory.dir.readFileAlloc(io, "report.json", allocator, .limited(1 << 20));
     defer allocator.free(report);
 
@@ -1165,7 +1166,7 @@ test "[cli] - [decoy]: --report and --overlap write the library's records and re
     defer expected_records.deinit();
     var expected_report: std.Io.Writer.Allocating = .init(allocator);
     defer expected_report.deinit();
-    var failure: Failure = .{};
+    failure = .{};
     _ = try decoy.run(allocator, io, .{
         .inputs = &inputs,
         .settings = .{ .method = .{ .shuffle = .{ .seed = 7 } } },

@@ -2492,6 +2492,7 @@ test "[failure] - [search space]: refuses definitions it cannot build and inputs
 }
 
 fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
+    var failure: Failure = .{};
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
     var cursor = cli.Args.init(args);
@@ -2499,7 +2500,7 @@ fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u
     defer directory.cleanup();
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(parent);
-    try space_command.run(allocator, std.testing.io, &cursor, parent, &output.writer, null);
+    try space_command.run(allocator, std.testing.io, &cursor, parent, &output.writer, &failure);
     return output.toOwnedSlice();
 }
 
@@ -2873,7 +2874,7 @@ test "[integration] - [space job]: two target inputs give the entries of their c
     try std.testing.expect(rows > 2 and second_input > 0);
 }
 
-fn runSpaceCommand(allocator: std.mem.Allocator, args: []const []const u8, failure: ?*Failure) !void {
+fn runSpaceCommand(allocator: std.mem.Allocator, args: []const []const u8, failure: *Failure) !void {
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
     var cursor = cli.Args.init(args);

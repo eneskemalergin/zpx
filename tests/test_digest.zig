@@ -896,7 +896,8 @@ test "[integration] - [digest]: a definition file reproduces the rows of the equ
     var args = cli.Args.init(&.{ "tests/data/digest.fa", "--definition", definition_path });
     var command_buffer: [4096]u8 = undefined;
     var command_writer = std.Io.Writer.fixed(&command_buffer);
-    _ = try digest_command.run(std.testing.allocator, std.testing.io, &args, &command_writer, null);
+    var failure: Failure = .{};
+    _ = try digest_command.run(std.testing.allocator, std.testing.io, &args, &command_writer, &failure);
     try std.testing.expectEqualStrings(@embedFile("golden/digest/semi.tsv"), rowsOf(command_writer.buffered()));
     try std.testing.expect(std.mem.startsWith(u8, command_writer.buffered(), "#{\"schema\":\"zpx.definition.v3\",\"rule\":{\"schema\":\"zpx.rule.v1\",\"name\":\"after-k\",\"kind\":\"pockets\","));
 
@@ -904,7 +905,7 @@ test "[integration] - [digest]: a definition file reproduces the rows of the equ
     defer set.deinit();
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var failure: Failure = .{};
+    failure = .{};
     _ = try digest.run(std.testing.allocator, std.testing.io, .{ .input = "tests/data/digest.fa", .definition = &set }, &writer, &failure);
     try std.testing.expectEqualStrings(command_writer.buffered(), writer.buffered());
 }
@@ -2032,6 +2033,7 @@ test "[edge] - [definition file]: accepts a document up to the byte limit and re
     }
 }
 test "[failure] - [mass window]: rejects malformed mass and modification options" {
+    var failure: Failure = .{};
     const cases = [_]struct { args: []const []const u8, err: anyerror }{
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C" }, .err = error.FixedModsWithoutMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--fixed", "[Acetyl]@N-term", "--mass", "1:" }, .err = error.ModificationsNeedForms },
@@ -2057,16 +2059,17 @@ test "[failure] - [mass window]: rejects malformed mass and modification options
         var args = cli.Args.init(case.args);
         var buffer: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try std.testing.expectError(case.err, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
+        try std.testing.expectError(case.err, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &failure));
         try std.testing.expectEqualStrings("", writer.buffered());
     }
     var args = cli.Args.init(&.{ "--explain", "--digest", "trypsin", "--mass", "1:" });
     var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try std.testing.expectError(error.SettingsWithExplain, rules_command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
+    try std.testing.expectError(error.SettingsWithExplain, rules_command.run(std.testing.allocator, std.testing.io, &args, &writer, &failure));
     try std.testing.expectEqualStrings("", writer.buffered());
 }
 test "[failure] - [digest]: a definition file given with a rule or a setting option is refused, and writes nothing" {
+    var failure: Failure = .{};
     const definition_path = "tests/data/digest-definition.json";
     const conflicts = [_][]const []const u8{
         &.{ "tests/data/digest.fa", "--definition", definition_path, "--digest", "trypsin" },
@@ -2085,12 +2088,12 @@ test "[failure] - [digest]: a definition file given with a rule or a setting opt
     for (conflicts) |conflict| {
         var conflict_args = cli.Args.init(conflict);
         var conflict_writer = std.Io.Writer.fixed(&buffer);
-        try std.testing.expectError(error.ConflictingDefinition, digest_command.run(std.testing.allocator, std.testing.io, &conflict_args, &conflict_writer, null));
+        try std.testing.expectError(error.ConflictingDefinition, digest_command.run(std.testing.allocator, std.testing.io, &conflict_args, &conflict_writer, &failure));
         try std.testing.expectEqualStrings("", conflict_writer.buffered());
     }
     var space_output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer space_output.deinit();
     var space_args = cli.Args.init(&.{ "tests/data/digest.fa", "--definition", definition_path, "--missed", "1" });
-    try std.testing.expectError(error.ConflictingDefinition, space_command.run(std.testing.allocator, std.testing.io, &space_args, "/nonexistent/zpx-scratch-parent", &space_output.writer, null));
+    try std.testing.expectError(error.ConflictingDefinition, space_command.run(std.testing.allocator, std.testing.io, &space_args, "/nonexistent/zpx-scratch-parent", &space_output.writer, &failure));
     try std.testing.expectEqualStrings("", space_output.written());
 }

@@ -754,10 +754,11 @@ test "[integration] - [custom rule file]: owns its label and contexts after inpu
 }
 
 test "[integration] - [rules command]: an explanation writes every setting once, with modifications, strict sites, and a plain definition's values" {
+    var failure: Failure = .{};
     var args = cli.Args.init(&.{ "--explain", "--definition", "tests/data/digest-definition-strict.json" });
     var command_buffer: [4096]u8 = undefined;
     var command_writer = std.Io.Writer.fixed(&command_buffer);
-    try rules_command.run(std.testing.allocator, std.testing.io, &args, &command_writer, null);
+    try rules_command.run(std.testing.allocator, std.testing.io, &args, &command_writer, &failure);
 
     var set = try definition.parse(std.testing.allocator, @embedFile("data/digest-definition-strict.json"), null);
     defer set.deinit();
@@ -773,7 +774,7 @@ test "[integration] - [rules command]: an explanation writes every setting once,
     var plain_args = cli.Args.init(&.{ "--explain", "--definition", "tests/data/digest-definition.json" });
     var plain_buffer: [8192]u8 = undefined;
     var plain_writer = std.Io.Writer.fixed(&plain_buffer);
-    try rules_command.run(std.testing.allocator, std.testing.io, &plain_args, &plain_writer, null);
+    try rules_command.run(std.testing.allocator, std.testing.io, &plain_args, &plain_writer, &failure);
     try std.testing.expect(std.mem.startsWith(u8, plain_writer.buffered(), "profile: trypsin\n"));
     try std.testing.expect(std.mem.endsWith(u8, plain_writer.buffered(), "settings:\n  specificity: semi\n  missed: 2\n  length: 7:50\n  initiator_met: true\n  ambiguity: skip\n"));
 }
@@ -1999,6 +2000,7 @@ test "[cli] - [rule comparison]: rejects incomplete and unknown requests with us
     }
 }
 test "[edge] - [custom rule file]: accepts a document up to the byte limit and refuses one that is empty or longer" {
+    var failure: Failure = .{};
     const document =
         \\{"schema":"zpx.rule.v1","name":"bounded","kind":"no_cleavage","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal"}
     ;
@@ -2024,10 +2026,10 @@ test "[edge] - [custom rule file]: accepts a document up to the byte limit and r
         var writer = std.Io.Writer.fixed(&buffer);
         if (length == 0 or length > limit) {
             const expected = if (length == 0) error.InvalidRuleFile else error.RuleFileTooLarge;
-            try std.testing.expectError(expected, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null));
+            try std.testing.expectError(expected, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &failure));
             try std.testing.expectEqualStrings("", writer.buffered());
         } else {
-            _ = try digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, null);
+            _ = try digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &failure);
             try std.testing.expectEqualStrings("records=1\tresidues=2\tsites=0\toccurrences=1\n", writer.buffered());
         }
     }

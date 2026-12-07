@@ -28,10 +28,11 @@ fn rowsOf(output: []const u8) []const u8 {
 }
 
 fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
+    var failure: Failure = .{};
     var output: std.Io.Writer.Allocating = .init(allocator);
     var cursor = cli.Args.init(args);
     errdefer output.deinit();
-    _ = try digest_command.run(allocator, std.testing.io, &cursor, &output.writer, null);
+    _ = try digest_command.run(allocator, std.testing.io, &cursor, &output.writer, &failure);
     return output.toOwnedSlice();
 }
 
@@ -1004,6 +1005,7 @@ test "[cli] - [mods]: explains a modification, and reports usage errors with sta
     }
 }
 test "[failure] - [mods command]: rejects missing, conflicting, and invalid requests" {
+    var failure: Failure = .{};
     const cases = [_]struct { args: []const []const u8, err: anyerror }{
         .{ .args = &.{}, .err = error.MissingMode },
         .{ .args = &.{ "--list", "--mass", "1" }, .err = error.ConflictingModes },
@@ -1022,6 +1024,6 @@ test "[failure] - [mods command]: rejects missing, conflicting, and invalid requ
         var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer output.deinit();
         var cursor = cli.Args.init(case.args);
-        try std.testing.expectError(case.err, mods_command.run(std.testing.allocator, std.testing.io, &cursor, &output.writer, null));
+        try std.testing.expectError(case.err, mods_command.run(std.testing.allocator, std.testing.io, &cursor, &output.writer, &failure));
     }
 }
