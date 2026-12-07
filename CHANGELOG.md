@@ -14,6 +14,9 @@ Two changes need action:
 ### Added
 
 - **Sets without an enzyme** (`--specificity none`): `zpx digest` and `zpx space` need no rule with it. The set records the profile `no-cleavage`, and its peptides are the same as with any rule.
+- **Peptides by input** (`zpx space --format count`, `--format mzpithos`): with two inputs or more, a line for each input and each role says how many distinct peptides it holds, and how many no other input or role holds. I and L count as one letter unless `--identity exact` is given.
+  - For entrapment, that is the number of peptides a target or a contaminant does not also hold.
+  - In the library, `space.Built.holdings` has the same counts, `FileReader.holdings` counts them from a space file, and `FileReader.peptideSources` gives the roles that hold one peptide.
 
 ### Changed
 

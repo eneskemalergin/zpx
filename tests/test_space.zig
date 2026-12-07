@@ -1362,6 +1362,8 @@ test "[property] - [space file]: the table and count line match the job's output
         try std.testing.expectEqualStrings(table, rendered.written());
         var line: std.Io.Writer.Allocating = .init(allocator);
         try reader.writeCountLine(&line.writer);
+        const job_inputs = try streams.Inputs.init(list.items);
+        if (try reader.holdings()) |holdings| try space.writeHoldings(&line.writer, &holdings, &job_inputs);
         try std.testing.expectEqualStrings(count, line.written());
 
         var entries = try space.FileEntries.init(allocator, io, &reader, .{ .start = 0, .end = reader.rowCount() });
@@ -2030,6 +2032,49 @@ test "[failure] - [space file]: verify finds what opening and use do not, naming
     }
 }
 
+test "[failure] - [space file]: counting by input refuses damaged records, inputs, and rows, naming the section" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none, .length = .{ .min = 3, .max = 6 } }, null);
+    const inputs = [_]Input{ .{ .role = .target, .text = ">a\nMKWVTFISLL\n>b\nPEPTIDEK\n" }, .{ .role = .entrapment, .text = ">c\nPEPTLDEK\n" } };
+    const good = try spaceFile(allocator, &settings, &inputs, null);
+    var diagnostic: zpx_mzpithos.Diagnostic = .{};
+    var whole = try space.FileReader.open(allocator, good, &diagnostic);
+    const held = (try whole.holdings()).?;
+    try std.testing.expectEqual(space.Holding{ .peptides = 18, .only = 0 }, held.inputs[1]);
+    const row = for (0..whole.rowCount()) |index| {
+        if (std.mem.eql(u8, try whole.rowResidues(index), "PEPTL")) break index;
+    } else unreachable;
+    try std.testing.expectEqual(@as(u8, 1 << @intFromEnum(InputRole.entrapment)), whole.rowSources(row));
+    try std.testing.expect((try whole.peptideSources(row)).contains(.target));
+    const width = whole.row_width;
+    const Case = struct { name: []const u8, at: usize, value: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "record.input", .at = 2 * 2, .value = &.{ 9, 0 } },
+        .{ .name = "record.input", .at = 0, .value = &.{ 1, 0 } },
+        .{ .name = "input.role", .at = 1, .value = &.{7} },
+        .{ .name = "peptide.row", .at = 8, .value = &.{ 0, 0 } },
+    };
+    for (cases) |case| {
+        const section = whole.frame.find(case.name).?;
+        const damaged = try withBytes(allocator, good, section, case.at, case.value);
+        var reader = try space.FileReader.open(allocator, damaged, &diagnostic);
+        defer reader.deinit();
+        if (case.name[0] == 'p') {
+            try std.testing.expectError(error.BadSpaceFile, reader.rowResidues(0));
+            continue;
+        }
+        try std.testing.expectError(error.BadSpaceFile, reader.holdings());
+        try std.testing.expect(reader.diagnostic.section != null);
+    }
+    const sourceless = try withBytes(allocator, good, whole.frame.find("peptide.row").?, width * row + 11, &.{0});
+    var reader = try space.FileReader.open(allocator, sourceless, &diagnostic);
+    defer reader.deinit();
+    try std.testing.expectError(error.BadSpaceFile, reader.peptideSources(row));
+    whole.deinit();
+}
+
 test "[failure] - [space file]: verify finds a mass offset past its bucket's width" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2168,7 +2213,7 @@ test "[fuzz] - [space file]: any bytes changed in a space file open, read, and v
         for (0..150) |_| try text.append(allocator, "ACDEFGHIKLMNPQRSTVWY"[prng.random().uintLessThan(usize, 20)]);
         try text.append(allocator, '\n');
     }
-    const inputs = [_]Input{.{ .role = .target, .text = text.items }};
+    const inputs = [_]Input{ .{ .role = .target, .text = text.items }, .{ .role = .entrapment, .text = text.items[0..std.mem.indexOf(u8, text.items, ">r1").?] } };
     fuzz_space_file = try spaceFile(allocator, &settings, &inputs, null);
     defer fuzz_space_file = null;
     try fuzz.run(fuzzSpaceFile, &.{
@@ -2215,10 +2260,12 @@ fn readSpaceFile(allocator: std.mem.Allocator, reader: *space.FileReader) !void 
         _ = reader.row(index) catch continue;
         _ = reader.rowResidues(index) catch continue;
         _ = reader.decoyResiduesAt(index, decoys) catch continue;
+        _ = reader.peptideSources(index) catch continue;
         var each = reader.occurrencesAt(index) catch continue;
         while (each.next() catch null) |_| {}
     }
     for (0..reader.record_roles.len) |index| _ = reader.record(index) catch continue;
+    _ = reader.holdings() catch null;
     const range = reader.massRange() orelse return;
     var candidates = space.FileCandidates.init(reader, range.low, range.high, decoys);
     while (candidates.next() catch null) |_| {}
@@ -2942,6 +2989,16 @@ test "[cli] - [space]: writes counts, and reports usage errors with status 2" {
     try std.testing.expectEqual(cli.Status.success, counts.exit_code);
     try std.testing.expectEqualStrings("records=3\tresidues=50\toccurrences=9\tskipped=0\tpeptidoforms=9\ttargets=7\tdecoys=7\tcollisions=3\n", counts.stdout);
     try std.testing.expectEqualStrings("", counts.stderr);
+    const by_input = try command.run(&.{ "space", "tests/data/space.fa", "--entrapment", "tests/data/digest.fa", "--entrapment", "tests/data/space.fa", "--specificity", "none", "--length", "3:4", "--format", "count" }, &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqualStrings(
+        "records=10\tresidues=119\toccurrences=193\tskipped=0\tpeptidoforms=193\ttargets=79\tdecoys=79\tcollisions=8\n" ++
+            "input=0\trole=target\tpeptides=52\tonly=0\tpath=tests/data/space.fa\n" ++
+            "input=1\trole=entrapment\tpeptides=16\tonly=16\tpath=tests/data/digest.fa\n" ++
+            "input=2\trole=entrapment\tpeptides=52\tonly=0\tpath=tests/data/space.fa\n" ++
+            "role=target\tpeptides=52\tonly=0\n" ++
+            "role=entrapment\tpeptides=68\tonly=16\n",
+        by_input.stdout,
+    );
 
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
         .{ .args = &.{ "space", "tests/data/space.fa", "--digest", "trypsin", "--identity", "loose" }, .message = "zpx: --identity loose: settings error: expected exact or il [settings.choice]\n" },

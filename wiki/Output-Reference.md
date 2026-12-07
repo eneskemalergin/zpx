@@ -260,7 +260,17 @@ skipped=0
 peptidoforms=5
 ```
 
-**`--format mzpithos`** writes one file to `--output`, and standard output gets the `--format count` line with the file's `identity=` added ([Search space](Search-Space#save-it-as-a-file)). It is an [mzPithos](https://github.com/Zenteomics/mzPithos) file, frame version 0, of kind `zpx.space`, version 3 (version 4 for a space past 4,294,967,295 residues or span occurrences, below): a 128-byte header, a table of sections, and the sections, each checked by its XXH3-64 hash; mzPithos's own `mzpithos info` and `mzpithos verify` read it. The twenty-one sections, in file order, hold little-endian integers, masses in nanodaltons:
+With two inputs or more, `count` writes a line for each input after the first line, and then one for each role ([Search space](Search-Space#what-each-input-holds)). `plan` does not, since it builds nothing.
+
+| Field      | Value                                                                | Input lines | Role lines |
+| ---------- | -------------------------------------------------------------------- | ----------- | ---------- |
+| `input`    | the input's number, from 0 in reading order, as in the table         | yes         | no         |
+| `role`     | `target`, `contaminant`, `entrapment`, or `decoy`                    | yes         | yes        |
+| `peptides` | distinct peptides it holds                                           | yes         | yes        |
+| `only`     | those held by no other input, or no other role                       | yes         | yes        |
+| `path`     | the input as given, quoted when it holds a space or a control byte   | yes         | no         |
+
+**`--format mzpithos`** writes one file to `--output`, and standard output gets the `--format count` line with the file's `identity=` added, and the lines by input and role ([Search space](Search-Space#save-it-as-a-file)). It is an [mzPithos](https://github.com/Zenteomics/mzPithos) file, frame version 0, of kind `zpx.space`, version 3 (version 4 for a space past 4,294,967,295 residues or span occurrences, below): a 128-byte header, a table of sections, and the sections, each checked by its XXH3-64 hash; mzPithos's own `mzpithos info` and `mzpithos verify` read it. The twenty-one sections, in file order, hold little-endian integers, masses in nanodaltons:
 
 | Section                      | Layout   |  Width | Count             |
 | ---------------------------- | -------- | -----: | ----------------- |

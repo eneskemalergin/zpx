@@ -196,7 +196,7 @@ Takes every digestion and modification option of [`digest`](#digest), and:
 - A collision is a decoy whose residues equal a target's. It is kept and flagged. Modifications are not compared. `--identity il` reads I as L in that comparison; `exact` compares the residues as written.
 - `--decoys enzyme-reverse` is refused for a rule with no single cleavage side, such as `formic-acid` or `hydroxylamine`. `--decoys none` accepts that rule.
 - `--identity il`, the default, refuses a fixed modification on I or L alone, such as `[Oxidation]@L`, even with `--decoys none`. `--identity exact` accepts it. See [Definition files](Definition-Files).
-- `--format count` gives exact counts after the build. `--format plan` gives the counts known before the build, from one counting pass.
+- `--format count` gives exact counts after the build, and with two inputs or more, how many peptides [each input holds](Search-Space#what-each-input-holds) and holds alone. `--format plan` gives the counts known before the build, from one counting pass.
 - `--format mzpithos` writes the space as one file for other programs to map; `--output` must name a regular file or nothing yet ([Save it as a file](Search-Space#save-it-as-a-file)).
 - The columns of the TSV output are on [The search space](Search-Space).
 

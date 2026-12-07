@@ -291,9 +291,7 @@ pub const Failure = struct {
 
     fn writeWhere(self: *const Failure, fault: Fault, writer: *std.Io.Writer) std.Io.Writer.Error!bool {
         if (self.path) |path| {
-            if (std.mem.eql(u8, path, "-")) {
-                try writer.writeAll("(standard input)");
-            } else if (self.made) |*name| {
+            if (self.made) |*name| {
                 const separator = if (path.len == 0 or path[path.len - 1] == '/') "" else "/";
                 const quoted = needsQuotes(path, .path);
                 if (quoted) try writer.writeByte('"');
@@ -301,7 +299,7 @@ pub const Failure = struct {
                 try writer.print("{s}{s}", .{ separator, name });
                 if (quoted) try writer.writeByte('"');
             } else {
-                try writeQuoted(path, .path, writer);
+                try writePath(path, writer);
             }
             if (self.position) |at| try writer.print(":{d}:{d}", .{ at.line, at.column });
             return true;
@@ -416,6 +414,11 @@ fn needsQuotes(text: []const u8, kind: Quoting) bool {
         if (byte <= ' ' or byte == 0x7f or byte == '"' or byte == '\\' or (byte == ':' and kind == .path)) return true;
     }
     return false;
+}
+
+pub fn writePath(path: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (std.mem.eql(u8, path, "-")) return writer.writeAll("(standard input)");
+    try writeQuoted(path, .path, writer);
 }
 
 fn writeQuoted(text: []const u8, kind: Quoting, writer: *std.Io.Writer) std.Io.Writer.Error!void {
