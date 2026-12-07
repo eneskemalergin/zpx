@@ -6,19 +6,21 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+One change needs action:
+
+- **Write decoy databases again that 0.2.0 made from a named pipe.** With `--order targets-first` or `--entrapment-copies`, a pipe such as `<(zcat db.fa.gz)` gave a file without decoys or entrapment proteins, and exit status 0.
+
 ### Changed
 
-- `zpx space --format mzpithos` and `--format count` take about a third to two thirds of the CPU time where no peptide may be longer than 63 residues, and write about a sixth to a third of the scratch. The bytes and the counts are the same. It applies by itself when no input holds decoys, the variable modifications take at most four groups of residues, and the proteins have at most about 30 million residues, or about 24 million where every span of 12 to 25 residues is a peptide.
-- The library's `FilePeptidoforms` starts without a first pass over the file and gives each form in less time: it places only the peptides whose sites and protein ends allow the mass it is reading. This holds when no residue is open to two variable modifications, no terminal modification is fixed, and none is for a residue at an end; other definitions take the time they took. `FileCandidates` asks for residues before it reaches them. Both give the same results in the same order.
+- **Speed** (`zpx space`, `space.FilePeptidoforms`, `space.FileCandidates`): `--format mzpithos` and `--format count` take less time where no peptide is longer than 63 residues, and reading peptidoforms or candidates from a space file takes less time too.
+- **Scratch disk** (`zpx space`): `--format mzpithos` and `--format count` write less to scratch where no peptide is longer than 63 residues. A count without an enzyme over a wide range of lengths can hold more there at once than before, about 5 GB for the human proteome at lengths 8 to 63.
 
 ### Fixed
 
+- **Named pipes** (`zpx decoy`, `zpx check`): a pipe is copied to scratch first, as standard input is, so every pass over it reads the whole input. `check` stopped with an error on a pipe that held a duplicate.
+- **Damaged scratch files** (`zpx space`): the command stops with `system.scratch` when a protein or a peptide it reads back is not the one it wrote. Before, a damaged protein could give wrong peptides with exit status 0.
 - **Damaged space files** (`space.FileReader`): a peptide row whose start is damaged is refused with `error.BadSpaceFile`. Before, reading such a row could crash the program.
-- `zpx check`, and `zpx decoy` with `--order targets-first` or `--entrapment-copies`, read a named pipe such as `<(zcat db.fa.gz)` as they read standard input: copied to scratch first, so each pass reads the whole input. A second pass used to find the pipe empty, so `decoy` wrote no decoys with exit status 0, and `check` failed on any duplicate as an input that changed between its reads.
-- `zpx space` stops when a protein read back from scratch is not the one it wrote (`system.scratch`). A damaged one could give wrong peptides with exit status 0. It also stops when the modified forms of a crowded mass end early on scratch, where it could crash.
-- `zpx decoy --help` states that a restriction changes the sites `pseudo-reverse` keeps, while `reverse-switch` moves the same residues with or without it; the help said a restriction changed neither.
-- `zpx space --help` states the build's memory in MiB.
-- `zpx rules --explain` leaves no space after `note:` when a source has no note.
+- **Restrictions** (`zpx decoy --help`): the help says that a restriction changes the sites `pseudo-reverse` keeps. In 0.2.0 it said that no restriction changes which residues move.
 
 ## [0.2.0] - 2026-12-04
 
