@@ -6149,6 +6149,18 @@ fn FileLayout(comptime wide_rows: bool) type {
                 return @bitCast(self.rowFlags(index));
             }
 
+            pub inline fn rowCollision(self: *const Reader, index: usize) bool {
+                return self.flagsOf(index).collision;
+            }
+
+            pub inline fn rowStartsProtein(self: *const Reader, index: usize) bool {
+                return self.flagsOf(index).starts_protein;
+            }
+
+            pub inline fn rowEndsProtein(self: *const Reader, index: usize) bool {
+                return self.flagsOf(index).ends_protein;
+            }
+
             pub inline fn rowSources(self: *const Reader, index: usize) u8 {
                 return self.rowBytes(index)[11];
             }

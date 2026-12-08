@@ -1173,6 +1173,8 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
         try std.testing.expectEqual(want.collision, found.collision);
         try std.testing.expectEqual(want.occurrences.len > 1, found.repeated);
         var holding: std.EnumSet(InputRole) = .{};
+        var starts = false;
+        var ends = false;
         var each = try reader.occurrences(index, found);
         var alone = try reader.occurrencesAt(index);
         for (want.occurrences) |occurrence| {
@@ -1180,13 +1182,19 @@ fn expectReaderMatchesBuild(allocator: std.mem.Allocator, settings: *const Defin
             try std.testing.expectEqual(occurrence, [3]usize{ got.record, got.start, got.end });
             const by_index = (try alone.next()).?;
             try std.testing.expectEqual(occurrence, [3]usize{ by_index.record, by_index.start, by_index.end });
-            holding.insert(records[occurrence[0]].role);
+            const protein = records[occurrence[0]];
+            holding.insert(protein.role);
+            starts = starts or occurrence[1] == 0 or (occurrence[1] == 1 and settings.initiator_met and protein.sequence[0] == 'M');
+            ends = ends or occurrence[2] == protein.sequence.len;
         }
         try std.testing.expectEqual(null, try each.next());
         try std.testing.expectEqual(null, try alone.next());
         try std.testing.expectEqual(holding.bits.mask, found.sources.bits.mask);
         try std.testing.expectEqual(@as(usize, want.residues.len), reader.rowLength(index));
         try std.testing.expectEqual(@as(u8, holding.bits.mask), reader.rowSources(index));
+        try std.testing.expectEqual([2]bool{ starts, ends }, [2]bool{ found.starts_protein, found.ends_protein });
+        try std.testing.expectEqual([2]bool{ starts, ends }, [2]bool{ reader.rowStartsProtein(index), reader.rowEndsProtein(index) });
+        try std.testing.expectEqual(want.collision, reader.rowCollision(index));
         try expectSites(settings, want.residues, reader.rowSites(index));
         if (reader.decoyResidues(found, &decoy_buffer)) |residues| {
             try std.testing.expect(generate);
