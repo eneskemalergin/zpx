@@ -22,9 +22,13 @@ Two changes need action:
 
 - **Speed** (`zpx space`, `space.FilePeptidoforms`, `space.FileCandidates`): `--format mzpithos` and `--format count` take less time where no peptide is longer than 63 residues, and reading peptidoforms or candidates from a space file takes less time too.
 - **Scratch disk** (`zpx space`): `--format mzpithos` and `--format count` write less to scratch where no peptide is longer than 63 residues. A count without an enzyme over a wide range of lengths can hold more there at once than before, about 5 GB for the human proteome at lengths 8 to 63.
+- **Memory** (`zpx space`): a peptide mass that occurs by the hundred thousand, or that as many peptides share, no longer takes the build past the 40 MiB its help states. Counting Swiss-Prot with trypsin at default lengths peaks at 18 MiB instead of 57, and proteins of isobaric residues without an enzyme under 30 MiB instead of up to 110. Slices are smaller, so the table of the human proteome peaks at 16 MiB instead of 21.
+- **Speed on crowded masses** (`zpx space`): a database with many such masses is planned in a few passes over the proteins instead of two for each mass.
+- **Library**: `space.GROUP_BYTES` takes the place of `space.GROUP_FORMS`: it bounds what the peptides and forms of one mass may take in memory.
 
 ### Fixed
 
+- **Exact identity** (`zpx space --identity exact`): the time no longer grows with the square of the number of peptides that differ only in I and L.
 - **Named pipes** (`zpx decoy`, `zpx check`): a pipe is copied to scratch first, as standard input is, so every pass over it reads the whole input. `check` stopped with an error on a pipe that held a duplicate.
 - **Damaged scratch files** (`zpx space`): the command stops with `system.scratch` when a protein or a peptide it reads back is not the one it wrote. Before, a damaged protein could give wrong peptides with exit status 0.
 - **Damaged space files** (`space.FileReader`): a peptide row whose start is damaged is refused with `error.BadSpaceFile`. Before, reading such a row could crash the program.

@@ -38,7 +38,7 @@ The stages that loop over the inputs run on four synthetic shapes of the corpus 
 ## ReleaseFast stages
 
 - **release**: on every job the ReleaseFast build writes the bytes the Debug build writes, so nothing the optimizer does changes a result; then the same faults and the same oracle comparisons as above.
-- **memory**: each job's peak resident memory stays within what its `--help` states, or 8 MiB for a job that holds one protein at a time and states no figure. The limit is the same for the human proteome and for whole Swiss-Prot, so a job that grows with its input fails.
+- **memory**: each job's peak resident memory stays within what its `--help` states, or 8 MiB for a job that holds one protein at a time and states no figure. The limit is the same for the human proteome and for whole Swiss-Prot, so a job that grows with its input fails. It also runs on a fifth shape, at 1 MB, proteins of A, G, Q, and N, where N weighs as two G and Q as A and G, so that thousands of peptides share each of a few masses.
 
 ## The quick check
 

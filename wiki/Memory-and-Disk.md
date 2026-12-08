@@ -26,7 +26,7 @@ The rows that say "the definition below" use this set definition, which `--defin
 ```
 
 - The limit is the figure `--help` states for the job. `digest`, and `decoy` without `--entrapment-copies` or `--overlap`, state none, so the memory stage uses 8 MiB for them. `space --help` says 40 MiB, the limit the stage compares with. The stage fails a job whose peak is over its limit.
-- Of the figures `--help` states, only the K example of `space` names an input, Swiss-Prot. The others name none, and a long protein goes past them ([The longest protein](#the-longest-protein)).
+- The figures `--help` states name no input, and a long protein goes past them ([The longest protein](#the-longest-protein)).
 - `decoy --entrapment-copies N` writes N shuffled copies of each target protein after it. Each piece between cleavage sites is shuffled among letters the rule treats alike. A piece of five or more residues that equals a target piece is shuffled again, up to 20 draws in all, and otherwise kept as the target's, so a copy can keep some pieces unchanged ([Decoys](Decoys#entrapment) explains entrapment). `decoy --overlap` adds a peptide section to its report: the distinct peptides on each side, and how many the two sides share ([The report](Decoys#the-report)). The row writes its report.
 - On whole Swiss-Prot, `space` with `validation/definition.json`, the definition below, peaks at 29.6 MiB writing its table, and at 20.5 MiB with `--format count`. zpx 0.2.0, ReleaseFast, GNU `time`. The other rows are not given for whole Swiss-Prot.
 - `space --format mzpithos` with the same definition peaks at 23.9 to 24.1 MiB on the human proteome, against 21.8 MiB with `--format count` in the same runs, and at 24.9 to 26.0 MiB on whole Swiss-Prot, against 19.4 to 20.3 MiB. The file's buffers come to about 2.3 MiB, which the help rounds up to 2.5 MiB, and 5 bytes a protein, kept in arrays that grow by half again as they fill, so up to 8 bytes a protein, as the help says; Swiss-Prot has 575,748 proteins. Its file is 58.6 MB for the human proteome and 991.8 MB for Swiss-Prot ([Save it as a file](Search-Space#save-it-as-a-file)).
@@ -143,7 +143,7 @@ $ cmp plain.txt memory.txt; echo $?
 
 ## Where memory can exceed the constant
 
-Three things raise a peak above the limits in the table, which this page calls the constant: a long protein, a crowded peptide mass in `space`, and `--in-memory`.
+Three things raise a peak above the limits in the table, which this page calls the constant: a long protein, long identifiers in the table of `space`, and `--in-memory`. A peptide mass that occurs very often does not.
 
 ### The longest protein
 
@@ -184,10 +184,21 @@ with open(out, "w") as f:
 - A long header costs the same way: a record whose header is 50 MB takes `check` to about 97 MiB, about 2 bytes per header byte.
 - With no length maximum, `check --definition` and `decoy --overlap` count peptides by length up to the longest one counted, 8 bytes per residue of it on each side. One protein of 10 million residues with no K or R, under trypsin with lengths from 1 and no maximum, takes `check --definition` to about 88 MiB and `decoy --overlap`, which counts its decoys too, to about 184 MiB.
 
-### A crowded peptide mass
+### Long identifiers
 
-`space --help` names three cases that take more memory. The first: a single exact mass, the same mass to the last decimal, that occurs more often than a slice holds gets a slice of its own. A slice is one range of peptide masses that `space` builds at a time, in at most 16 MiB. The help's example is Swiss-Prot's single residue K at default lengths (lengths from 1, with no maximum), which the help says occurs 1.5 million times and takes about 57 MiB.
+The table names the first protein of each row, so `space` holds the identifiers of the proteins in a slice, the range of peptide masses it builds at a time. A slice can draw on every protein of the input. 50,000 proteins of 60 residues, each with an identifier of 1,000 characters, peak at about 62 MiB when the table is written without an enzyme at lengths 8 to 12. `--format count` peaks at about 12 MiB on them and `--format mzpithos` at about 15 MiB, because neither holds identifiers.
 
-The second and third: a mass that occurs more than 1,572,864 times is sorted on scratch in a pass of its own, and a mass with more than 131,072 [modified forms](Modifications-and-Masses) is built again on scratch one peptide at a time. The help gives under 24 MiB more for each of those two while their entries are written. One protein of 40 M residues and a K, with `[Oxidation]@M` at up to five (658,008 forms of the mass with five), peaks at about 27 MiB writing its table, against about 15 MiB at up to four, under that threshold: the large group costs about 12 MiB. On Swiss-Prot, `space --digest trypsin --format count` peaks at about 57 MiB.
+### Many peptides of one mass
 
-A synthetic protein of 2 million K residues is in the second case, since its K peptide occurs more than 1,572,864 times. Written on lines of 60 columns, with `--digest trypsin` at default lengths, `space --format count` peaks at about 46 MiB. With `--length 2:`, which leaves out the single K, the protein has no peptides at all (occurrences=0), and it peaks at about 35 MiB. The K peptides cost about 10 MiB here, less than the help's 24 MiB.
+A slice holds at most 12 MiB, and one exact mass can need more. Low-complexity sequence repeats a peptide very often, and residues that weigh the same give different peptides one mass: I and L, or N and two G. `space` sorts such a mass on scratch and builds it one peptide at a time. It does the same with a mass whose peptides and [modified forms](Modifications-and-Masses) would take more than 8 MiB beside their slice. The peak then stays under the constant, and the mass costs scratch disk and time instead:
+
+| Input                               | Settings                       | Peak (MiB) |
+| ----------------------------------- | ------------------------------ | ---------: |
+| Swiss-Prot                          | trypsin, `--format count`      |         18 |
+| one protein, 40 M and a K           | trypsin, 5 oxidations          |         10 |
+| 4 million residues of I and L       | no enzyme, 12 to 25, `count`   |          7 |
+| 4 million residues of A, G, Q and N | no enzyme, 12 to 25, `count`   |         27 |
+
+- On Swiss-Prot at default lengths, which start at 1, the single residue K occurs 1.5 million times.
+- `[Oxidation]@M` at up to five gives the 40 M and a K 658,008 forms of one mass with five, all in the table.
+- The residues of the last two inputs are drawn evenly from the letters named, in proteins of 400.

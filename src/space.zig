@@ -7,16 +7,23 @@
 //! peptides for the counts and the file of most spaces. Either gives the same counts and bytes,
 //! and neither holds the space in memory.
 //!
-//! - Slices: ranges of peptide mass, built one at a time in memory of fixed size; what a slice
-//!   cannot hold goes to scratch. A build is read three ways. `iterator` hands out every entry
-//!   (`next`) or only counts (`finish`); `peptides` hands out each distinct peptide of the target
-//!   side and of supplied decoys that has a form in the mass window (`nextPeptide`), counting its
-//!   forms and placing none. What an entry or a peptide borrows from the iterator lasts until the
-//!   next call. Once a slice's records are named, the last four bytes of a span's header hold its
-//!   record's name in place of its length, ends, role, and missed cleavages. A placement compares
-//!   by a key of 15 bits a mark, a slot below 511 and an id; one it cannot hold is `WIDE_KEY`,
-//!   and compares in full. A protein on scratch carries its role and a sum of both, checked
-//!   before the protein is used.
+//! - Slices: ranges of peptide mass, built one at a time in memory of fixed size. A range that a
+//!   slice cannot hold is divided, all such ranges of a level in one pass over the proteins, down
+//!   to single masses. One pass then writes each slice's spans to a region of their own. A build is
+//!   read three ways. `iterator` hands out every entry (`next`) or only counts (`finish`);
+//!   `peptides` hands out each distinct peptide of the target side and of supplied decoys that has
+//!   a form in the mass window (`nextPeptide`), counting its forms and placing none. What an entry
+//!   or a peptide borrows from the iterator lasts until the next call. Once a slice's records are
+//!   named, the last four bytes of a span's header hold its record's name in place of its length,
+//!   ends, role, and missed cleavages. A placement compares by a key of 15 bits a mark, a slot
+//!   below 511 and an id; one it cannot hold is `WIDE_KEY`, and compares in full. A protein on
+//!   scratch carries its role and a sum of both, checked before the protein is used.
+//! - Crowded masses: a mass that no slice holds, or whose peptides and forms take more than
+//!   `GROUP_BYTES` beside its slice, is built on scratch in memory of fixed size. Its spans are
+//!   sorted by peptide, each peptide's forms are placed alone, and its decoys are sorted by their
+//!   residues and merged with the targets, which come in the same order, so no more than one
+//!   target is held to find the collisions. A decoy of few forms carries them through that sort, so
+//!   they are read back in order.
 //! - Packed peptides: a build without slices, for `Space.counts` and `Space.writeFile`.
 //!   - Data: the residues stay in memory at 5 bits a letter. A span on scratch is 8 bytes: from
 //!     its lowest bits its place in the residues, whether it starts and ends its protein, its
@@ -107,17 +114,21 @@ const Definition = definition.Definition;
 
 pub const SLICE_CAPACITY: usize = 3 << 19;
 
-pub const SLICE_BYTES: u64 = 16 << 20;
+pub const SLICE_BYTES: u64 = 12 << 20;
 
 pub const PASS_SLICES = 1024;
 pub const PASS_BYTES: u64 = 2 << 30;
 pub const PASS_SPOOL_FACTOR = 2;
 const PASS_BUFFER_BYTES = 8 << 20;
 const SLICE_SPOOL_BUFFER_BYTES = 64 << 10;
+const SORT_BYTES = 2 << 20;
 
 const SPOOL_BUFFER_BYTES = 128 << 10;
 
-pub const GROUP_FORMS = 1 << 17;
+pub const GROUP_BYTES = 8 << 20;
+const RUN_COST = 2 * @sizeOf(Run) + 3 * @sizeOf(u32);
+const FORM_COST = 2 * @sizeOf(Form) + @sizeOf(KeyPair);
+const MAX_COUNTED_FORMS = std.math.maxInt(u31);
 
 pub const DEFAULT_DECOYS: definition.Decoys = .{};
 pub const DEFAULT_IDENTITY: overlap.Policy = .il;
@@ -361,8 +372,9 @@ const Tuning = struct {
     pass_bytes: u64 = PASS_BYTES,
     spool_buffer: usize = SLICE_SPOOL_BUFFER_BYTES,
     divide_bins: usize = DIVIDE_BINS,
-    group_forms: usize = GROUP_FORMS,
-    sort_bytes: usize = spill.BUFFER_BYTES,
+    group_bytes: usize = GROUP_BYTES,
+    group_forms: usize = std.math.maxInt(usize),
+    sort_bytes: usize = SORT_BYTES,
     layout: ?Layout = null,
     store_bytes: u64 = std.math.maxInt(u32),
     wide_file: bool = false,
@@ -433,6 +445,14 @@ fn identifierView(value: []const u8, identifier: []const u8) RecordView {
         .identifier = identifier,
         .role = @enumFromInt(value[6]),
     };
+}
+
+fn identifierValue(record: RecordView) [7]u8 {
+    var value: [7]u8 = undefined;
+    std.mem.writeInt(u16, value[0..2], record.input, .little);
+    std.mem.writeInt(u32, value[2..6], @intCast(record.ordinal), .little);
+    value[6] = @intFromEnum(record.role);
+    return value;
 }
 
 const Holder = struct {
@@ -585,6 +605,7 @@ const Slice = struct {
     spans: u64,
     residues: u64 = 0,
     sorted: bool = false,
+    open: bool = false,
 };
 
 pub const Space = struct {
@@ -860,27 +881,24 @@ pub const Space = struct {
         self.part_counts.clearRetainingCapacity();
         self.largest = 0;
 
-        var crowded_bins = try CrowdedBins.init(allocator, self.tuning.divide_bins, self.layout == .arena);
-        defer crowded_bins.deinit();
         var current: ?Slice = null;
         for (self.bins, 0..) |count, bin| {
             if (count == 0) continue;
             const residues = if (self.layout == .arena) self.bin_residues[bin] else 0;
-            if (binHigh(bin) - binLow(bin) >= MAX_BUCKET_WIDTH) {
-                try self.flush(&current);
-                try self.divide(@max(binLow(bin), self.span_min), @min(binHigh(bin), self.span_max), null);
+            if (binHigh(bin) - binLow(bin) < MAX_BUCKET_WIDTH and !self.crowded(count, residues)) {
+                try self.pack(&current, .{ .min = binLow(bin), .max = binHigh(bin), .first = bin, .last = bin, .spans = count, .residues = residues });
                 continue;
             }
-            if (self.crowded(count, residues)) {
-                try self.flush(&current);
-                if (crowded_bins.slotOf(bin) == null) try self.countCrowded(&crowded_bins, bin);
-                const counted = crowded_bins.division(crowded_bins.slotOf(bin).?);
-                try self.divide(counted.low, counted.high, counted);
-                continue;
+            try self.flush(&current);
+            const high = @min(binHigh(bin), self.span_max);
+            var low = @max(binLow(bin), self.span_min);
+            while (high - low >= MAX_BUCKET_WIDTH << WIDE_PART_BITS) : (low += MAX_BUCKET_WIDTH << WIDE_PART_BITS) {
+                try self.slices.append(allocator, .{ .min = low, .max = low + (MAX_BUCKET_WIDTH << WIDE_PART_BITS) - 1, .open = true, .spans = 0 });
             }
-            try self.pack(&current, .{ .min = binLow(bin), .max = binHigh(bin), .first = bin, .last = bin, .spans = count, .residues = residues });
+            try self.slices.append(allocator, .{ .min = low, .max = high, .open = true, .spans = 0 });
         }
         try self.flush(&current);
+        while (try self.divide()) {}
         self.largest_arena = 0;
         for (self.slices.items) |*slice| {
             slice.min = @max(slice.min, self.span_min);
@@ -897,8 +915,9 @@ pub const Space = struct {
             var first: usize = 0;
             while (first < self.slices.items.len) {
                 const end = self.passEnd(first);
-                const buffer = self.passBuffer(end - first - 1);
-                for (self.slices.items[first + 1 .. end]) |slice| {
+                const spooled = self.slices.items[self.spooledFrom(first)..end];
+                const buffer = self.passBuffer(spooled.len);
+                for (spooled) |slice| {
                     const bytes = arenaBytes(slice.spans, slice.residues);
                     if (bytes > buffer) self.plan_counts.scratch_bytes += bytes;
                 }
@@ -911,18 +930,21 @@ pub const Space = struct {
     }
 
     fn passEnd(self: *const Space, first: usize) usize {
-        if (self.slices.items[first].sorted) return first + 1;
         const last = @min(first + self.tuning.pass_slices, self.slices.items.len);
         const budget = self.passBudget();
-        var spooled: u64 = 0;
+        const held = self.slices.items[first];
+        var spooled: u64 = if (held.sorted) arenaBytes(held.spans, held.residues) else 0;
         var end = first + 1;
         while (end < last) : (end += 1) {
             const slice = self.slices.items[end];
-            if (slice.sorted) break;
             spooled += arenaBytes(slice.spans, slice.residues);
             if (spooled > budget) break;
         }
         return end;
+    }
+
+    fn spooledFrom(self: *const Space, first: usize) usize {
+        return first + @intFromBool(!self.slices.items[first].sorted);
     }
 
     fn passBudget(self: *const Space) u64 {
@@ -992,97 +1014,94 @@ pub const Space = struct {
         }
     }
 
-    fn divide(self: *Space, low: u64, high: u64, counted: ?Division) !void {
+    fn divide(self: *Space) !bool {
         const allocator = self.allocator;
-        const stretch = MAX_BUCKET_WIDTH << WIDE_PART_BITS;
-        if (counted == null and high - low >= stretch) {
-            var stretch_low = low;
-            while (true) {
-                const stretch_high = if (high - stretch_low >= stretch) stretch_low + (stretch - 1) else high;
-                try self.divide(stretch_low, stretch_high, null);
-                if (stretch_high == high) return;
-                stretch_low = stretch_high + 1;
-            }
+        var division: Division = .{ .slots = try allocator.alloc(u16, BIN_COUNT) };
+        defer division.deinit(allocator);
+        @memset(division.slots, Division.NO_SLOT);
+        var parts: usize = 0;
+        for (self.slices.items) |slice| {
+            if (!slice.open) continue;
+            const range = Division.Range{ .low = slice.min, .high = slice.max, .shift = partShift(slice.min, slice.max), .start = parts };
+            if (parts > 0 and (parts + range.parts() > self.tuning.divide_bins * PART_COUNT or division.ranges.items.len == Division.NO_SLOT)) break;
+            const slot = &division.slots[binOf(range.low)];
+            if (slot.* == Division.NO_SLOT) slot.* = @intCast(division.ranges.items.len);
+            try division.ranges.append(allocator, range);
+            parts += range.parts();
         }
-        var owned: ?Division = null;
-        defer if (owned) |division| {
-            allocator.free(division.parts);
-            allocator.free(division.residues);
-        };
-        const division = counted orelse blk: {
-            const shift = partShift(low, high);
-            const part_count: usize = @intCast(((high - low) >> shift) + 1);
-            const parts = try allocator.alloc(u64, part_count);
-            const part_residues = allocator.alloc(u64, if (self.layout == .arena) part_count else 0) catch |err| {
-                allocator.free(parts);
-                return err;
-            };
-            @memset(parts, 0);
-            @memset(part_residues, 0);
-            owned = .{ .low = low, .high = high, .shift = shift, .parts = parts, .residues = part_residues };
+        const ranges = division.ranges.items;
+        if (ranges.len == 0) return false;
+        division.counts = try allocator.alloc(u64, parts);
+        @memset(division.counts, 0);
+        division.residues = try allocator.alloc(u64, if (self.layout == .arena) parts else 0);
+        @memset(division.residues, 0);
+        try self.countParts(&division);
 
-            var spans = self.spansWithin(low, high);
-            defer spans.deinit();
-            var proteins = try ProteinReader.init(self);
-            defer proteins.deinit();
-            while (try proteins.next()) |stored| {
-                const protein = stored.residues;
-                if (protein.len == 0) continue;
-                try spans.prepare(protein);
-                var counter = PartCounter{ .parts = parts, .residues = part_residues, .low = low, .shift = shift };
-                try spans.forEach(&counter);
-            }
-            break :blk owned.?;
-        };
-        const shift = division.shift;
-        var current: ?Slice = null;
-        for (division.parts, 0..) |count, part| {
-            if (count == 0) continue;
-            const residues = if (self.layout == .arena) division.residues[part] else 0;
-            const part_low = low + (@as(u64, part) << shift);
-            const part_high = @min(high, part_low + ((@as(u64, 1) << shift) - 1));
-            if (self.crowded(count, residues)) {
-                try self.flush(&current);
-                if (shift == 0) {
-                    const sorted = self.layout == .arena and (count > self.tuning.capacity or arenaBytes(count, residues) > std.math.maxInt(u32));
-                    var own = Slice{ .min = part_low, .max = part_high, .first = part, .last = part, .whole = false, .low = low, .shift = shift, .spans = count, .residues = residues, .sorted = sorted };
-                    if (self.layout == .store) {
-                        own.counts_start = self.part_counts.items.len;
-                        try self.part_counts.append(allocator, count);
-                    }
-                    try self.slices.append(allocator, own);
-                    continue;
-                }
-                try self.divide(part_low, part_high, null);
+        var kept = self.slices;
+        self.slices = .empty;
+        defer kept.deinit(allocator);
+        var next: usize = 0;
+        for (kept.items) |slice| {
+            if (!slice.open or next == ranges.len) {
+                try self.slices.append(allocator, slice);
                 continue;
             }
-            try self.pack(&current, .{ .min = part_low, .max = part_high, .first = part, .last = part, .whole = false, .low = low, .shift = shift, .spans = count, .residues = residues });
+            const range = ranges[next];
+            next += 1;
+            const part_spans = division.counts[range.start..][0..range.parts()];
+            const part_residues = if (self.layout == .arena) division.residues[range.start..][0..part_spans.len] else division.residues;
+            try self.divideRange(range, part_spans, part_residues);
         }
-        try self.flush(&current);
+        return true;
     }
 
-    fn countCrowded(self: *Space, crowded_bins: *CrowdedBins, first: usize) !void {
-        crowded_bins.clear();
-        var bin = first;
-        while (bin < LINEAR_BINS and crowded_bins.len < crowded_bins.bins.len) : (bin += 1) {
-            const residues = if (self.layout == .arena) self.bin_residues[bin] else 0;
-            if (self.bins[bin] == 0 or !self.crowded(self.bins[bin], residues)) continue;
-            const low = @max(binLow(bin), self.span_min);
-            const high = @min(binHigh(bin), self.span_max);
-            crowded_bins.add(bin, low, high, partShift(low, high));
-        }
-        const last = crowded_bins.division(crowded_bins.len - 1);
-        var spans = self.spansWithin(crowded_bins.division(0).low, last.high);
+    fn countParts(self: *Space, division: *const Division) !void {
+        const ranges = division.ranges.items;
+        var spans = self.spansWithin(ranges[0].low, ranges[ranges.len - 1].high);
         defer spans.deinit();
         var proteins = try ProteinReader.init(self);
         defer proteins.deinit();
+        var counter = PartCounter{ .division = division };
         while (try proteins.next()) |stored| {
-            const protein = stored.residues;
-            if (protein.len == 0) continue;
-            try spans.prepare(protein);
-            var counter = CrowdedCounter{ .crowded_bins = crowded_bins };
+            if (stored.residues.len == 0) continue;
+            try spans.prepare(stored.residues);
             try spans.forEach(&counter);
         }
+    }
+
+    fn divideRange(self: *Space, range: Division.Range, part_spans: []const u64, part_residues: []const u64) !void {
+        const allocator = self.allocator;
+        var current: ?Slice = null;
+        for (part_spans, 0..) |count, part| {
+            if (count == 0) continue;
+            const low = range.low + (@as(u64, part) << range.shift);
+            var slice = Slice{
+                .min = low,
+                .max = @min(range.high, low + ((@as(u64, 1) << range.shift) - 1)),
+                .first = part,
+                .last = part,
+                .whole = false,
+                .low = range.low,
+                .shift = range.shift,
+                .spans = count,
+                .residues = if (part_residues.len == 0) 0 else part_residues[part],
+            };
+            if (!self.crowded(count, slice.residues)) {
+                try self.pack(&current, slice);
+                continue;
+            }
+            try self.flush(&current);
+            if (range.shift > 0) {
+                slice.open = true;
+            } else if (self.layout == .arena) {
+                slice.sorted = true;
+            } else {
+                slice.counts_start = self.part_counts.items.len;
+                try self.part_counts.append(allocator, count);
+            }
+            try self.slices.append(allocator, slice);
+        }
+        try self.flush(&current);
     }
 
     fn pack(self: *Space, current: *?Slice, unit: Slice) !void {
@@ -1140,20 +1159,14 @@ pub const Space = struct {
     pub fn iterator(self: *Space) !Iterator {
         _ = try self.planWith(false);
         const allocator = self.allocator;
-        var items: std.ArrayList(Item) = .empty;
-        errdefer items.deinit(allocator);
-        try items.ensureTotalCapacityPrecise(allocator, @intCast(self.largest));
         const starts = try allocator.alloc(u32, BIN_COUNT + 1);
         errdefer allocator.free(starts);
         const cursors = try allocator.alloc(u32, BIN_COUNT);
         errdefer allocator.free(cursors);
-        var arena: std.ArrayList(u8) = .empty;
-        errdefer arena.deinit(allocator);
         const slice_of = try allocator.alloc(u32, if (self.layout == .arena) BIN_COUNT else 0);
         errdefer allocator.free(slice_of);
         const read_buffer = try allocator.alloc(u8, if (self.layout == .arena) SPOOL_BUFFER_BYTES else 0);
         errdefer allocator.free(read_buffer);
-        if (self.layout == .arena) try arena.ensureTotalCapacityPrecise(allocator, @intCast(self.largest_arena));
         const expander = mods.Placer.init(allocator, self.modifications);
         const planned = self.plan_counts;
         var parts = self.parts;
@@ -1164,10 +1177,8 @@ pub const Space = struct {
             .space = self,
             .built = .{ .records = planned.records, .residues = planned.residues, .skipped = planned.skipped, .rejected = planned.rejected, .holdings = if (self.countsHoldings()) .{} else null },
             .parts = parts,
-            .items = items,
             .starts = starts,
             .cursors = cursors,
-            .arena = arena,
             .slice_of = slice_of,
             .read_buffer = read_buffer,
             .placer = expander,
@@ -1188,15 +1199,16 @@ fn spanContext(spans: *const digest.Spans, span: anytype, protein_len: usize) mo
 pub const Iterator = struct {
     space: *Space,
     built: Built = .{},
-    items: std.ArrayList(Item),
+    items: std.ArrayList(Item) = .empty,
     starts: []u32,
     cursors: []u32,
-    arena: std.ArrayList(u8),
+    arena: std.ArrayList(u8) = .empty,
     slice_of: []u32,
     read_buffer: []u8,
     regions: ?spill.Regions = null,
     pass_first: usize = 0,
     pass_end: usize = 0,
+    spooled_from: usize = 0,
     holders: std.ArrayList(Holder) = .empty,
     identifiers: std.ArrayList(u8) = .empty,
     mode: Mode = .entries,
@@ -1226,9 +1238,6 @@ pub const Iterator = struct {
     pair_base: u64 = 0,
     form_limit: usize = 0,
     counted: usize = 0,
-    large: ?LargeGroup = null,
-    large_runs: std.ArrayList(LargeRun) = .empty,
-    large_group: bool = false,
     sites_before: std.ArrayList(u32) = .empty,
     crowded: ?CrowdedMass = null,
     disk_runs: std.ArrayList(DiskRun) = .empty,
@@ -1254,8 +1263,6 @@ pub const Iterator = struct {
         self.order.deinit(allocator);
         self.pairs.deinit(allocator);
         self.scratch.deinit(allocator);
-        if (self.large) |*large| large.deinit();
-        self.large_runs.deinit(allocator);
         self.sites_before.deinit(allocator);
         if (self.crowded) |*crowded| crowded.deinit();
         self.disk_runs.deinit(allocator);
@@ -1302,21 +1309,20 @@ pub const Iterator = struct {
                 continue;
             }
             while (self.run_at < self.run_end) {
-                const index = self.run_at;
-                const peptide_run = &self.runs.items[index];
+                const peptide_run = &self.runs.items[self.run_at];
                 self.run_at += 1;
                 if (peptide_run.forms_len == 0) continue;
-                return self.groupPeptide(peptide_run, if (self.large_group) self.large_runs.items[index].forms else peptide_run.forms_len);
+                return self.groupPeptide(peptide_run);
             }
             if (self.position < self.items.items.len) {
                 try self.buildGroup();
                 self.run_at = 0;
-                self.run_end = self.runs.items.len - self.order.items.len;
+                self.run_end = if (self.crowded == null) self.runs.items.len - self.order.items.len else 0;
             } else if (!try self.advanceSlice()) return null;
         }
     }
 
-    fn groupPeptide(self: *Iterator, peptide_run: *const Run, forms: u64) Peptide {
+    fn groupPeptide(self: *Iterator, peptide_run: *const Run) Peptide {
         const items = self.items.items[peptide_run.start..][0..peptide_run.len];
         const collision = if (peptide_run.side == .target)
             peptide_run.partner != NO_PARTNER and self.runs.items[peptide_run.partner].collision
@@ -1332,7 +1338,7 @@ pub const Iterator = struct {
             .occurrences = occurrences.iterator(),
             .count = items.len,
             .missed = items[0].missed,
-            .forms = forms,
+            .forms = peptide_run.forms_len,
         };
     }
 
@@ -1390,8 +1396,6 @@ pub const Iterator = struct {
             if (self.crowded != null) {
                 try self.nextCrowdedBatch();
                 self.generation += 1;
-            } else if (self.large != null) {
-                try self.nextBatch();
             } else if (self.position < self.items.items.len) {
                 try self.buildGroup();
             } else if (!try self.advanceSlice()) return false;
@@ -1448,10 +1452,17 @@ pub const Iterator = struct {
         self.emit_form = 0;
         self.position = 0;
         if (slice.sorted) return self.buildCrowded(index);
+        const allocator = self.space.allocator;
         switch (self.space.layout) {
-            .store => try self.collect(slice),
+            .store => {
+                try self.items.ensureTotalCapacityPrecise(allocator, @intCast(self.space.largest));
+                try self.collect(slice);
+            },
             .arena => {
+                if (index >= self.pass_end) self.release();
+                try self.arena.ensureTotalCapacityPrecise(allocator, @intCast(self.space.largest_arena));
                 if (index >= self.pass_end) try self.distribute(index) else try self.readRegion(index);
+                try self.items.ensureTotalCapacityPrecise(allocator, @intCast(self.space.largest));
                 try self.layArena(slice);
                 if (self.mode == .entries) try self.nameRecords();
             },
@@ -1461,6 +1472,12 @@ pub const Iterator = struct {
     fn holder(self: *const Iterator, name: u32) RecordView {
         const found = self.holders.items[name];
         return .{ .input = found.input, .ordinal = found.ordinal, .identifier = self.identifiers.items[found.start..][0..found.len], .role = found.role };
+    }
+
+    fn release(self: *Iterator) void {
+        inline for (.{ "items", "runs", "forms", "scratch", "emission", "order", "pairs", "holders", "identifiers" }) |name| {
+            @field(self, name).clearAndFree(self.space.allocator);
+        }
     }
 
     fn clearRegions(self: *Iterator) void {
@@ -1511,12 +1528,14 @@ pub const Iterator = struct {
         const slices = space.slices.items;
         const end = space.passEnd(first);
         self.clearRegions();
-        const sizes = try allocator.alloc(u64, end - first - 1);
+        const from = space.spooledFrom(first);
+        const sizes = try allocator.alloc(u64, end - from);
         defer allocator.free(sizes);
-        for (sizes, slices[first + 1 .. end]) |*size, slice| size.* = arenaBytes(slice.spans, slice.residues);
+        for (sizes, slices[from..end]) |*size, slice| size.* = arenaBytes(slice.spans, slice.residues);
         self.regions = try spill.Regions.init(allocator, space.scratch, sizes, space.passBuffer(sizes.len));
         self.pass_first = first;
         self.pass_end = end;
+        self.spooled_from = from;
         var at = end;
         while (at > first) {
             at -= 1;
@@ -1550,7 +1569,7 @@ pub const Iterator = struct {
 
     fn readRegion(self: *Iterator, index: usize) !void {
         const regions = &self.regions.?;
-        const region = index - self.pass_first - 1;
+        const region = index - self.spooled_from;
         const len: usize = @intCast(regions.len(region));
         if (len > self.arena.capacity) return error.PlanMismatch;
         self.arena.items.len = len;
@@ -1663,11 +1682,11 @@ pub const Iterator = struct {
         self.group_id = self.next_id;
         self.group_base = base;
         self.pair_base = self.next_id;
-        self.form_limit = space.tuning.group_forms;
         self.counted = 0;
-        self.large_group = false;
 
-        if (self.runs.capacity < 2 * (end - start)) try self.runs.ensureTotalCapacity(allocator, 2 * (end - start));
+        var room = space.tuning.group_bytes;
+        const most_runs = 2 * @min(end - start, room / RUN_COST + 1);
+        if (self.runs.capacity < most_runs) try self.runs.ensureTotalCapacity(allocator, most_runs);
         var index = start;
         var target_runs: usize = 0;
         while (index < end) {
@@ -1678,6 +1697,9 @@ pub const Iterator = struct {
             while (run_end < end and samePeptide(store, item, &items[run_end])) : (run_end += 1) {
                 ends_present |= @as(u8, 1) << @intCast(items[run_end].ends);
             }
+            const cost = RUN_COST + 2 * @as(usize, item.len);
+            if (cost > room) return self.buildCrowdedGroup(start, end);
+            room -= cost;
             const offset = self.scratch.items.len;
             if (self.scratch.capacity - offset < item.len) try self.scratch.ensureUnusedCapacity(allocator, item.len);
             self.scratch.appendSliceAssumeCapacity(store[item.offset..][0..item.len]);
@@ -1693,8 +1715,9 @@ pub const Iterator = struct {
             target_runs += @intFromBool(item.side() == .target);
             index = run_end;
         }
+        self.form_limit = @min(space.tuning.group_forms, room / FORM_COST);
         for (0..self.runs.items.len) |peptide_run| self.expand(@intCast(peptide_run), base) catch |err| switch (err) {
-            error.GroupPastMemory => return self.buildLarge(base, target_runs),
+            error.GroupPastMemory => return self.buildCrowdedGroup(start, end),
             else => |other| return other,
         };
         try self.countOccurrences();
@@ -1708,9 +1731,8 @@ pub const Iterator = struct {
         const arena = self.space.layout == .arena;
         var holders: u64 = 0;
         var before: ?*const Run = null;
-        for (self.runs.items[0 .. self.runs.items.len - self.order.items.len], 0..) |*peptide_run, index| {
-            const forms = if (self.large_group) self.large_runs.items[index].forms else peptide_run.forms_len;
-            if (forms == 0) continue;
+        for (self.runs.items[0 .. self.runs.items.len - self.order.items.len]) |*peptide_run| {
+            if (peptide_run.forms_len == 0) continue;
             if (before) |last| if (last.side != peptide_run.side or self.space.policy == .exact or self.foldedOrder(last, peptide_run) != .eq) {
                 holdings.add(&self.parts, holders, 1);
                 holders = 0;
@@ -1870,23 +1892,16 @@ pub const Iterator = struct {
         const peptide_run = &self.runs.items[run_index];
         const residues = self.scratch.items[peptide_run.offset..][0..peptide_run.residues_len];
         if (!space.single_form and space.anywhere_only) counted: {
-            if (self.mode != .entries and self.large == null) {
+            if (self.mode != .entries) {
                 if (self.letter_spread) |*known| if (try known.count(space.allocator, &self.placer, residues, base, space.entry_min, space.entry_max)) |found| {
                     if (!found.modifiable) break :counted;
-                    if (self.counted + found.forms > self.form_limit) return error.GroupPastMemory;
-                    self.counted += @intCast(found.forms);
-                    peptide_run.forms_len = @intCast(found.forms);
-                    return;
+                    return self.countRun(peptide_run, found.forms);
                 };
             }
             try self.placer.selectPeptide(residues, false, false);
             if (self.placer.modifiable()) {
-                if (self.mode != .entries and self.large == null) {
-                    const forms = try self.placer.countWithin(base, space.entry_min, space.entry_max);
-                    if (self.counted + forms > self.form_limit) return error.GroupPastMemory;
-                    self.counted += @intCast(forms);
-                    peptide_run.forms_len = @intCast(forms);
-                    return;
+                if (self.mode != .entries) {
+                    return self.countRun(peptide_run, try self.placer.countWithin(base, space.entry_min, space.entry_max));
                 }
                 const first = self.forms.items.len;
                 peptide_run.forms_start = @intCast(first);
@@ -1931,177 +1946,68 @@ pub const Iterator = struct {
         peptide_run.forms_len = @intCast(kept);
     }
 
+    fn countRun(self: *Iterator, peptide_run: *Run, forms: u64) error{GroupPastMemory}!void {
+        self.counted += forms;
+        if (self.counted > MAX_COUNTED_FORMS and self.crowded == null) return error.GroupPastMemory;
+        peptide_run.forms_len = std.math.lossyCast(u32, forms);
+    }
+
     fn pushForm(self: *Iterator, form: Form) !void {
         if (self.forms.items.len == self.form_limit) try self.formsFull();
         try self.forms.append(self.space.allocator, form);
     }
 
     noinline fn formsFull(self: *Iterator) !void {
-        const large = if (self.large) |*large| large else return error.GroupPastMemory;
-        if (!large.spilled) {
-            large.spilled = true;
-            const peptide_run = self.runs.items[large.run];
-            large.presorted = self.space.anywhere_only or (@popCount(peptide_run.ends_present) == 1 and self.placer.inCanonicalOrder());
+        const crowded = if (self.crowded) |*crowded| crowded else return error.GroupPastMemory;
+        const forms = &crowded.forms.?;
+        if (!forms.spilled) {
+            forms.spilled = true;
+            forms.presorted = self.space.anywhere_only or (@popCount(self.runs.items[0].ends_present) == 1 and self.placer.inCanonicalOrder());
         }
-        try large.moveOut(self, self.forms.items[large.run_start..]);
-        self.forms.items.len = large.run_start;
+        try forms.moveOut(self, self.forms.items);
+        self.forms.items.len = 0;
     }
 
-    noinline fn buildLarge(self: *Iterator, base: u64, target_runs: usize) !void {
-        const space = self.space;
-        const allocator = space.allocator;
-        self.forms.clearRetainingCapacity();
-        self.large_group = true;
-        self.large = try LargeGroup.init(allocator, space.scratch, space.tuning, self.mode == .entries);
-        const item_runs = self.runs.items.len;
-        try self.large_runs.resize(allocator, item_runs);
-        @memset(self.large_runs.items, .{});
-        const generate = space.decoy_method != .none;
-        for (0..item_runs) |index| {
-            const peptide_run = self.runs.items[index];
-            var by_ends: [4]u64 = @splat(0);
-            for (self.items.items[peptide_run.start..][0..peptide_run.len]) |item| by_ends[item.ends] += 1;
-            try self.expandLarge(@intCast(index), base, generate and index < target_runs, by_ends);
-        }
-        if (generate) try self.generateDecoyRuns(target_runs);
-        for (self.runs.items[item_runs..]) |peptide_run| {
-            const source = self.large_runs.items[peptide_run.partner];
-            try self.large_runs.append(allocator, .{ .forms = source.forms, .decoy_offset = source.decoy_offset });
-        }
-
-        var position: u64 = 0;
-        for (self.large_runs.items[0..item_runs]) |*info| {
-            info.first = position;
-            position += info.forms;
-        }
-        var target_forms: u64 = 0;
-        for (self.large_runs.items[0..target_runs]) |info| target_forms += info.forms;
-        for (self.order.items) |peptide_run| {
-            self.large_runs.items[peptide_run].first = position;
-            position += self.large_runs.items[peptide_run].forms;
-        }
-        self.finishGroup(position, target_forms, target_runs);
-
-        const large = &self.large.?;
-        large.real_runs = self.runs.items.len;
-        large.item_runs = item_runs;
-        if (large.emit) try large.startHandOut() else self.endLarge();
-    }
-
-    fn expandLarge(self: *Iterator, index: u32, base: u64, with_decoy: bool, by_ends: [4]u64) !void {
-        const allocator = self.space.allocator;
-        const large = &self.large.?;
-        const info = &self.large_runs.items[index];
-        info.decoy_offset = large.decoys.len;
-        large.run = index;
-        large.run_start = self.forms.items.len;
-        large.spilled = false;
-        large.ordering_used = false;
-        large.mirrored_used = false;
-        large.with_decoy = with_decoy and large.emit;
-        self.form_limit = large.run_start + self.space.tuning.group_forms;
-        try self.expand(index, base);
-        const peptide_run = &self.runs.items[index];
-        if (peptide_run.single) {
-            peptide_run.single = false;
-            try self.forms.append(allocator, .{ .placement = .{}, .key = 0, .mass = base, .mask = peptide_run.ends_present });
-        }
-        const buffered = self.forms.items[large.run_start..];
-        if (large.spilled) {
-            try large.moveOut(self, buffered);
-            self.forms.items.len = large.run_start;
-            try large.finishRun(self);
-        } else {
-            for (buffered) |form| try large.keep(self, form);
-            if (large.with_decoy and buffered.len > 0) {
-                var source = peptide_run.*;
-                source.forms_start = @intCast(large.run_start);
-                source.forms_len = @intCast(buffered.len);
-                try self.mirrorForms(source, 0, 0);
-                for (self.forms.items[large.run_start + buffered.len ..]) |decoy_form| {
-                    var bytes: [8 + FORM_BYTES]u8 = undefined;
-                    std.mem.writeInt(u64, bytes[0..8], decoy_form.pair, .little);
-                    const form = formBytes(bytes[8..], &decoy_form.placement, decoy_form.mass, decoy_form.mask);
-                    _ = try large.decoys.add(&.{}, &.{bytes[0 .. 8 + form.len]});
-                }
-                for (self.forms.items[large.run_start..][0..buffered.len]) |target| {
-                    var rank: [8]u8 = undefined;
-                    std.mem.writeInt(u64, &rank, target.pair, .little);
-                    _ = try large.ranks.add(&.{}, &.{&rank});
-                }
-            }
-            self.forms.items.len = large.run_start;
-        }
-        peptide_run.forms_len = @intFromBool(info.forms > 0);
-        const counts = &self.built;
-        for (by_ends, info.forms_by_ends) |occurrences, held| {
-            if (held == 0) continue;
-            counts.occurrences += occurrences;
-            const forms = std.math.mul(u64, occurrences, held) catch return error.CounterOverflow;
-            counts.peptidoforms = std.math.add(u64, counts.peptidoforms, forms) catch return error.CounterOverflow;
-        }
-    }
-
-    noinline fn nextBatch(self: *Iterator) !void {
-        const allocator = self.space.allocator;
-        const large = &self.large.?;
-        const limit = self.space.tuning.group_forms;
-        self.runs.items.len = large.real_runs;
-        self.forms.clearRetainingCapacity();
-        self.emission.clearRetainingCapacity();
-        self.emit_at = 0;
-        self.emit_form = 0;
-        self.group_id = self.pair_base + large.position;
-        while (self.forms.items.len < limit) {
-            if (large.left == 0 and !try large.nextRun(self)) break;
-            const real = self.runs.items[large.index];
-            const take: u32 = @intCast(@min(large.left, limit - self.forms.items.len));
-            var batch = real;
-            batch.single = false;
-            batch.forms_start = @intCast(self.forms.items.len);
-            batch.forms_len = take;
-            batch.first = @intCast(self.forms.items.len);
-            try self.forms.ensureUnusedCapacity(allocator, take);
-            for (0..take) |_| self.forms.appendAssumeCapacity(try large.readForm(self, real));
-            try self.emission.append(allocator, @intCast(self.runs.items.len));
-            try self.runs.append(allocator, batch);
-            large.left -= take;
-            large.position += take;
-        }
-        if (self.forms.items.len == 0) self.endLarge();
-    }
-
-    noinline fn endLarge(self: *Iterator) void {
-        const large = &self.large.?;
-        self.built.scratch_bytes += large.scratch.written - large.written_before;
-        large.deinit();
-        self.large = null;
+    fn heldForms(self: *const Iterator) usize {
+        return @min(self.space.tuning.group_forms, @max(self.space.tuning.group_bytes / FORM_COST, 1));
     }
 
     noinline fn buildCrowded(self: *Iterator, index: usize) !void {
+        const slice = self.space.slices.items[index];
+        self.release();
+        self.arena.clearAndFree(self.space.allocator);
+        if (index >= self.pass_end) try self.distribute(index);
+        try self.beginCrowded(slice.min);
+        try self.sortCrowded(slice, index - self.spooled_from);
+        try self.scanSorted(slice.spans);
+        try self.finishCrowded();
+    }
+
+    noinline fn buildCrowdedGroup(self: *Iterator, start: usize, end: usize) !void {
+        try self.beginCrowded(self.group_base);
+        try self.scanItems(start, end);
+        try self.finishCrowded();
+    }
+
+    fn beginCrowded(self: *Iterator, base: u64) !void {
         const space = self.space;
-        const slice = space.slices.items[index];
-        self.items.items.len = 0;
-        self.clearRegions();
-        self.pass_first = index;
-        self.pass_end = index + 1;
         self.group_id = self.next_id;
         self.pair_base = self.next_id;
-        self.group_base = slice.min;
-        self.crowded = try CrowdedMass.init(space.allocator, space.scratch, space.tuning, self.mode == .entries);
-        self.crowded.?.peptide_mode = self.mode == .peptides;
-        try self.sortCrowded(slice);
-        try self.scanCrowded(slice);
-        if (self.mode == .entries) try self.nameCrowded();
-        try self.expandCrowded(slice.min);
+        self.group_base = base;
+        self.crowded = try CrowdedMass.init(space.allocator, space.scratch, space.tuning, self.mode);
+    }
+
+    fn finishCrowded(self: *Iterator) !void {
+        const crowded = &self.crowded.?;
+        if (crowded.emit) try self.nameCrowded();
+        try self.expandCrowded();
         try self.pairCrowded();
         switch (self.mode) {
             .count => return self.endCrowded(),
             .peptides => return self.startCrowdedPeptides(),
             .entries => {},
         }
-        try self.large.?.startHandOut();
-        const crowded = &self.crowded.?;
+        try crowded.forms.?.startHandOut();
         try crowded.occurrences.finish();
         try crowded.decoy_runs.finish();
         try crowded.flags.finish();
@@ -2112,102 +2018,78 @@ pub const Iterator = struct {
         if (crowded.decoy_firsts) |*firsts| crowded.first_reader = try firsts.reader();
     }
 
-    fn sortCrowded(self: *Iterator, slice: Slice) !void {
-        const space = self.space;
+    fn sortCrowded(self: *Iterator, slice: Slice, region: usize) !void {
+        const regions = &self.regions.?;
         const crowded = &self.crowded.?;
-        var spans = space.spansWithin(slice.min, slice.max);
-        defer spans.deinit();
-        var proteins = try ProteinReader.init(space);
-        defer proteins.deinit();
-        while (try proteins.next()) |stored| {
-            if (stored.residues.len == 0) continue;
-            try spans.prepare(stored.residues);
-            var sorter = CrowdedSorter{
-                .sorter = &crowded.sorter,
-                .mass = slice.min,
-                .record = @intCast(stored.index),
-                .protein = stored.residues,
-                .role = stored.role,
-                .initiator = spans.options.initiator_start,
-                .ends_used = space.ends_used,
-                .sites_before = try self.sitesOf(&spans, stored.residues.len),
-            };
-            try spans.forEach(&sorter);
+        const buffer = crowded.buffers;
+        const len = regions.len(region);
+        var read: u64 = 0;
+        var held: usize = 0;
+        while (read < len) {
+            const take: usize = @intCast(@min(buffer.len - held, len - read));
+            try regions.readPart(region, read, buffer[held..][0..take]);
+            read += take;
+            held += take;
+            var at: usize = 0;
+            while (held - at >= HEADER_BYTES) {
+                const offset = at + HEADER_BYTES;
+                const residues_len = headerLen(buffer, offset);
+                if (held - offset < residues_len) break;
+                if (headerMass(buffer, offset) != slice.min) return error.PlanMismatch;
+                try sortSpan(&crowded.sorter, buffer, offset, residues_len);
+                at = offset + residues_len;
+            }
+            std.mem.copyForwards(u8, buffer[0 .. held - at], buffer[at..held]);
+            held -= at;
         }
+        if (held != 0) return error.PlanMismatch;
     }
 
-    fn scanCrowded(self: *Iterator, slice: Slice) !void {
-        const allocator = self.space.allocator;
+    fn scanSorted(self: *Iterator, spans: u64) !void {
         const crowded = &self.crowded.?;
         var sorted = try crowded.sorter.finish();
         defer sorted.deinit();
         var reader = try sorted.reader();
         defer reader.deinit();
-        var names = crowded.newSorter();
-        defer names.deinit();
-        var scan: RunScan = .{};
-        defer scan.peptide.deinit(allocator);
-        var run_index: u64 = 0;
-        var total: u64 = 0;
+        var scan = CrowdedScan{ .iterator = self, .names = crowded.newSorter() };
+        defer scan.deinit();
         while (try reader.next()) |record| {
-            const len = (record.key.len - 10) / 2;
-            const peptide = record.key[0 .. 2 * len + 2];
-            if (scan.count == 0 or !std.mem.eql(u8, peptide, scan.peptide.items)) {
-                if (scan.count > 0) {
-                    try self.endScan(&scan, run_index, &names);
-                    run_index += 1;
-                }
-                try scan.begin(allocator, peptide, crowded.occurrences.len);
-            }
-            const occurrence = DiskOccurrence{
-                .record = std.mem.readInt(u32, record.key[2 * len + 2 ..][0..4], .big),
-                .start = std.mem.readInt(u32, record.key[2 * len + 6 ..][0..4], .big),
+            const key = record.key;
+            const len = (key.len - 10) / 2;
+            try scan.add(key[0], key[2 + len ..][0..len], .{
+                .record = std.mem.readInt(u32, key[2 * len + 2 ..][0..4], .big),
+                .start = std.mem.readInt(u32, key[2 * len + 6 ..][0..4], .big),
                 .len = @intCast(len),
                 .ends = record.value[0] & 3,
                 .role = @enumFromInt(record.value[0] >> 2),
                 .missed = record.value[1],
-            };
-            scan.add(occurrence);
-            if (self.built.holdings != null) scan.holders |= self.space.parts.holder(occurrence.record);
-            total += 1;
-            if (crowded.emit or crowded.peptide_mode) {
-                var bytes: [12]u8 = undefined;
-                _ = try crowded.occurrences.add(&.{}, &.{occurrence.bytes(&bytes)});
-            }
+            });
         }
-        if (scan.count > 0) try self.endScan(&scan, run_index, &names);
-        if (total != slice.spans) return error.PlanMismatch;
-        if (crowded.emit) crowded.names = try names.finish();
+        try scan.finish(spans);
     }
 
-    fn endScan(self: *Iterator, scan: *const RunScan, run_index: u64, names: *spill.Sorter) !void {
-        const allocator = self.space.allocator;
-        const crowded = &self.crowded.?;
-        crowded.spreads.clearRetainingCapacity();
-        if (crowded.emit) {
-            for (1..16) |mask| {
-                if (mask & ~@as(usize, scan.ends_present) != 0) continue;
-                const first = scan.first[mask];
-                const spread = CrowdedSpread{ .records = scan.records[mask], .first_record = first.record, .first_start = first.start, .first_len = first.len, .mask = @intCast(mask), .sources = scan.sources[mask] };
-                try crowded.spreads.appendSlice(allocator, std.mem.asBytes(&spread));
-                var key: [13]u8 = undefined;
-                std.mem.writeInt(u32, key[0..4], first.record, .big);
-                std.mem.writeInt(u64, key[4..12], run_index, .big);
-                key[12] = @intCast(mask);
-                try names.add(&.{&key}, &.{});
+    fn scanItems(self: *Iterator, start: usize, end: usize) !void {
+        const space = self.space;
+        const arena = self.arena.items;
+        var scan = CrowdedScan{ .iterator = self, .names = self.crowded.?.newSorter() };
+        defer scan.deinit();
+        for (self.items.items[start..end]) |*item| {
+            var occurrence = DiskOccurrence{ .record = undefined, .start = undefined, .len = item.len, .ends = item.ends, .role = undefined, .missed = item.missed };
+            if (space.layout == .arena) {
+                occurrence.record = headerRecord(arena, item.offset);
+                occurrence.start = headerStart(arena, item.offset);
+                occurrence.role = if (self.mode == .entries) self.holders.items[headerName(arena, item.offset)].role else headerRole(arena, item.offset);
+                try scan.add(@intFromEnum(item.side()), arena[item.offset..][0..item.len], occurrence);
+            } else {
+                const index = space.recordAt(item.offset);
+                const stored = space.records.items[index];
+                occurrence.record = @intCast(index);
+                occurrence.start = item.offset - stored.offset;
+                occurrence.role = stored.role;
+                try scan.add(@intFromEnum(item.side()), space.residues.items[item.offset..][0..item.len], occurrence);
             }
         }
-        const peptide_run = CrowdedRun{
-            .occurrence_offset = scan.offset,
-            .occurrences = scan.count,
-            .by_ends = scan.by_ends,
-            .holders = scan.holders,
-            .residues_len = @intCast(scan.residues().len),
-            .side = scan.peptide.items[0],
-            .ends_present = scan.ends_present,
-        };
-        try CrowdedRecord.write(allocator, &crowded.record, peptide_run, scan.residues(), crowded.spreads.items);
-        _ = try crowded.scanned.add(&.{}, &.{crowded.record.items});
+        try scan.finish(end - start);
     }
 
     fn nameCrowded(self: *Iterator) !void {
@@ -2218,8 +2100,8 @@ pub const Iterator = struct {
         defer by_record.deinit();
         var reader = try by_record.reader();
         defer reader.deinit();
-        var identifiers = try space.identifiers.?.reader(0, self.read_buffer);
-        defer identifiers.deinit();
+        var identifiers: ?spill.SpoolReader = if (space.layout == .arena) try space.identifiers.?.reader(0, self.read_buffer) else null;
+        defer if (identifiers) |*spooled| spooled.deinit();
         var by_run = crowded.newSorter();
         defer by_run.deinit();
         var next_record: usize = 0;
@@ -2229,10 +2111,16 @@ pub const Iterator = struct {
         while (try reader.next()) |record| {
             const index = std.mem.readInt(u32, record.key[0..4], .big);
             if (named != index) {
-                const stored = try skipTo(&identifiers, &next_record, index);
                 found.clearRetainingCapacity();
-                try found.appendSlice(space.allocator, stored.value[0..7]);
-                try found.appendSlice(space.allocator, stored.key);
+                if (identifiers) |*spooled| {
+                    const stored = try skipTo(spooled, &next_record, index);
+                    try found.appendSlice(space.allocator, stored.value[0..7]);
+                    try found.appendSlice(space.allocator, stored.key);
+                } else {
+                    const stored = space.storedRecord(index);
+                    try found.appendSlice(space.allocator, &identifierValue(stored));
+                    try found.appendSlice(space.allocator, stored.identifier);
+                }
                 named = index;
             }
             try by_run.add(&.{record.key[4..13]}, &.{found.items});
@@ -2240,7 +2128,7 @@ pub const Iterator = struct {
         crowded.names = try by_run.finish();
     }
 
-    fn expandCrowded(self: *Iterator, base: u64) !void {
+    fn expandCrowded(self: *Iterator) !void {
         const space = self.space;
         const allocator = space.allocator;
         const crowded = &self.crowded.?;
@@ -2249,7 +2137,7 @@ pub const Iterator = struct {
         defer scanned.deinit();
         var names: ?spill.Reader = if (crowded.names) |*sorted| try sorted.reader() else null;
         defer if (names) |*reader| reader.deinit();
-        self.large = try LargeGroup.init(allocator, space.scratch, space.tuning, crowded.emit);
+        crowded.forms = try CrowdedForms.init(allocator, space.scratch, space.tuning, crowded.emit);
         const generate = space.decoy_method != .none;
         var decoys = crowded.newSorter();
         defer decoys.deinit();
@@ -2262,30 +2150,14 @@ pub const Iterator = struct {
         while (try scanned.next()) |stored| : (run_index += 1) {
             const record = CrowdedRecord.parse(stored.value);
             var peptide_run = record.run;
-            self.runs.clearRetainingCapacity();
-            self.scratch.clearRetainingCapacity();
-            self.forms.clearRetainingCapacity();
-            try self.scratch.appendSlice(allocator, record.residues);
-            try self.runs.append(allocator, .{
-                .side = @enumFromInt(peptide_run.side),
-                .start = 0,
-                .len = 0,
-                .offset = 0,
-                .residues_len = peptide_run.residues_len,
-                .prefix = prefixOf(record.residues),
-                .ends_present = peptide_run.ends_present,
-            });
-            try self.large_runs.resize(allocator, 1);
-            self.large_runs.items[0] = .{};
             const with_decoy = generate and peptide_run.side == @intFromEnum(fasta.Side.target);
-            try self.expandLarge(0, base, with_decoy, peptide_run.by_ends);
-            const info = self.large_runs.items[0];
-            if (info.forms > 0) try held.add(&peptide_run, record.residues);
-            peptide_run.forms = info.forms;
+            const found_forms = try self.expandCrowdedRun(&record, with_decoy);
+            if (found_forms.count > 0) try held.add(&peptide_run, record.residues);
+            peptide_run.forms = found_forms.count;
             peptide_run.first = position;
-            peptide_run.decoy_offset = info.decoy_offset;
-            position += info.forms;
-            if (peptide_run.side == @intFromEnum(fasta.Side.target)) self.built.targets += info.forms else self.built.decoys += info.forms;
+            peptide_run.decoy_offset = found_forms.decoy_offset;
+            position += found_forms.count;
+            if (peptide_run.side == @intFromEnum(fasta.Side.target)) self.built.targets += found_forms.count else self.built.decoys += found_forms.count;
             crowded.spreads.clearRetainingCapacity();
             var walk = SpreadWalk{ .bytes = record.spreads };
             while (walk.next()) |found| {
@@ -2300,9 +2172,11 @@ pub const Iterator = struct {
                 try crowded.spreads.appendSlice(allocator, std.mem.asBytes(&spread));
                 try crowded.spreads.appendSlice(allocator, view.identifier);
             }
-            try CrowdedRecord.write(allocator, &crowded.record, peptide_run, record.residues, crowded.spreads.items);
+            try CrowdedRecord.write(allocator, &crowded.record, peptide_run, record.residues, &.{}, crowded.spreads.items);
             _ = try crowded.runs.add(&.{}, &.{crowded.record.items});
-            if (!with_decoy or info.forms == 0) continue;
+            if (!with_decoy or found_forms.count == 0) continue;
+            const decoy_forms = crowded.forms.?.decoy_forms.items;
+            if (decoy_forms.len > 0) try CrowdedRecord.write(allocator, &crowded.record, peptide_run, record.residues, decoy_forms, crowded.spreads.items);
             try decoy_key.resize(allocator, 2 * record.residues.len + 1);
             const raw = decoy_key.items[record.residues.len + 1 ..];
             decoy.peptideDecoy(raw, record.residues, space.kept);
@@ -2313,6 +2187,77 @@ pub const Iterator = struct {
         held.end();
         crowded.item_forms = position;
         if (generate) crowded.decoy_order = try decoys.finish();
+    }
+
+    fn expandCrowdedRun(self: *Iterator, record: *const CrowdedRecord, with_decoy: bool) !RunForms {
+        const allocator = self.space.allocator;
+        const base = self.group_base;
+        const held = &self.crowded.?.forms.?;
+        self.runs.clearRetainingCapacity();
+        self.scratch.clearRetainingCapacity();
+        self.forms.clearRetainingCapacity();
+        try self.scratch.appendSlice(allocator, record.residues);
+        try self.runs.append(allocator, .{
+            .side = @enumFromInt(record.run.side),
+            .start = 0,
+            .len = 0,
+            .offset = 0,
+            .residues_len = record.run.residues_len,
+            .prefix = prefixOf(record.residues),
+            .ends_present = record.run.ends_present,
+        });
+        held.begin(with_decoy);
+        self.form_limit = self.heldForms();
+        self.counted = 0;
+        try self.expand(0, base);
+        const peptide_run = &self.runs.items[0];
+        if (!held.emit and (self.space.single_form or self.space.anywhere_only)) {
+            held.found.count = if (self.counted > 0) self.counted else peptide_run.forms_len;
+            held.found.by_ends = @splat(held.found.count);
+        } else {
+            if (peptide_run.single) {
+                peptide_run.single = false;
+                try self.forms.append(allocator, .{ .placement = .{}, .key = 0, .mass = base, .mask = peptide_run.ends_present });
+            }
+            if (held.spilled) {
+                try held.moveOut(self, self.forms.items);
+                try held.finishRun(self);
+            } else {
+                for (self.forms.items) |form| try held.keep(self, form);
+                if (held.with_decoy and self.forms.items.len > 0) try self.keepDecoys();
+            }
+        }
+        const found = held.found;
+        const counts = &self.built;
+        for (record.run.by_ends, found.by_ends) |occurrences, forms| {
+            if (forms == 0) continue;
+            counts.occurrences += occurrences;
+            const peptidoforms = std.math.mul(u64, occurrences, forms) catch return error.CounterOverflow;
+            counts.peptidoforms = std.math.add(u64, counts.peptidoforms, peptidoforms) catch return error.CounterOverflow;
+        }
+        return found;
+    }
+
+    fn keepDecoys(self: *Iterator) !void {
+        const held = &self.crowded.?.forms.?;
+        const targets = self.forms.items.len;
+        var source = self.runs.items[0];
+        source.forms_start = 0;
+        source.forms_len = @intCast(targets);
+        try self.mirrorForms(source, 0, 0);
+        const sorted_along = targets <= DECOY_FORMS_ALONG;
+        for (self.forms.items[targets..]) |decoy_form| {
+            var bytes: [9 + FORM_BYTES]u8 = undefined;
+            std.mem.writeInt(u64, bytes[1..9], decoy_form.pair, .little);
+            const len = 8 + formBytes(bytes[9..], &decoy_form.placement, decoy_form.mass, decoy_form.mask).len;
+            bytes[0] = @intCast(len);
+            if (sorted_along) try held.decoy_forms.appendSlice(self.space.allocator, bytes[0 .. 1 + len]) else _ = try held.decoys.add(&.{}, &.{bytes[1..][0..len]});
+        }
+        for (self.forms.items[0..targets]) |target| {
+            var rank: [8]u8 = undefined;
+            std.mem.writeInt(u64, &rank, target.pair, .little);
+            _ = try held.ranks.add(&.{}, &.{&rank});
+        }
     }
 
     fn pairCrowded(self: *Iterator) !void {
@@ -2334,8 +2279,7 @@ pub const Iterator = struct {
         defer firsts.deinit();
         var by_target = crowded.newSorter();
         defer by_target.deinit();
-        var window = CollisionWindow{ .allocator = allocator, .exact = space.policy == .exact };
-        defer window.deinit();
+        var known = CrowdedTargets{ .reader = &targets, .exact = space.policy == .exact };
         var decoy_residues: std.ArrayList(u8) = .empty;
         defer decoy_residues.deinit(allocator);
         var position = crowded.item_forms;
@@ -2352,7 +2296,7 @@ pub const Iterator = struct {
                 decoy.peptideDecoy(decoy_residues.items, record.residues, space.kept);
                 break :blk decoy_residues.items;
             } else record.residues;
-            const collision = peptide_run.forms > 0 and try window.collides(&targets, residues);
+            const collision = peptide_run.forms > 0 and try known.hold(residues);
             if (collision) self.built.collisions += peptide_run.forms;
             if (!generate) {
                 if (crowded.emit or crowded.peptide_mode) _ = try crowded.flags.add(&.{}, &.{&.{@intFromBool(collision)}});
@@ -2369,7 +2313,7 @@ pub const Iterator = struct {
                 peptide_run.first = position;
                 peptide_run.side = @intFromEnum(fasta.Side.decoy);
                 peptide_run.collision = @intFromBool(collision);
-                try CrowdedRecord.write(allocator, &crowded.record, peptide_run, residues, record.spreads);
+                try CrowdedRecord.write(allocator, &crowded.record, peptide_run, residues, record.decoy_forms, record.spreads);
                 _ = try crowded.decoy_runs.add(&.{}, &.{crowded.record.items});
                 var key: [8]u8 = undefined;
                 std.mem.writeInt(u64, &key, peptide_run.target_first, .big);
@@ -2387,13 +2331,13 @@ pub const Iterator = struct {
     noinline fn nextCrowdedBatch(self: *Iterator) !void {
         const allocator = self.space.allocator;
         const crowded = &self.crowded.?;
-        const limit = self.space.tuning.group_forms;
+        const limit = self.heldForms();
         self.runs.clearRetainingCapacity();
         self.forms.clearRetainingCapacity();
         self.emission.clearRetainingCapacity();
         self.scratch.clearRetainingCapacity();
         self.disk_runs.clearRetainingCapacity();
-        self.identifiers.clearRetainingCapacity();
+        crowded.identifiers.clearRetainingCapacity();
         crowded.names_at.clearRetainingCapacity();
         self.emit_at = 0;
         self.emit_form = 0;
@@ -2414,8 +2358,8 @@ pub const Iterator = struct {
                     .first = .{ .record = spread.first_record, .start = spread.first_start, .end = spread.first_start + spread.first_len },
                     .holder = .{ .input = spread.input, .ordinal = spread.ordinal, .identifier = &.{}, .role = @enumFromInt(spread.role) },
                 };
-                try crowded.names_at.append(allocator, .{ .run = disk_index, .mask = spread.mask, .start = @intCast(self.identifiers.items.len), .len = @intCast(found.identifier.len) });
-                try self.identifiers.appendSlice(allocator, found.identifier);
+                try crowded.names_at.append(allocator, .{ .run = disk_index, .mask = spread.mask, .start = @intCast(crowded.identifiers.items.len), .len = @intCast(found.identifier.len) });
+                try crowded.identifiers.appendSlice(allocator, found.identifier);
             }
             try self.disk_runs.append(allocator, disk);
             const offset = self.scratch.items.len;
@@ -2440,7 +2384,7 @@ pub const Iterator = struct {
             crowded.left -= take;
             crowded.position += take;
         }
-        for (crowded.names_at.items) |name| self.disk_runs.items[name.run].spreads[name.mask].holder.identifier = self.identifiers.items[name.start..][0..name.len];
+        for (crowded.names_at.items) |name| self.disk_runs.items[name.run].spreads[name.mask].holder.identifier = crowded.identifiers.items[name.start..][0..name.len];
         if (self.forms.items.len == 0) self.endCrowded();
     }
 
@@ -2460,16 +2404,13 @@ pub const Iterator = struct {
                 record.run.collision = flag.value[0];
             }
             if (record.run.forms == 0) continue;
-            try CrowdedRecord.write(allocator, &crowded.current, record.run, record.residues, record.spreads);
+            try CrowdedRecord.write(allocator, &crowded.current, record.run, record.residues, record.decoy_forms, record.spreads);
+            crowded.decoy_forms_at = 0;
             crowded.left = record.run.forms;
             crowded.current_pair = NO_PAIR;
             if (crowded.decoy_stage) {
                 crowded.current_pair = record.run.target_first;
-                const large = &self.large.?;
-                if (large.decoy_reader) |*reader| reader.deinit();
-                large.decoy_reader = null;
-                const size = self.space.tuning.spool_buffer;
-                large.decoy_reader = try large.decoys.reader(record.run.decoy_offset, large.buffers[2 * size ..][0..size]);
+                if (record.decoy_forms.len == 0) try crowded.forms.?.seekDecoys(record.run.decoy_offset);
             } else if (crowded.first_reader) |*reader| {
                 if (record.run.side == @intFromEnum(fasta.Side.target)) {
                     const first = (try reader.next()) orelse return error.PlanMismatch;
@@ -2483,16 +2424,21 @@ pub const Iterator = struct {
 
     fn readCrowdedForm(self: *Iterator, peptide_run: CrowdedRun) !Form {
         const crowded = &self.crowded.?;
-        const large = &self.large.?;
+        const forms = &crowded.forms.?;
         if (crowded.decoy_stage) {
-            const record = (try large.decoy_reader.?.next()) orelse return error.PlanMismatch;
-            var form = formFrom(record.value[8..]);
-            form.pair = peptide_run.target_first + std.mem.readInt(u64, record.value[0..8], .little);
+            const held = CrowdedRecord.parse(crowded.current.items).decoy_forms;
+            const stored = if (held.len == 0) ((try forms.decoy_reader.?.next()) orelse return error.PlanMismatch).value else blk: {
+                const start = crowded.decoy_forms_at + 1;
+                crowded.decoy_forms_at = start + held[start - 1];
+                break :blk held[start..crowded.decoy_forms_at];
+            };
+            var form = formFrom(stored[8..]);
+            form.pair = peptide_run.target_first + std.mem.readInt(u64, stored[0..8], .little);
             return form;
         }
-        var form = formFrom(((try large.form_reader.?.next()) orelse return error.PlanMismatch).value);
+        var form = formFrom(((try forms.form_reader.?.next()) orelse return error.PlanMismatch).value);
         if (crowded.current_pair != NO_PAIR) {
-            const rank = (try large.rank_reader.?.next()) orelse return error.PlanMismatch;
+            const rank = (try forms.rank_reader.?.next()) orelse return error.PlanMismatch;
             form.pair = crowded.current_pair + std.mem.readInt(u64, rank.value[0..8], .little);
         }
         return form;
@@ -2503,9 +2449,8 @@ pub const Iterator = struct {
         self.built.scratch_bytes += crowded.scratch.written - crowded.written_before;
         crowded.deinit();
         self.crowded = null;
-        if (self.large) |*large| large.deinit();
-        self.large = null;
         self.runs.clearRetainingCapacity();
+        self.order.clearRetainingCapacity();
         self.forms.clearRetainingCapacity();
         self.emission.clearRetainingCapacity();
         self.disk_runs.clearRetainingCapacity();
@@ -2544,19 +2489,16 @@ pub const Iterator = struct {
     fn flagCollision(self: *Iterator, peptide_run: u32, target_runs: usize) void {
         const candidate = &self.runs.items[peptide_run];
         if (candidate.forms_len == 0) return;
-        const residues = self.residuesOf(candidate);
         const exact = self.space.policy == .exact;
-        while (self.collision_target < target_runs and
-            self.foldedOrder(&self.runs.items[self.collision_target], candidate) == .lt) self.collision_target += 1;
-        var target = self.collision_target;
-        while (target < target_runs) : (target += 1) {
-            const target_run = &self.runs.items[target];
-            if (self.foldedOrder(target_run, candidate) != .eq) break;
-            const target_residues = self.residuesOf(target_run);
-            if (target_run.forms_len == 0) continue;
-            if (exact and !std.mem.eql(u8, target_residues, residues)) continue;
+        while (self.collision_target < target_runs) : (self.collision_target += 1) {
+            const target = &self.runs.items[self.collision_target];
+            if (target.forms_len == 0) continue;
+            var order = self.foldedOrder(target, candidate);
+            if (order == .eq and exact) order = std.mem.order(u8, self.residuesOf(target), self.residuesOf(candidate));
+            if (order == .lt) continue;
+            if (order == .gt) return;
             candidate.collision = true;
-            self.built.collisions += if (self.large != null) self.large_runs.items[peptide_run].forms else candidate.forms_len;
+            self.built.collisions += candidate.forms_len;
             return;
         }
     }
@@ -2642,93 +2584,49 @@ fn partShift(low: u64, high: u64) u6 {
 }
 
 const Division = struct {
-    low: u64,
-    high: u64,
-    shift: u6,
-    parts: []u64,
-    residues: []u64,
-};
-
-const CrowdedBins = struct {
-    allocator: std.mem.Allocator,
-    bins: []Division,
-    parts: []u64,
-    residues: []u64,
-    len: usize = 0,
     slots: []u16,
+    ranges: std.ArrayList(Range) = .empty,
+    counts: []u64 = &.{},
+    residues: []u64 = &.{},
 
     const NO_SLOT = std.math.maxInt(u16);
 
-    fn init(allocator: std.mem.Allocator, count: usize, with_residues: bool) !CrowdedBins {
-        std.debug.assert(count > 0 and count < NO_SLOT);
-        const bins = try allocator.alloc(Division, count);
-        errdefer allocator.free(bins);
-        const parts = try allocator.alloc(u64, count * PART_COUNT);
-        errdefer allocator.free(parts);
-        const residues = try allocator.alloc(u64, if (with_residues) count * PART_COUNT else 0);
-        errdefer allocator.free(residues);
-        const slots = try allocator.alloc(u16, LINEAR_BINS);
-        @memset(slots, NO_SLOT);
-        return .{ .allocator = allocator, .bins = bins, .parts = parts, .residues = residues, .slots = slots };
-    }
+    const Range = struct {
+        low: u64,
+        high: u64,
+        shift: u6,
+        start: usize,
 
-    fn deinit(self: *CrowdedBins) void {
-        self.allocator.free(self.bins);
-        self.allocator.free(self.parts);
-        self.allocator.free(self.residues);
-        self.allocator.free(self.slots);
-    }
+        fn parts(self: Range) usize {
+            return @intCast(((self.high - self.low) >> self.shift) + 1);
+        }
+    };
 
-    fn clear(self: *CrowdedBins) void {
-        for (self.bins[0..self.len]) |counted| self.slots[binOf(counted.low)] = NO_SLOT;
-        self.len = 0;
-    }
-
-    fn add(self: *CrowdedBins, bin: usize, low: u64, high: u64, shift: u6) void {
-        const slot = self.len;
-        const part_count: usize = @intCast(((high - low) >> shift) + 1);
-        const parts = self.parts[slot * PART_COUNT ..][0..part_count];
-        @memset(parts, 0);
-        const residues = if (self.residues.len == 0) self.residues else self.residues[slot * PART_COUNT ..][0..part_count];
-        @memset(residues, 0);
-        self.bins[slot] = .{ .low = low, .high = high, .shift = shift, .parts = parts, .residues = residues };
-        self.slots[bin] = @intCast(slot);
-        self.len += 1;
-    }
-
-    fn slotOf(self: *const CrowdedBins, bin: usize) ?usize {
-        if (bin >= LINEAR_BINS or self.slots[bin] == NO_SLOT) return null;
-        return self.slots[bin];
-    }
-
-    fn division(self: *const CrowdedBins, slot: usize) Division {
-        return self.bins[slot];
-    }
-};
-
-const CrowdedCounter = struct {
-    crowded_bins: *CrowdedBins,
-
-    pub inline fn span(self: *CrowdedCounter, start: usize, end: usize, base: u64) !void {
-        const slot = self.crowded_bins.slots[binOf(base)];
-        if (slot == CrowdedBins.NO_SLOT) return;
-        const division = self.crowded_bins.bins[slot];
-        const part: usize = @intCast((base - division.low) >> division.shift);
-        division.parts[part] += 1;
-        if (division.residues.len != 0) division.residues[part] += end - start;
+    fn deinit(self: *Division, allocator: std.mem.Allocator) void {
+        allocator.free(self.slots);
+        self.ranges.deinit(allocator);
+        allocator.free(self.counts);
+        allocator.free(self.residues);
     }
 };
 
 const PartCounter = struct {
-    parts: []u64,
-    residues: []u64,
-    low: u64,
-    shift: u6,
+    division: *const Division,
 
     pub inline fn span(self: *PartCounter, start: usize, end: usize, base: u64) !void {
-        const part: usize = @intCast((base - self.low) >> self.shift);
-        self.parts[part] += 1;
-        if (self.residues.len != 0) self.residues[part] += end - start;
+        const division = self.division;
+        const ranges = division.ranges.items;
+        var at: usize = division.slots[binOf(base)];
+        if (at == Division.NO_SLOT) return;
+        while (base > ranges[at].high) {
+            at += 1;
+            if (at == ranges.len) return;
+        }
+        const range = &ranges[at];
+        if (base < range.low) return;
+        const part = range.start + @as(usize, @intCast((base - range.low) >> range.shift));
+        division.counts[part] += 1;
+        if (division.residues.len != 0) division.residues[part] += end - start;
     }
 };
 
@@ -2783,14 +2681,14 @@ const Distributor = struct {
         const missed = missedIn(self.sites_before, start, end);
         const residues = self.protein[start..end];
         const len = HEADER_BYTES + residues.len;
-        const out = if (at == iterator.pass_first) blk: {
+        const out = if (at < iterator.spooled_from) blk: {
             const arena = &iterator.arena;
             if (arena.unusedCapacitySlice().len < len) return error.PlanMismatch;
             arena.items.len += len;
             break :blk arena.items[arena.items.len - len ..];
         } else blk: {
             const regions = &iterator.regions.?;
-            const region = at - iterator.pass_first - 1;
+            const region = at - iterator.spooled_from;
             if (len > regions.buffer_bytes) {
                 var header: [HEADER_BYTES]u8 = undefined;
                 writeHeader(&header, base, self.record, @intCast(start), @intCast(residues.len), ends, self.role, missed);
@@ -2834,25 +2732,17 @@ const Form = struct {
 const NO_PARTNER = std.math.maxInt(u32);
 const NO_PAIR = std.math.maxInt(u64);
 
-const LargeRun = struct {
-    forms: u64 = 0,
-    first: u64 = 0,
+const RunForms = struct {
+    count: u64 = 0,
     decoy_offset: u64 = 0,
-    forms_by_ends: [4]u64 = @splat(0),
+    by_ends: [4]u64 = @splat(0),
 };
 
-fn tunedSorter(allocator: std.mem.Allocator, scratch: *spill.Scratch, tuning: Tuning) spill.Sorter {
-    var sorter = spill.Sorter.init(allocator, scratch);
-    sorter.capacity = tuning.sort_bytes;
-    return sorter;
-}
-
-const LargeGroup = struct {
+const CrowdedForms = struct {
     allocator: std.mem.Allocator,
     scratch: *spill.Scratch,
     tuning: Tuning,
     emit: bool,
-    written_before: u64,
     forms: spill.Spool,
     decoys: spill.Spool,
     ranks: spill.Spool,
@@ -2861,33 +2751,26 @@ const LargeGroup = struct {
     ranking: ?spill.Sorter = null,
     ordering_used: bool = false,
     mirrored_used: bool = false,
-    run: u32 = 0,
-    run_start: usize = 0,
+    found: RunForms = .{},
     spilled: bool = false,
     presorted: bool = true,
     with_decoy: bool = false,
-    real_runs: usize = 0,
-    item_runs: usize = 0,
-    decoy_stage: bool = false,
-    next: usize = 0,
-    index: usize = 0,
-    left: u64 = 0,
-    position: u64 = 0,
+    decoy_forms: std.ArrayList(u8) = .empty,
     buffers: []u8 = &.{},
     form_reader: ?spill.SpoolReader = null,
     rank_reader: ?spill.SpoolReader = null,
     decoy_reader: ?spill.SpoolReader = null,
 
-    fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch, tuning: Tuning, emit: bool) !LargeGroup {
+    fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch, tuning: Tuning, emit: bool) !CrowdedForms {
         var forms = try spill.Spool.init(allocator, scratch, tuning.spool_buffer);
         errdefer forms.deinit();
         var decoys = try spill.Spool.init(allocator, scratch, tuning.spool_buffer);
         errdefer decoys.deinit();
         const ranks = try spill.Spool.init(allocator, scratch, tuning.spool_buffer);
-        return .{ .allocator = allocator, .scratch = scratch, .tuning = tuning, .emit = emit, .written_before = scratch.written, .forms = forms, .decoys = decoys, .ranks = ranks };
+        return .{ .allocator = allocator, .scratch = scratch, .tuning = tuning, .emit = emit, .forms = forms, .decoys = decoys, .ranks = ranks };
     }
 
-    fn deinit(self: *LargeGroup) void {
+    fn deinit(self: *CrowdedForms) void {
         if (self.form_reader) |*reader| reader.deinit();
         if (self.rank_reader) |*reader| reader.deinit();
         if (self.decoy_reader) |*reader| reader.deinit();
@@ -2897,15 +2780,25 @@ const LargeGroup = struct {
         self.forms.deinit();
         self.decoys.deinit();
         self.ranks.deinit();
+        self.decoy_forms.deinit(self.allocator);
         self.allocator.free(self.buffers);
     }
 
-    fn sorter(self: *LargeGroup, slot: *?spill.Sorter) *spill.Sorter {
-        if (slot.* == null) slot.* = tunedSorter(self.allocator, self.scratch, self.tuning);
+    fn begin(self: *CrowdedForms, with_decoy: bool) void {
+        self.found = .{ .decoy_offset = self.decoys.len };
+        self.spilled = false;
+        self.ordering_used = false;
+        self.mirrored_used = false;
+        self.with_decoy = with_decoy and self.emit;
+        self.decoy_forms.clearRetainingCapacity();
+    }
+
+    fn sorter(self: *CrowdedForms, slot: *?spill.Sorter) *spill.Sorter {
+        if (slot.* == null) slot.* = .within(self.allocator, self.scratch, self.tuning.sort_bytes);
         return &slot.*.?;
     }
 
-    fn moveOut(self: *LargeGroup, iterator: *Iterator, forms: []const Form) !void {
+    fn moveOut(self: *CrowdedForms, iterator: *Iterator, forms: []const Form) !void {
         if (self.presorted) {
             for (forms) |form| try self.keep(iterator, form);
             return;
@@ -2921,16 +2814,15 @@ const LargeGroup = struct {
         }
     }
 
-    fn keep(self: *LargeGroup, iterator: *Iterator, form: Form) !void {
-        const info = &iterator.large_runs.items[self.run];
-        const index = info.forms;
-        info.forms += 1;
-        for (&info.forms_by_ends, 0..) |*held, ends| held.* += (form.mask >> @intCast(ends)) & 1;
+    fn keep(self: *CrowdedForms, iterator: *Iterator, form: Form) !void {
+        const index = self.found.count;
+        self.found.count += 1;
+        for (&self.found.by_ends, 0..) |*held, ends| held.* += (form.mask >> @intCast(ends)) & 1;
         if (!self.emit) return;
         var bytes: [FORM_BYTES]u8 = undefined;
         _ = try self.forms.add(&.{}, &.{formBytes(&bytes, &form.placement, form.mass, form.mask)});
         if (!(self.spilled and self.with_decoy)) return;
-        const peptide_run = iterator.runs.items[self.run];
+        const peptide_run = iterator.runs.items[0];
         const decoy_placement = mirror(form.placement, peptide_run.residues_len, iterator.space.kept);
         var key: [PLACEMENT_BYTES]u8 = undefined;
         var value: [17]u8 = undefined;
@@ -2941,7 +2833,7 @@ const LargeGroup = struct {
         try self.sorter(&self.mirrored).add(&.{placementBytes(&key, &decoy_placement)}, &.{&value});
     }
 
-    fn finishRun(self: *LargeGroup, iterator: *Iterator) !void {
+    fn finishRun(self: *CrowdedForms, iterator: *Iterator) !void {
         if (self.ordering_used) {
             self.ordering_used = false;
             var sorted = try self.ordering.?.finish();
@@ -2990,7 +2882,7 @@ const LargeGroup = struct {
         }
     }
 
-    fn startHandOut(self: *LargeGroup) !void {
+    fn startHandOut(self: *CrowdedForms) !void {
         try self.forms.finish();
         try self.decoys.finish();
         try self.ranks.finish();
@@ -3000,46 +2892,17 @@ const LargeGroup = struct {
         self.rank_reader = try self.ranks.reader(0, self.buffers[size..][0..size]);
     }
 
-    fn nextRun(self: *LargeGroup, iterator: *const Iterator) !bool {
-        while (true) {
-            if (!self.decoy_stage and self.next == self.item_runs) {
-                self.decoy_stage = true;
-                self.next = 0;
-            }
-            if (self.decoy_stage and self.next == iterator.order.items.len) return false;
-            self.index = if (self.decoy_stage) iterator.order.items[self.next] else self.next;
-            self.next += 1;
-            const info = iterator.large_runs.items[self.index];
-            if (info.forms == 0) continue;
-            self.left = info.forms;
-            if (self.decoy_stage) {
-                if (self.decoy_reader) |*reader| reader.deinit();
-                self.decoy_reader = null;
-                const size = self.tuning.spool_buffer;
-                self.decoy_reader = try self.decoys.reader(info.decoy_offset, self.buffers[2 * size ..][0..size]);
-            }
-            return true;
-        }
-    }
-
-    fn readForm(self: *LargeGroup, iterator: *const Iterator, peptide_run: Run) !Form {
-        if (self.decoy_stage) {
-            const record = (try self.decoy_reader.?.next()) orelse return error.PlanMismatch;
-            var form = formFrom(record.value[8..]);
-            form.pair = iterator.large_runs.items[peptide_run.partner].first + std.mem.readInt(u64, record.value[0..8], .little);
-            return form;
-        }
-        var form = formFrom(((try self.form_reader.?.next()) orelse return error.PlanMismatch).value);
-        if (peptide_run.partner != NO_PARTNER) {
-            const rank = (try self.rank_reader.?.next()) orelse return error.PlanMismatch;
-            form.pair = iterator.large_runs.items[peptide_run.partner].first + std.mem.readInt(u64, rank.value[0..8], .little);
-        }
-        return form;
+    fn seekDecoys(self: *CrowdedForms, offset: u64) !void {
+        if (self.decoy_reader) |*reader| reader.deinit();
+        self.decoy_reader = null;
+        const size = self.tuning.spool_buffer;
+        self.decoy_reader = try self.decoys.reader(offset, self.buffers[2 * size ..][0..size]);
     }
 };
 
 const PLACEMENT_BYTES = 3 * mods.Placement.CAPACITY;
 const FORM_BYTES = 9 + PLACEMENT_BYTES;
+const DECOY_FORMS_ALONG = 32;
 
 fn placementBytes(out: *[PLACEMENT_BYTES]u8, placement_value: *const mods.Placement) []const u8 {
     for (placement_value.slots[0..placement_value.len], placement_value.ids[0..placement_value.len], 0..) |slot, id, at| {
@@ -3144,6 +3007,7 @@ const CrowdedRun = extern struct {
     side: u8,
     ends_present: u8,
     collision: u8 = 0,
+    decoy_forms_len: u16 = 0,
 };
 
 const CrowdedHolders = struct {
@@ -3190,17 +3054,23 @@ const CrowdedSpread = extern struct {
 const CrowdedRecord = struct {
     run: CrowdedRun,
     residues: []const u8,
+    decoy_forms: []const u8,
     spreads: []const u8,
 
     fn parse(bytes: []const u8) CrowdedRecord {
         const peptide_run = std.mem.bytesToValue(CrowdedRun, bytes[0..@sizeOf(CrowdedRun)]);
-        return .{ .run = peptide_run, .residues = bytes[@sizeOf(CrowdedRun)..][0..peptide_run.residues_len], .spreads = bytes[@sizeOf(CrowdedRun) + peptide_run.residues_len ..] };
+        const tail = bytes[@sizeOf(CrowdedRun)..];
+        const forms = peptide_run.residues_len + @as(usize, peptide_run.decoy_forms_len);
+        return .{ .run = peptide_run, .residues = tail[0..peptide_run.residues_len], .decoy_forms = tail[peptide_run.residues_len..forms], .spreads = tail[forms..] };
     }
 
-    fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), peptide_run: CrowdedRun, residues: []const u8, spreads: []const u8) !void {
+    fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), peptide_run: CrowdedRun, residues: []const u8, decoy_forms: []const u8, spreads: []const u8) !void {
+        var held = peptide_run;
+        held.decoy_forms_len = @intCast(decoy_forms.len);
         out.clearRetainingCapacity();
-        try out.appendSlice(allocator, std.mem.asBytes(&peptide_run));
+        try out.appendSlice(allocator, std.mem.asBytes(&held));
         try out.appendSlice(allocator, residues);
+        try out.appendSlice(allocator, decoy_forms);
         try out.appendSlice(allocator, spreads);
     }
 };
@@ -3217,67 +3087,32 @@ const SpreadWalk = struct {
     }
 };
 
-const CollisionWindow = struct {
-    allocator: std.mem.Allocator,
+const CrowdedTargets = struct {
+    reader: *spill.SpoolReader,
     exact: bool,
-    key: std.ArrayList(u8) = .empty,
-    residues: std.ArrayList(u8) = .empty,
-    lens: std.ArrayList(u16) = .empty,
-    loaded: bool = false,
-    pending: std.ArrayList(u8) = .empty,
-    has_pending: bool = false,
+    at: ?CrowdedRecord = null,
     ended: bool = false,
 
-    fn deinit(self: *CollisionWindow) void {
-        self.key.deinit(self.allocator);
-        self.residues.deinit(self.allocator);
-        self.lens.deinit(self.allocator);
-        self.pending.deinit(self.allocator);
+    fn hold(self: *CrowdedTargets, residues: []const u8) !bool {
+        while (true) {
+            if (self.at == null) try self.advance();
+            const target = self.at orelse return false;
+            const order = if (self.exact) overlap.orderFoldedThenBytes(target.residues, residues) else overlap.orderFolded(target.residues, residues);
+            if (order != .lt) return order == .eq;
+            self.at = null;
+        }
     }
 
-    fn peek(self: *CollisionWindow, targets: *spill.SpoolReader) !?CrowdedRecord {
-        if (!self.has_pending) {
-            if (self.ended) return null;
-            const stored = try targets.next() orelse {
-                self.ended = true;
-                return null;
-            };
+    fn advance(self: *CrowdedTargets) !void {
+        while (!self.ended) {
+            const stored = (try self.reader.next()) orelse break;
             const record = CrowdedRecord.parse(stored.value);
-            if (record.run.side != @intFromEnum(fasta.Side.target)) {
-                self.ended = true;
-                return null;
-            }
-            self.pending.clearRetainingCapacity();
-            try self.pending.appendSlice(self.allocator, stored.value);
-            self.has_pending = true;
+            if (record.run.side != @intFromEnum(fasta.Side.target)) break;
+            if (record.run.forms == 0) continue;
+            self.at = record;
+            return;
         }
-        return CrowdedRecord.parse(self.pending.items);
-    }
-
-    fn collides(self: *CollisionWindow, targets: *spill.SpoolReader, residues: []const u8) !bool {
-        if (!self.loaded or overlap.orderFolded(self.key.items, residues) != .eq) {
-            self.key.clearRetainingCapacity();
-            try self.key.appendSlice(self.allocator, residues);
-            self.residues.clearRetainingCapacity();
-            self.lens.clearRetainingCapacity();
-            self.loaded = true;
-            while (try self.peek(targets)) |target| {
-                const order = overlap.orderFolded(target.residues, residues);
-                if (order == .gt) break;
-                if (order == .eq and target.run.forms > 0) {
-                    try self.residues.appendSlice(self.allocator, target.residues);
-                    try self.lens.append(self.allocator, @intCast(target.residues.len));
-                }
-                self.has_pending = false;
-            }
-        }
-        if (!self.exact) return self.lens.items.len > 0;
-        var at: usize = 0;
-        for (self.lens.items) |len| {
-            if (std.mem.eql(u8, self.residues.items[at..][0..len], residues)) return true;
-            at += len;
-        }
-        return false;
+        self.ended = true;
     }
 };
 
@@ -3290,7 +3125,8 @@ fn sourcesFrom(bits: u8) std.EnumSet(fasta.Role) {
 }
 
 const RunScan = struct {
-    peptide: std.ArrayList(u8) = .empty,
+    side: u8 = 0,
+    residues: std.ArrayList(u8) = .empty,
     offset: u64 = 0,
     count: u64 = 0,
     by_ends: [4]u64 = @splat(0),
@@ -3300,18 +3136,6 @@ const RunScan = struct {
     sources: [16]u8 = @splat(0),
     last: [16]u32 = @splat(0),
     first: [16]DiskOccurrence = undefined,
-
-    fn begin(self: *RunScan, allocator: std.mem.Allocator, peptide: []const u8, offset: u64) !void {
-        self.peptide.clearRetainingCapacity();
-        try self.peptide.appendSlice(allocator, peptide);
-        self.offset = offset;
-        self.count = 0;
-        self.by_ends = @splat(0);
-        self.ends_present = 0;
-        self.holders = 0;
-        self.records = @splat(0);
-        self.sources = @splat(0);
-    }
 
     fn add(self: *RunScan, occurrence: DiskOccurrence) void {
         self.count += 1;
@@ -3330,48 +3154,99 @@ const RunScan = struct {
             self.sources[mask] |= role_bit;
         }
     }
+};
 
-    fn residues(self: *const RunScan) []const u8 {
-        return self.peptide.items[(self.peptide.items.len + 2) / 2 ..];
+const CrowdedScan = struct {
+    iterator: *Iterator,
+    names: spill.Sorter,
+    run: RunScan = .{},
+    runs: u64 = 0,
+    spans: u64 = 0,
+
+    fn deinit(self: *CrowdedScan) void {
+        self.names.deinit();
+        self.run.residues.deinit(self.iterator.space.allocator);
+    }
+
+    fn add(self: *CrowdedScan, side: u8, residues: []const u8, occurrence: DiskOccurrence) !void {
+        const crowded = &self.iterator.crowded.?;
+        if (self.run.count == 0 or side != self.run.side or !std.mem.eql(u8, residues, self.run.residues.items)) {
+            try self.end();
+            var held = self.run.residues;
+            held.clearRetainingCapacity();
+            self.run = .{ .side = side, .residues = held, .offset = crowded.occurrences.len };
+            try self.run.residues.appendSlice(self.iterator.space.allocator, residues);
+        }
+        self.run.add(occurrence);
+        if (self.iterator.built.holdings != null) self.run.holders |= self.iterator.space.parts.holder(occurrence.record);
+        self.spans += 1;
+        if (!crowded.emit and !crowded.peptide_mode) return;
+        var bytes: [12]u8 = undefined;
+        _ = try crowded.occurrences.add(&.{}, &.{occurrence.bytes(&bytes)});
+    }
+
+    fn end(self: *CrowdedScan) !void {
+        const allocator = self.iterator.space.allocator;
+        const crowded = &self.iterator.crowded.?;
+        const found = &self.run;
+        if (found.count == 0) return;
+        crowded.spreads.clearRetainingCapacity();
+        if (crowded.emit) {
+            for (1..16) |mask| {
+                if (mask & ~@as(usize, found.ends_present) != 0) continue;
+                const first = found.first[mask];
+                const spread = CrowdedSpread{ .records = found.records[mask], .first_record = first.record, .first_start = first.start, .first_len = first.len, .mask = @intCast(mask), .sources = found.sources[mask] };
+                try crowded.spreads.appendSlice(allocator, std.mem.asBytes(&spread));
+                var key: [13]u8 = undefined;
+                std.mem.writeInt(u32, key[0..4], first.record, .big);
+                std.mem.writeInt(u64, key[4..12], self.runs, .big);
+                key[12] = @intCast(mask);
+                try self.names.add(&.{&key}, &.{});
+            }
+        }
+        const peptide_run = CrowdedRun{
+            .occurrence_offset = found.offset,
+            .occurrences = found.count,
+            .by_ends = found.by_ends,
+            .holders = found.holders,
+            .residues_len = @intCast(found.residues.items.len),
+            .side = found.side,
+            .ends_present = found.ends_present,
+        };
+        try CrowdedRecord.write(allocator, &crowded.record, peptide_run, found.residues.items, &.{}, crowded.spreads.items);
+        _ = try crowded.scanned.add(&.{}, &.{crowded.record.items});
+        self.runs += 1;
+    }
+
+    fn finish(self: *CrowdedScan, spans: u64) !void {
+        try self.end();
+        if (self.spans != spans) return error.PlanMismatch;
+        const crowded = &self.iterator.crowded.?;
+        if (crowded.emit) crowded.names = try self.names.finish();
     }
 };
 
-const CrowdedSorter = struct {
-    sorter: *spill.Sorter,
-    mass: u64,
-    record: u32,
-    protein: []const u8,
-    role: fasta.Role,
-    initiator: bool,
-    ends_used: u8,
-    sites_before: []const u32,
-
-    pub inline fn span(self: *CrowdedSorter, start: usize, end: usize, base: u64) !void {
-        if (base != self.mass) return error.PlanMismatch;
-        const residues = self.protein[start..end];
-        const len = residues.len;
-        const key_len = 2 * len + 10;
-        const room = try self.sorter.reserve(key_len + 2);
-        room[0] = @intFromEnum(fasta.sideOf(self.role));
-        for (residues, room[1..][0..len]) |letter, *out| out.* = fasta.foldLetter(letter);
-        room[1 + len] = 0;
-        @memcpy(room[2 + len ..][0..len], residues);
-        std.mem.writeInt(u32, room[2 + 2 * len ..][0..4], self.record, .big);
-        std.mem.writeInt(u32, room[6 + 2 * len ..][0..4], @intCast(start), .big);
-        const protein_n = digest.startsProtein(start, self.initiator);
-        const protein_c = end == self.protein.len;
-        room[key_len] = endsOf(protein_n, protein_c) & self.ends_used | @as(u8, @intFromEnum(self.role)) << 2;
-        room[key_len + 1] = missedIn(self.sites_before, start, end);
-        try self.sorter.commit(key_len, 2);
-    }
-};
+fn sortSpan(sorter: *spill.Sorter, arena: []const u8, offset: usize, len: usize) !void {
+    const residues = arena[offset..][0..len];
+    const key_len = 2 * len + 10;
+    const room = try sorter.reserve(key_len + 2);
+    room[0] = @intFromEnum(fasta.sideOf(headerRole(arena, offset)));
+    for (residues, room[1..][0..len]) |letter, *out| out.* = fasta.foldLetter(letter);
+    room[1 + len] = 0;
+    @memcpy(room[2 + len ..][0..len], residues);
+    std.mem.writeInt(u32, room[2 + 2 * len ..][0..4], headerRecord(arena, offset), .big);
+    std.mem.writeInt(u32, room[6 + 2 * len ..][0..4], headerStart(arena, offset), .big);
+    room[key_len] = arena[offset - 2];
+    room[key_len + 1] = headerMissed(arena, offset);
+    try sorter.commit(key_len, 2);
+}
 
 const CrowdedMass = struct {
     allocator: std.mem.Allocator,
     scratch: *spill.Scratch,
     tuning: Tuning,
     emit: bool,
-    peptide_mode: bool = false,
+    peptide_mode: bool,
     written_before: u64,
     sorter: spill.Sorter,
     occurrences: spill.Spool,
@@ -3392,6 +3267,7 @@ const CrowdedMass = struct {
     decoy_stage: bool = false,
     current: std.ArrayList(u8) = .empty,
     current_pair: u64 = NO_PAIR,
+    decoy_forms_at: usize = 0,
     left: u64 = 0,
     position: u64 = 0,
     run_reader: ?spill.SpoolReader = null,
@@ -3399,10 +3275,12 @@ const CrowdedMass = struct {
     flag_reader: ?spill.SpoolReader = null,
     first_reader: ?spill.Reader = null,
     names_at: std.ArrayList(struct { run: u32, mask: u8, start: u32, len: u32 }) = .empty,
+    identifiers: std.ArrayList(u8) = .empty,
+    forms: ?CrowdedForms = null,
 
-    fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch, tuning: Tuning, emit: bool) !CrowdedMass {
+    fn init(allocator: std.mem.Allocator, scratch: *spill.Scratch, tuning: Tuning, mode: Mode) !CrowdedMass {
         const written_before = scratch.written;
-        var sorter = tunedSorter(allocator, scratch, tuning);
+        var sorter = spill.Sorter.within(allocator, scratch, tuning.sort_bytes);
         errdefer sorter.deinit();
         var occurrences = try spill.Spool.init(allocator, scratch, tuning.spool_buffer);
         errdefer occurrences.deinit();
@@ -3414,12 +3292,13 @@ const CrowdedMass = struct {
         errdefer decoy_runs.deinit();
         var flags = try spill.Spool.init(allocator, scratch, tuning.spool_buffer);
         errdefer flags.deinit();
-        const buffers = try allocator.alloc(u8, 4 * tuning.spool_buffer);
+        const buffers = try allocator.alloc(u8, @max(4 * tuning.spool_buffer, HEADER_BYTES + MAX_PEPTIDE_LEN));
         return .{
             .allocator = allocator,
             .scratch = scratch,
             .tuning = tuning,
-            .emit = emit,
+            .emit = mode == .entries,
+            .peptide_mode = mode == .peptides,
             .written_before = written_before,
             .sorter = sorter,
             .occurrences = occurrences,
@@ -3454,6 +3333,8 @@ const CrowdedMass = struct {
         self.spreads.deinit(self.allocator);
         self.current.deinit(self.allocator);
         self.names_at.deinit(self.allocator);
+        self.identifiers.deinit(self.allocator);
+        if (self.forms) |*forms| forms.deinit();
     }
 
     fn buffer(self: *const CrowdedMass, index: usize) []u8 {
@@ -3462,7 +3343,7 @@ const CrowdedMass = struct {
     }
 
     fn newSorter(self: *const CrowdedMass) spill.Sorter {
-        return tunedSorter(self.allocator, self.scratch, self.tuning);
+        return .within(self.allocator, self.scratch, self.tuning.sort_bytes);
     }
 };
 
@@ -8269,6 +8150,9 @@ test "[property] - [search space]: groups past the forms memory holds, built aga
         .{ .layout = .arena, .group_forms = 2, .sort_bytes = 512, .spool_buffer = 64 },
         .{ .layout = .arena, .capacity = 8, .group_forms = 2, .sort_bytes = 2048, .spool_buffer = 64 },
         .{ .capacity = 3, .group_forms = 3 },
+        .{ .group_bytes = 1 },
+        .{ .layout = .arena, .group_bytes = 1, .sort_bytes = 512, .spool_buffer = 64 },
+        .{ .layout = .arena, .capacity = 12, .group_bytes = 3 * (RUN_COST + 2 * 8 + FORM_COST), .spool_buffer = 64 },
     };
     for (0..6) |trial| {
         var texts: [2]std.ArrayList(u8) = .{ .empty, .empty };
@@ -8419,8 +8303,8 @@ test "[property] - [search space]: a pass spools at most the larger of its byte 
             const end = built.passEnd(first);
             try std.testing.expect(end > first);
             var spooled: u64 = 0;
-            for (slices[first + 1 .. end]) |slice| spooled += arenaBytes(slice.spans, slice.residues);
-            try std.testing.expect(spooled <= budget);
+            for (slices[built.spooledFrom(first)..end]) |slice| spooled += arenaBytes(slice.spans, slice.residues);
+            try std.testing.expect(spooled <= budget or end == first + 1);
             first = end;
         }
         try std.testing.expectEqual(counts.passes, passes);
@@ -8470,7 +8354,7 @@ fn buildCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
     try std.testing.expectEqual(@as(usize, 2 * 210), occurrences);
 }
 
-fn buildLargeGroups(allocator: std.mem.Allocator, layout: Layout) !void {
+fn buildManyForms(allocator: std.mem.Allocator, layout: Layout) !void {
     const plan = [_]definition.Declaration{
         .{ .kind = .variable, .text = "[Oxidation]@M" },
         .{ .kind = .variable, .text = "[Phospho]@S,T,Y^1" },
@@ -8491,6 +8375,114 @@ fn buildLargeGroups(allocator: std.mem.Allocator, layout: Layout) !void {
     try std.testing.expect(count > 20);
 }
 
+const HeldBytes = struct {
+    child: std.mem.Allocator,
+    held: usize = 0,
+    most: usize = 0,
+
+    fn allocator(self: *HeldBytes) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn change(self: *HeldBytes, before: usize, after: usize) void {
+        self.held = self.held - before + after;
+        self.most = @max(self.most, self.held);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        const found = self.child.rawAlloc(len, alignment, address) orelse return null;
+        self.change(0, len);
+        return found;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) bool {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        if (!self.child.rawResize(memory, alignment, len, address)) return false;
+        self.change(memory.len, len);
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) ?[*]u8 {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        const found = self.child.rawRemap(memory, alignment, len, address) orelse return null;
+        self.change(memory.len, len);
+        return found;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, address: usize) void {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, address);
+        self.change(memory.len, 0);
+    }
+};
+
+test "[property] - [search space]: a build holds the same few MiB however many peptides share a mass" {
+    const allocator = std.testing.allocator;
+    const plan = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
+    const set = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none, .length = .{ .min = 8, .max = 12 }, .modifications = &plan, .max_variable = 1 }, null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const place = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(place);
+    var prng = std.Random.DefaultPrng.init(4);
+    for ([_][]const u8{ "IL", "K", "ILM", "AGQN" }, [_]usize{ 120, 600, 120, 120 }) |letters, proteins| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        for (0..proteins) |record| {
+            try text.print(allocator, ">r{d}\n", .{record});
+            for (0..100) |_| try text.append(allocator, letters[prng.random().uintLessThan(usize, letters.len)]);
+            try text.append(allocator, '\n');
+        }
+        for ([_]Mode{ .count, .peptides, .entries }) |mode| {
+            var counted = HeldBytes{ .child = allocator };
+            var scratch = spill.Scratch.init(counted.allocator(), std.testing.io, .{ .disk = place });
+            defer scratch.deinit();
+            var built = try Space.initTuned(counted.allocator(), &set, &scratch, .{ .slice_bytes = 32 << 10, .group_bytes = 32 << 10, .sort_bytes = 64 << 10, .spool_buffer = 1 << 10, .divide_bins = 2, .pass_slices = 4 });
+            defer built.deinit();
+            try addText(&built, counted.allocator(), text.items, .target);
+            var entries = try built.iterator();
+            defer entries.deinit();
+            entries.mode = mode;
+            switch (mode) {
+                .count => _ = try entries.finish(),
+                .peptides => while (try entries.nextPeptide()) |_| {},
+                .entries => while (try entries.next()) |_| {},
+            }
+            try std.testing.expect(counted.most < 4 << 20);
+        }
+    }
+}
+
+test "[edge] - [search space]: a peptide of more than 2^32 forms is counted without making them" {
+    const allocator = std.testing.allocator;
+    const plan = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &plan, .max_variable = 5 }, null);
+    var forms: u64 = 0;
+    var chosen: u64 = 1;
+    for (0..6) |marks| {
+        if (marks > 0) chosen = chosen * (250 - (marks - 1)) / marks;
+        forms += chosen;
+    }
+    try std.testing.expect(forms > 1 << 32);
+    for ([_]Layout{ .store, .arena }) |layout| {
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var built = try Space.initTuned(allocator, &set, &scratch, .{ .layout = layout });
+        defer built.deinit();
+        try addText(&built, allocator, ">a\n" ++ "M" ** 250 ++ "K\n>b\n" ++ "M" ** 250 ++ "K\n", .target);
+        const found = try built.counts();
+        try std.testing.expectEqual(forms, found.targets);
+        try std.testing.expectEqual(forms, found.decoys);
+        try std.testing.expectEqual(2 * forms, found.peptidoforms);
+        try std.testing.expectEqual(@as(u64, 2), found.occurrences);
+        var entries = try built.peptides();
+        defer entries.deinit();
+        try std.testing.expectEqual(forms, (try entries.nextPeptide()).?.forms);
+        try std.testing.expectEqual(null, try entries.nextPeptide());
+    }
+}
+
 test "[failure] - [search space]: forms on scratch that end before the plan's count stop the build" {
     const allocator = std.testing.allocator;
     const plan = [_]definition.Declaration{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .variable, .text = "[Phospho]@S,T,Y" } };
@@ -8504,13 +8496,14 @@ test "[failure] - [search space]: forms on scratch that end before the plan's co
         var entries = try built.iterator();
         defer entries.deinit();
         const reader = while (try entries.next()) |_| {
-            const large = if (entries.large) |*found| found else continue;
+            const crowded = if (entries.crowded) |*found| found else continue;
+            const forms = &crowded.forms.?;
             const wanted = switch (short) {
-                .forms => &large.form_reader,
-                .ranks => &large.rank_reader,
-                .decoys => &large.decoy_reader,
+                .forms => &forms.form_reader,
+                .ranks => &forms.rank_reader,
+                .decoys => &forms.decoy_reader,
             };
-            if (wanted.*) |*found| if (large.left > 2) break found;
+            if (wanted.*) |*found| if (crowded.left > 2) break found;
         } else return error.TestUnexpectedResult;
         reader.cursor.fixed.end = reader.cursor.fixed.seek;
         const drained: anyerror!void = while (entries.next()) |entry| {
@@ -8524,7 +8517,7 @@ test "[failure] - [search space]: a plan and build failing at any allocation fre
     for ([_]Layout{ .store, .arena }) |layout| {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, planCrowded, .{layout});
         try std.testing.checkAllAllocationFailures(std.testing.allocator, buildCrowdedMass, .{layout});
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, buildLargeGroups, .{layout});
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, buildManyForms, .{layout});
     }
 }
 

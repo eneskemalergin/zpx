@@ -6,6 +6,8 @@
 //!   outgrows a buffer goes to a scratch directory, or in memory mode to a run held in memory, and
 //!   records that fit one buffer never leave it. Sorted records come out by key bytes, then value
 //!   bytes: one total order, so output never depends on the buffer size, the fan-in, or the place.
+//!   A merge takes the read buffers of its runs in one block: the standard library's allocator
+//!   keeps a freed block of 32 KiB or less for each processor and returns only larger ones.
 //!   Regions cut one run into parts of sizes known in advance, each filled through its own buffer
 //!   and read back whole with one positional read; a part that fits its buffer never leaves it.
 //!   The scratch directory is removed when its owner is deinitialized. The first scratch failure
@@ -341,6 +343,10 @@ pub const Sorter = struct {
         return .{ .allocator = allocator, .scratch = scratch };
     }
 
+    pub fn within(allocator: std.mem.Allocator, scratch: *Scratch, bytes: usize) Sorter {
+        return .{ .allocator = allocator, .scratch = scratch, .capacity = bytes, .merge_width = std.math.clamp(bytes / READ_BYTES, 2, FAN_IN) };
+    }
+
     pub fn deinit(self: *Sorter) void {
         self.bytes.deinit(self.allocator);
         self.entries.deinit(self.allocator);
@@ -537,6 +543,7 @@ pub const Reader = struct {
     entries: []const Sorter.Entry = &.{},
     index: usize = 0,
     cursors: []Cursor = &.{},
+    buffers: []u8 = &.{},
     prefixes: []u64 = &.{},
     heap: []u32 = &.{},
     size: usize = 0,
@@ -549,13 +556,13 @@ pub const Reader = struct {
         for (self.cursors, runs) |*cursor, id| cursor.* = .{ .id = id };
         self.heap = try allocator.alloc(u32, runs.len);
         self.prefixes = try allocator.alloc(u64, runs.len);
-        for (self.cursors, self.prefixes) |*cursor, *prefix| {
+        if (scratch.place != .memory) self.buffers = try allocator.alloc(u8, runs.len * READ_BYTES);
+        for (self.cursors, self.prefixes, 0..) |*cursor, *prefix, index| {
             if (scratch.place == .memory) {
                 cursor.fixed = .fixed(scratch.memory_runs.items[cursor.id].items);
             } else {
-                cursor.buffer = try allocator.alloc(u8, READ_BYTES);
                 cursor.file = try scratch.openRunFile(cursor.id, .read_only);
-                cursor.file_reader = cursor.file.?.readerStreaming(scratch.io, cursor.buffer);
+                cursor.file_reader = cursor.file.?.readerStreaming(scratch.io, self.buffers[index * READ_BYTES ..][0..READ_BYTES]);
             }
             try cursor.advance(allocator, scratch);
             prefix.* = prefixOf(cursor.record.key);
@@ -572,9 +579,9 @@ pub const Reader = struct {
     pub fn deinit(self: *Reader) void {
         for (self.cursors) |*cursor| {
             if (cursor.file) |file| file.close(self.scratch.io);
-            self.allocator.free(cursor.buffer);
             cursor.long.deinit(self.allocator);
         }
+        self.allocator.free(self.buffers);
         self.allocator.free(self.cursors);
         self.allocator.free(self.prefixes);
         self.allocator.free(self.heap);
@@ -716,6 +723,7 @@ pub const PairReader = struct {
     pairs: []const Pair = &.{},
     index: usize = 0,
     cursors: []PairCursor = &.{},
+    buffers: []u8 = &.{},
     heap: []u32 = &.{},
     size: usize = 0,
 
@@ -723,7 +731,6 @@ pub const PairReader = struct {
         file: ?std.Io.File = null,
         file_reader: std.Io.File.Reader = undefined,
         fixed: std.Io.Reader = undefined,
-        buffer: []u8 = &.{},
         pair: Pair = undefined,
         done: bool = false,
 
@@ -749,13 +756,13 @@ pub const PairReader = struct {
         self.cursors = try allocator.alloc(PairCursor, runs.len);
         for (self.cursors) |*cursor| cursor.* = .{};
         self.heap = try allocator.alloc(u32, runs.len);
-        for (self.cursors, runs) |*cursor, id| {
+        if (scratch.place != .memory) self.buffers = try allocator.alloc(u8, runs.len * PAIR_READ_BYTES);
+        for (self.cursors, runs, 0..) |*cursor, id, index| {
             if (scratch.place == .memory) {
                 cursor.fixed = .fixed(scratch.memory_runs.items[id].items);
             } else {
-                cursor.buffer = try allocator.alloc(u8, PAIR_READ_BYTES);
                 cursor.file = try scratch.openRunFile(id, .read_only);
-                cursor.file_reader = cursor.file.?.readerStreaming(scratch.io, cursor.buffer);
+                cursor.file_reader = cursor.file.?.readerStreaming(scratch.io, self.buffers[index * PAIR_READ_BYTES ..][0..PAIR_READ_BYTES]);
             }
             try cursor.advance(scratch);
         }
@@ -771,8 +778,8 @@ pub const PairReader = struct {
     pub fn deinit(self: *PairReader) void {
         for (self.cursors) |*cursor| {
             if (cursor.file) |file| file.close(self.scratch.io);
-            self.allocator.free(cursor.buffer);
         }
+        self.allocator.free(self.buffers);
         self.allocator.free(self.cursors);
         self.allocator.free(self.heap);
     }
@@ -1080,13 +1087,19 @@ pub const Regions = struct {
     }
 
     pub fn read(self: *const Regions, index: usize, out: []u8) error{ScratchFailed}!void {
+        std.debug.assert(out.len == self.len(index));
+        return self.readPart(index, 0, out);
+    }
+
+    pub fn readPart(self: *const Regions, index: usize, offset: u64, out: []u8) error{ScratchFailed}!void {
         const region = self.regions[index];
-        std.debug.assert(self.finished and out.len == self.len(index));
-        if (region.size <= self.buffer_bytes) return @memcpy(out, self.buffers[@intCast(region.start)..][0..out.len]);
+        std.debug.assert(self.finished and offset + out.len <= self.len(index));
+        const start = region.start + offset;
+        if (region.size <= self.buffer_bytes) return @memcpy(out, self.buffers[@intCast(start)..][0..out.len]);
         if (out.len == 0) return;
         const scratch = self.scratch;
-        if (scratch.place == .memory) return @memcpy(out, scratch.memory_runs.items[self.run_id.?].items[@intCast(region.start)..][0..out.len]);
-        const got = self.file.?.readPositionalAll(scratch.io, out, region.start) catch |err| return scratch.fail(err);
+        if (scratch.place == .memory) return @memcpy(out, scratch.memory_runs.items[self.run_id.?].items[@intCast(start)..][0..out.len]);
+        const got = self.file.?.readPositionalAll(scratch.io, out, start) catch |err| return scratch.fail(err);
         if (got != out.len) return scratch.fail(error.EndOfStream);
     }
 
@@ -1892,7 +1905,6 @@ const Cursor = struct {
     file: ?std.Io.File = null,
     file_reader: std.Io.File.Reader = undefined,
     fixed: std.Io.Reader = undefined,
-    buffer: []u8 = &.{},
     record: Record = .{ .key = &.{}, .value = &.{} },
     long: std.ArrayList(u8) = .empty,
     done: bool = false,

@@ -6,7 +6,8 @@
 # `seed`, so every machine writes the same bytes. Options: ambiguous=P puts
 # each of B, J, X, Z, U, O at rate P; dupseq=P repeats an earlier sequence and
 # dupid=P an earlier identifier at rate P; decoys=TAG makes every second record
-# the previous sequence reversed, its identifier prefixed with TAG.
+# the previous sequence reversed, its identifier prefixed with TAG; letters=SET
+# draws every residue after the first evenly from SET instead.
 #
 # engine=derive rewrites the FASTA it reads: form=crlf ends every line with
 # CR LF, form=lowercase lowercases sequence lines, form=unwrapped puts each
@@ -115,6 +116,7 @@ function rnd() {
 }
 function residue(r, i) {
     if (o["ambiguous"] != "" && rnd() < 6 * o["ambiguous"]) return substr("BJXZUO", int(rnd() * 6) + 1, 1)
+    if (o["letters"] != "") return substr(o["letters"], int(rnd() * length(o["letters"])) + 1, 1)
     r = rnd() * total
     for (i = 1; i <= n_aa; i++) if (r < cum[i]) return aa[i]
     return aa[n_aa]

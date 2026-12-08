@@ -321,13 +321,7 @@ zpx: usage error: --output needs a regular file or a path that names nothing yet
 
 A slice is a range of peptide masses. `space` builds its table one slice at a time, in turn, and each slice is held in memory. `space --help` gives the slices under 40 MiB of memory, and [Memory and disk](Memory-and-Disk#peak-memory-by-job) gives the measured peaks of `space` on the human proteome and on Swiss-Prot. A small input makes no scratch directory; a larger database has its proteins spooled to scratch disk ([Memory and disk](Memory-and-Disk#two-kinds-of-job)).
 
-In the default mode, which spools to scratch disk, three cases take more memory, as `space --help` lists them:
-
-- A peptide mass whose occurrences need more than a slice's 16 MiB takes a slice of its own. The help's example is the residue K on Swiss-Prot at default lengths, and [Memory and disk](Memory-and-Disk#where-memory-can-exceed-the-constant) gives the same case.
-- A mass that occurs more than 1,572,864 times takes a slice of its own, and that slice is sorted on scratch.
-- A mass with more than 131,072 modified forms is built again on scratch, one peptide at a time, when the table is written. `--format count` does not write the table, so it does not take this path.
-
-The last two also take more memory while their entries are written, as the help says. A long protein also raises the peak ([Memory and disk](Memory-and-Disk#where-memory-can-exceed-the-constant)). [`--in-memory`](Memory-and-Disk#keeping-it-in-memory) holds the proteins in memory instead and writes nothing to disk; it uses another layout for the slices, so the cases above are stated for the default mode.
+A peptide mass that a slice cannot hold, as in low-complexity sequence, is sorted on scratch and built one peptide at a time, so the peak stays under the same 40 MiB ([Memory and disk](Memory-and-Disk#many-peptides-of-one-mass)). A long protein raises it, and so do long identifiers in the table ([Memory and disk](Memory-and-Disk#where-memory-can-exceed-the-constant)). [`--in-memory`](Memory-and-Disk#keeping-it-in-memory) holds the proteins in memory instead and writes nothing to disk; what a crowded mass would sort on scratch is then held in memory too.
 
 `--format count` and `--format mzpithos` need no slices for most spaces. They keep the proteins' residues in memory at 5 bits each and write 8 bytes to scratch for each occurrence of a peptide, which takes less time and less scratch and stays under the same 40 MiB. `space` chooses this by itself, and the counts and the file are the same either way. The slices still build:
 

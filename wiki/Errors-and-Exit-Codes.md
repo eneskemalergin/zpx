@@ -704,7 +704,7 @@ A job stopped by SIGKILL (`kill -9`), SIGTERM, or SIGINT cannot remove its scrat
 
 ### `system.memory`
 
-Status 1. The system refused memory zpx asked for. A job's memory is set by constants, except that it grows with the longest protein, and in `space` with a peptide mass that occurs very often ([Memory and disk](Memory-and-Disk)); `--in-memory` adds the sorted data. Free memory, or leave out `--in-memory`. No command is shown.
+Status 1. The system refused memory zpx asked for. A job's memory is set by constants, except that it grows with the longest protein, and in the table of `space` with long identifiers ([Memory and disk](Memory-and-Disk#where-memory-can-exceed-the-constant)); `--in-memory` adds the sorted data. Free memory, or leave out `--in-memory`. No command is shown.
 
 ## Internal
 
