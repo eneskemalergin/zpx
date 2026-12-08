@@ -1700,6 +1700,24 @@ pub const SpoolReader = struct {
         if (self.cursor.done) return null;
         return self.cursor.record;
     }
+
+    pub fn skip(self: *SpoolReader, count: usize) Error!bool {
+        var left = count;
+        while (left > 0) : (left -= 1) {
+            const in = self.cursor.reader();
+            const bytes = in.buffered();
+            var at: usize = 0;
+            while (left > 0 and bytes.len - at >= 2 and (bytes[at] | bytes[at + 1]) < 0x80) : (left -= 1) {
+                const end = at + 2 + bytes[at] + bytes[at + 1];
+                if (end > bytes.len) break;
+                at = end;
+            }
+            in.toss(at);
+            if (left == 0) return true;
+            if (try self.next() == null) return false;
+        }
+        return true;
+    }
 };
 
 pub fn Groups(comptime compared: fn (key: []const u8) usize) type {
@@ -2284,7 +2302,7 @@ test "[failure] - [pair sorter]: a pair sort in memory failing at any allocation
     try std.testing.checkAllAllocationFailures(std.testing.allocator, pairsInMemory, .{});
 }
 
-test "[property] - [spool]: a spool reads back its records in order, twice and from any record's offset, on disk and in memory" {
+test "[property] - [spool]: a spool reads back its records in order, twice and from any record's offset, and skips to any later one, on disk and in memory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
@@ -2325,6 +2343,21 @@ test "[property] - [spool]: a spool reads back its records in order, twice and f
                 try std.testing.expectEqualSlices(u8, record.value, found.value);
             }
             try std.testing.expectEqual(null, try reader.next());
+        }
+        for (0..40) |_| {
+            var reader = try spool.reader(0, &buffer);
+            defer reader.deinit();
+            var at: usize = 0;
+            while (true) {
+                const step = random.uintAtMost(usize, 60);
+                try std.testing.expectEqual(at + step <= records.len, try reader.skip(step));
+                at += step;
+                if (at >= records.len) break;
+                const found = (try reader.next()).?;
+                try std.testing.expectEqualSlices(u8, records[at].key, found.key);
+                try std.testing.expectEqualSlices(u8, records[at].value, found.value);
+                at += 1;
+            }
         }
         for (offsets, 0..) |offset, first| {
             var reader = try spool.reader(offset, &buffer);

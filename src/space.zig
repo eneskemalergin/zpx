@@ -433,8 +433,8 @@ fn headerPlace(arena: []const u8, offset: usize) u64 {
 }
 
 fn skipTo(identifiers: *spill.SpoolReader, next_record: *usize, index: usize) !spill.Record {
-    while (next_record.* < index) : (next_record.* += 1) _ = try identifiers.next() orelse return error.PlanMismatch;
-    next_record.* += 1;
+    if (index > next_record.* and !try identifiers.skip(index - next_record.*)) return error.PlanMismatch;
+    next_record.* = index + 1;
     return try identifiers.next() orelse error.PlanMismatch;
 }
 
