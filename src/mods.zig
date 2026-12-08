@@ -21,6 +21,8 @@
 //!   modifications and displace the same fixed one (`LetterGroups`). `LetterSpread` remembers the
 //!   forms by delta of each such count, for at most four groups below 65,536 residues each, and
 //!   `forget` empties it.
+//! - Text: `writePeptidoform` writes a form with its terms as they were declared, and
+//!   `writeUnimodPeptidoform` with `UNIMOD:` and the accession for each term that has a record.
 //! - Marks: `Marks` lists every modification of one peptidoform in slot order, at most
 //!   `marksBound(len)` of them: the placed ones, and the fixed ones on residues anywhere whose
 //!   slot no placed one took.
@@ -171,10 +173,12 @@ pub const Term = struct {
     record: ?Record = null,
 };
 
+const UNIMOD_PREFIX = "UNIMOD:";
+
 pub fn resolve(text: []const u8) TermError!Term {
     if (text.len == 0) return error.InvalidModification;
-    if (std.mem.startsWith(u8, text, "UNIMOD:")) {
-        const digits = text["UNIMOD:".len..];
+    if (std.mem.startsWith(u8, text, UNIMOD_PREFIX)) {
+        const digits = text[UNIMOD_PREFIX.len..];
         if (!allDigits(digits)) return error.InvalidAccession;
         const accession = decimal(u16, digits) orelse return error.UnknownModification;
         const record = byAccession(accession) orelse return error.UnknownModification;
@@ -1395,9 +1399,9 @@ pub const Placer = struct {
         const marks = &self.current;
         const span = self.span;
         const peptide = self.sequence[span.start..span.end];
-        if (self.alone) return render(sink, self.plan, peptide, marks, FixedScan{ .plan = self.plan, .residues = peptide });
+        if (self.alone) return render(sink, self.plan, peptide, marks, .declared, FixedScan{ .plan = self.plan, .residues = peptide });
         const fixed = if (self.plan.fixed_letter_count == 0) &.{} else self.fixed_positions.items[self.fixed_prefix.items[span.start]..self.fixed_prefix.items[span.end]];
-        return render(sink, self.plan, peptide, marks, FixedList{ .plan = self.plan, .sequence = self.sequence, .positions = fixed, .start = span.start });
+        return render(sink, self.plan, peptide, marks, .declared, FixedList{ .plan = self.plan, .sequence = self.sequence, .positions = fixed, .start = span.start });
     }
 };
 
@@ -1407,14 +1411,18 @@ pub fn peptidoformBound(plan: *const Plan, residues_len: usize) usize {
 
 pub fn writePeptidoform(plan: *const Plan, residues: []const u8, placement: *const Placement, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     const bound = peptidoformBound(plan, residues.len);
-    if (bound > writer.buffer.len) return render(writer, plan, residues, placement, FixedScan{ .plan = plan, .residues = residues });
+    if (bound > writer.buffer.len) return render(writer, plan, residues, placement, .declared, FixedScan{ .plan = plan, .residues = residues });
     writer.advance(renderPeptidoform(plan, residues, placement, try writer.writableSliceGreedy(bound)));
+}
+
+pub fn writeUnimodPeptidoform(plan: *const Plan, residues: []const u8, placement: *const Placement, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    return render(writer, plan, residues, placement, .accession, FixedScan{ .plan = plan, .residues = residues });
 }
 
 pub fn renderPeptidoform(plan: *const Plan, residues: []const u8, placement: *const Placement, out: []u8) usize {
     std.debug.assert(out.len >= peptidoformBound(plan, residues.len));
     var sink = SliceSink{ .out = out };
-    render(&sink, plan, residues, placement, FixedScan{ .plan = plan, .residues = residues }) catch unreachable;
+    render(&sink, plan, residues, placement, .declared, FixedScan{ .plan = plan, .residues = residues }) catch unreachable;
     return sink.at;
 }
 
@@ -1640,30 +1648,43 @@ const SliceSink = struct {
     }
 };
 
-inline fn render(sink: anytype, plan: *const Plan, residues: []const u8, placement: *const Placement, fixed_source: anytype) !void {
+const Terms = enum { declared, accession };
+
+const AccessionText = [UNIMOD_PREFIX.len + tsv.MAX_DECIMAL_DIGITS]u8;
+
+inline fn termText(plan: *const Plan, id: Id, comptime terms: Terms, buffer: *AccessionText) []const u8 {
+    if (terms == .accession) if (plan.modification(id).record) |record| {
+        buffer[0..UNIMOD_PREFIX.len].* = UNIMOD_PREFIX.*;
+        return buffer[0..tsv.putDecimal(buffer, UNIMOD_PREFIX.len, record.accession())];
+    };
+    return plan.term(id);
+}
+
+inline fn render(sink: anytype, plan: *const Plan, residues: []const u8, placement: *const Placement, comptime terms: Terms, fixed_source: anytype) !void {
     const slots = placement.slots[0..placement.len];
     var fixed = fixed_source;
     var next_fixed = fixed.next();
     var mark: usize = 0;
     var written: usize = 0;
+    var buffer: AccessionText = undefined;
     while (true) {
         const mark_slot: usize = if (mark < slots.len) slots[mark] else std.math.maxInt(usize);
         if (mark_slot <= next_fixed.slot) {
             if (mark == slots.len) break;
-            try renderMark(sink, residues, &written, mark_slot, plan.term(placement.ids[mark]));
+            try renderMark(sink, residues, &written, mark_slot, termText(plan, placement.ids[mark], terms, &buffer));
             mark += 1;
             if (mark_slot == next_fixed.slot) next_fixed = fixed.next();
         } else {
-            try renderMark(sink, residues, &written, next_fixed.slot, next_fixed.term);
+            try renderMark(sink, residues, &written, next_fixed.slot, termText(plan, next_fixed.id, terms, &buffer));
             next_fixed = fixed.next();
         }
     }
     try sink.writeAll(residues[written..]);
 }
 
-const FixedMark = struct { slot: usize, term: []const u8 };
+const FixedMark = struct { slot: usize, id: Id };
 
-const NO_FIXED = FixedMark{ .slot = std.math.maxInt(usize), .term = "" };
+const NO_FIXED = FixedMark{ .slot = std.math.maxInt(usize), .id = .fixed(0) };
 
 const FixedList = struct {
     plan: *const Plan,
@@ -1676,7 +1697,7 @@ const FixedList = struct {
         if (self.at == self.positions.len) return NO_FIXED;
         self.at += 1;
         const position = self.positions[self.at - 1];
-        return .{ .slot = position - self.start + 1, .term = self.plan.term(.fixed(self.plan.fixed_residue[0][self.sequence[position] - 'A'] - 1)) };
+        return .{ .slot = position - self.start + 1, .id = .fixed(self.plan.fixed_residue[0][self.sequence[position] - 'A'] - 1) };
     }
 };
 
@@ -1688,7 +1709,7 @@ const FixedScan = struct {
 
     inline fn next(self: *FixedScan) FixedMark {
         const hit = self.nextMark() orelse return NO_FIXED;
-        return .{ .slot = hit.slot, .term = self.plan.term(hit.id) };
+        return .{ .slot = hit.slot, .id = hit.id };
     }
 
     inline fn nextMark(self: *FixedScan) ?Mark {

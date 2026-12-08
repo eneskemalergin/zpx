@@ -944,7 +944,25 @@ test "[unit] - [mods job]: the default tolerance is 0.01 Da, inclusive" {
     }
 }
 
-test "[property] - [peptidoform]: renders into a slice the bytes it writes to a writer" {
+fn unimodText(allocator: std.mem.Allocator, plan: *const mods.Plan, residues: []const u8, placement: *const mods.Placement) ![]const u8 {
+    const tags = try allocator.alloc([]const u8, residues.len + 2);
+    @memset(tags, "");
+    var marks: mods.Marks = .init(plan, residues, placement);
+    while (marks.next()) |mark| {
+        const held = plan.modification(mark.id);
+        tags[mark.slot] = if (held.record) |record| try std.fmt.allocPrint(allocator, "[UNIMOD:{d}]", .{record.accession()}) else try std.fmt.allocPrint(allocator, "[{s}]", .{held.term});
+        const read = try mods.resolve(tags[mark.slot][1 .. tags[mark.slot].len - 1]);
+        try std.testing.expectEqual(held.delta, read.delta);
+        try std.testing.expectEqual(held.record, read.record);
+    }
+    var text: std.ArrayList(u8) = .empty;
+    if (tags[0].len > 0) try text.print(allocator, "{s}-", .{tags[0]});
+    for (residues, tags[1..][0..residues.len]) |letter, tag| try text.print(allocator, "{c}{s}", .{ letter, tag });
+    if (tags[residues.len + 1].len > 0) try text.print(allocator, "-{s}", .{tags[residues.len + 1]});
+    return text.items;
+}
+
+test "[property] - [peptidoform]: renders into a slice the bytes it writes to a writer, and by accession the same marks" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x7e47);
     const random = prng.random();
@@ -954,9 +972,13 @@ test "[property] - [peptidoform]: renders into a slice the bytes it writes to a 
         .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" },
         .{ .kind = .variable, .text = "[Acetyl]@Protein-N-term" },
         .{ .kind = .variable, .text = "[Amidated]@C-term" },
+        .{ .kind = .variable, .text = "[Formula:C2H2O]@K" },
         .{ .kind = .fixed, .text = "[+0.984]@N-term" },
+        .{ .kind = .fixed, .text = "[UNIMOD:34]@R" },
     };
     const plan_limit = 3;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
     for (0..6) |_| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(allocator);
@@ -983,6 +1005,10 @@ test "[property] - [peptidoform]: renders into a slice the bytes it writes to a 
             marked.clearRetainingCapacity();
             try mods.writePeptidoform(built.modifications, entry.residues, &entry.placement, &marked.writer);
             try std.testing.expectEqualStrings(marked.written(), rendered.items[0..len]);
+            marked.clearRetainingCapacity();
+            try mods.writeUnimodPeptidoform(built.modifications, entry.residues, &entry.placement, &marked.writer);
+            try std.testing.expectEqualStrings(try unimodText(arena.allocator(), built.modifications, entry.residues, &entry.placement), marked.written());
+            _ = arena.reset(.retain_capacity);
         }
     }
 }
