@@ -73,7 +73,7 @@ pub fn setHas(set: fasta.Set, byte: u8) bool {
 
 // --- Peptidoforms ---
 
-pub const Form = struct { text: []const u8, mass: i128, key: []const u32 };
+pub const Form = struct { text: []const u8, mass: i128, key: []const u32, slots: []const mass.Delta = &.{} };
 
 pub const Position = enum { anywhere, n_term, c_term, protein_n_term, protein_c_term };
 
@@ -168,16 +168,18 @@ fn enumerate(
         var text: std.ArrayList(u8) = .empty;
         var key: std.ArrayList(u32) = .empty;
         var total: i128 = mass.WATER;
-        for (peptide) |letter| total += residues.of(letter);
-        for (0..choice.len) |at| {
+        const slots = try allocator.alloc(mass.Delta, choice.len);
+        for (slots, 0..) |*slot_mass, at| {
+            slot_mass.* = if (at == 0 or at == choice.len - 1) 0 else @intCast(residues.of(peptide[at - 1]));
             const term: ?[]const u8 = if (choice[at]) |id| blk: {
-                total += variable[id].delta;
+                slot_mass.* += variable[id].delta;
                 try key.append(allocator, @intCast(at * 64 + id));
                 break :blk variable[id].text;
             } else if (fixed_at[at]) |id| blk: {
-                total += fixed[id].delta;
+                slot_mass.* += fixed[id].delta;
                 break :blk fixed[id].text;
             } else null;
+            total += slot_mass.*;
             if (at == 0) {
                 if (term) |t| try text.print(allocator, "[{s}]-", .{t});
             } else if (at == choice.len - 1) {
@@ -187,7 +189,7 @@ fn enumerate(
                 if (term) |t| try text.print(allocator, "[{s}]", .{t});
             }
         }
-        try result.append(allocator, .{ .text = text.items, .mass = total, .key = key.items });
+        try result.append(allocator, .{ .text = text.items, .mass = total, .key = key.items, .slots = slots });
         return;
     }
     try enumerate(allocator, result, residues, fixed, variable, limit, peptide, fixed_at, options, choice, slot + 1, used);

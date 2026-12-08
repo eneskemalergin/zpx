@@ -17,6 +17,7 @@ Two changes need action:
 - **Peptides by input** (`zpx space --format count`, `--format mzpithos`): with two inputs or more, a line for each input and each role says how many distinct peptides it holds, and how many no other input or role holds. I and L count as one letter unless `--identity exact` is given.
   - For entrapment, that is the number of peptides a target or a contaminant does not also hold.
   - In the library, `space.Built.holdings` has the same counts, `FileReader.holdings` counts them from a space file, and `FileReader.peptideSources` gives the roles that hold one peptide.
+- **Masses by position** (`definition.Definition.slotMasses`): the exact mass at each position of a peptidoform, terminal groups included, so a caller can build fragment masses without a residue table of its own.
 
 ### Changed
 

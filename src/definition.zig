@@ -5,7 +5,10 @@
 //!   validator, and the `zpx.definition.v3` file; `zpx.definition.v2`, without `decoys` and
 //!   `identity`, is also read. Omitted fields take the command line's defaults. `init` takes a rule
 //!   file's rule from its fields only when it succeeds; a `Fault` borrows the fields' declaration
-//!   texts.
+//!   texts. `slotMasses` gives the mass at each slot of a peptidoform, `len + 2` of them: what sits
+//!   on the N-terminal group, each residue with its modification, and what sits on the C-terminal
+//!   group. Their sum and `mass.WATER` is the peptidoform's mass, to the nanodalton. A placed
+//!   modification takes the place of a fixed one there, and a letter without a mass counts zero.
 //! - Document diagnostics: for the JSON documents zpx reads, rule files and definition files,
 //!   where a document was refused and why: the field path, at most 128 bytes; the one-based
 //!   position, from the scanner for a syntax error and, for a field error, from a second scan of
@@ -64,6 +67,19 @@ pub const Definition = struct {
 
     pub fn rejects(self: *const Definition, sequence: []const u8) bool {
         return self.ambiguity == .reject and std.mem.indexOfAny(u8, sequence, AMBIGUITY_CODES) != null;
+    }
+
+    pub fn slotMasses(self: *const Definition, residues: []const u8, placement: *const mods.Placement, out: []mass.Delta) []mass.Delta {
+        const plain = comptime mass.Residues.standard();
+        const slots = out[0 .. residues.len + 2];
+        slots[0] = 0;
+        for (slots[1..][0..residues.len], residues) |*slot, letter| slot.* = @intCast(self.residue_masses.of(letter));
+        slots[residues.len + 1] = 0;
+        for (placement.slots[0..placement.len], placement.ids[0..placement.len]) |at, id| {
+            const residue = if (at == 0 or at > residues.len) 0 else plain.of(residues[at - 1]);
+            slots[at] = @as(mass.Delta, @intCast(residue)) + self.modifications.modification(id).delta;
+        }
+        return slots;
     }
 
     pub fn admits(self: *const Definition, decoys: Decoys, policy: overlap.Policy) error{ RuleWithoutCleavageSide, IlMassMismatch }!void {

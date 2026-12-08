@@ -97,7 +97,7 @@ const DIGEST_POOL = [_]Row{
 
 // --- Tests ---
 
-test "[property] - [placements]: forms, placements, masses, and counts equal a per-slot enumeration, and prefix counts check plans that keep their mass" {
+test "[property] - [placements]: forms, placements, masses, the mass at each slot, and counts equal a per-slot enumeration, and prefix counts check plans that keep their mass" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -135,6 +135,8 @@ test "[property] - [placements]: forms, placements, masses, and counts equal a p
         try placer.prepare(protein[0..protein_len]);
         var alone = mods.Placer.init(allocator, &plan);
         const residues = try plan.residueMasses();
+        const set = definition.Definition{ .rule = try rules.resolve("trypsin"), .modifications = plan, .residue_masses = residues };
+        var slot_masses: [protein.len + 2]mass.Delta = undefined;
         var counter = mods.Counter.init(allocator, &plan, 1);
         if (counter) |*prefix_sums| try prefix_sums.prepare(protein[0..protein_len]);
         for (0..protein_len) |start| {
@@ -174,6 +176,7 @@ test "[property] - [placements]: forms, placements, masses, and counts equal a p
                         marks += 1;
                     }
                     try std.testing.expectEqual(want.key.len, marks);
+                    try std.testing.expectEqualSlices(mass.Delta, want.slots, set.slotMasses(peptide, &placement, &slot_masses));
                     if ((!ends_fixed or placer.inCanonicalOrder()) and index > 0) try std.testing.expectEqual(.lt, mods.Placement.order(&recorder.placements.items[index - 1], &placement));
                 }
                 const low: mass.Mass = (state >> 7) % 2_000 * mass.PER_DALTON;

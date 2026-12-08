@@ -2,8 +2,9 @@
 //! `zpx` package, with the defaults of `zpx space`, then reads it back as the stages after it do:
 //! the file's peptides, the candidates of the lightest peptide's mass window as an engine sees
 //! them, each target with its decoy, and the lightest peptidoforms with the keys later files name
-//! them by. A file on disk opens the same way from its mapped bytes (`FileReader.openPath`, or the
-//! bytes the mzPithos package mapped).
+//! them by and the mass at each of their positions, which add up to the fragments a search compares
+//! with a spectrum. A file on disk opens the same way from its mapped bytes (`FileReader.openPath`,
+//! or the bytes the mzPithos package mapped).
 //!
 //! usage: space_file FASTA PROFILE
 
@@ -52,11 +53,17 @@ pub fn main(init: std.process.Init) !void {
 
     var forms = try zpx.space.FilePeptidoforms.init(init.gpa, init.io, &reader, 0, std.math.maxInt(u64));
     defer forms.deinit();
+    const slots = try init.gpa.alloc(zpx.mass.Delta, reader.decoyBound() + 2);
+    defer init.gpa.free(slots);
     for (0..4) |_| {
         const form = (try forms.next()) orelse break;
         const key = form.key();
         try out.print("peptidoform\t{d}/{d}/{d}\t{s}\t", .{ key.row, key.rank, @intFromBool(key.decoy), form.residues });
         try zpx.mass.formatDaltons(form.mass, out);
+        for (reader.set.slotMasses(form.residues, &form.placement, slots)) |slot| {
+            try out.writeByte('\t');
+            try zpx.mass.formatDelta(slot, out);
+        }
         try out.writeByte('\n');
     }
     try out.flush();

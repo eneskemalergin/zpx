@@ -1419,8 +1419,9 @@ test "[property] - [space file]: the table and count line match the job's output
 fn expectFormMass(reader: *const space.FileReader, residues: []const u8, placement: *const mods.Placement, form_mass: u64) !void {
     const plan = &reader.set.modifications;
     const residue_masses = mass.Residues.standard();
+    var slot_masses: [256]mass.Delta = undefined;
+    const slots = reader.set.slotMasses(residues, placement, &slot_masses);
     var total: i128 = mass.WATER;
-    for (residues) |letter| total += residue_masses.of(letter);
     var placed: usize = 0;
     for (0..residues.len + 2) |slot| {
         var id: ?mods.Id = null;
@@ -1431,9 +1432,13 @@ fn expectFormMass(reader: *const space.FileReader, residues: []const u8, placeme
             const fixed = plan.fixed_residue[0][residues[slot - 1] - 'A'];
             if (fixed != 0) id = .fixed(fixed - 1);
         }
-        total += plan.modification(id orelse continue).delta;
+        const residue = if (slot == 0 or slot > residues.len) 0 else residue_masses.of(residues[slot - 1]);
+        const at_slot = @as(mass.Delta, @intCast(residue)) + if (id) |held| plan.modification(held).delta else 0;
+        try std.testing.expectEqual(at_slot, slots[slot]);
+        total += at_slot;
     }
     try std.testing.expectEqual(placement.len, placed);
+    try std.testing.expectEqual(residues.len + 2, slots.len);
     try std.testing.expectEqual(@as(i128, form_mass), total);
 }
 

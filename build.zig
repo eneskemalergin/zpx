@@ -88,7 +88,7 @@ pub fn build(b: *std.Build) void {
     const examples = [_]struct { []const u8, []const u8 }{
         .{ "digest_count", "records=4\tresidues=19\tsites=4\toccurrences=7\n" },
         .{ "space_count", "targets=5\tdecoys=5\tlightest=271.164439549\n" },
-        .{ "space_file", "peptides=5\ncandidate\tRP\ttarget\tmissed=0\ncandidate\tRP\tdecoy\tmissed=0\npeptidoform\t0/0/0\tRP\t271.164439549\npeptidoform\t0/0/1\tRP\t271.164439549\npeptidoform\t1/0/0\tMK\t277.146012778\npeptidoform\t1/0/1\tMK\t277.146012778\n" },
+        .{ "space_file", "peptides=5\ncandidate\tRP\ttarget\tmissed=0\ncandidate\tRP\tdecoy\tmissed=0\npeptidoform\t0/0/0\tRP\t271.164439549\t0.000000000\t156.101111019\t97.052763847\t0.000000000\npeptidoform\t0/0/1\tRP\t271.164439549\t0.000000000\t156.101111019\t97.052763847\t0.000000000\npeptidoform\t1/0/0\tMK\t277.146012778\t0.000000000\t131.040485084\t128.094963011\t0.000000000\npeptidoform\t1/0/1\tMK\t277.146012778\t0.000000000\t131.040485084\t128.094963011\t0.000000000\n" },
     };
     for (examples) |example| {
         const module = b.createModule(.{ .root_source_file = b.path(b.fmt("examples/{s}.zig", .{example[0]})), .target = target, .optimize = optimize });

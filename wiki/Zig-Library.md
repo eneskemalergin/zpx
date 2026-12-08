@@ -187,6 +187,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 | `occurrences` | the spans that hold it, each in a record           |
 
 - `placement` numbers the positions of its span from 0: position 0 is the N-terminal group, `i + 1` is residue `i` (residues count from 0), and the last position, `len + 1`, is the C-terminal group, where `len` is the number of residues.
+- `Definition.slotMasses(residues, &placement, out)` gives the exact mass at each of those positions, in nanodaltons, for a target or a decoy: a residue counts with the modification it carries, and a terminal group is 0 without one. They add up, with `mass.WATER`, to the peptidoform's `mass`. The sum from one end to a bond is the neutral mass of what lies on that side of it, from which an engine makes its fragment ions. A space file's definition is `reader.set`.
 - `space.add` takes a reader and its role: `.target`, `.contaminant`, `.entrapment`, or `.decoy`. Contaminant and entrapment inputs are target-side, as `--contaminants` and `--entrapment` are in `zpx space`; a `.decoy` input already holds decoys, as `--decoy-input` does. See [More inputs](Decoys#more-inputs) and [Entrapment](Decoys#entrapment).
 - `space.plan()` returns the build's records, residues, occurrences, and peptidoforms, and its passes, before any entry is read.
 - `entries.finish()` reads the rest of the entries and returns the build's counts, among them targets, decoys, and collisions.
@@ -207,7 +208,7 @@ An entry is a value, not text. A span is a peptide's place in its protein, `[sta
 - **Rules and digestion**
   - `rules`: the profile catalog, custom rules, rule files, and a protein's cleavage sites; the bonds that exactly one of two rules cuts; and the `rules` job: the catalog listing and the explanation of one rule.
   - `digest`: the spans of a protein under a digest's limits, and the digest job.
-  - `definition`: the set definition, its validation, and definition files.
+  - `definition`: the set definition, its validation, definition files, and the mass at each position of a peptidoform.
 - **Modifications and masses**
   - `mass`: exact masses as integers of nanodaltons.
   - `mods`: modifications, placement, and peptidoforms; the Unimod table, looked up by name or by accession, with `mods.MassMatches` for the records near a mass shift; and the `mods` job: the table as TSV, the explanation of one modification, and the mass search.
