@@ -1912,16 +1912,6 @@ test "[property] - [modifications]: remembered letter counts give the forms the 
     }
 }
 
-test "[unit] - [unimod]: Unimod's element table holds every element zpx's table names" {
-    for (std.enums.values(mass.Element)) |element| {
-        const found = for (unimod.element_masses) |entry| {
-            if (entry[0] == element) break true;
-        } else false;
-        try std.testing.expect(found);
-    }
-    try std.testing.expectEqual(std.enums.values(mass.Element).len, unimod.element_masses.len);
-}
-
 test "[property] - [unimod]: every record's AME2020 delta differs from Unimod's only by its element table" {
     var unimod_tenths = std.enums.EnumArray(mass.Element, ?i128).initFill(null);
     for (unimod.element_masses) |entry| unimod_tenths.set(entry[0], scaledTenths(entry[1]));

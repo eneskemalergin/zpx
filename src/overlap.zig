@@ -603,7 +603,7 @@ fn lengthDistance(a: []const usize, b: []const usize, total_a: usize, total_b: u
 
 // --- Tests ---
 
-test "[failure] - [overlap]: a part's peptides counted with any allocation failing free each folded key once" {
+test "[failure] - [overlap]: peptides that share a hash are told apart by their residues, and a failed allocation frees each folded key once" {
     const keys = "PEPTIDEKPEPTLDEKSAMPLERK";
     const entries = [_]Counter.Entry{
         .{ .hash = 1, .key_start = 0, .key_len = 8, .state = PeptideRoles.init(.target, 0), .siblings = false },
@@ -630,6 +630,11 @@ test "[failure] - [overlap]: a part's peptides counted with any allocation faili
     const target: u8 = 1 << @intFromEnum(fasta.Role.target);
     try std.testing.expectEqual(target | DECOY, counter.parts.get("PEPTLDEK").?);
     try std.testing.expectEqual(target, counter.parts.get("SAMPLERK").?);
+    var together: Counter = .{ .allocator = std.testing.allocator, .occurrences = .initFill(0) };
+    defer together.deinit();
+    try together.visit(&entries, keys, true);
+    try std.testing.expectEqual(@as(usize, 1), together.collisions_il);
+    try std.testing.expectEqual(@as(usize, 2), together.known_groups);
 }
 
 test "[edge] - [overlap]: a record number at 2^40 is refused with OffsetTooLarge, and the one before it is read" {
@@ -647,6 +652,7 @@ test "[edge] - [overlap]: a record number at 2^40 is refused with OffsetTooLarge
     analysis.records = (1 << 40) - 1;
     try analysis.add(.target, "", "a", "MKR");
     try std.testing.expectEqual(@as(u64, 1 << 40), analysis.records);
+    try std.testing.expectEqual(@as(u64, 2), (try analysis.finish()).occurrences.target);
 }
 
 test "[failure] - [overlap]: duplicates finished with any allocation failing free their examples" {
@@ -661,7 +667,13 @@ test "[failure] - [overlap]: duplicates finished with any allocation failing fre
                 try duplicates.addAt(at, both, record[0], record[1]);
             }
             var result = try duplicates.finish(4);
-            result.deinit(allocator);
+            defer result.deinit(allocator);
+            try std.testing.expectEqual(@as(u64, 2), result.identifiers);
+            try std.testing.expectEqual(@as(u64, 2), result.sequences);
+            try std.testing.expectEqualStrings("a", result.identifier_examples[0].identifier);
+            try std.testing.expectEqualStrings("b", result.identifier_examples[1].identifier);
+            try std.testing.expectEqualStrings("a", result.sequence_examples[0].identifier);
+            try std.testing.expectEqualStrings("b", result.sequence_examples[1].identifier);
         }
     }.run, .{});
 }
@@ -673,6 +685,9 @@ test "[property] - [overlap]: a count reads back as written, from one byte to th
         count.encode(&bytes);
         try std.testing.expectEqual(records, Count.decode(bytes[0..count.encodedLen()]).records);
     }
+    const three_hundred = Count{ .records = 300 };
+    three_hundred.encode(&bytes);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 0x02 }, bytes[0..2]);
 }
 
 test "[edge] - [overlap]: a run of continuation bytes stops at the bytes a 64-bit count takes" {
@@ -719,23 +734,6 @@ test "[property] - [identity]: the folded order is the order of the residues wit
         for (pair.a, folded_a[0..pair.a.len]) |letter, *into| into.* = fasta.foldLetter(letter);
         for (pair.b, folded_b[0..pair.b.len]) |letter, *into| into.* = fasta.foldLetter(letter);
         try std.testing.expectEqual(std.mem.order(u8, folded_a[0..pair.a.len], folded_b[0..pair.b.len]), orderFolded(pair.a, pair.b));
-    }
-}
-
-test "[unit] - [identity]: folded order reads I as L, by words and by bytes alike" {
-    const cases = [_][2][]const u8{
-        .{ "PEPTIDEK", "PEPTLDEK" }, .{ "IIIIIIIIIK", "LLLLLLLLLK" }, .{ "IIIIIIIIIA", "LLLLLLLLLK" },
-        .{ "AIK", "ALK" },           .{ "MIKE", "MLKF" },             .{ "ILILILILILIL", "LLLLLLLLLLLM" },
-        .{ "", "I" },                .{ "HIJKLMNOP", "HJJKLMNOP" },
-    };
-    for (cases) |case| {
-        var fa: [16]u8 = undefined;
-        var fb: [16]u8 = undefined;
-        for (case[0], 0..) |letter, at| fa[at] = fasta.foldLetter(letter);
-        for (case[1], 0..) |letter, at| fb[at] = fasta.foldLetter(letter);
-        const want = std.mem.order(u8, fa[0..case[0].len], fb[0..case[1].len]);
-        try std.testing.expectEqual(want, orderFolded(case[0], case[1]));
-        try std.testing.expectEqual(want.invert(), orderFolded(case[1], case[0]));
     }
 }
 

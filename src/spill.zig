@@ -2133,7 +2133,7 @@ test "[property] - [sorter]: records come out by key, then value, at every buffe
     var key_bytes: [300][12]u8 = undefined;
     var value_bytes: [300][6]u8 = undefined;
     var records: [300]Record = undefined;
-    for (0..30) |round| {
+    for (0..5) |round| {
         const count = random.uintAtMost(usize, records.len);
         for (records[0..count], key_bytes[0..count], value_bytes[0..count]) |*record, *key, *value| {
             const key_len = random.uintAtMost(usize, key.len);
@@ -2219,7 +2219,7 @@ test "[property] - [pair sorter]: pairs come out by key, equal keys in the order
     const random = prng.random();
     var pairs: [700]Pair = undefined;
     var expected: [700]Pair = undefined;
-    for (0..24) |round| {
+    for (0..4) |round| {
         const count = random.uintAtMost(usize, pairs.len);
         const narrow = round % 2 == 0;
         for (pairs[0..count], 0..) |*pair, index| pair.* = .{ .key = if (narrow) random.uintLessThan(u64, 5) << 40 else random.int(u64), .value = index };

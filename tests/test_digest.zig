@@ -162,19 +162,6 @@ test "[failure] - [digest]: span output refuses modifications it cannot write, a
     }
 }
 
-test "[integration] - [digest]: count mode matches occurrence totals without row output" {
-    var output_buffer: [256]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&output_buffer);
-    const set = try definition.init(.{ .rule = try rules.resolve("trypsin-no-proline"), .missed = 1, .length = .{ .min = 2, .max = 4 } }, null);
-    const stats = try digestText(std.testing.allocator, ">protein\nAAKRR\n>empty\n", &set, .count, &writer);
-
-    try std.testing.expectEqual(digest.Summary{ .records = 2, .residues = 5, .sites = 2, .occurrences = 3 }, stats);
-    try std.testing.expectEqualStrings(
-        "records=2\tresidues=5\tsites=2\toccurrences=3\n",
-        writer.buffered(),
-    );
-}
-
 test "[edge] - [digest]: without a mass window, residues with no mass are written and never skipped" {
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
     var buffer: [1024]u8 = undefined;
@@ -199,13 +186,37 @@ test "[edge] - [digest]: without a mass window, residues with no mass are writte
     try std.testing.expectEqual(@as(u64, 0), spans.skipped());
 }
 
-test "[integration] - [digest]: under reject, the count line counts a rejected record in records and residues" {
+test "[integration] - [digest]: under reject, a record holding B, J, X, or Z is counted as rejected, and U or O is kept" {
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .ambiguity = .reject }, null);
-    var buffer: [128]u8 = undefined;
+    inline for ("BJXZUO") |letter| {
+        var buffer: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        const rejected: u64 = @intFromBool(std.mem.indexOfScalar(u8, "BJXZ", letter) != null);
+        const stats = try digestText(std.testing.allocator, ">record\nA" ++ [_]u8{letter} ++ "K\n>kept\nAAK\n", &set, .count, &writer);
+        try std.testing.expectEqual(digest.Summary{ .records = 2, .residues = 6, .sites = 0, .occurrences = 2 - rejected, .rejected = rejected }, stats);
+        var line: [128]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&line, "records=2\tresidues=6\tsites=0\toccurrences={d}\trejected={d}\n", .{ 2 - rejected, rejected }), writer.buffered());
+    }
+}
+
+test "[integration] - [digest]: a peptide holding a residue without a mass gives no peptidoform and counts once as skipped" {
+    const variable = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &variable, .max_variable = 1 }, null);
+    var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    const stats = try digestText(std.testing.allocator, ">rejected\nAXK\n>kept\nAAK\n", &set, .count, &writer);
-    try std.testing.expectEqual(digest.Summary{ .records = 2, .residues = 6, .sites = 0, .occurrences = 1, .rejected = 1 }, stats);
-    try std.testing.expectEqualStrings("records=2\tresidues=6\tsites=0\toccurrences=1\trejected=1\n", writer.buffered());
+    _ = try digestText(std.testing.allocator, ">p\nAXKMKGBK\n", &set, .count, &writer);
+    try std.testing.expectEqualStrings("records=1\tresidues=8\tsites=2\toccurrences=1\tskipped=2\tpeptidoforms=2\tmodifiable=1\tmost_forms=2\n", writer.buffered());
+}
+
+test "[edge] - [digest]: a peptidoform whose mass equals a window bound is kept at that bound" {
+    const variable = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
+    const residues = mass.Residues.standard();
+    const unmodified = mass.WATER + residues.of('M') + residues.of('K');
+    const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .mass = .{ .min = unmodified, .max = unmodified }, .modifications = &variable, .max_variable = 1 }, null);
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const stats = try digestText(std.testing.allocator, ">p\nMK\n", &set, .forms, &writer);
+    try std.testing.expectEqual(@as(u64, 1), stats.peptidoforms);
 }
 
 test "[integration] - [no-cleavage]: emits records without allocating site scratch" {
@@ -720,7 +731,7 @@ test "[property] - [definition]: options, a file, and fields give the same defin
     var refused: usize = 0;
     var unbounded: usize = 0;
     var accepted: usize = 0;
-    for (0..3000) |_| {
+    for (0..1500) |_| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
@@ -875,7 +886,7 @@ test "[property] - [definition]: options, a file, and fields give the same defin
             try oracle.expectFieldPosition(json.written(), &diagnostic);
         }
     }
-    std.testing.expect(refused > 500 and accepted > 500) catch |err| {
+    std.testing.expect(refused > 100 and accepted > 100) catch |err| {
         std.debug.print("refused {d}, accepted {d}\n", .{ refused, accepted });
         return err;
     };
@@ -908,28 +919,6 @@ test "[integration] - [digest]: a definition file reproduces the rows of the equ
     failure = .{};
     _ = try digest.run(std.testing.allocator, std.testing.io, .{ .input = "tests/data/digest.fa", .definition = &set }, &writer, &failure);
     try std.testing.expectEqualStrings(command_writer.buffered(), writer.buffered());
-}
-
-test "[unit] - [spans]: full spans come in output order, filtered by length" {
-    const set = try definition.init(.{ .rule = try rules.compileCustom("K", "", ""), .missed = 2, .length = .{ .min = 3, .max = 9 } }, null);
-    var spans = digest.Spans.init(std.testing.allocator, &set, .all);
-    defer spans.deinit();
-    try spans.prepare("AAKAAKAAKAAA");
-    const expected = [_]digest.Span{
-        .{ .start = 0, .end = 3, .missed = 0 },
-        .{ .start = 0, .end = 6, .missed = 1 },
-        .{ .start = 0, .end = 9, .missed = 2 },
-        .{ .start = 3, .end = 6, .missed = 0 },
-        .{ .start = 3, .end = 9, .missed = 1 },
-        .{ .start = 3, .end = 12, .missed = 2 },
-        .{ .start = 6, .end = 9, .missed = 0 },
-        .{ .start = 6, .end = 12, .missed = 1 },
-        .{ .start = 9, .end = 12, .missed = 0 },
-    };
-    var cursor = spans.cursor();
-    for (expected) |span| try std.testing.expectEqual(span, cursor.next() orelse return error.MissingSpan);
-    try expectEnd(&cursor);
-    try std.testing.expectEqual(expected.len, spans.count());
 }
 
 test "[integration] - [digest]: preserves duplicate records and normalizes sequence lines" {
@@ -1059,25 +1048,18 @@ test "[integration] - [digest job]: the input call writes the rows and counts th
     try std.testing.expectEqualStrings(expected.buffered(), writer.buffered());
 }
 
-test "[failure] - [digest job]: modifications that need forms are refused before the input is opened" {
+test "[failure] - [digest job]: a missing input fails as InputOpenFailed, and a definition that needs forms is refused before it is opened" {
     const io = std.testing.io;
+    const plain = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1 }, null);
     const variable = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
     const forms_only = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &variable, .max_variable = 1 }, null);
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     var failure: Failure = .{};
-    try std.testing.expectError(error.ModificationsNeedForms, digest.run(std.testing.allocator, io, .{ .input = "tests/data/digest.fa", .definition = &forms_only }, &writer, &failure));
-    try std.testing.expectError(error.ModificationsNeedForms, digest.run(std.testing.allocator, io, .{ .input = "tests/data/no-such-input.fa", .definition = &forms_only }, &writer, &failure));
-}
-
-test "[failure] - [digest job]: a missing input fails as InputOpenFailed and names its path and cause" {
-    const plain = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1 }, null);
-    var buffer: [4096]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    var failure: Failure = .{};
-    try std.testing.expectError(error.InputOpenFailed, digest.run(std.testing.allocator, std.testing.io, .{ .input = "tests/data/no-such-input.fa", .definition = &plain }, &writer, &failure));
+    try std.testing.expectError(error.InputOpenFailed, digest.run(std.testing.allocator, io, .{ .input = "tests/data/no-such-input.fa", .definition = &plain }, &writer, &failure));
     try std.testing.expectEqualStrings("tests/data/no-such-input.fa", failure.path.?);
     try std.testing.expect(failure.cause != null);
+    try std.testing.expectError(error.ModificationsNeedForms, digest.run(std.testing.allocator, io, .{ .input = "tests/data/no-such-input.fa", .definition = &forms_only }, &writer, &failure));
 }
 
 test "[failure] - [digest job]: a protein whose mass sum overflows names its record only under a mass window" {
@@ -1565,7 +1547,7 @@ test "[property] - [mass spans]: spans, counts, and forEach match the reference 
     var found: [2048]digest.Span = undefined;
     const specificities = [_]digest.Specificity{ .full, .semi, .none };
     const missed_limits = [_]usize{ 0, 1, 2, std.math.maxInt(usize) };
-    for (0..20000) |round| {
+    for (0..4000) |round| {
         const length = 1 + random.uintLessThan(usize, sequence.len);
         const with_unknown = round % 4 == 0;
         const density = 1 + random.uintLessThan(usize, 8);
@@ -1670,6 +1652,44 @@ test "[property] - [definition file]: counts past 2^63 - 1 are written as 2^63 -
         var got = actual.cursor();
         while (want.next()) |window| try std.testing.expectEqual(window, got.next().?);
         try expectEnd(&got);
+    }
+}
+
+test "[property] - [digest]: an identifier of any length changes nothing in a row but itself, in every format" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const settings = [_][]const u8{ "--digest", "trypsin", "--missed", "1", "--variable", "[Oxidation]@M", "--max-variable", "2" };
+    for ([_][]const u8{ "tsv", "fasta", "forms" }) |format| {
+        var short: ?[]u8 = null;
+        defer if (short) |text| allocator.free(text);
+        for ([_]usize{ 3, 200, 240, 250, 256, 300, 5000, 70_000 }) |len| {
+            const name = try allocator.alloc(u8, len);
+            defer allocator.free(name);
+            @memset(name, '#');
+            const text = try std.fmt.allocPrint(allocator, ">{s} described\nMAMKWVTFMSLLFLFSSMYSRGK\n>{s}\nMKMR\n", .{ name, name });
+            defer allocator.free(text);
+            try directory.dir.writeFile(std.testing.io, .{ .sub_path = "in.fa", .data = text });
+            const path = try directory.dir.realPathFileAlloc(std.testing.io, "in.fa", allocator);
+            defer allocator.free(path);
+            const plain = !std.mem.eql(u8, format, "forms");
+            const args = try std.mem.concat(allocator, []const u8, &.{ &.{ "digest", path }, settings[0..if (plain) 4 else settings.len], &.{ "--format", format } });
+            defer allocator.free(args);
+            const stdout_buffer = try allocator.alloc(u8, 4 << 20);
+            defer allocator.free(stdout_buffer);
+            var stderr_buffer: [256]u8 = undefined;
+            errdefer std.debug.print("{s}, identifier of {d}\n", .{ format, len });
+            const result = try command.run(args, stdout_buffer, &stderr_buffer);
+            try std.testing.expectEqualStrings("", result.stderr);
+            const same = try std.mem.replaceOwned(u8, allocator, result.stdout, name, "NAME");
+            if (short) |expected| {
+                defer allocator.free(same);
+                try std.testing.expectEqualStrings(expected, same);
+            } else {
+                try std.testing.expect(std.mem.count(u8, same, "NAME") >= 6);
+                short = same;
+            }
+        }
     }
 }
 

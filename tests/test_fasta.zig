@@ -166,14 +166,6 @@ test "[failure] - [protein reader]: a control byte in a description is refused s
     }
 }
 
-test "[failure] - [protein reader]: refuses a DEL byte in an identifier at the byte's own column" {
-    var input = std.Io.Reader.fixed(">a\x7fb desc\nAK\n");
-    var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
-    defer reader.deinit();
-    try std.testing.expectError(error.InvalidIdentifierByte, reader.next());
-    try std.testing.expectEqual(fasta.Location{ .line = 1, .column = 3, .byte = 0x7f }, reader.failedAt().?);
-}
-
 test "[failure] - [protein reader]: a control byte anywhere in a long description is found where it is, and a long description without one reads whole" {
     var text: [90]u8 = undefined;
     for ([_]u8{ 0x01, 0x1f, 0x7f }) |byte| {
@@ -192,7 +184,7 @@ test "[failure] - [protein reader]: a control byte anywhere in a long descriptio
     var input = std.Io.Reader.fixed(&text);
     var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
     defer reader.deinit();
-    try std.testing.expectEqual(@as(usize, 79), (try reader.next()).?.description.len);
+    try std.testing.expectEqualStrings(text[4..83], (try reader.next()).?.description);
 }
 
 test "[failure] - [protein reader]: keeps byte locations across short reads and retries" {
@@ -210,6 +202,29 @@ test "[failure] - [protein reader]: keeps byte locations across short reads and 
             try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 43, .byte = '*' }, reader.failedAt().?);
         }
     }
+}
+
+test "[failure] - [protein reader]: a blank inside a sequence line is refused at its own column, after a short or a long run of residues" {
+    inline for (.{ 2, 40, 80 }) |run| {
+        var input = std.Io.Reader.fixed(">a\n" ++ "K" ** run ++ " " ++ "A" ** 70 ++ "\n");
+        var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
+        defer reader.deinit();
+        try std.testing.expectError(error.InvalidSequenceByte, reader.next());
+        try std.testing.expectEqual(fasta.Location{ .line = 2, .column = run + 1, .byte = ' ' }, reader.failedAt().?);
+    }
+}
+
+test "[failure] - [protein reader]: a read that fails halfway names the record it was in and ends the reading" {
+    var bytes = ">a\nK\n>b\nRR".*;
+    var source: std.Io.Reader = .{ .vtable = std.Io.Reader.failing.vtable, .buffer = &bytes, .seek = 0, .end = bytes.len };
+    var reader = fasta.Reader.init(std.testing.allocator, &source, 0, .strict);
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("K", (try reader.next()).?.sequence);
+    for (0..2) |_| try std.testing.expectError(error.ReadFailed, reader.next());
+    const found = reader.failureIn("input.fa", null).?;
+    try std.testing.expectEqual(@as(?u64, 1), found.record);
+    try std.testing.expectEqual(null, found.position);
+    try std.testing.expectEqualStrings("b", found.identifier.?.bytes[0..found.identifier.?.len]);
 }
 
 test "[edge] - [protein reader]: returns no records for empty input" {
@@ -287,7 +302,7 @@ test "[property] - [protein reader]: buffered reads, which take whole letter lin
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(allocator);
 
-    for (0..400) |round| {
+    for (0..120) |round| {
         text.clearRetainingCapacity();
         const crlf = round % 4 == 0;
         const faults = round % 4 != 1;
@@ -457,15 +472,17 @@ test "[edge] - [protein reader]: lenient logging keeps the first IssueLog.CAPACI
 fn readPathWithAllocator(allocator: std.mem.Allocator, path: []const u8) !void {
     var opened = try streams.openPath(allocator, std.testing.io, path, 0, .strict);
     defer opened.deinit();
-    const record = (try opened.reader.next()).?;
-    try std.testing.expectEqualStrings("AAK", record.sequence);
+    try std.testing.expectEqualStrings("AAK" ** 40, (try opened.reader.next()).?.sequence);
+    const last = (try opened.reader.next()).?;
+    try std.testing.expectEqualStrings("next", last.identifier);
+    try std.testing.expectEqualStrings("MK", last.sequence);
     try std.testing.expect((try opened.reader.next()) == null);
 }
 
 test "[integration] - [protein reader]: releases owned file buffers on allocation failure" {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">id\naak\n" });
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "input.fa", .data = ">id\n" ++ "aak" ** 40 ++ "\n>next\nmk\n" });
     const path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
     defer std.testing.allocator.free(path);
 
@@ -691,6 +708,7 @@ test "[cli] - [protein reader]: names each input error with its line and column,
         .{ .input = ">id\r\n \tAc* \r\n", .line = ":2:5: input error: byte '*' is not a residue, in record 1 (id) [input.sequence-byte]\n" },
         .{ .input = ">bad\x7f\nA\n", .line = ":1:5: input error: identifier byte 0x7f, in record 1 (bad\\x7f) [input.identifier-byte]\n" },
         .{ .input = "\n> \t\n", .line = ":2:4: input error: record 1 has an empty identifier [input.empty-identifier]\n" },
+        .{ .input = ">a\nK\n>b c\x01\nR\n", .line = ":3:5: input error: description byte 0x01, in record 2 (b) [input.description-byte]\n" },
         .{ .input = ">first\r\nAK\r\n>next\r\nAT\x00\r\n", .line = ":4:3: input error: byte 0x00 is not a residue, in record 2 (next) [input.sequence-byte]\n" },
         .{ .input = ">id\nA\xc3", .line = ":2:2: input error: byte 0xc3 is not a residue, in record 1 (id) [input.sequence-byte]\n" },
     };

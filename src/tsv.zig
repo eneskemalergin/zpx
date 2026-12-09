@@ -237,7 +237,7 @@ test "[property] - [row]: writes the same bytes through every buffer size and to
     try std.testing.expectEqualStrings(">protein\nPEPTIDEK\n", writer.buffered());
 }
 
-test "[failure] - [row]: a full writer fails and keeps a prefix of the rows" {
+test "[failure] - [row]: a full writer fails and keeps exactly the bytes that fit" {
     const row = "0\tprotein\t3\t4\t0\tR\n";
     for (0..row.len * 2) |capacity| {
         var buffer: [row.len * 2]u8 = undefined;
@@ -245,7 +245,7 @@ test "[failure] - [row]: a full writer fails and keeps a prefix of the rows" {
         const first = writeRow(&writer, 3, .{ "0\t", "protein", "\t" }, 3, .{ 3, 4, 0 }, "R");
         const second = if (first) |_| writeRow(&writer, 3, .{ "0\t", "protein", "\t" }, 3, .{ 3, 4, 0 }, "R") else |err| err;
         try std.testing.expectError(error.WriteFailed, second);
-        try std.testing.expect(std.mem.startsWith(u8, row ++ row, writer.buffered()));
+        try std.testing.expectEqualStrings(row[0..@min(capacity, row.len)], writer.buffered());
     }
 }
 

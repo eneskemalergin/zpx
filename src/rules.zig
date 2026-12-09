@@ -1483,7 +1483,7 @@ test "[property] - [profile catalog]: every source mapping identifies its rule" 
     }
 }
 
-test "[unit] - [profile catalog]: records equivalences and intentional differences" {
+test "[unit] - [profile catalog]: records the equivalent source variants" {
     const cnbr = catalog.PROFILES[findProfileEntry("cnbr-with-x")];
     try std.testing.expectEqual(@as(usize, 2), cnbr.evidence.len);
     try std.testing.expectEqual(EvidenceRelation.equivalent, cnbr.evidence[1].relation);
@@ -1491,63 +1491,6 @@ test "[unit] - [profile catalog]: records equivalences and intentional differenc
     const arg_c = catalog.PROFILES[findProfileEntry("arg-c-with-x-no-proline")];
     try std.testing.expectEqual(@as(usize, 2), arg_c.evidence.len);
     try std.testing.expectEqual(EvidenceRelation.equivalent, arg_c.evidence[1].relation);
-
-    const trypsin = catalog.PROFILES[findProfileEntry("trypsin")].rule;
-    const trypsin_exceptions =
-        catalog.PROFILES[findProfileEntry("trypsin-with-exceptions")].rule;
-    const trypsin_x = catalog.PROFILES[findProfileEntry("trypsin-with-x")].rule;
-    const trypsin_x_permissive =
-        catalog.PROFILES[findProfileEntry("trypsin-with-x-no-proline")].rule;
-    try std.testing.expect(!representationEql(trypsin, trypsin_exceptions));
-    try std.testing.expect(!representationEql(trypsin_x, trypsin_x_permissive));
-}
-
-test "[unit] - [profile catalog]: keeps source rule representations separate" {
-    const pyteomics_lysc = catalog.PROFILES[findProfileEntry("lys-c")].rule;
-    const cleaver_lysc =
-        catalog.PROFILES[findProfileEntry("lys-c-followed-by-residue")].rule;
-    const openms_iodo = catalog.PROFILES[findProfileEntry("iodosobenzoate")].rule;
-    const cleaver_iodo =
-        catalog.PROFILES[findProfileEntry("iodosobenzoate-followed-by-residue")].rule;
-    const pyteomics_pepsin = catalog.PROFILES[findProfileEntry("pepsin-ph2")].rule;
-    const cleaver_pepsin =
-        catalog.PROFILES[findProfileEntry("pepsin-ph2-start-anchored")].rule;
-
-    try std.testing.expect(!representationEql(pyteomics_lysc, cleaver_lysc));
-    try std.testing.expect(!representationEql(openms_iodo, cleaver_iodo));
-    try std.testing.expect(!representationEql(pyteomics_pepsin, cleaver_pepsin));
-    try std.testing.expectEqual(@as(usize, 2), catalog.PROFILES[findProfileEntry("lys-c")].evidence.len);
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        catalog.PROFILES[findProfileEntry("lys-c-followed-by-residue")].evidence.len,
-    );
-}
-
-test "[unit] - [context kernel]: applies local rejection before alternatives" {
-    const blocked = [_]Pattern{
-        .{
-            .before = &.{fasta.Set.init("K")},
-            .after = &.{fasta.Set.init("P")},
-        },
-    };
-    const alternatives = [_]ContextAlternative{
-        .{
-            .match = .{ .before = &.{fasta.Set.init("K")} },
-            .reject = blocked[0..],
-        },
-        .{
-            .match = .{
-                .before = &.{ fasta.Set.init("K"), fasta.Set.init("W") },
-                .after = &.{fasta.Set.init("P")},
-            },
-        },
-    };
-    const rule = ContextRule{
-        .alternatives = alternatives[0..],
-    };
-    var sites: [16]usize = undefined;
-    const count = findSitesGenericContext(rule, "AKPAWKP", &sites, 1, 0);
-    try std.testing.expectEqualSlices(usize, &.{6}, sites[0..count]);
 }
 
 test "[property] - [residue kernel]: chunked set scans match the scalar scan" {

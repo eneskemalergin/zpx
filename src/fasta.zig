@@ -804,29 +804,17 @@ test "[edge] - [protein reader]: a sequence line longer than the input buffer re
     try std.testing.expectEqualStrings("MK", (try reader.next()).?.sequence);
 }
 
-test "[property] - [residue folding]: foldInto folds every letter as foldLetter does, at every length" {
+test "[property] - [residue folding]: foldInto and foldWord fold every byte as foldLetter does, at every length" {
     var prng = std.Random.DefaultPrng.init(0xf01d);
     const random = prng.random();
     var letters: [40]u8 = undefined;
     var out: [40]u8 = undefined;
     for (0..2_000) |_| {
         const len = random.uintAtMost(usize, letters.len);
-        for (letters[0..len]) |*letter| letter.* = "ILKAIJ"[random.uintLessThan(usize, 6)];
+        for (letters[0..len]) |*letter| letter.* = if (random.boolean()) "IL"[random.uintLessThan(usize, 2)] else random.int(u8);
         const folded = foldInto(&out, letters[0..len]);
         try std.testing.expectEqual(len, folded.len);
         for (letters[0..len], folded) |letter, into| try std.testing.expectEqual(foldLetter(letter), into);
-    }
-}
-
-test "[property] - [residue]: a word folds as its letters do" {
-    var prng = std.Random.DefaultPrng.init(0xf01d);
-    const random = prng.random();
-    for (0..2000) |_| {
-        var bytes: [8]u8 = undefined;
-        for (&bytes) |*byte| byte.* = if (random.boolean()) "IL"[random.uintLessThan(usize, 2)] else random.uintLessThan(u8, 0x80);
-        var folded: [8]u8 = undefined;
-        for (&folded, bytes) |*out, byte| out.* = foldLetter(byte);
-        try std.testing.expectEqual(std.mem.readInt(u64, &folded, .big), foldWord(std.mem.readInt(u64, &bytes, .big)));
     }
 }
 

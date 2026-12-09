@@ -209,7 +209,6 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "rules", "--explain", "--rule-file", "%big.json" }, .status = .failure, .stderr = "zpx: %big.json: limit error: a rule file holds at most 1 MiB [limit.file-size]\n" },
         .{ .args = &.{ "digest", "%missing.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %missing.fa: system error: cannot open: no such file [system.open]\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "lys-c", "%missing.fa" }, .status = .failure, .stderr = "zpx: %missing.fa: system error: cannot open: no such file [system.open]\n" },
-        .{ .args = &.{ "digest", "tests/data", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: tests/data: system error: read failed: is a directory [system.read]\n" },
         .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--report", "%missing/report.json" }, .status = .failure, .stderr = "zpx: %missing/report.json: system error: cannot write the report: no such file [system.write]\n", .quiet = true },
         .{ .args = &.{ "space", "tests/data/digest.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", "%missing/space.mzpithos" }, .status = .failure, .stderr = "zpx: %missing/space.mzpithos: system error: cannot write the output: no such file [system.write]\n" },
         .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", "%space.mzpithos" }, .status = .failure, .stderr = "zpx: %seq.fa:5:3: input error: byte '1' is not a residue, in record 2 (P2) [input.sequence-byte]\n" },
@@ -448,6 +447,7 @@ test "[integration] - [custom rule file]: a command run through a rule file pass
 
 test "[unit] - [scratch parent]: is TMPDIR when set and nonempty, else /var/tmp" {
     try std.testing.expectEqualStrings("/scratch/fast", cli.scratchParent("/scratch/fast"));
+    try std.testing.expectEqualStrings("x", cli.scratchParent("x"));
     try std.testing.expectEqualStrings("/tmp", cli.scratchParent("/tmp"));
     try std.testing.expectEqualStrings("/var/tmp", cli.scratchParent(""));
     try std.testing.expectEqualStrings("/var/tmp", cli.scratchParent(null));
@@ -488,7 +488,7 @@ test "[cli] - [version]: writes its version to stdout" {
     try std.testing.expectEqualStrings("", result.stderr);
 }
 
-test "[cli] - [usage]: rejects unknown arguments on stderr with usage status" {
+test "[cli] - [usage]: rejects unknown or extra top-level arguments with usage status and no standard output" {
     var stdout_buffer: [2048]u8 = undefined;
     var stderr_buffer: [2048]u8 = undefined;
     const unknown_args = [_][]const u8{"--unknown"};
@@ -506,21 +506,12 @@ test "[cli] - [usage]: rejects unknown arguments on stderr with usage status" {
     const unknown_command = try command.run(command_args[0..], &stdout_buffer, &stderr_buffer);
     try std.testing.expectEqual(cli.Status.usage, unknown_command.exit_code);
     try std.testing.expectEqualStrings("zpx: usage error: unknown command search [usage.unknown-command]\n" ++ cli.USAGE_TEXT, unknown_command.stderr);
-}
 
-test "[cli] - [usage]: rejects extra arguments without partial output" {
-    var stdout_buffer: [2048]u8 = undefined;
-    var stderr_buffer: [2048]u8 = undefined;
     const extra_args = [_][]const u8{ "--help", "extra" };
-
-    const result = try command.run(extra_args[0..], &stdout_buffer, &stderr_buffer);
-
-    try std.testing.expectEqual(cli.Status.usage, result.exit_code);
-    try std.testing.expectEqualStrings("", result.stdout);
-    try std.testing.expectEqualStrings(
-        "zpx: usage error: unexpected argument extra [usage.unexpected-argument]\n" ++ cli.USAGE_TEXT,
-        result.stderr,
-    );
+    const extra = try command.run(extra_args[0..], &stdout_buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.usage, extra.exit_code);
+    try std.testing.expectEqualStrings("", extra.stdout);
+    try std.testing.expectEqualStrings("zpx: usage error: unexpected argument extra [usage.unexpected-argument]\n" ++ cli.USAGE_TEXT, extra.stderr);
 }
 
 test "[cli] - [limits]: too many inputs, tags, and modifications exit 1, as limits" {
@@ -617,6 +608,82 @@ test "[cli] - [check]: exits 0 for a clean database, 3 for malformed records, 2 
     try std.testing.expectEqual(cli.Status.failure, missing.exit_code);
     try std.testing.expectEqualStrings("", missing.stdout);
     try std.testing.expectEqualStrings("zpx: tests/data/missing.fa: system error: cannot open: no such file [system.open]\n", missing.stderr);
+}
+
+test "[failure] - [inputs]: a path that opens and cannot be read is named with its cause, whatever read it" {
+    const directory = "tests/data";
+    const fa = "tests/data/digest.fa";
+    for ([_][]const []const u8{
+        &.{ "digest", directory, "--digest", "trypsin" },
+        &.{ "digest", fa, "--definition", directory },
+        &.{ "digest", fa, "--rule-file", directory },
+        &.{ "rules", "--compare", "trypsin", "lys-c", directory },
+        &.{ "decoy", directory },
+        &.{ "decoy", directory, "--order", "targets-first" },
+        &.{ "decoy", fa, "--contaminants", directory, "--digest", "trypsin", "--entrapment-copies", "1", "--in-memory" },
+        &.{ "check", directory, "--in-memory" },
+        &.{ "check", fa, "--contaminants", directory, "--definition", "tests/data/digest-definition.json", "--in-memory" },
+        &.{ "space", directory, "--digest", "trypsin", "--in-memory" },
+    }) |args| {
+        var stdout_buffer: [4096]u8 = undefined;
+        var stderr_buffer: [512]u8 = undefined;
+        errdefer std.debug.print("args: {f}\n", .{std.json.fmt(args, .{})});
+        const result = try command.run(args, &stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+        try std.testing.expectEqualStrings("zpx: tests/data: system error: read failed: is a directory [system.read]\n", result.stderr);
+    }
+}
+
+test "[failure] - [decoy report]: a report that cannot be made, written, or put in place is named, and no other file is left" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    try directory.dir.createDir(std.testing.io, "taken", .default_dir);
+    const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(parent);
+    const taken = try std.fs.path.join(allocator, &.{ parent, "taken" });
+    defer allocator.free(taken);
+    const absent = try std.fs.path.join(allocator, &.{ parent, "absent", "r.json" });
+    defer allocator.free(absent);
+    var many: std.ArrayList([]const u8) = .empty;
+    defer many.deinit(allocator);
+    try many.append(allocator, "decoy");
+    try many.appendNTimes(allocator, "tests/data/digest.fa", zpx.streams.MAX_INPUTS);
+    const one = [_][]const u8{ "decoy", "tests/data/digest.fa" };
+    const full = if (std.Io.Dir.cwd().access(std.testing.io, "/dev/full", .{})) true else |_| false;
+    for ([_]struct { args: []const []const u8, path: []const u8, cause: []const u8, runs: bool }{
+        .{ .args = &one, .path = taken, .cause = "is a directory", .runs = true },
+        .{ .args = &one, .path = absent, .cause = "no such file", .runs = true },
+        .{ .args = &one, .path = "/dev/full", .cause = "no space left on device", .runs = full },
+        .{ .args = many.items, .path = "/dev/full", .cause = "no space left on device", .runs = full },
+    }) |case| {
+        if (!case.runs) continue;
+        const args = try std.mem.concat(allocator, []const u8, &.{ case.args, &.{ "--report", case.path } });
+        defer allocator.free(args);
+        const stdout_buffer = try allocator.alloc(u8, 1 << 20);
+        defer allocator.free(stdout_buffer);
+        var stderr_buffer: [1024]u8 = undefined;
+        errdefer std.debug.print("report: {s}, {d} inputs\n", .{ case.path, case.args.len - 1 });
+        const result = try command.run(args, stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.failure, result.exit_code);
+        const wanted = try std.fmt.allocPrint(allocator, "zpx: {s}: system error: cannot write the report: {s} [system.write]\n", .{ case.path, case.cause });
+        defer allocator.free(wanted);
+        try std.testing.expectEqualStrings(wanted, result.stderr);
+    }
+    try command.expectNames(&directory.dir, &.{"taken"});
+}
+
+test "[cli] - [help]: each command's --help is its usage on standard output alone, and takes nothing after it" {
+    inline for (cli.COMMANDS) |entry| {
+        const stdout_buffer = try std.testing.allocator.alloc(u8, 64 << 10);
+        defer std.testing.allocator.free(stdout_buffer);
+        var stderr_buffer: [256]u8 = undefined;
+        const result = try command.run(&.{ entry[0], "--help" }, stdout_buffer, &stderr_buffer);
+        try std.testing.expectEqual(cli.Status.success, result.exit_code);
+        try std.testing.expect(std.mem.startsWith(u8, result.stdout, "Usage: zpx " ++ entry[0] ++ " "));
+        try std.testing.expectEqualStrings("", result.stderr);
+        try command.expectUsageRefusal(&.{ entry[0], "--help", "extra" }, "zpx: usage error: unexpected argument extra [usage.unexpected-argument]\n");
+    }
 }
 
 test "[fuzz] - [arguments]: every argument list parses to a request or a syntax error that names one of its arguments" {

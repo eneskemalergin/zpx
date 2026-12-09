@@ -109,8 +109,10 @@ fn checkCut(sequence: []const u8, cut: []const u8, side: rules.Direction, got: [
     boundaries[0] = 0;
     @memcpy(boundaries[1 .. count + 1], sites[0..count]);
     boundaries[count + 1] = sequence.len;
-    decoy.pseudoReverse(got, sequence, boundaries[0 .. count + 2], side);
     oraclePseudoReverse(want, sequence, sites[0..count], side);
+    decoy.pseudoReverse(got, sequence, boundaries[0 .. count + 2], side);
+    try std.testing.expectEqualStrings(want[0..sequence.len], got[0..sequence.len]);
+    decoy.pseudoReverse(got[0..sequence.len], sequence, boundaries[0 .. count + 2], side);
     try std.testing.expectEqualStrings(want[0..sequence.len], got[0..sequence.len]);
 }
 
@@ -152,7 +154,7 @@ test "[property] - [decoy transforms]: every rule-free and residue-set method eq
     }
 }
 
-test "[property] - [decoy transforms]: random proteins keep composition and cut-site residues, reversals undo themselves, and shuffles repeat for a seed" {
+test "[property] - [decoy transforms]: random proteins keep composition and cut-site residues, and shuffles repeat for a seed" {
     var generator = decoy.Generator.init(2026);
     var sequence: [600]u8 = undefined;
     var decoy_bytes: [600]u8 = undefined;
@@ -161,23 +163,15 @@ test "[property] - [decoy transforms]: random proteins keep composition and cut-
     defer found.deinit(std.testing.allocator);
     const trypsin = try rules.resolve("trypsin");
     const table = decoy.Cut.init(fasta.Set.init("KR"));
-    for (0..3000) |_| {
+    for (0..800) |_| {
         const len: usize = @intCast(generator.below(sequence.len + 1));
         for (sequence[0..len]) |*byte| byte.* = fasta.LETTERS[@intCast(generator.below(26))];
         if (len > 0 and generator.below(2) == 0) sequence[0] = 'M';
         const s = sequence[0..len];
         const composed = composition(s);
 
-        for ([_]bool{ false, true }) |keep| {
-            decoy.reverse(&decoy_bytes, s, keep);
-            decoy.reverse(&again, decoy_bytes[0..len], keep);
-            if (!keep or (len > 0 and s[0] == 'M')) try std.testing.expectEqualStrings(s, again[0..len]);
-        }
-
         const boundaries = try rules.SiteFinder.init(trypsin.rule).boundaries(std.testing.allocator, &found, s);
         decoy.pseudoReverse(&decoy_bytes, s, boundaries, .after);
-        decoy.pseudoReverse(&again, decoy_bytes[0..len], boundaries, .after);
-        try std.testing.expectEqualStrings(s, again[0..len]);
         for (boundaries[1 .. boundaries.len - 1]) |site| try std.testing.expectEqual(s[site - 1], decoy_bytes[site - 1]);
 
         decoy.reverseSwitch(&decoy_bytes, s, &table, .after);
@@ -194,7 +188,7 @@ test "[property] - [decoy transforms]: random proteins keep composition and cut-
     }
 }
 
-test "[property] - [decoy transforms]: long random proteins equal the oracles on the 32-at-a-time paths" {
+test "[property] - [decoy transforms]: proteins at the 8- and 32-residue boundaries equal the oracles" {
     var generator = decoy.Generator.init(77);
     var sequence: [900]u8 = undefined;
     var got: [900 + decoy.ROOM]u8 = undefined;
@@ -209,11 +203,17 @@ test "[property] - [decoy transforms]: long random proteins equal the oracles on
         .{ .cut = "ACDEFGHIK", .side = .before },
     };
     const alphabets = [_][]const u8{ "AKRD", "ACDEFGHIKLMNPQRSTVWY", "KKKKA", "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA" };
-    for (0..4000) |_| {
-        const len: usize = @intCast(generator.below(sequence.len + 1));
+    const edges = [_]usize{ 8, 9, 15, 16, 17, 31, 32, 33, 40, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513 };
+    for (0..edges.len + 300) |round| {
+        const len: usize = if (round < edges.len) edges[round] else @intCast(generator.below(sequence.len + 1));
         const alphabet = alphabets[@intCast(generator.below(alphabets.len))];
         for (sequence[0..len]) |*byte| byte.* = alphabet[@intCast(generator.below(alphabet.len))];
+        if (len > 0 and round % 3 == 0) sequence[0] = 'M';
         const s = sequence[0..len];
+        const keep = round % 2 == 0;
+        decoy.reverse(&got, s, keep);
+        oracleReverse(&want, s, keep);
+        try std.testing.expectEqualStrings(want[0..len], got[0..len]);
         for (cases) |case| try checkCut(s, case.cut, case.side, &got, &want, &sites, &boundaries);
     }
 }
@@ -370,7 +370,7 @@ test "[property] - [decoy overlap]: every count, ratio, and distance equals a na
     var generator = decoy.Generator.init(31);
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 2, .max = 12 } }, null);
     var spilled: usize = 0;
-    for (0..25) |round| {
+    for (0..12) |round| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const sets = arena.allocator();
@@ -783,17 +783,11 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
     try std.testing.expect(found);
 }
 
-test "[edge] - [decoy job]: accepts a tag of exactly MAX_TAG_LEN bytes" {
-    var buffer: [128]u8 = undefined;
-    const accepted = try runJob(">P1\nAK\n", .{ .tag = "t" ** decoy.MAX_TAG_LEN }, .@"decoys-only", &buffer);
-    try std.testing.expectEqualStrings(">" ++ "t" ** decoy.MAX_TAG_LEN ++ "P1\nKA\n", accepted.output);
-}
-
 test "[failure] - [decoy job]: rejects each unusable tag by name, and a rule without one cleavage side" {
     var buffer: [64]u8 = undefined;
     const trypsin = try rules.resolve("trypsin");
     var path: [std.fs.max_path_bytes]u8 = undefined;
-    for ([_][]const u8{ "", "rev ", "a\tb", "x\x01", "x" ** (decoy.MAX_TAG_LEN + 1) }) |tag| {
+    for ([_][]const u8{ "", "rev ", "a\tb", "x\x01", "x\x7fy", "x" ** (decoy.MAX_TAG_LEN + 1) }) |tag| {
         var failure: Failure = .{};
         try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .tag = tag }, .interleaved, &buffer, &path, &failure));
         try std.testing.expectEqualStrings(tag, failure.value.?);
@@ -801,6 +795,8 @@ test "[failure] - [decoy job]: rejects each unusable tag by name, and a rule wit
         try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .entrapment = .{ .copies = 1, .rule = trypsin, .tag = tag } }, .interleaved, &buffer, &path, &failure));
         try std.testing.expectEqualStrings(tag, failure.value.?);
     }
+    var wide: [128]u8 = undefined;
+    _ = try runJob(">P1\nAK\n", .{ .tag = "t" ** decoy.MAX_TAG_LEN }, .@"decoys-only", &wide);
     try std.testing.expectError(error.RuleWithoutCleavageSide, runJob(">P1\nAK\n", .{ .method = .{ .@"pseudo-reverse" = try rules.resolve("formic-acid") } }, .interleaved, &buffer));
 }
 

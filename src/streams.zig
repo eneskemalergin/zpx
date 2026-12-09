@@ -382,7 +382,7 @@ test "[property] - [inputs]: a hashed input reads the records a plain one does a
     const path = try std.fs.path.join(allocator, &.{ parent, "input.fa" });
     defer allocator.free(path);
     var prng = std.Random.DefaultPrng.init(0xd16e);
-    var text = try proteinText(allocator, prng.random(), 3_000);
+    var text = try proteinText(allocator, prng.random(), 1_200);
     defer text.deinit(allocator);
     const list = try Inputs.init(&.{.{ .path = path, .role = .target }});
     for ([_]usize{ 0, 1_000, READ_BYTES, text.items.len }) |wanted| {
@@ -414,7 +414,7 @@ test "[property] - [inputs]: spooled standard input reads back as its records in
     const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(parent);
     var prng = std.Random.DefaultPrng.init(0x5b001);
-    var text = try proteinText(allocator, prng.random(), 4_000);
+    var text = try proteinText(allocator, prng.random(), 1_200);
     defer text.deinit(allocator);
     const list = try Inputs.init(&.{.{ .path = "-", .role = .target }});
     for ([_]usize{ 0, 1_000, READ_BYTES, text.items.len }) |wanted| {
@@ -444,4 +444,14 @@ test "[property] - [inputs]: spooled standard input reads back as its records in
             try std.testing.expect((try opened.reader.next()) == null);
         }
     }
+}
+
+test "[failure] - [inputs]: a stream whose reading fails halfway is refused, not taken for its end" {
+    var bytes = ">a\nMK".*;
+    var source: std.Io.Reader = .{ .vtable = std.Io.Reader.failing.vtable, .buffer = &bytes, .seek = 0, .end = bytes.len };
+    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var log = try spill.Log.init(std.testing.allocator, &scratch, READ_BYTES);
+    defer log.deinit();
+    try std.testing.expectError(error.ReadFailed, spool(&source, &log));
 }

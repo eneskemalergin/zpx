@@ -440,7 +440,7 @@ Status 2. The term names no record in [Unimod](Modifications-and-Masses#look-mod
 
 ### `settings.repeated-modification`
 
-Status 2. The same modification was declared twice in one kind, fixed or variable, on the same sites. Remove one declaration.
+Status 2. The same modification was declared twice as variable or twice as fixed, on any sites, or as both on a site the two share. One declaration names every site it takes, as in `[Acetyl]@K,N-term`, so put the sites into one.
 
 ### `settings.fixed-clash`
 

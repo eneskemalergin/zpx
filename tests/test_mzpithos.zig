@@ -374,6 +374,53 @@ test "[failure] - [mzpithos]: open names the refusal and the section of a frame 
     try std.testing.expectError(error.TrailingBytes, mzpithos.open(allocator, longer, &diagnostic));
 }
 
+test "[failure] - [mzpithos]: open refuses a parent kind that is repeated or no stored name, at its byte" {
+    const allocator = std.testing.allocator;
+    var written: mzpithos.Bytes = .empty;
+    defer written.deinit(allocator);
+    var writer = try mzpithos.Writer.init(allocator, .{ .memory = &written }, .{ .kind = "zpx.test", .kind_version = 3, .section_count = 0 });
+    defer writer.deinit();
+    _ = try writer.finish();
+    const header = mzpithos.HEADER_BYTES;
+    const frame: usize = @intCast(mzpithos.frameBytes(0, 2).?);
+    const parent = (frame - header) / 2;
+    const Case = struct { names: [2][]const u8, at: usize };
+    for ([_]Case{
+        .{ .names = .{ "zpx.first", "zpx.first" }, .at = header + parent },
+        .{ .names = .{ "zpx.first", " " }, .at = header + parent },
+        .{ .names = .{ "", "zpx.second" }, .at = header },
+    }) |case| {
+        const bytes = try allocator.alignedAlloc(u8, .fromByteUnits(mzpithos.SMALL_ALIGN), frame);
+        defer allocator.free(bytes);
+        @memset(bytes, 0);
+        @memcpy(bytes[0..header], written.items[0..header]);
+        for (case.names, 0..) |name, index| @memcpy(bytes[header + index * parent ..][0..name.len], name);
+        std.mem.writeInt(u64, bytes[16..24], frame, .little);
+        std.mem.writeInt(u32, bytes[72..76], 2, .little);
+        reseal(bytes);
+        var diagnostic: mzpithos.Diagnostic = .{};
+        try std.testing.expectError(error.BadParent, mzpithos.open(allocator, bytes, &diagnostic));
+        try std.testing.expectEqual(@as(u64, case.at), diagnostic.offset);
+    }
+}
+
+test "[failure] - [mzpithos]: verify refuses an offsets section of no rows beside bytes" {
+    const allocator = std.testing.allocator;
+    var written: mzpithos.Bytes = .empty;
+    defer written.deinit(allocator);
+    var writer = try mzpithos.Writer.init(allocator, .{ .memory = &written }, .{ .kind = "zpx.test", .kind_version = 3, .section_count = 2 });
+    defer writer.deinit();
+    try writer.section("rows.bytes", .bytes, 1, .none, "rows");
+    try writer.section("rows.offsets", .offsets, 8, .none, &.{});
+    _ = try writer.finish();
+    const bytes = try aligned(allocator, written.items);
+    defer allocator.free(bytes);
+    var diagnostic: mzpithos.Diagnostic = .{};
+    const opened = try mzpithos.open(allocator, bytes, &diagnostic);
+    try std.testing.expectError(error.Offsets, mzpithos.verify(opened, &diagnostic));
+    try std.testing.expectEqual(@as(?u32, 1), diagnostic.section);
+}
+
 test "[unit] - [mzpithos]: a section started over holds only what is written after, in memory and in a file" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

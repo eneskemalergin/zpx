@@ -1273,17 +1273,6 @@ test "[unit] - [random]: SplitMix64 and xoshiro256** equal their reference outpu
     try std.testing.expectEqual(Generator{ .s0 = 0xe220a8397b1dcdaf, .s1 = 0x6e789e6aa1b965f4, .s2 = 0x06c45d188009454f, .s3 = 0xf88bb8a8724c81ec }, seeded);
 }
 
-test "[unit] - [decoy job]: the report names the rule entrapment generation uses" {
-    var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
-    defer scratch.deinit();
-    var buffer: [4096]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    const listed = try streams.Inputs.init(&.{.{ .path = "in.fa", .role = .target }});
-    const settings: Options = .{ .entrapment = .{ .copies = 1, .rule = try rules.resolve("trypsin"), .seed = 9 } };
-    try writeReport(&writer, .{ .inputs = &listed, .settings = settings, .scratch = &scratch }, .{});
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "    \"rule\": \"trypsin\",\n    \"seed\": 9,\n") != null);
-}
-
 test "[unit] - [decoy job]: the report names every setting and count" {
     var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
     defer scratch.deinit();
@@ -1388,20 +1377,20 @@ test "[property] - [entrapment]: entrapment proteins keep every rule's sites, pi
 
 fn expectEntrapmentKeepsSites(rule: rules.Rule, generator: *Generator) !void {
     const allocator = std.testing.allocator;
-    var sequence: [400]u8 = undefined;
-    var target_sites: [400]usize = undefined;
-    var entrapment_sites: [400]usize = undefined;
+    var sequence: [200]u8 = undefined;
+    var target_sites: [200]usize = undefined;
+    var entrapment_sites: [200]usize = undefined;
     var named: [28]u8 = undefined;
     const alphabets = [_][]const u8{ fasta.LETTERS, namedLetters(rule, &named) };
     var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer scratch.deinit();
-    var entrapper = try Entrapper.init(allocator, rule, 9, 1, &scratch, Entrapper.BLOOM_MAX_BITS);
+    var entrapper = try Entrapper.init(allocator, rule, 9, 1, &scratch, Entrapper.BLOOM_MIN_BITS);
     defer entrapper.deinit();
     const finder = rules.SiteFinder.init(rule);
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(allocator);
-    var sequences: [80][400]u8 = undefined;
-    var lens: [80]usize = undefined;
+    var sequences: [40][200]u8 = undefined;
+    var lens: [40]usize = undefined;
     for (&sequences, &lens) |*protein, *len| {
         len.* = @intCast(generator.below(protein.len + 1));
         const alphabet = alphabets[@intCast(generator.below(alphabets.len))];

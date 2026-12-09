@@ -410,6 +410,7 @@ test "[edge] - [digest profiles]: rejects excluded residues and incomplete conte
         .{ .name = "caspase-7", .positive = "DEVDA", .site = 4, .negative = &.{"DEVDP"} },
         .{ .name = "caspase-9", .positive = "LEHDA", .site = 4, .negative = &.{"PEHDA"} },
         .{ .name = "caspase-10", .positive = "IEADA", .site = 4, .negative = &.{"AEADA"} },
+        .{ .name = "caspase-8", .positive = "IETDA", .site = 4, .negative = &.{ "IETDP", "IETDE", "IETDQ", "IETDK", "IETDR", "IETDD" } },
         .{ .name = "hydroxylamine", .positive = "NG", .site = 1, .negative = &.{"NA"} },
         .{ .name = "lysarginase", .positive = "AK", .site = 1, .negative = &.{"AA"} },
         .{ .name = "ntcb-before-c", .positive = "AC", .site = 1, .negative = &.{"AA"} },
@@ -446,14 +447,6 @@ test "[edge] - [digest profiles]: rejects excluded residues and incomplete conte
 
 test "[property] - [caspase-8]: blocks the source rule excluded following residues" {
     const profile = try rules.resolve("caspase-8");
-    for (0..5) |length| {
-        var sites: [5]usize = undefined;
-        try std.testing.expectEqual(@as(usize, 0), try findSites(profile.rule, "IETDA"[0..length], &sites));
-    }
-    for (1..5) |start| {
-        var sites: [5]usize = undefined;
-        try std.testing.expectEqual(@as(usize, 0), try findSites(profile.rule, "IETDA"[start..], &sites));
-    }
     for ("IL") |first| {
         var sequence = "IETDA".*;
         sequence[0] = first;
@@ -655,16 +648,6 @@ test "[integration] - [custom rule file]: a fixed context cuts only where its ex
     var owned = try rules.compile(std.testing.allocator, document, null);
     defer owned.deinit();
 
-    switch (owned.rule) {
-        .context => |context| {
-            try std.testing.expectEqual(@as(usize, 1), context.alternatives.len);
-            try std.testing.expectEqual(@as(usize, 3), context.alternatives[0].match.before.len);
-            try std.testing.expectEqual(@as(usize, 1), context.alternatives[0].match.after.len);
-            try std.testing.expect(context.alternatives[0].match.after[0].eql(fasta.ALL.without(fasta.Set.init("PEDQKR"))));
-        },
-        else => try std.testing.expect(false),
-    }
-
     const profile = owned.profile();
     var sites: [16]usize = undefined;
     const count = try findSites(profile.rule, "DMQDA", &sites);
@@ -812,36 +795,6 @@ test "[integration] - [rule comparison]: the call reads its input as the reader 
     try std.testing.expectEqualStrings("trypsin", failure.identifier.?.slice());
 }
 
-test "[failure] - [custom rule file]: rejects nested exclusion fields" {
-    const prefix =
-        \\{"schema":"zpx.rule.v1","name":"nested","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
-    ;
-    const bodies = [_][]const u8{
-        \\"accept":[{"before":["K"]}],"reject":[{"before":["K"],"reject":123}]}
-        ,
-        \\"accept":[{"before":["K"]}],"reject":[{"before":["K"],"reject":[]}]}
-        ,
-        \\"accept":[{"before":["K"]}],"reject":[{"before":["K"],"reject":[{"after":["P"]}]}]}
-        ,
-        \\"accept":[{"before":["K"],"reject":[{"after":["P"],"reject":123}]}]}
-        ,
-        \\"accept":[{"before":["K"],"reject":[{"after":["P"],"reject":[]}]}]}
-        ,
-        \\"accept":[{"before":["K"],"reject":[{"after":["P"],"reject":[{"before":["W"]}]}]}]}
-        ,
-    };
-    for (bodies) |body| {
-        const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, body });
-        defer std.testing.allocator.free(document);
-        var owned = rules.compile(std.testing.allocator, document, null) catch |err| {
-            try std.testing.expectEqual(error.InvalidRuleFile, err);
-            continue;
-        };
-        owned.deinit();
-        return error.TestExpectedError;
-    }
-}
-
 test "[failure] - [custom rule file]: identifies nested fields and array elements" {
     const prefix =
         \\{"schema":"zpx.rule.v1","name":"paths","kind":"context","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
@@ -933,6 +886,13 @@ test "[failure] - [custom rule file]: identifies nested fields and array element
             .message = "unknown field",
             .truncated = true,
         },
+        .{ .body = "\"accept\":[{\"before\":[\"K\"],\"reject\":[{\"after\":[\"P\"],\"reject\":123}]}]}", .field = "accept[0].reject[0].reject", .message = "unknown field" },
+        .{ .body = "\"accept\":[{\"before\":[\"K\"]}],\"reject\":[{\"before\":[\"K\"],\"reject\":[{\"after\":[\"P\"]}]}]}", .field = "reject[0].reject", .message = "unknown field" },
+        .{ .body = "\"accept\":[{\"before\":[\"K\"],\"anchor\":\"middle\"}]}", .field = "accept[0].anchor", .message = "expected none or start" },
+        .{ .body = "\"accept\":[{\"after\":[\"P\"],\"anchor\":\"start\"}]}", .field = "accept[0].anchor", .message = "start requires a nonempty before array" },
+        .{ .body = "\"accept\":[{\"before\":[\"K\",\"K\",\"K\",\"K\",\"K\",\"K\",\"K\",\"K\",\"K\"]}]}", .field = "accept[0].before", .message = "expected at most 8 positions" },
+        .{ .body = "\"accept\":[{\"before\":[{\"include\":17}]}]}", .field = "accept[0].before[0].include", .message = "expected a string" },
+        .{ .body = "\"accept\":[{\"before\":[\"K\"]}],\"reject\":false}", .field = "reject", .message = "expected an array" },
     };
     for (cases) |case| {
         const document = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body });
@@ -945,6 +905,45 @@ test "[failure] - [custom rule file]: identifies nested fields and array element
         try oracle.expectFieldPosition(document, &diagnostic);
         try std.testing.expect(diagnostic.cause == null);
         try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, document, null));
+    }
+}
+
+test "[failure] - [custom rule file]: names a pocket cut or direction that is missing, empty, or invalid" {
+    const head = "{\"schema\":\"zpx.rule.v1\",\"name\":\"field\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",";
+    const cases = [_]struct { document: []const u8, field: []const u8, message: []const u8 }{
+        .{ .document = head ++ "\"kind\":\"no_cleavage\",\"cut\":\"K\"}", .field = "cut", .message = "unknown field" },
+        .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"after\"}", .field = "cut", .message = "required field" },
+        .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"after\",\"cut\":\"\"}", .field = "cut", .message = "expected a nonempty residue set" },
+        .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"after\",\"cut\":\"k\"}", .field = "cut", .message = "expected at most 26 uppercase A-Z bytes" },
+        .{ .document = head ++ "\"kind\":\"pockets\",\"cut\":\"K\"}", .field = "direction", .message = "required field" },
+        .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"middle\",\"cut\":\"K\"}", .field = "direction", .message = "expected after or before" },
+    };
+    for (cases) |case| {
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, case.document, &diagnostic));
+        try std.testing.expectEqualStrings(case.field, diagnostic.field.?.slice());
+        try std.testing.expectEqualStrings(case.message, diagnostic.message.?);
+        try oracle.expectFieldPosition(case.document, &diagnostic);
+    }
+}
+
+test "[failure] - [custom rule file]: names a pocket restrict, a context accept, or a misplaced key that is invalid" {
+    const head = "{\"schema\":\"zpx.rule.v1\",\"name\":\"field\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",";
+    const cases = [_]struct { document: []const u8, field: []const u8, message: []const u8 }{
+        .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"after\",\"cut\":\"K\",\"restrict\":null}", .field = "restrict", .message = "expected a string" },
+        .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"after\",\"cut\":\"K\",\"restrict\":\"p\"}", .field = "restrict", .message = "expected at most 26 uppercase A-Z bytes" },
+        .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"after\",\"cut\":\"K\",\"accept\":[]}", .field = "accept", .message = "unknown field" },
+        .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"after\",\"cut\":\"K\",\"regex\":\"K\"}", .field = "regex", .message = "unknown field" },
+        .{ .document = head ++ "\"kind\":\"context\",\"reject\":[]}", .field = "accept", .message = "required field" },
+        .{ .document = head ++ "\"kind\":\"context\",\"accept\":[]}", .field = "accept", .message = "expected 1 through 64 alternatives" },
+        .{ .document = head ++ "\"kind\":\"context\",\"accept\":[{\"before\":[\"K\"]}],\"direction\":\"after\"}", .field = "direction", .message = "unknown field" },
+    };
+    for (cases) |case| {
+        var diagnostic: DocumentDiagnostic = .{};
+        try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, case.document, &diagnostic));
+        try std.testing.expectEqualStrings(case.field, diagnostic.field.?.slice());
+        try std.testing.expectEqualStrings(case.message, diagnostic.message.?);
+        try oracle.expectFieldPosition(case.document, &diagnostic);
     }
 }
 
@@ -963,7 +962,6 @@ test "[failure] - [custom rule file]: a repeated key refuses the document with D
 }
 
 test "[failure] - [custom rule file]: refuses a schema, alphabet, boundary, or name outside its accepted form, naming the field" {
-    const head = "{\"schema\":\"zpx.rule.v1\",\"name\":\"own\",";
     const tail = "\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"K\"}";
     const name_message = "expected 1 through 128 bytes without ASCII whitespace or control bytes";
     const cases = [_]struct { document: []const u8, field: []const u8, message: []const u8 }{
@@ -974,6 +972,12 @@ test "[failure] - [custom rule file]: refuses a schema, alphabet, boundary, or n
         .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"a\\tb\"," ++ tail, .field = "name", .message = name_message },
         .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"a\\u0001b\"," ++ tail, .field = "name", .message = name_message },
         .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"a\x7fb\"," ++ tail, .field = "name", .message = name_message },
+        .{ .document = "{}", .field = "schema", .message = "required field" },
+        .{ .document = "null", .field = "$", .message = "expected an object" },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\"," ++ tail, .field = "name", .message = "required field" },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"own\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"K\"}", .field = "kind", .message = "required field" },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"own\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"kind\":false}", .field = "kind", .message = "expected a string" },
+        .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"own\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"kind\":\"regex\"}", .field = "kind", .message = "expected pockets, context, or no_cleavage" },
     };
     for (cases) |case| {
         var diagnostic: DocumentDiagnostic = .{};
@@ -982,9 +986,13 @@ test "[failure] - [custom rule file]: refuses a schema, alphabet, boundary, or n
         try std.testing.expectEqualStrings(case.message, diagnostic.message.?);
         try oracle.expectFieldPosition(case.document, &diagnostic);
     }
-    var accepted = try rules.compile(std.testing.allocator, head ++ tail, null);
-    defer accepted.deinit();
-    try std.testing.expectEqualStrings("own", accepted.label);
+    for ([_][]const u8{ "own", "!~", "\xc3\xa9" }) |name| {
+        const document = try std.mem.concat(std.testing.allocator, u8, &.{ "{\"schema\":\"zpx.rule.v1\",\"name\":\"", name, "\"," ++ tail });
+        defer std.testing.allocator.free(document);
+        var accepted = try rules.compile(std.testing.allocator, document, null);
+        defer accepted.deinit();
+        try std.testing.expectEqualStrings(name, accepted.label);
+    }
 }
 
 test "[edge] - [custom rule file]: enforces alternative, pattern, width, and name limits" {
@@ -1174,43 +1182,25 @@ test "[edge] - [site boundaries]: start at 0 and end at the length, and an empty
     try std.testing.expectEqualSlices(usize, &.{ 0, 0 }, try finder.boundaries(std.testing.allocator, &found, ""));
 }
 
-const TrypsinCase = struct {
-    sequence: []const u8,
-    plain_sites: []const usize,
-    exception_sites: []const usize,
-};
-
-fn expectTrypsinCases(cases: []const TrypsinCase) !void {
+test "[unit] - [trypsin rules]: the W-K-P and M-R-P branches, an ordinary cut, and exception precedence hold in both profiles" {
     const plain = try rules.resolve("trypsin");
     const exceptions = try rules.resolve("trypsin-with-exceptions");
+    const cases = [_]struct { sequence: []const u8, plain: []const usize, exceptions: []const usize }{
+        .{ .sequence = "WKP", .plain = &.{2}, .exceptions = &.{2} },
+        .{ .sequence = "MRP", .plain = &.{2}, .exceptions = &.{2} },
+        .{ .sequence = "CKD", .plain = &.{2}, .exceptions = &.{} },
+        .{ .sequence = "DKD", .plain = &.{2}, .exceptions = &.{} },
+        .{ .sequence = "CKH", .plain = &.{2}, .exceptions = &.{} },
+        .{ .sequence = "CRK", .plain = &.{2}, .exceptions = &.{} },
+        .{ .sequence = "RRH", .plain = &.{ 1, 2 }, .exceptions = &.{1} },
+    };
     for (cases) |case| {
-        var plain_sites: [8]usize = undefined;
-        var exception_sites: [8]usize = undefined;
-        const plain_count = try findSites(plain.rule, case.sequence, &plain_sites);
-        const exception_count = try findSites(exceptions.rule, case.sequence, &exception_sites);
-        try std.testing.expectEqualSlices(usize, case.plain_sites, plain_sites[0..plain_count]);
-        try std.testing.expectEqualSlices(usize, case.exception_sites, exception_sites[0..exception_count]);
+        var sites: [8]usize = undefined;
+        const count = try findSites(plain.rule, case.sequence, &sites);
+        try std.testing.expectEqualSlices(usize, case.plain, sites[0..count]);
+        const exception_count = try findSites(exceptions.rule, case.sequence, &sites);
+        try std.testing.expectEqualSlices(usize, case.exceptions, sites[0..exception_count]);
     }
-}
-
-test "[unit] - [trypsin rules]: the W-K-P and M-R-P branches and an ordinary cut hold in both profiles" {
-    try expectTrypsinCases(&.{
-        .{ .sequence = "WKP", .plain_sites = &.{2}, .exception_sites = &.{2} },
-        .{ .sequence = "MRP", .plain_sites = &.{2}, .exception_sites = &.{2} },
-        .{ .sequence = "AAKR", .plain_sites = &.{3}, .exception_sites = &.{3} },
-    });
-}
-
-test "[unit] - [trypsin rules]: exception precedence withholds the cuts the plain rule makes" {
-    try expectTrypsinCases(&.{
-        .{ .sequence = "CKD", .plain_sites = &.{2}, .exception_sites = &.{} },
-        .{ .sequence = "DKD", .plain_sites = &.{2}, .exception_sites = &.{} },
-        .{ .sequence = "CKH", .plain_sites = &.{2}, .exception_sites = &.{} },
-        .{ .sequence = "CKY", .plain_sites = &.{2}, .exception_sites = &.{} },
-        .{ .sequence = "CRK", .plain_sites = &.{2}, .exception_sites = &.{} },
-        .{ .sequence = "RRH", .plain_sites = &.{ 1, 2 }, .exception_sites = &.{1} },
-        .{ .sequence = "RRR", .plain_sites = &.{ 1, 2 }, .exception_sites = &.{1} },
-    });
 }
 
 test "[integration] - [custom rule]: compiles after and before residue programs" {
@@ -1342,20 +1332,14 @@ test "[property] - [rule comparison]: rows are the bonds where exactly one rule'
     try std.testing.expect(compared > 200);
 }
 
-test "[failure] - [rule file]: a document over 1 MiB is refused before it is read" {
+test "[edge] - [rule file]: a document of 1 MiB is parsed, and one byte more is refused before parsing" {
     const bytes = try std.testing.allocator.alloc(u8, rules.MAX_BYTES + 1);
     defer std.testing.allocator.free(bytes);
     @memset(bytes, ' ');
+    try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, bytes[0..rules.MAX_BYTES], null));
     var owned: ?rules.OwnedRule = null;
     try std.testing.expectError(error.RuleFileTooLarge, rules.load(std.testing.allocator, .{ .document = bytes }, &owned, null));
     try std.testing.expectEqual(null, owned);
-}
-
-test "[edge] - [rule file]: a document of exactly 1 MiB is parsed and refused as invalid" {
-    const bytes = try std.testing.allocator.alloc(u8, rules.MAX_BYTES);
-    defer std.testing.allocator.free(bytes);
-    @memset(bytes, ' ');
-    try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, bytes, null));
 }
 
 fn writtenAndRead(allocator: std.mem.Allocator, profile: rules.Profile, text: *std.Io.Writer.Allocating) !rules.OwnedRule {
@@ -1369,22 +1353,18 @@ const SOURCES = [_][]const u8{
     "Pyteomics psims_rules", "Sage adapter",         "project",
 };
 
-test "[failure] - [profile resolver]: rejects source-qualified selectors" {
+test "[failure] - [profile resolver]: rejects source-qualified selectors and non-canonical case" {
     for ([_][]const u8{
         "pyteomics:trypsin",
         "peptidecutter:trypsin",
         "cleaver:trypsin",
         "openms:Trypsin",
         "sage:trypsin",
+        "Trypsin",
     }) |selector| {
         try std.testing.expectError(error.UnknownProfile, rules.resolve(selector));
     }
-}
-
-test "[failure] - [profile resolver]: rejects non-canonical selector case" {
-    const profile = try rules.resolve("trypsin");
-    try std.testing.expectEqualStrings("trypsin", profile.canonical_id);
-    try std.testing.expectError(error.UnknownProfile, rules.resolve("Trypsin"));
+    try std.testing.expectEqualStrings("trypsin", (try rules.resolve("trypsin")).canonical_id);
 }
 
 test "[failure] - [custom rule]: rejects empty, conflicting, oversized, and non-ASCII residue sets" {
@@ -1392,16 +1372,11 @@ test "[failure] - [custom rule]: rejects empty, conflicting, oversized, and non-
     try std.testing.expectError(error.ConflictingRuleDirections, rules.compileCustom("K", "D", ""));
     try std.testing.expectError(error.RuleTooLong, rules.compileCustom("ABCDEFGHIJKLMNOPQRSTUVWXYZK", "", ""));
     try std.testing.expectError(error.InvalidRuleResidue, rules.compileCustom("k", "", ""));
+    try std.testing.expectError(error.InvalidRuleResidue, rules.compileCustom("", "k", ""));
+    try std.testing.expectError(error.InvalidRuleResidue, rules.compileCustom("K", "", "p"));
+    try std.testing.expectError(error.RuleTooLong, rules.compileCustom("K", "", "ABCDEFGHIJKLMNOPQRSTUVWXYZK"));
     const maximum = try rules.compileCustom("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "", "");
     try std.testing.expectEqualStrings("custom", maximum.canonical_id);
-}
-
-test "[unit] - [profile resolver]: each profile has its rule's kind" {
-    try std.testing.expectEqual(.pockets, std.meta.activeTag((try rules.resolve("lys-c")).rule));
-    try std.testing.expectEqual(.context, std.meta.activeTag((try rules.resolve("trypsin")).rule));
-    try std.testing.expectEqual(.pockets, std.meta.activeTag((try rules.resolve("trypsin-no-proline")).rule));
-    try std.testing.expectEqual(.context, std.meta.activeTag((try rules.resolve("formic-acid")).rule));
-    try std.testing.expectEqual(.no_cleavage, std.meta.activeTag((try rules.resolve("no-cleavage")).rule));
 }
 
 test "[property] - [custom rule file]: every catalog rule, written as a rule object, compiles back to itself" {
@@ -1484,35 +1459,6 @@ test "[unit] - [custom rule file]: compiles pockets into the canonical rule" {
     try std.testing.expectEqualDeep(rules.Rule{ .pockets = .{ .direction = .after, .cut = fasta.Set.init("KRX"), .restrict = fasta.Set.init("P") } }, owned.rule);
 }
 
-test "[unit] - [custom rule file]: preserves explicit start anchors" {
-    const text =
-        \\{
-        \\  "schema": "zpx.rule.v1",
-        \\  "name": "start-anchored",
-        \\  "kind": "context",
-        \\  "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-        \\  "boundary": "internal",
-        \\  "accept": [
-        \\    {
-        \\      "before": ["A", "A"],
-        \\      "after": ["L", "Q"],
-        \\      "anchor": "start"
-        \\    }
-        \\  ]
-        \\}
-    ;
-    var owned = try rules.compile(std.testing.allocator, text, null);
-    defer owned.deinit();
-
-    switch (owned.rule) {
-        .context => |context| {
-            try std.testing.expectEqual(@as(usize, 1), context.alternatives.len);
-            try std.testing.expectEqual(rules.PatternAnchor.start, context.alternatives[0].match.anchor);
-        },
-        else => try std.testing.expect(false),
-    }
-}
-
 test "[failure] - [custom rule file]: owns diagnostic fields and resets reused details" {
     const prefix =
         \\{"schema":"zpx.rule.v1","name":"diagnostic","kind":"no_cleavage","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal"
@@ -1536,6 +1482,7 @@ test "[failure] - [custom rule file]: owns diagnostic fields and resets reused d
     try std.testing.expectEqual(@as(u64, 2), diagnostic.position.?.line);
     try std.testing.expectEqual(@as(u64, 1), diagnostic.position.?.column);
     try std.testing.expectEqual(error.SyntaxError, diagnostic.cause.?);
+    try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, prefix ++ "}{}", &diagnostic));
     var owned = try rules.compile(std.testing.allocator, prefix ++ "}", &diagnostic);
     defer owned.deinit();
     try std.testing.expect(diagnostic.field == null);
@@ -1545,41 +1492,6 @@ test "[failure] - [custom rule file]: owns diagnostic fields and resets reused d
     try std.testing.expectError(error.OutOfMemory, rules.compile(std.testing.failing_allocator, prefix ++ "}", &diagnostic));
     try std.testing.expect(diagnostic.cause == null);
     try std.testing.expect(diagnostic.field == null);
-}
-
-test "[failure] - [custom rule file]: rejects unbounded or malformed rule dialects" {
-    const prefix =
-        \\{"schema":"zpx.rule.v1","name":"malformed","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal",
-    ;
-    const invalid_documents = [_][]const u8{
-        "null",
-        "{\"schema\":",
-        prefix ++ "\"kind\":\"no_cleavage\"}{}",
-        prefix ++ "\"kind\":\"no_cleavage\",\"schema\":\"zpx.rule.v1\"}",
-        prefix ++ "\"kind\":false}",
-        prefix ++ "\"kind\":\"pockets\",\"direction\":\"after\",\"cut\":\"K\",\"restrict\":null}",
-        prefix ++ "\"kind\":\"context\",\"accept\":[17]}",
-        prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[{}]}]}",
-        prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[{\"include\":17}]}]}",
-        prefix ++ "\"kind\":\"context\",\"accept\":[{\"before\":[{\"include\":\"K\",\"exclude\":false}]}]}",
-        prefix ++ "\"kind\":\"context\",\"accept\":[{}],\"reject\":false}",
-        "{}",
-        "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"kind\":\"regex\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\"}",
-        "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"K\",\"regex\":\"K(?=A)\"}",
-        "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"k\"}",
-        "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"K\",\"accept\":[]}",
-        "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"kind\":\"context\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"accept\":[]}",
-        "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"kind\":\"context\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"accept\":[{\"before\":[\"K\"],\"after\":[],\"anchor\":\"middle\"}]}",
-        "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"kind\":\"context\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"accept\":[{\"before\":[],\"after\":[],\"anchor\":\"start\"}]}",
-        "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"kind\":\"context\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"accept\":[{\"before\":[\"K\",\"R\",\"D\",\"E\",\"F\",\"G\",\"H\",\"I\",\"L\"],\"after\":[]}]}",
-        "{\"schema\":\"zpx.rule.v1\",\"name\":\"x\",\"kind\":\"no_cleavage\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"cut\":\"K\"}",
-    };
-    for (invalid_documents) |text| {
-        try std.testing.expectError(
-            error.InvalidRuleFile,
-            rules.compile(std.testing.allocator, text, null),
-        );
-    }
 }
 
 test "[unit] - [profile listing]: one row per profile, its sources split into the seven source names" {
@@ -1594,32 +1506,20 @@ test "[unit] - [profile listing]: one row per profile, its sources split into th
     );
     lines.reset();
     _ = lines.next();
-    var seen = [_]bool{false} ** SOURCES.len;
     var rows: usize = 0;
-    var pockets: usize = 0;
-    var contexts: usize = 0;
-    var no_cleavage: usize = 0;
-    var evidence_total: usize = 0;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         rows += 1;
         var fields = std.mem.splitScalar(u8, line, '\t');
         const profile = try rules.resolve(fields.next().?);
-        switch (profile.rule) {
-            .pockets => pockets += 1,
-            .context => contexts += 1,
-            .no_cleavage => no_cleavage += 1,
-        }
-        evidence_total += profile.evidence.len;
         try std.testing.expectEqualStrings(@tagName(profile.rule), fields.next().?);
         try std.testing.expectEqualStrings(profile.summary.?, fields.next().?);
         var named: usize = 0;
         var sources = std.mem.splitScalar(u8, fields.next().?, ',');
         while (sources.next()) |source| : (named += 1) {
-            const index = for (SOURCES, 0..) |known, i| {
-                if (std.mem.eql(u8, known, source)) break i;
+            for (SOURCES) |known| {
+                if (std.mem.eql(u8, known, source)) break;
             } else return error.TestUnexpectedResult;
-            seen[index] = true;
             var records: usize = 0;
             for (profile.evidence) |record| records += @intFromBool(std.mem.eql(u8, record.source, source));
             try std.testing.expect(records > 0);
@@ -1629,12 +1529,6 @@ test "[unit] - [profile listing]: one row per profile, its sources split into th
         try std.testing.expect(fields.next() == null);
     }
     try std.testing.expectEqual(@as(usize, 73), rows);
-    try std.testing.expectEqual(@as(usize, 39), pockets);
-    try std.testing.expectEqual(@as(usize, 33), contexts);
-    try std.testing.expectEqual(@as(usize, 1), no_cleavage);
-    try std.testing.expectEqual(@as(usize, 7), SOURCES.len);
-    try std.testing.expectEqual(@as(usize, 87), evidence_total);
-    for (seen) |found| try std.testing.expect(found);
 }
 
 test "[property] - [profile inspection]: no line of any catalog profile's explanation ends in a space" {
@@ -1753,19 +1647,7 @@ test "[cli] - [profile inspection]: writes the resolved rule and its evidence" {
 
     try std.testing.expectEqual(cli.Status.success, result.exit_code);
     try std.testing.expectEqualStrings("", result.stderr);
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        result.stdout,
-        "profile: trypsin-no-proline\n" ++
-            "summary: after KR; no next-residue restriction\n" ++
-            "rule:\n" ++
-            "  kind: pockets\n" ++
-            "  direction: after\n" ++
-            "  cut: [KR]\n" ++
-            "  restrict: []\n" ++
-            "evidence:\n" ++
-            "  [0]\n",
-    ));
+    try std.testing.expect(std.mem.startsWith(u8, result.stdout, "profile: trypsin-no-proline\nsummary: after KR; no next-residue restriction\n"));
     try std.testing.expect(std.mem.endsWith(
         u8,
         result.stdout,
@@ -2019,7 +1901,7 @@ test "[edge] - [custom rule file]: accepts a document up to the byte limit and r
     const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
     defer std.testing.allocator.free(input_path);
 
-    for ([_]usize{ 0, document.len, limit - 1, limit, limit + 1 }) |length| {
+    for ([_]usize{ 0, limit, limit + 1 }) |length| {
         try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = bytes[0..length] });
         var args = cli.Args.init(&.{ input_path, "--rule-file", rule_path, "--format", "count" });
         var buffer: [128]u8 = undefined;

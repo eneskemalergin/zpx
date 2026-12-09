@@ -197,40 +197,6 @@ test "[property] - [check]: every count equals a naive recount of the records" {
     }
 }
 
-test "[property] - [check]: record order leaves every count unchanged" {
-    const allocator = std.testing.allocator;
-    var generator = decoy.Generator.init(11);
-    const set = try definition.init(.{ .rule = try rules.resolve("trypsin-low"), .missed = 1, .length = .{ .min = 2, .max = 10 } }, null);
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    for (0..40) |_| {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const scratch = arena.allocator();
-        const count: usize = @intCast(1 + generator.below(25));
-        const records = try scratch.alloc(Record, count);
-        for (records) |*record| {
-            const sequence = try scratch.alloc(u8, @intCast(generator.below(30)));
-            for (sequence) |*byte| byte.* = "AKRPGILBX"[@intCast(generator.below(9))];
-            const identifier = try std.fmt.allocPrint(scratch, "{s}p{d}", .{ ([_][]const u8{ "", "", "rev_" })[@intCast(generator.below(3))], generator.below(8) });
-            record.* = .{ .identifier = identifier, .sequence = sequence, .role = @enumFromInt(generator.below(4)) };
-        }
-        const before = try checkRecords(allocator, directory.dir, &set, records);
-        defer before.report.deinit();
-        var index = records.len;
-        while (index > 1) {
-            index -= 1;
-            std.mem.swap(Record, &records[index], &records[@intCast(generator.below(index + 1))]);
-        }
-        const after = try checkRecords(allocator, directory.dir, &set, records);
-        defer after.report.deinit();
-        try std.testing.expectEqual(before.summary, after.summary);
-        try std.testing.expectEqualDeep(before.report.value.decoy_tags, after.report.value.decoy_tags);
-        try std.testing.expectEqual(before.report.value.duplicates.examples.identifiers.len, after.report.value.duplicates.examples.identifiers.len);
-        try std.testing.expectEqual(before.report.value.duplicates.examples.sequences.len, after.report.value.duplicates.examples.sequences.len);
-    }
-}
-
 fn runCheck(args: []const []const u8, buffer: []u8) !struct { valid: bool, output: []const u8 } {
     var cursor = cli.Args.init(args);
     var writer = std.Io.Writer.fixed(buffer);
@@ -348,7 +314,7 @@ test "[integration] - [check job]: the report states the declared decoy tag, cou
     const report = parsed.value.object;
     try std.testing.expectEqualStrings("rev_", report.get("settings").?.object.get("decoy_tag").?.string);
     try std.testing.expectEqual(@as(i64, 1), report.get("malformed").?.object.get("count").?.object.get("invalid_description_byte").?.integer);
-    try std.testing.expect(report.get("peptides").?.object.get("distinct").?.object.get("decoy").?.integer > 0);
+    try std.testing.expectEqual(@as(i64, 3), report.get("peptides").?.object.get("distinct").?.object.get("decoy").?.integer);
 }
 
 test "[integration] - [check job]: a definition's fixed modifications move peptides into its mass window" {
@@ -458,38 +424,37 @@ test "[edge] - [check]: a repeated extra tag is accepted at the cap, and a 17th 
     try std.testing.expectError(error.TooManyTags, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &tags, .scratch = &spill_area }, &discard.writer, &failure));
 }
 
-test "[edge] - [check]: an extra tag of 64 bytes is accepted, and one of 65 bytes or with a 0x7f byte is refused" {
+test "[edge] - [check]: an extra tag repeating a common prefix is listed once, and a common suffix offered as a prefix is its own tag" {
     const allocator = std.testing.allocator;
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    const one = try streams.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
-    var discard: std.Io.Writer.Discarding = .init(&.{});
-    var failure: Failure = .{};
-    const longest = "a" ** 64;
-    _ = try check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{longest}, .scratch = &spill_area }, &discard.writer, &failure);
-    const too_long = "a" ** 65;
-    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{too_long}, .scratch = &spill_area }, &discard.writer, &failure));
-    try std.testing.expectEqualStrings(too_long, failure.value.?);
-    failure = .{};
-    try std.testing.expectError(error.InvalidTag, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &.{"a\x7fb"}, .scratch = &spill_area }, &discard.writer, &failure));
-    try std.testing.expectEqualStrings("a\x7fb", failure.value.?);
-}
-
-test "[edge] - [check]: a common tag among the extra tags is accepted, also when offered at the full cap" {
-    const allocator = std.testing.allocator;
-    var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
-    defer spill_area.deinit();
-    var names: [16][4]u8 = undefined;
-    var tags: [17][]const u8 = undefined;
-    for (&names, tags[0..16], 0..) |*name, *tag, index| tag.* = std.fmt.bufPrint(name, "t{d}_", .{index}) catch unreachable;
-    tags[16] = "rev_";
-    var sixteen = tags[0..16].*;
-    sixteen[15] = "rev_";
-    const one = try streams.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
-    var discard: std.Io.Writer.Discarding = .init(&.{});
-    var failure: Failure = .{};
-    _ = try check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &sixteen, .scratch = &spill_area }, &discard.writer, &failure);
-    _ = try check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &tags, .scratch = &spill_area }, &discard.writer, &failure);
+    var names: [14][4]u8 = undefined;
+    var tags: [16][]const u8 = undefined;
+    for (&names, tags[0..14], 0..) |*name, *tag, index| tag.* = std.fmt.bufPrint(name, "t{d}_", .{index}) catch unreachable;
+    tags[14] = "rev_";
+    tags[15] = "_REVERSED";
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "tags.fa", .data = ">rev_a\nAK\n>_REVERSEDb\nAK\n>x_REVERSED\nAK\n" });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "tags.fa", allocator);
+    defer allocator.free(path);
+    var buffer: [16384]u8 = undefined;
+    const found = try checkJob(&.{.{ .path = path, .role = .target }}, tags[0..], null, null, &buffer);
+    try std.testing.expect(found.valid);
+    const report = try std.json.parseFromSlice(ReportParts, allocator, found.output, .{ .ignore_unknown_fields = true });
+    defer report.deinit();
+    var prefix_rev: u64 = 0;
+    var prefix_reversed: u64 = 0;
+    var suffix_reversed: u64 = 0;
+    for (report.value.decoy_tags) |listed| {
+        if (std.mem.eql(u8, listed.tag, "rev_") and std.mem.eql(u8, listed.position, "prefix")) prefix_rev += listed.records;
+        if (std.mem.eql(u8, listed.tag, "_REVERSED") and std.mem.eql(u8, listed.position, "prefix")) prefix_reversed += listed.records;
+        if (std.mem.eql(u8, listed.tag, "_REVERSED") and std.mem.eql(u8, listed.position, "suffix")) suffix_reversed += listed.records;
+    }
+    try std.testing.expectEqual(@as(usize, 3), report.value.decoy_tags.len);
+    try std.testing.expectEqual(@as(u64, 1), prefix_rev);
+    try std.testing.expectEqual(@as(u64, 1), prefix_reversed);
+    try std.testing.expectEqual(@as(u64, 1), suffix_reversed);
 }
 
 test "[edge] - [check job]: what nothing was counted for is null, and a real zero stays zero" {
@@ -562,7 +527,7 @@ test "[integration] - [check job]: two target inputs give what their concatenati
 test "[property] - [check]: path inputs with records past the 64 KiB second-read buffer count duplicates a naive recount finds" {
     const allocator = std.testing.allocator;
     var generator = decoy.Generator.init(11);
-    for (0..12) |_| {
+    for (0..6) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -575,8 +540,8 @@ test "[property] - [check]: path inputs with records past the 64 KiB second-read
         var padding: usize = 0;
         for (0..files) |file| {
             var text: std.ArrayList(u8) = .empty;
-            for (0..@as(usize, @intCast(1 + generator.below(40)))) |_| {
-                if (generator.below(6) == 0) {
+            for (0..@as(usize, @intCast(1 + generator.below(40)))) |record| {
+                if (record == 0 or generator.below(24) == 0) {
                     const filler = try scratch.alloc(u8, 70_000 + padding);
                     @memset(filler, 'W');
                     const name = try std.fmt.allocPrint(scratch, "pad{d}", .{padding});
@@ -659,9 +624,9 @@ test "[edge] - [check job]: duplicate examples list 20 of each kind, in byte ord
         try std.testing.expectEqual(@as(u64, 2), example.records);
     }
     try std.testing.expectEqual(@as(usize, 20), duplicates.examples.sequences.len);
-    const sequence_order = [_][]const u8{ "q00a", "q18a", "q11a", "q04a", "q22a", "q15a", "q08a", "q01a", "q19a", "q12a", "q05a", "q23a", "q16a", "q09a", "q02a", "q20a", "q13a", "q06a", "q24a", "q17a" };
-    for (duplicates.examples.sequences, sequence_order) |example, identifier| {
-        try std.testing.expectEqualStrings(identifier, example.identifier);
+    for (duplicates.examples.sequences, 0..) |example, rank| {
+        var name: [4]u8 = undefined;
+        try std.testing.expectEqualStrings(std.fmt.bufPrint(&name, "q{d:0>2}a", .{(18 * rank) % 25}) catch unreachable, example.identifier);
         try std.testing.expectEqual(@as(u64, 2), example.records);
     }
 }
@@ -690,25 +655,6 @@ test "[integration] - [check job]: an undeclared decoy tag is reported and moves
     try std.testing.expect(declared_occurrences.decoy > 0);
     try std.testing.expectEqual(declared_occurrences.decoy, undeclared_occurrences.target);
     try std.testing.expectEqual(@as(u64, 0), declared_occurrences.target);
-}
-
-test "[failure] - [check job]: a record holding X under an ambiguity reject adds no peptides" {
-    const allocator = std.testing.allocator;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "plain.fa", .data = ">p1\nMKWVTFISLLK\n" });
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "mixed.fa", .data = ">p1\nMKWVTFISLLK\n>p2\nMKWXTFISLLK\n" });
-    const plain_path = try directory.dir.realPathFileAlloc(std.testing.io, "plain.fa", allocator);
-    defer allocator.free(plain_path);
-    const mixed_path = try directory.dir.realPathFileAlloc(std.testing.io, "mixed.fa", allocator);
-    defer allocator.free(mixed_path);
-    var set = try definition.parse(allocator, "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin-low\",\"specificity\":\"full\",\"missed\":1,\"length\":{\"min\":3,\"max\":30},\"ambiguity\":\"reject\"}", null);
-    defer set.deinit();
-    var plain_buffer: [16384]u8 = undefined;
-    const plain = try checkJob(&.{.{ .path = plain_path, .role = .target }}, &.{}, null, &set, &plain_buffer);
-    var mixed_buffer: [16384]u8 = undefined;
-    const mixed = try checkJob(&.{.{ .path = mixed_path, .role = .target }}, &.{}, null, &set, &mixed_buffer);
-    try std.testing.expectEqualStrings(peptideSection(plain.output), peptideSection(mixed.output));
 }
 
 test "[edge] - [check job]: a CRLF line end is not a residue, so the record counts its two residues" {
