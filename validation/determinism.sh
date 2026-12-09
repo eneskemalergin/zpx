@@ -1,30 +1,37 @@
 # Determinism, in the Debug build: the same input and settings give the same
-# bytes, however the job runs. Each case's output is compared with that of a
-# second run, of a run that keeps its scratch in memory when the case spills,
-# and of a run that reads the input from standard input when the case takes
-# it. A `file` case compares the files it writes. Every run must also leave
-# stderr empty, which is where the Debug build's allocator reports, at exit,
-# each allocation the job did not free.
+# bytes, however the job runs. Each case runs twice at once, on two different
+# paths: from standard input where the job takes it, and against that with its
+# scratch in memory, or, for a job that writes no scratch, from the file. A job
+# that takes no standard input runs from the file, on disk and in memory. A
+# `file` case compares the files it writes. Every run must also leave stderr
+# empty, which is where the Debug build's allocator reports, at exit, each
+# allocation the job did not free. The checksum of the output stays for the
+# release stage.
 stage_determinism() {
-    local tier spec name traits args
+    local tier spec name traits args from
     local -a base run
-    for tier in "${INPUTS[@]}"; do
+    for tier in "${INPUTS_DEBUG[@]}"; do
         input "$tier" || continue
         for spec in "${CASES[@]}"; do
             IFS='|' read -r name traits _ args <<<"$spec"
             runs_on "$tier" "$traits" || continue
             case_begin
-            case_argv "$args" "$INPUT"
-            base=("${ARGV[@]}")
             run=("$DEBUG")
             [[ ",$traits," != *,file,* ]] || run=(run_file "$DEBUG")
-            variant again "${run[0]}" /dev/null "${run[@]:1}" "${base[@]}"
-            [[ ",$traits," != *,spills,* ]] || variant in-memory "${run[0]}" /dev/null "${run[@]:1}" "${base[@]}" --in-memory
-            if [[ ",$traits," == *,stdin,* ]]; then
-                case_argv "$args" -
-                variant stdin "${run[0]}" "$INPUT" "${run[@]:1}" "${ARGV[@]}"
+            case_argv "$args" "$INPUT"
+            if [[ ",$traits," == *,spills,* ]]; then
+                variant in-memory "${run[0]}" /dev/null "${run[@]:1}" "${ARGV[@]}" --in-memory
+            else
+                variant "from the file" "${run[0]}" /dev/null "${run[@]:1}" "${ARGV[@]}"
             fi
-            same_output "$tier $name" "${run[@]}" "${base[@]}"
+            from=/dev/null
+            if [[ ",$traits," == *,stdin,* ]]; then
+                from="$INPUT"
+                case_argv "$args" -
+            fi
+            base=("${ARGV[@]}")
+            same_output "$tier $name" "$from" "${run[@]}" "${base[@]}"
+            [[ -z "$SUM" ]] || printf '%s\n' "$SUM" >"$WORK/sum.$tier.$name"
             case_done
         done
     done

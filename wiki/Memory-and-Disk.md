@@ -4,7 +4,7 @@ A zpx job keeps some of its data in memory. What outgrows its buffers goes to sc
 
 ## Peak memory by job
 
-Peak resident memory of one run per job on the human proteome (11.5 million residues in 20,652 records), with zpx 0.2.0, ReleaseFast. Each figure is the result of three runs; repeated runs differ by up to 0.4 MiB. `space` writes its table (the default `--format tsv`), and `decoy` writes its FASTA. GNU `time` reports the peak in KiB (`%M`), and the tables give MiB. The memory stage is `validation/memory.sh`, which the repository's test script `validation/run.sh` runs; it measures the same way and checks each row against its limit. `--full` extends it to whole Swiss-Prot.
+Peak resident memory of one run per job on the human proteome (11.5 million residues in 20,652 records), with zpx 0.2.0, ReleaseFast. Each figure is the result of three runs; repeated runs differ by up to 0.4 MiB. `space` writes its table (the default `--format tsv`), and `decoy` writes its FASTA. GNU `time` reports the peak in KiB (`%M`), and the tables give MiB. The memory stage is `validation/memory.sh`, which the repository's test script `validation/run.sh` runs; it measures the same way and checks each row against its limit. That script also runs on whole Swiss-Prot.
 
 | Job                                        | Settings                         | Human (MiB)  | Limit (MiB) | Limit from      |
 | ------------------------------------------ | -------------------------------- | ------------ | ----------- | --------------- |

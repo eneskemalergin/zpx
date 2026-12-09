@@ -30,8 +30,9 @@ faults_of() { # binary
     for name in "${CASES[@]}"; do arguments[${name%%|*}]="${name##*|}"; done
 
     # The scratch disk fills: a file-size limit of 64 KiB, with its signal
-    # ignored so that the write fails as it does on a full disk.
-    for name in space decoy-entrap; do
+    # ignored so that the write fails as it does on a full disk. The table, the
+    # count, and the space file each write scratch of their own kind.
+    for name in space space-semi space-file decoy-entrap; do
         case_begin
         case_argv "${arguments[$name]}" "$INPUT"
         status=0

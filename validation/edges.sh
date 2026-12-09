@@ -6,7 +6,9 @@
 # nothing leaked; or it refuses with status 1 or 2, a diagnostic that starts
 # with zpx:, and no leak report. A diagnostic holding the bytes the Debug
 # allocator writes over freed memory (0xaa) read something already freed. No
-# run may leave its scratch directory behind.
+# run may leave its scratch directory behind. The cases with several peptides a
+# residue skip a file past 2 MB, the one long line, where they would write more
+# than the rest of the run together and read the line as every other case does.
 edge_verdict() { # job status
     local first
     first="$(head -n 1 -- "$CASE_WORK/err")"
@@ -22,7 +24,7 @@ edge_verdict() { # job status
     ! scratch_left || printf 'leaves scratch under %s' "$TMPDIR"
 }
 stage_edges() {
-    local file spec name args detail refused failures n status
+    local file spec name traits args detail refused failures n status
     local -a files=("$DATA"/edges/*.fasta) works=() names=()
     [[ -r "${files[0]}" ]] || { report skip "edge files" "no $DATA/edges; run a benchmark suite in check mode, which writes them"; return 0; }
     for file in "${files[@]}"; do
@@ -30,7 +32,8 @@ stage_edges() {
         # Every job on the file at once, up to JOBS, each in a case directory of its own. The
         # job's stderr goes to its file; the subshell's, where bash reports a crash, is dropped.
         for spec in "${CASES[@]}"; do
-            IFS='|' read -r name _ _ args <<<"$spec"
+            IFS='|' read -r name traits _ args <<<"$spec"
+            [[ ",$traits," != *,dense,* ]] || (($(stat -L -c %s -- "$file") < 2097152)) || continue
             case_begin
             case_argv "$args" "$file"
             works+=("$CASE_WORK") names+=("$name")
