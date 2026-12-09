@@ -313,7 +313,7 @@ EOF
 ## Levels
 
 - **Routine** (the default): the families run on every version or feature, a few minutes a suite.
-- **Heavy** (`BENCH_LEVEL=heavy`): the search-space suite adds the spaces of whole Swiss-Prot and of semi-specific digestion, where a peer needs tens of GiB. The other suites have no heavy families and run whole Swiss-Prot at the routine level.
+- **Heavy** (`BENCH_LEVEL=heavy`): the search-space suite adds the spaces of whole Swiss-Prot and of semi-specific digestion, where a peer needs tens of GiB, and of HLA class II lengths without an enzyme. The other suites have no heavy families and run whole Swiss-Prot at the routine level.
 
 ## Limits
 

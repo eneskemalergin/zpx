@@ -183,7 +183,7 @@ findings() {
                   printf "- **%s:** zpx takes %s and %s on the %s", heading, secs(t), mib(r), pretty(c)
                   if (best != "") printf "; the fastest other tool, %s, takes %s as long", lab[best], times(bt)
                   else if (d != "") printf "; %s, descriptive, takes %s as long", lab[d], times(dt / t)
-                  else printf "; no other tool does this job"
+                  else printf "; no other tool is timed there"
                   printf " ([%s](#%s)).\n", heading, anchor }' "$R/lanes.tsv" "$R/summary.tsv" <(printf 'family\tcase\tlane\ttime\tmemory\n'; cat)
     done
     if has edges; then
@@ -405,7 +405,8 @@ table_section() { # family
                   for (k in all) { split(k, p, SUBSEP); if (p[1] == main && p[2] ~ ("^" src ":") && p[3] == prof && all[k] > 0) { printf ", %s as many as the %s run of the same input under the same settings", times(rows / all[k]), short; break } }
                   printf ". " }' "$R/checks.tsv"
     fi
-    printf 'The table gives zpx'"'"'s own time and memory and every other tool as a multiple.\n\n'
+    q -v f="$f" 'v("family") == f && v("lane") != "zpx" { n++ }
+       END { print "The table gives zpx'"'"'s own time and memory" (n ? " and every other tool as a multiple" : "; no other tool is timed here") ".\n" }' "$R/summary.tsv"
     multiples_table "$f"
     printf '<details><summary>Every timed tool</summary>\n\n'
     timed_table "$f"
@@ -415,7 +416,8 @@ table_section() { # family
 # A suite's own tables (results/report/extra-NAME.tsv): a section each, with
 # the suite's heading, lead, and column names (words extra_NAME_heading,
 # extra_NAME_lead, extra_NAME_columns), its figure when one was drawn, and the
-# rows with lanes and methods by their labels and shares as percents.
+# rows with lanes and methods by their labels, shares as percents, and text as
+# it is.
 extra_sections() {
     local t name heading
     for t in "$R"/extra-*.tsv; do
@@ -431,12 +433,12 @@ extra_sections() {
             FNR == 1 { next }
             { if (!h++) { n = split(cols, c, "|"); if (n != NF) { n = NF; for (i = 1; i <= NF; i++) { c[i] = COLNAME[i]; gsub(/_/, " ", c[i]); c[i] = toupper(substr(c[i], 1, 1)) substr(c[i], 2) } }
                           printf "|"; for (i = 1; i <= n; i++) printf " %s |", c[i]; print ""
-                          printf "|"; for (i = 1; i <= n; i++) printf " %s |", (COLNAME[i] ~ /^(lane|method|input)$/ ? "---" : "---:"); print "" }
+                          printf "|"; for (i = 1; i <= n; i++) printf " %s |", (COLNAME[i] ~ /^(lane|method|input)$/ || $i !~ /^[-0-9.]+$/ ? "---" : "---:"); print "" }
               printf "|"
               for (i = 1; i <= NF; i++) {
                   x = $i
                   if (COLNAME[i] == "lane") x = lab[x]; else if (COLNAME[i] == "method") x = meth[x]; else if (COLNAME[i] == "input") x = pretty(x)
-                  else if (COLNAME[i] ~ /_share$/) x = sprintf("%.2f%%", 100 * x); else if (COLNAME[i] ~ /_ratio$/) x = sprintf("%.3f", x); else x = commas(x)
+                  else if (COLNAME[i] ~ /_share$/) x = sprintf("%.2f%%", 100 * x); else if (COLNAME[i] ~ /_ratio$/) x = sprintf("%.3f", x); else if (x ~ /^[0-9]+$/) x = commas(x)
                   printf " %s |", x }
               print "" }
             END { print "" }' "$R/lanes.tsv" "$R/families.tsv" "$t" | awk 'NR == 1 && !/./ { next } { print }'

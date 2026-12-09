@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Search spaces: zpx space beside the tools that build a target-decoy peptide
 # database in other proteomics software, under one definition every one of
-# them can express: Sage's defaults. Every tool's targets and decoys are
-# checked against zpx's, in the tool's own decoy convention, before any of it
-# is timed.
+# them can express: Sage's defaults, and without an enzyme for HLA peptides.
+# Every tool's targets and decoys are checked against zpx's, in the tool's own
+# decoy convention, before any of it is timed.
 #
 #   bash bench/space/run.sh MODE       (bash bench/space/run.sh help)
 #
-# BENCH_LEVEL=heavy adds whole Swiss-Prot and the semi-specific space of the
-# human proteome, where Sage holds tens of GiB; its memory cap rises to match.
+# BENCH_LEVEL=heavy adds whole Swiss-Prot, the semi-specific space of the
+# human proteome, where Sage holds tens of GiB, and HLA class II lengths; its
+# memory cap rises to match.
 [[ "${BENCH_LEVEL:-routine}" != heavy ]] || BENCH_LIMIT_MEM="${BENCH_LIMIT_MEM:-64G}"
 source "$(dirname -- "$0")/../lib/bench.sh"
 
@@ -23,7 +24,7 @@ word output "peptidoforms"
 word method "definition"
 word subject "writes every distinct target peptidoform with its exact mass, the proteins holding it, its decoy, and a collision flag, as a table"
 word profile_flag "space, then space_facts.py "
-word compared_lead "A search space is one definition applied to a whole database: the rule, missed cleavages, lengths, the mass window, and the modifications give every target peptidoform, each with its exact mass and the proteins holding it, then one decoy per target. zpx builds it in peptide-mass slices in fixed memory and writes it in mass order; Sage, the search engine it is compared with, holds the whole space in memory first. Every tool is given Sage's defaults; decoy conventions differ, so zpx's targets are turned into each tool's decoys before comparing."
+word compared_lead "A search space is one definition applied to a whole database: the rule, missed cleavages, lengths, the mass window, and the modifications give every target peptidoform, each with its exact mass and the proteins holding it, then one decoy per target. zpx builds it in peptide-mass slices in fixed memory and writes it in mass order; Sage, the search engine it is compared with, holds the whole space in memory first. Every tool is given Sage's defaults, but for the spaces without an enzyme, whose settings are given with them; decoy conventions differ, so zpx's targets are turned into each tool's decoys before comparing."
 word right_lead "Each tool's targets, with the proteins holding each and its mass, and its decoys, compared with zpx's before any of it is timed."
 word screening_note "Crux is screened but left out of the rest of this page: in the screening table its time and memory pass Sage's, the tool kept. Pyteomics and pyOpenMS have no search-space builder, and AlphaBase's library builder has no adapter here yet, so none of them is a candidate."
 group "Reference proteomes" human,mouse
@@ -32,7 +33,7 @@ rows unordered
 
 # Sage's defaults: trypsin not before P, 7 to 50 residues, 500 to 5,000 Da,
 # C +57.0216 fixed, M +15.9949 variable; {missed}, {maxvar}, and {spec} vary.
-lane zpx subject "{bin} space {in} --digest trypsin-low --missed {missed} --length 7:50 --mass 500:5000 --fixed [+57.0216]@C --variable [+15.9949]@M --max-variable {maxvar} --specificity {spec}"
+lane zpx subject "{bin} space {in} --digest trypsin-low --missed {missed} --length 7:50 --mass 500:5000 --fixed [+57.0216]@C --variable [+15.9949]@M --max-variable {maxvar} --specificity {spec}" outputs=.mzp
 lane sage-space equal "{tools}/adapters/sage/space.sh {bin} {in} {run} tsv {missed} 7 50 500.0 5000.0 {maxvar} {spec}" outputs=.json
 lane crux equal "{bin} tide-index --overwrite T --missed-cleavages {missed} --min-length 7 --max-length 50 --min-mass 500 --max-mass 5000 --mods-spec C+57.0216,{maxvar}M+15.9949 --max-mods {maxvar} --decoy-format peptide-reverse --peptide-list T --output-dir {run}.d {in} {run}.d" \
     outdir=.d outputs=.d/tide-index.peptides.txt,.d/tide-index.log.txt,.d/tide-index.params.txt,.d/tide-index.params.mztab,.d/pepix,.d/protix,.d/residue_stat
@@ -113,6 +114,53 @@ profile sage-space sage
 differ sage-space f32-mass "$sage_mass"
 input real human whole
 
+# Without an enzyme: every span of a protein within a length window, as a
+# search for HLA-presented peptides takes it. The input is 1 MiB because Sage
+# holds every peptide in memory: 2.4 GiB there at class I lengths. zpx alone
+# builds the class I space of a whole proteome.
+hla_zpx="--specificity none --mass 500:5000 --fixed [+57.0216]@C --variable [+15.9949]@M --max-variable 1 --decoys both-ends-reverse"
+family hla1 "Search space without an enzyme, HLA class I lengths"
+look table "Without an enzyme, class I" class-I "HLA molecules present peptides that no enzyme rule describes, so a search for them takes every span of a protein within a length window: here 8 to 12 residues, as class I holds them, with at most one oxidized methionine. That is about five spans a residue, against a fifth of one for the tryptic spaces above. The input is 1 MiB of Swiss-Prot, because Sage holds every peptide in memory."
+work list "write every target peptidoform and its decoy"
+lanes zpx,sage-space
+command zpx "{bin} space {in} --length 8:12 $hla_zpx"
+command sage-space "{tools}/adapters/sage/space.sh {bin} {in} {run} tsv 0 8 12 500.0 5000.0 1 none"
+runs 3
+memory 4G
+profile sage-space sage
+differ sage-space f32-mass "$sage_mass"
+input real swissprot tiny
+
+family hla2 "Search space without an enzyme, HLA class II lengths"
+look table "Without an enzyme, class II" class-II "The same input and settings at 12 to 25 residues, as class II holds them: about thirteen spans a residue."
+level heavy
+work list "write every target peptidoform and its decoy"
+lanes zpx,sage-space
+command zpx "{bin} space {in} --length 12:25 $hla_zpx"
+command sage-space "{tools}/adapters/sage/space.sh {bin} {in} {run} tsv 0 12 25 500.0 5000.0 1 none"
+runs 1
+memory 12G
+profile sage-space sage
+differ sage-space f32-mass "$sage_mass"
+input real swissprot tiny
+
+family hla-human "Search space of the human proteome without an enzyme, HLA class I lengths"
+look table "Without an enzyme, whole proteome" class-I "The class I space of the whole human proteome, 8 to 12 residues under the same settings, by zpx alone: Sage is not run at this size."
+work list "write every target peptidoform of a proteome and its decoy without an enzyme"
+lanes zpx
+command zpx "{bin} space {in} --length 8:12 $hla_zpx"
+runs 3
+input real human whole
+
+# The space as the file a search engine opens. No other tool writes one, so
+# this is zpx's own time, not a comparison.
+family file "Space file of the human proteome"
+look table "The space file" sage-defaults "The human proteome's space under Sage's defaults, written with \`--format mzpithos\`: each distinct peptide once, with its mass, its occurrences, and the set definition its modified forms and decoys are derived from. It is one file for a program to open, where the table lists every peptidoform."
+work list "write the space file"
+lanes zpx
+command zpx "{bin} space {in} --digest trypsin-low --missed 2 --length 7:50 --mass 500:5000 --fixed [+57.0216]@C --variable [+15.9949]@M --max-variable 2 --format mzpithos --output {run}.mzp"
+input real human whole
+
 edges proteome
 
 # What each space holds, untimed: zpx's counts before the build (plan) and
@@ -150,6 +198,70 @@ extra_content_one() { # case path input-id
         END { if (v[1, "peptidoforms"] != v[2, "peptidoforms"]) exit 1
               printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c, v[2, "records"], v[2, "occurrences"], v[2, "skipped"], v[1, "peptidoforms"],
               v[2, "targets"], v[2, "decoys"], v[2, "collisions"], v[3, "targets"], v[3, "decoys"] }'
+}
+
+# What the space file holds and takes on disk beside the table, untimed. The
+# file keeps neither the modified forms nor the decoys, which a reader derives.
+word extra_size_heading "What the space file takes on disk"
+word extra_size_lead "Untimed: the same space as the table and as the space file. The table holds a line for every target peptidoform and every decoy; the file holds each distinct peptide once and the definition that gives its forms and decoys, so the two hold the same space, not the same rows."
+word extra_size_columns "Input|Space|Table rows|Table, MiB|File, MiB"
+extra size "input	space	rows	table	file"
+extra_size_jobs() {
+    local fam case path
+    while IFS=$'\t' read -r fam case path; do
+        printf '%s\t%s\t%s\t%s\n' "$fam" "$case" "$path" "$(TZ=UTC stat -L -c '%s:%y:%i' -- "$path")"
+    done < <(cases | awk -F'\t' '$1 == "file" || $1 == "hla1" { print $1 "\t" $2 "\t" $3 }')
+}
+extra_size_one() { # family case path input-id
+    local fam case path params=- search="no enzyme, 8 to 12" work table rc
+    local -a cmd
+    IFS=$'\t' read -r fam case path _ <<<"$1"
+    # The file family's space is the main table's.
+    [[ "$fam" != file ]] || { fam=proteome params="missed=2;maxvar=2;spec=full" search="trypsin, 7 to 50"; }
+    work="$(scratch_dir size)"
+    split_cmd cmd "$(expand "$(lane_tmpl zpx "$fam")" zpx "$path" "$params" - "$work/run")"
+    # Two lines come before the rows: the definition and the column names.
+    table="$(in_scope 100% 1G "${cmd[@]}" | wc -lc | awk '{ printf "%d\t%.0f", $1 - 2, $2 / 1048576 }')" &&
+        in_scope 100% 1G "${cmd[@]}" --format mzpithos --output "$work/run.mzp" >/dev/null &&
+        printf '%s\t%s\t%s\t%.0f\n' "$case" "$search" "$table" "$(awk -v b="$(stat -c %s -- "$work/run.mzp")" 'BEGIN { print b / 1048576 }')"
+    rc=$?
+    rm -f -- "$work/run.mzp"
+    rmdir -- "$work"
+    return "$rc"
+}
+
+# What entrapment made from a proteome shares with it, untimed: a shuffled
+# protein can hold a peptide that a real one holds too, and a match to that
+# peptide is no false one. `zpx decoy` shuffles between the sites of a rule,
+# which a search without an enzyme does not cut at.
+word extra_shared_heading "What entrapment shares with the targets"
+word extra_shared_lead "Untimed, one entrapment copy of the human proteome by \`zpx decoy --entrapment-copies 1\`, seed 0, and no modifications: the distinct entrapment peptides of each search, those a human protein holds too, with I read as L, and their share. Without an enzyme, shuffling between trypsin's sites leaves more of them than shuffling each protein whole (\`no-cleavage\`)."
+word extra_shared_columns "Search|Lengths|Shuffled under|Entrapment peptides|Shared|Share"
+extra shared "search	lengths	shuffle	entrapment	shared	shared_share"
+extra_shared_jobs() {
+    local path="$DATA/real/human/whole.fasta" id
+    [[ -f "$path" && -n "$(cases | awk -F'\t' '$1 == "hla1"')" ]] || return 0
+    id="$(TZ=UTC stat -L -c '%s:%y:%i' -- "$path")"
+    printf '%s\t%s\t%s\t%s\t%s\n' trypsin 7:50 trypsin "$path" "$id" none 8:12 trypsin "$path" "$id" none 8:12 no-cleavage "$path" "$id"
+}
+extra_shared_one() { # search lengths shuffle path input-id
+    local search lengths shuffle path zpx work rc
+    local -a rule=(--specificity none)
+    IFS=$'\t' read -r search lengths shuffle path _ <<<"$1"
+    [[ "$search" == none ]] || rule=(--digest "$search" --missed 2)
+    zpx="$(expand "{bin}" zpx "$path" - - -)"
+    work="$(scratch_dir shared)"
+    in_scope 100% 1G "$zpx" decoy "$path" --digest "$shuffle" --entrapment-copies 1 --order targets-first |
+        awk '/^>/ { keep = /^>entrap_/ } keep' >"$work/entrapment.fasta" &&
+        in_scope 100% 1G "$zpx" space "$path" --entrapment "$work/entrapment.fasta" "${rule[@]}" --length "$lengths" --format count >"$work/counts"
+    rc=$?
+    ((rc != 0)) || awk -F'\t' -v s="$search" -v l="$lengths" -v r="$shuffle" '
+        $1 == "role=entrapment" { split($2, all, "="); split($3, only, "=") }
+        END { if (!(all[2] > 0)) exit 1
+              printf "%s\t%s\t%s\t%d\t%d\t%.6f\n", s, l, r, all[2], all[2] - only[2], (all[2] - only[2]) / all[2] }' "$work/counts" || rc=1
+    rm -f -- "$work/entrapment.fasta" "$work/counts"
+    rmdir -- "$work"
+    return "$rc"
 }
 
 # Each tool's space as rows: `T TAB peptidoform TAB proteins TAB mass` for a
