@@ -6,6 +6,8 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
 Two changes need action:
 
 - **Give `--length` a maximum with `--specificity none`.** `zpx digest` and `zpx space` stop with status 2 without one, because every substring of a protein is then a peptide. A definition file that leaves it open is read as before.
@@ -55,5 +57,6 @@ The first public release of zpx, a streaming Zig library and command line that t
 - **Bounded buffers**: a job whose answer spans the whole database groups and sorts on scratch disk in buffers of fixed size; `--in-memory` keeps that data in memory instead.
 - **Errors**: every failure prints one line, `zpx: [WHERE: ]FAULT error: WHAT [CODE]`, naming the file and position or the option at fault, whose fault it is, and a code a script can read, then a hint line where the fix is known; the exit status follows the fault. A library caller gets the same line from `failure.Failure.write`.
 
-[Unreleased]: https://github.com/eneskemalergin/zpx/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/eneskemalergin/zpx/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/eneskemalergin/zpx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/eneskemalergin/zpx/releases/tag/v0.2.0
