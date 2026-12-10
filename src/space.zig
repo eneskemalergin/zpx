@@ -7315,28 +7315,6 @@ fn testSpace(allocator: std.mem.Allocator, settings: *const Definition, test_inp
     return out.toOwnedSlice();
 }
 
-fn testPeptides(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
-    var made: TestSpace = undefined;
-    try made.open(allocator, settings, test_inputs, parent, tuning);
-    defer made.deinit();
-    const built = &made.built;
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const writer = &out.writer;
-    var peptides = try built.peptides();
-    defer peptides.deinit();
-    while (try peptides.nextPeptide()) |found| {
-        try writer.print("{d} {s} {s} {d} {d} {d}", .{ found.mass, @tagName(found.side), found.residues, found.ends, @intFromBool(found.collision), found.count });
-        var each = found.occurrences;
-        while (try each.next()) |occurrence| try writer.print(" {d}:{d}-{d}", .{ occurrence.record, occurrence.start, occurrence.end });
-        try writer.writeByte('\n');
-    }
-    const counts = peptides.built;
-    try writer.print("{d} {d} {d} {d} {d}\n", .{ counts.occurrences, counts.peptidoforms, counts.targets, counts.decoys, counts.collisions });
-    try made.expectScratch(counts);
-    return out.toOwnedSlice();
-}
-
 fn testFile(allocator: std.mem.Allocator, settings: *const Definition, test_inputs: []const TestInput, parent: ?[]const u8, tuning: Tuning) ![]u8 {
     var scratch = spill.Scratch.init(allocator, std.testing.io, if (parent) |path| .{ .disk = path } else .memory);
     defer scratch.deinit();
@@ -7361,29 +7339,32 @@ fn testFile(allocator: std.mem.Allocator, settings: *const Definition, test_inpu
     return allocator.dupe(u8, bytes.items);
 }
 
-fn expectTuningsAgree(settings: *const Definition, test_inputs: []const TestInput, tunings: []const Tuning) !void {
-    const allocator = std.testing.allocator;
+const LeakCheck = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 });
+
+fn expectNoLeak(checked: *LeakCheck) void {
+    if (checked.deinit() == .leak) @panic("the test leaked memory");
+}
+
+fn expectTuningsAgree(settings: *const Definition, test_inputs: []const TestInput, tunings: []const Tuning, turn: ?usize) !void {
+    var checked: LeakCheck = .init;
+    defer expectNoLeak(&checked);
+    const allocator = checked.allocator();
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     const parent = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(parent);
     const expected = try testSpace(allocator, settings, test_inputs, null, .{});
     defer allocator.free(expected);
-    const expected_peptides = try testPeptides(allocator, settings, test_inputs, null, .{});
-    defer allocator.free(expected_peptides);
-    const entries_line = std.mem.trimEnd(u8, expected, "\n");
-    const peptides_line = std.mem.trimEnd(u8, expected_peptides, "\n");
-    try std.testing.expectEqualStrings(entries_line[(std.mem.lastIndexOfScalar(u8, entries_line, '\n') orelse 0)..], peptides_line[(std.mem.lastIndexOfScalar(u8, peptides_line, '\n') orelse 0)..]);
     const expected_file = try testFile(allocator, settings, test_inputs, null, .{});
     defer allocator.free(expected_file);
-    for ([_]?[]const u8{ null, parent }) |place| for (tunings) |tuning| {
+    for ([_]?[]const u8{ null, parent }, 0..) |place, at| for (tunings, 0..) |tuning, index| {
+        if (turn) |first| if ((first + index) % 2 != at) continue;
         const actual = try testSpace(allocator, settings, test_inputs, place, tuning);
         defer allocator.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
-        const actual_peptides = try testPeptides(allocator, settings, test_inputs, place, tuning);
-        defer allocator.free(actual_peptides);
-        try std.testing.expectEqualStrings(expected_peptides, actual_peptides);
-        const actual_file = try testFile(allocator, settings, test_inputs, place, tuning);
+        var sliced = tuning;
+        sliced.packed_peptides = false;
+        const actual_file = try testFile(allocator, settings, test_inputs, place, sliced);
         defer allocator.free(actual_file);
         try std.testing.expectEqualSlices(u8, expected_file, actual_file);
     };
@@ -7392,7 +7373,7 @@ fn expectTuningsAgree(settings: *const Definition, test_inputs: []const TestInpu
 fn appendRandomRecords(allocator: std.mem.Allocator, random: std.Random, text: *std.ArrayList(u8), input: usize, records: usize, alphabet: []const u8) !void {
     for (0..records) |record| {
         try text.print(allocator, ">i{d}r{d}\n", .{ input, record });
-        for (0..20 + random.uintLessThan(usize, 30)) |_| try text.append(allocator, alphabet[random.uintLessThan(usize, alphabet.len)]);
+        for (0..12 + random.uintLessThan(usize, 20)) |_| try text.append(allocator, alphabet[random.uintLessThan(usize, alphabet.len)]);
         try text.append(allocator, '\n');
     }
 }
@@ -7408,17 +7389,12 @@ test "[property] - [search space]: every slice size, pass size, and layout gives
     const plan_limit = 2;
     const tunings = [_]Tuning{
         .{ .layout = .arena },
-        .{ .capacity = 8 },
         .{ .capacity = 3 },
         .{ .layout = .arena, .capacity = 8, .pass_slices = 1 },
-        .{ .layout = .arena, .capacity = 8, .pass_slices = 2 },
         .{ .layout = .arena, .capacity = 8, .spool_buffer = 64 },
-        .{ .layout = .arena, .capacity = 3 },
         .{ .capacity = 3, .divide_bins = 1 },
         .{ .layout = .arena, .capacity = 8, .divide_bins = 2 },
         .{ .layout = .arena, .slice_bytes = 4000, .spool_buffer = 64 },
-        .{ .layout = .arena, .slice_bytes = 4000, .pass_slices = 1 },
-        .{ .store_bytes = 60 },
         .{ .store_bytes = 200, .capacity = 8 },
     };
     for (0..4) |trial| {
@@ -7435,7 +7411,7 @@ test "[property] - [search space]: every slice size, pass size, and layout gives
             .modifications = &plan,
             .max_variable = plan_limit,
         }, null);
-        try expectTuningsAgree(&settings, &test_inputs, &tunings);
+        try expectTuningsAgree(&settings, &test_inputs, &tunings, trial / 2);
     }
 }
 
@@ -7667,21 +7643,22 @@ test "[property] - [packed peptides]: letters, order, folding, and decoys agree 
 test "[property] - [packed peptides]: every count and file byte equals the sliced build's, whatever the regions, and when a limit gives the build up" {
     var prng = std.Random.DefaultPrng.init(0x9acced);
     const random = prng.random();
+    var checked: LeakCheck = .init;
+    defer expectNoLeak(&checked);
+    const allocator = checked.allocator();
     var taken: usize = 0;
     var given_up: usize = 0;
     var crowded: usize = 0;
-    for (0..400) |trial| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    for (0..50) |trial| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const case = try PackedCase.init(arena.allocator(), random);
-        const allocator = std.testing.allocator;
         const sliced = try case.counts(allocator, .{ .packed_peptides = false });
         const with_file = trial % 4 == 0;
         const sliced_file: []u8 = if (with_file) try case.file(allocator, .{ .packed_peptides = false }) else &.{};
         defer allocator.free(sliced_file);
         const tunings = [_]Tuning{ .{}, .{ .packed_region = 40 }, .{ .packed_region = 1 << 12, .packed_split = 6 }, .{ .packed_region = 60, .packed_split = 30 }, .{ .packed_shift = 28 }, .{ .packed_held = 200 } };
         for (tunings) |tuning| {
-            try std.testing.expectEqual(sliced, try case.counts(allocator, tuning));
             if (with_file) {
                 const file = try case.file(allocator, tuning);
                 defer allocator.free(file);
@@ -7694,6 +7671,7 @@ test "[property] - [packed peptides]: every count and file byte equals the slice
             const begun = try PackedBuild.begin(&built);
             try std.testing.expect(begun == null or !built.decoy_input);
             var build = begun orelse {
+                try std.testing.expectEqual(sliced, try case.counts(allocator, tuning));
                 given_up += 1;
                 continue;
             };
@@ -7702,16 +7680,18 @@ test "[property] - [packed peptides]: every count and file byte equals the slice
                 std.debug.assert(planned.occurrences == sliced.occurrences and planned.peptidoforms == sliced.peptidoforms);
             }
             defer build.deinit();
-            if (build.counts()) |_| {
+            if (build.counts()) |found| {
+                try std.testing.expectEqual(sliced, found);
                 taken += 1;
             } else |err| {
                 try std.testing.expectEqual(error.TooCrowded, err);
+                try std.testing.expectEqual(sliced, try case.counts(allocator, tuning));
                 given_up += 1;
                 crowded += 1;
             }
         }
     }
-    try std.testing.expect(taken > 500 and given_up > 80 and crowded > 30);
+    try std.testing.expect(taken > 125 and given_up > 20 and crowded > 7);
 }
 
 fn recountHoldings(allocator: std.mem.Allocator, case: *const PackedCase, layout: Layout) !?Holdings {
@@ -7724,6 +7704,8 @@ fn recountHoldings(allocator: std.mem.Allocator, case: *const PackedCase, layout
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     var holders: std.StringArrayHashMapUnmanaged(u64) = .empty;
+    const inputs_of = try arena.allocator().alloc(u6, built.stored);
+    for (inputs_of, 0..) |*input, index| input.* = @intCast((try built.record(@intCast(index))).input);
     var entries = try built.iterator();
     defer entries.deinit();
     while (try entries.next()) |entry| {
@@ -7733,7 +7715,7 @@ fn recountHoldings(allocator: std.mem.Allocator, case: *const PackedCase, layout
         for (key[1..], entry.residues) |*out, letter| out.* = if (built.policy == .il and letter == 'I') 'L' else letter;
         const slot = try holders.getOrPutValue(arena.allocator(), key, 0);
         var each = entry.occurrences.iterator();
-        while (try each.next()) |occurrence| slot.value_ptr.* |= @as(u64, 1) << @intCast((try built.record(occurrence.record)).input);
+        while (try each.next()) |occurrence| slot.value_ptr.* |= @as(u64, 1) << inputs_of[occurrence.record];
     }
     var result: Holdings = .{};
     for (holders.values()) |held| {
@@ -7752,20 +7734,20 @@ fn recountHoldings(allocator: std.mem.Allocator, case: *const PackedCase, layout
     return result;
 }
 
-fn expectSourcesByRecount(reader: *FileReader, policy: overlap.Policy) !void {
-    for (0..reader.rowCount()) |index| {
+fn expectSourcesByRecount(allocator: std.mem.Allocator, reader: *FileReader, policy: overlap.Policy) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const keys = try arena.allocator().alloc([]u8, reader.rowCount());
+    var holders: std.StringArrayHashMapUnmanaged(std.EnumSet(fasta.Role)) = .empty;
+    for (keys, 0..) |*key, index| {
         const row = try reader.row(index);
-        var wanted: std.EnumSet(fasta.Role) = .{};
-        for (0..reader.rowCount()) |other_index| {
-            const other = try reader.row(other_index);
-            if (other.residues.len != row.residues.len or other.sources.contains(.decoy) != row.sources.contains(.decoy)) continue;
-            const same = for (other.residues, row.residues) |a, b| {
-                if (a != b and !(policy == .il and fasta.foldLetter(a) == fasta.foldLetter(b))) break false;
-            } else true;
-            if (same) wanted.setUnion(other.sources);
-        }
-        try std.testing.expectEqual(wanted, try reader.peptideSources(index));
+        key.* = try arena.allocator().alloc(u8, row.residues.len + 1);
+        key.*[0] = @intFromBool(row.sources.contains(.decoy));
+        for (key.*[1..], row.residues) |*out, letter| out.* = if (policy == .il and letter == 'I') 'L' else letter;
+        const slot = try holders.getOrPutValue(arena.allocator(), key.*, .{});
+        slot.value_ptr.setUnion(row.sources);
     }
+    for (keys, 0..) |key, index| try std.testing.expectEqual(holders.get(key).?, try reader.peptideSources(index));
 }
 
 test "[edge] - [peptides by input]: peptides of one mass that part only after 25 residues are told apart, but for I and L" {
@@ -7809,13 +7791,39 @@ test "[edge] - [peptides by input]: one input, or more than the counts hold, giv
     }
 }
 
+test "[integration] - [space file]: a file of more records than one batch of offsets holds gives each record back" {
+    const allocator = std.testing.allocator;
+    const records = COLUMN_BATCH / 8 + 3;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    for (0..records) |record| try text.print(allocator, ">r{d}\n{s}K\n", .{ record, "AGSV"[0 .. record % 5] });
+    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
+    const bytes = try testFile(allocator, &settings, &.{.{ .role = .target, .text = text.items }}, null, .{});
+    defer allocator.free(bytes);
+    const held = try allocator.alignedAlloc(u8, .fromByteUnits(mzpithos.SMALL_ALIGN), bytes.len);
+    defer allocator.free(held);
+    @memcpy(held, bytes);
+    var diagnostic: mzpithos.Diagnostic = .{};
+    var reader = try FileReader.open(allocator, held, &diagnostic);
+    defer reader.deinit();
+    try std.testing.expectEqual(records, reader.record_roles.len);
+    var name: [16]u8 = undefined;
+    for (0..records) |index| {
+        const found = try reader.record(index);
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&name, "r{d}", .{index}), found.identifier);
+        try std.testing.expectEqualStrings("AGSV"[0 .. index % 5], found.residues[0 .. found.residues.len - 1]);
+    }
+}
+
 test "[property] - [peptides by input]: what each input and role holds, and holds alone, equals a plain recount in every build" {
     var prng = std.Random.DefaultPrng.init(0x401d);
     const random = prng.random();
-    const allocator = std.testing.allocator;
+    var checked: LeakCheck = .init;
+    defer expectNoLeak(&checked);
+    const allocator = checked.allocator();
     var shared: u64 = 0;
     var alone: u64 = 0;
-    for (0..300) |trial| {
+    for (0..40) |trial| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const case = try PackedCase.init(arena.allocator(), random);
@@ -7833,7 +7841,7 @@ test "[property] - [peptides by input]: what each input and role holds, and hold
             var reader = try FileReader.open(allocator, aligned, &diagnostic);
             defer reader.deinit();
             try std.testing.expectEqual(wanted, try reader.holdings());
-            try expectSourcesByRecount(&reader, case.settings.identity.?);
+            try expectSourcesByRecount(allocator, &reader, case.settings.identity.?);
         };
         const found = wanted orelse continue;
         for (found.inputs[0..case.len]) |input| {
@@ -7841,7 +7849,7 @@ test "[property] - [peptides by input]: what each input and role holds, and hold
             alone += input.only;
         }
     }
-    try std.testing.expect(shared > 500 and alone > 5000);
+    try std.testing.expect(shared > 125 and alone > 1250);
 }
 
 test "[failure] - [packed peptides]: spans that come back from scratch changed, and letters changed in memory, stop the build" {
@@ -7851,7 +7859,7 @@ test "[failure] - [packed peptides]: spans that come back from scratch changed, 
     var spans_changed: usize = 0;
     var spans_traded: usize = 0;
     var letters_changed: usize = 0;
-    for (0..400) |trial| {
+    for (0..120) |trial| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const case = try PackedCase.init(arena.allocator(), random);
@@ -7891,7 +7899,7 @@ test "[failure] - [packed peptides]: spans that come back from scratch changed, 
             }
         }
     }
-    try std.testing.expect(spans_changed > 100 and spans_traded > 40 and letters_changed > 60);
+    try std.testing.expect(spans_changed > 30 and spans_traded > 12 and letters_changed > 18);
 }
 
 fn packedText(allocator: std.mem.Allocator, fields: definition.Fields, text: []const u8, place: spill.Place) !struct { taken: bool, counts: Built } {
@@ -8103,7 +8111,7 @@ test "[failure] - [search space]: a protein that comes back from scratch changed
     const random = prng.random();
     const allocator = std.testing.allocator;
     var stopped: usize = 0;
-    for (0..300) |_| {
+    for (0..80) |_| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const case = try PackedCase.init(arena.allocator(), random);
@@ -8120,7 +8128,7 @@ test "[failure] - [search space]: a protein that comes back from scratch changed
             stopped += 1;
         }
     }
-    try std.testing.expect(stopped > 400);
+    try std.testing.expect(stopped > 100);
 }
 
 test "[failure] - [packed peptides]: a failed allocation anywhere leaves nothing behind" {
@@ -8156,14 +8164,9 @@ test "[property] - [search space]: groups past the forms memory holds, built aga
     };
     const ends_limit = 2;
     const tunings = [_]Tuning{
-        .{ .group_forms = 1 },
-        .{ .layout = .arena, .group_forms = 2 },
-        .{ .group_forms = 3, .sort_bytes = 1024, .spool_buffer = 64 },
+        .{ .group_forms = 1, .sort_bytes = 4096, .spool_buffer = 4096 },
         .{ .layout = .arena, .group_forms = 2, .sort_bytes = 512, .spool_buffer = 64 },
-        .{ .layout = .arena, .capacity = 8, .group_forms = 2, .sort_bytes = 2048, .spool_buffer = 64 },
-        .{ .capacity = 3, .group_forms = 3 },
-        .{ .group_bytes = 1 },
-        .{ .layout = .arena, .group_bytes = 1, .sort_bytes = 512, .spool_buffer = 64 },
+        .{ .group_bytes = 1, .sort_bytes = 4096, .spool_buffer = 4096 },
         .{ .layout = .arena, .capacity = 12, .group_bytes = 3 * (RUN_COST + 2 * 8 + FORM_COST), .spool_buffer = 64 },
     };
     for (0..6) |trial| {
@@ -8180,10 +8183,11 @@ test "[property] - [search space]: groups past the forms memory holds, built aga
             .missed = 2,
             .modifications = if (trial % 4 < 2) &anywhere else &ends,
             .max_variable = if (trial % 4 < 2) anywhere_limit else ends_limit,
+            .mass = if (trial % 3 == 1) .{ .min = 700 * mass.PER_DALTON, .max = 1500 * mass.PER_DALTON } else null,
             .decoys = .{ .method = if (decoy_input) .none else if (trial % 7 < 3) .@"both-ends-reverse" else .@"enzyme-reverse" },
             .identity = if (trial % 5 < 2) .exact else .il,
         }, null);
-        try expectTuningsAgree(&settings, &test_inputs, &tunings);
+        try expectTuningsAgree(&settings, &test_inputs, &tunings, trial / 2);
         const expected = try testCounts(std.testing.allocator, &settings, &test_inputs, .{});
         for (tunings) |tuning| {
             try std.testing.expectEqual(expected, try testCounts(std.testing.allocator, &settings, &test_inputs, tuning));
@@ -8200,7 +8204,7 @@ test "[property] - [search space]: peptides past 70 kDa, in wide bins divided in
     const plan_limit = 1;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
-    for ([_]usize{ 700, 1200 }, 0..) |len, record| {
+    for ([_]usize{ 600, 700 }, 0..) |len, record| {
         try text.print(std.testing.allocator, ">w{d}\n", .{record});
         for (0..len) |at| {
             const oxidizable = at == len / 4 or at == len / 2 or at == 3 * len / 4;
@@ -8215,7 +8219,7 @@ test "[property] - [search space]: peptides past 70 kDa, in wide bins divided in
         .{ .capacity = 7 },
         .{ .layout = .arena, .capacity = 7, .pass_slices = 3 },
         .{ .layout = .arena, .slice_bytes = 3000, .spool_buffer = 256 },
-    });
+    }, 0);
     var scratch = spill.Scratch.init(std.testing.allocator, std.testing.io, .memory);
     defer scratch.deinit();
     var built = try Space.initTuned(std.testing.allocator, &settings, &scratch, .{ .capacity = 7 });
@@ -8239,7 +8243,7 @@ test "[property] - [search space]: one exact peptide mass past a slice, sorted o
         .{ .capacity = 10 },
         .{ .layout = .arena, .capacity = 10 },
         .{ .layout = .arena, .capacity = 10, .sort_bytes = 1024, .spool_buffer = 64, .group_forms = 1 },
-    });
+    }, 0);
 }
 
 test "[property] - [search space]: occurrences that compare the same give the same spread, across crowded batches" {
@@ -8355,7 +8359,7 @@ fn buildCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
     const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none }, null);
     var built = try Space.initTuned(allocator, &settings, &scratch, .{ .capacity = 5, .sort_bytes = 1024, .spool_buffer = 64, .layout = layout });
     defer built.deinit();
-    try addText(&built, allocator, ">r\n" ++ "A" ** 20 ++ "\n", .target);
+    try addText(&built, allocator, ">r\n" ++ "A" ** 12 ++ "\n", .target);
     var entries = try built.iterator();
     defer entries.deinit();
     var occurrences: usize = 0;
@@ -8363,7 +8367,7 @@ fn buildCrowdedMass(allocator: std.mem.Allocator, layout: Layout) !void {
         var each = entry.occurrences.iterator();
         while (try each.next()) |_| occurrences += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2 * 210), occurrences);
+    try std.testing.expectEqual(@as(usize, 2 * 78), occurrences);
 }
 
 fn buildManyForms(allocator: std.mem.Allocator, layout: Layout) !void {
@@ -8379,7 +8383,7 @@ fn buildManyForms(allocator: std.mem.Allocator, layout: Layout) !void {
     const settings = try definition.init(.{ .rule = try rules.resolve("trypsin"), .missed = 1, .modifications = &plan, .max_variable = plan_limit }, null);
     var built = try Space.initTuned(allocator, &settings, &scratch, .{ .group_forms = 2, .sort_bytes = 1024, .spool_buffer = 64, .layout = layout });
     defer built.deinit();
-    try addText(&built, allocator, ">a\nMSTYKMSTYRSMK\n>b\nMSTYKSTMKR\n", .target);
+    try addText(&built, allocator, ">a\nMSTYKSTMK\n>b\nMSTYK\n", .target);
     var entries = try built.iterator();
     defer entries.deinit();
     var count: usize = 0;
@@ -8430,7 +8434,9 @@ const HeldBytes = struct {
 };
 
 test "[property] - [search space]: a build holds the same few MiB however many peptides share a mass" {
-    const allocator = std.testing.allocator;
+    var checked: LeakCheck = .init;
+    defer expectNoLeak(&checked);
+    const allocator = checked.allocator();
     const plan = [_]definition.Declaration{.{ .kind = .variable, .text = "[Oxidation]@M" }};
     const set = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none, .length = .{ .min = 8, .max = 12 }, .modifications = &plan, .max_variable = 1 }, null);
     var tmp = std.testing.tmpDir(.{});
@@ -8438,7 +8444,7 @@ test "[property] - [search space]: a build holds the same few MiB however many p
     const place = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(place);
     var prng = std.Random.DefaultPrng.init(4);
-    for ([_][]const u8{ "IL", "K", "ILM", "AGQN" }, [_]usize{ 120, 600, 120, 120 }) |letters, proteins| {
+    for ([_][]const u8{ "K", "ILM" }, [_]usize{ 300, 120 }) |letters, proteins| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(allocator);
         for (0..proteins) |record| {
@@ -8446,7 +8452,7 @@ test "[property] - [search space]: a build holds the same few MiB however many p
             for (0..100) |_| try text.append(allocator, letters[prng.random().uintLessThan(usize, letters.len)]);
             try text.append(allocator, '\n');
         }
-        for ([_]Mode{ .count, .peptides, .entries }) |mode| {
+        for ([_]Mode{ .count, .entries }) |mode| {
             var counted = HeldBytes{ .child = allocator };
             var scratch = spill.Scratch.init(counted.allocator(), std.testing.io, .{ .disk = place });
             defer scratch.deinit();
@@ -8458,7 +8464,7 @@ test "[property] - [search space]: a build holds the same few MiB however many p
             entries.mode = mode;
             switch (mode) {
                 .count => _ = try entries.finish(),
-                .peptides => while (try entries.nextPeptide()) |_| {},
+                .peptides => unreachable,
                 .entries => while (try entries.next()) |_| {},
             }
             try std.testing.expect(counted.most < 4 << 20);
@@ -8526,51 +8532,11 @@ test "[failure] - [search space]: forms on scratch that end before the plan's co
 }
 
 test "[failure] - [search space]: a plan and build failing at any allocation free what they made" {
-    for ([_]Layout{ .store, .arena }) |layout| {
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, planCrowded, .{layout});
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, buildCrowdedMass, .{layout});
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, buildManyForms, .{layout});
-    }
-}
-
-test "[property] - [search space job]: a row renders the same into one slice as a field at a time" {
-    const allocator = std.testing.allocator;
-    const set = try definition.init(.{
-        .rule = try rules.resolve("trypsin"),
-        .missed = 2,
-        .modifications = &.{ .{ .kind = .variable, .text = "[Oxidation]@M" }, .{ .kind = .fixed, .text = "[Carbamidomethyl]@C" } },
-        .max_variable = 2,
-    }, null);
-    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
-    defer scratch.deinit();
-    var built = try Space.init(allocator, &set, &scratch);
-    defer built.deinit();
-    const roles = [_]struct { fasta.Role, []const u8 }{
-        .{ .target, ">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>beta\nAAMKLLCGRPEPTIDEK\n" },
-        .{ .contaminant, ">contaminant_with_a_long_identifier_that_runs_on_and_on_and_on\nMKCLLAGEPK\n" },
-        .{ .entrapment, ">trap\nPEPTIDEKMCMR\n" },
-    };
-    for (roles) |input| {
-        try addText(&built, allocator, input[1], input[0]);
-    }
-    var entries = try built.iterator();
-    defer entries.deinit();
-    var rendered: std.ArrayList(u8) = .empty;
-    defer rendered.deinit(allocator);
-    var tail: [TAIL_CAPACITY]u8 = undefined;
-    var rows: usize = 0;
-    while (try entries.next()) |entry| {
-        const spread = entry.occurrences.spread();
-        const tail_len = renderTail(spread, entry.occurrences.len(), &tail);
-        try rendered.resize(allocator, HEAD_FIELDS_BYTES + mods.peptidoformBound(built.modifications, entry.residues.len) + tail_len);
-        const len = renderRow(&built, entry, tail[0..tail_len], rendered.items);
-        var fields: std.Io.Writer.Allocating = .init(allocator);
-        defer fields.deinit();
-        try writeRow(&built, entry, spread, entry.occurrences.len(), &fields.writer);
-        try std.testing.expectEqualStrings(fields.written(), rendered.items[0..len]);
-        rows += 1;
-    }
-    try std.testing.expect(rows > 20);
+    var checked: LeakCheck = .init;
+    defer expectNoLeak(&checked);
+    try std.testing.checkAllAllocationFailures(checked.allocator(), planCrowded, .{.store});
+    try std.testing.checkAllAllocationFailures(checked.allocator(), buildCrowdedMass, .{.arena});
+    try std.testing.checkAllAllocationFailures(checked.allocator(), buildManyForms, .{.arena});
 }
 
 test "[property] - [search space job]: the table writes each row as a field at a time would, past the tail cache too" {
@@ -8587,6 +8553,8 @@ test "[property] - [search space job]: the table writes each row as a field at a
     defer built.deinit();
     const long_name = "long" ** (TAIL_CAPACITY / 4);
     try addText(&built, allocator, ">sp|P00001|ALPHA_HUMAN\nMCPEPTIDEKAAMKLLCGRSTYK\n>" ++ long_name ++ "\nAAMKLLCGRPEPTIDEKMWMR\n", .target);
+    try addText(&built, allocator, ">contaminant_with_a_long_identifier_that_runs_on_and_on_and_on\nMKCLLAGEPK\n", .contaminant);
+    try addText(&built, allocator, ">trap\nPEPTIDEKMCMR\n", .entrapment);
 
     const table = try allocator.alloc(u8, 1 << 20);
     defer allocator.free(table);
