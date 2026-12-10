@@ -2,42 +2,52 @@
 
 # Changelog
 
-All notable changes to zpx are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the commands, their output, and the API.
+All notable changes to zpx are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Until 1.0, any version may change the commands, their output, and the API.
 
 ## [Unreleased]
 
 ## [0.3.0] - 2026-12-10
 
-Two changes need action:
+zpx builds search spaces without an enzyme, as searches for HLA peptides need them, and counts how many peptides only one input holds. It writes and reads space files faster, and keeps to its stated memory on databases where many peptides share a mass. Space files, tables, and definitions made with 0.2.0 stay valid, and the same settings give the same peptides, masses, and decoys.
 
-- **Give `--length` a maximum with `--specificity none`.** `zpx digest` and `zpx space` stop with status 2 without one, because every substring of a protein is then a peptide. A definition file that leaves it open is read as before.
+Three changes need action:
+
+- **Give `--length` a maximum with `--specificity none`.** `zpx digest` and `zpx space` stop with status 2 without one, because every substring of a protein is then a peptide. A definition file that leaves it open still works.
 - **Write decoy databases again that 0.2.0 made from a named pipe.** With `--order targets-first` or `--entrapment-copies`, a pipe such as `<(zcat db.fa.gz)` gave a file without decoys or entrapment proteins, and exit status 0.
+- **Read only the first line where a script expects one count line.** `zpx space` with `--format count` or `--format mzpithos` prints more lines after it when the space has two inputs or more.
 
 ### Added
 
 - **Sets without an enzyme** (`--specificity none`): `zpx digest` and `zpx space` need no rule with it. The set records the profile `no-cleavage`, and its peptides are the same as with any rule.
-- **Peptides by input** (`zpx space --format count`, `--format mzpithos`): with two inputs or more, a line for each input and each role says how many distinct peptides it holds, and how many no other input or role holds. I and L count as one letter unless `--identity exact` is given.
-  - For entrapment, that is the number of peptides a target or a contaminant does not also hold.
-  - In the library, `space.Built.holdings` has the same counts, `FileReader.holdings` counts them from a space file, and `FileReader.peptideSources` gives the roles that hold one peptide.
-- **Peptidoforms by accession** (`mods.writeUnimodPeptidoform`): writes a peptidoform with `[UNIMOD:35]` for each modification that has a Unimod record, where `mods.writePeptidoform` writes the terms as they were declared.
-- **Row fields by name** (`space.FileReader`): `rowCollision`, `rowStartsProtein`, and `rowEndsProtein` give one field of a space file's row from its index, without the bit masks `rowFlags` needs.
-- **Masses by position** (`definition.Definition.slotMasses`): the exact mass at each position of a peptidoform, terminal groups included, so a caller can build fragment masses without a residue table of its own.
+- **Peptides by input** (`zpx space --format count`, `--format mzpithos`):
+  - A line for each input and each role says how many distinct peptides it holds, and how many of them no other input or role holds. For entrapment, the second number leaves out the peptides that a target or a contaminant holds too.
+  - I and L count as one letter unless `--identity exact` is given.
+  - The library has the same counts in `space.Built.holdings` and `space.FileReader.holdings`, and `space.FileReader.peptideSources` gives the roles that hold one peptide.
+- **Masses by position** (`definition.Definition.slotMasses`): a caller gets the exact mass at each position of a peptidoform, terminal groups included, and can build fragment masses without a residue table of its own.
+- **Peptidoforms by accession** (`mods.writeUnimodPeptidoform`): the library can write each modification that has a Unimod record as its accession, such as `[UNIMOD:35]`.
+- **Row fields by name** (`space.FileReader`): `rowCollision`, `rowStartsProtein`, and `rowEndsProtein` give one field of a space file's row each, so a caller needs no bit masks.
 
 ### Changed
 
-- **Speed** (`zpx space`, `space.FilePeptidoforms`, `space.FileCandidates`): `--format mzpithos` and `--format count` take less time where no peptide is longer than 63 residues, and reading peptidoforms or candidates from a space file takes less time too.
-- **Scratch disk** (`zpx space`): `--format mzpithos` and `--format count` write less to scratch where no peptide is longer than 63 residues. A count without an enzyme over a wide range of lengths can hold more there at once than before, about 5 GB for the human proteome at lengths 8 to 63.
-- **Memory** (`zpx space`): a peptide mass that occurs by the hundred thousand, or that as many peptides share, no longer takes the build past the 40 MiB its help states. Counting Swiss-Prot with trypsin at default lengths peaks at 18 MiB instead of 57, and proteins of isobaric residues without an enzyme under 30 MiB instead of up to 110. Slices are smaller, so the table of the human proteome peaks at 16 MiB instead of 21.
-- **Speed on crowded masses** (`zpx space`): a database with many such masses is planned in a few passes over the proteins instead of two for each mass.
-- **Library**: `space.GROUP_BYTES` takes the place of `space.GROUP_FORMS`: it bounds what the peptides and forms of one mass may take in memory.
+- **Speed** (`zpx space`):
+  - `--format count` and `--format mzpithos` take less time where no peptide is longer than 63 residues.
+  - Peptidoforms and candidates are read faster from a space file.
+  - Databases where many peptides share a mass are planned in fewer passes over the proteins.
+- **Memory** (`zpx space`): a mass that very many peptides or occurrences share no longer takes a build past the limit its help states, and the table needs less memory.
+- **Scratch disk** (`zpx space`): `--format count` and `--format mzpithos` write less where no peptide is longer than 63 residues. A count without an enzyme over a wide range of lengths can hold more there at once than before ([Memory and disk](https://github.com/eneskemalergin/zpx/wiki/Memory-and-Disk)).
+- **Library**:
+  - `streams.spoolStreams` takes the place of `streams.spoolStandardInput`. It copies named pipes as well as standard input, and `streams.open` takes what it returns.
+  - `space.GROUP_BYTES` takes the place of `space.GROUP_FORMS`. It limits the memory for the peptides and forms of one mass, not their number.
 
 ### Fixed
 
-- **Exact identity** (`zpx space --identity exact`): the time no longer grows with the square of the number of peptides that differ only in I and L.
-- **Named pipes** (`zpx decoy`, `zpx check`): a pipe is copied to scratch first, as standard input is, so every pass over it reads the whole input. `check` stopped with an error on a pipe that held a duplicate.
+- **Named pipes** (`zpx decoy`, `zpx check`):
+  - A pipe is copied to scratch first, as standard input is, so every pass over it reads the whole input.
+  - `zpx check` no longer stops with an error on a pipe that holds a duplicate.
 - **Damaged scratch files** (`zpx space`): the command stops with `system.scratch` when a protein or a peptide it reads back is not the one it wrote. Before, a damaged protein could give wrong peptides with exit status 0.
 - **Damaged space files** (`space.FileReader`): a peptide row whose start is damaged is refused with `error.BadSpaceFile`. Before, reading such a row could crash the program.
-- **Restrictions** (`zpx decoy --help`): the help says that a restriction changes the sites `pseudo-reverse` keeps. In 0.2.0 it said that no restriction changes which residues move.
+- **Exact identity** (`zpx space --identity exact`): databases with many peptides that differ only in I and L no longer take far longer than others.
+- **Help of `zpx decoy`**: it says that a restriction changes the sites `pseudo-reverse` keeps. The help of 0.2.0 said that no restriction changes which residues move.
 
 ## [0.2.0] - 2026-12-04
 

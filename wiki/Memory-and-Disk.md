@@ -1,22 +1,22 @@
 # Memory and disk
 
-A zpx job keeps some of its data in memory. What outgrows its buffers goes to scratch, a directory the job makes under `$TMPDIR` ([Where scratch goes](#where-scratch-goes)), and comes back sorted. The output does not depend on the buffer size or on where the data sat. `space`, the command that builds a [search space](Search-Space), peaks at about 22.0 to 22.7 MiB on the human proteome (11.5 million residues) and at 29.6 MiB on whole Swiss-Prot (209 million residues, 18 times as many), with zpx 0.2.0, ReleaseFast. The longest protein, a [crowded peptide mass](#a-crowded-peptide-mass) in `space`, and [`--in-memory`](#keeping-it-in-memory), which keeps scratch in memory, raise a peak further.
+A zpx job keeps some of its data in memory. What outgrows its buffers goes to scratch, a directory the job makes under `$TMPDIR` ([Where scratch goes](#where-scratch-goes)), and comes back sorted. The output does not depend on the buffer size or on where the data sat. `space`, the command that builds a [search space](Search-Space), peaks at 17.3 to 17.9 MiB on the human proteome (11.5 million residues) and at 24.3 MiB on whole Swiss-Prot (209 million residues, 18 times as many), with zpx 0.3.0, ReleaseFast. The longest protein, a [crowded peptide mass](#a-crowded-peptide-mass) in `space`, and [`--in-memory`](#keeping-it-in-memory), which keeps scratch in memory, raise a peak further.
 
 ## Peak memory by job
 
-Peak resident memory of one run per job on the human proteome (11.5 million residues in 20,652 records), with zpx 0.2.0, ReleaseFast. Each figure is the result of three runs; repeated runs differ by up to 0.4 MiB. `space` writes its table (the default `--format tsv`), and `decoy` writes its FASTA. GNU `time` reports the peak in KiB (`%M`), and the tables give MiB. The memory stage is `validation/memory.sh`, which the repository's test script `validation/run.sh` runs; it measures the same way and checks each row against its limit. That script also runs on whole Swiss-Prot.
+Peak resident memory of one run per job on the human proteome (11.5 million residues in 20,652 records), with zpx 0.3.0, ReleaseFast. Each figure is the result of three runs; repeated runs differ by up to 0.5 MiB. `space` writes its table (the default `--format tsv`), and `decoy` writes its FASTA. GNU `time` reports the peak in KiB (`%M`), and the tables give MiB. The memory stage is `validation/memory.sh`, which the repository's test script `validation/run.sh` runs; it measures the same way and checks each row against its limit. That script also runs on whole Swiss-Prot.
 
 | Job                                        | Settings                         | Human (MiB)  | Limit (MiB) | Limit from      |
 | ------------------------------------------ | -------------------------------- | ------------ | ----------- | --------------- |
-| `digest`                                   | trypsin, 2 missed, 7 to 50       | 2.1          | 8           | memory stage    |
-| `digest --format count --specificity semi` | trypsin, semi, 2 missed, 7 to 50 | 2.1          | 8           | memory stage    |
-| `digest --format forms`                    | the definition below             | 2.3          | 8           | memory stage    |
-| `decoy`                                    | reverse, no rule                 | 2.1          | 8           | memory stage    |
-| `decoy --overlap`                          | the definition below             | 16.1 to 16.2 | 40          | `decoy --help`  |
+| `digest`                                   | trypsin, 2 missed, 7 to 50       | 1.6          | 8           | memory stage    |
+| `digest --format count --specificity semi` | trypsin, semi, 2 missed, 7 to 50 | 1.3          | 8           | memory stage    |
+| `digest --format forms`                    | the definition below             | 1.8 to 2.1   | 8           | memory stage    |
+| `decoy`                                    | reverse, no rule                 | 1.3          | 8           | memory stage    |
+| `decoy --overlap`                          | the definition below             | 15.8 to 15.9 | 40          | `decoy --help`  |
 | `decoy --entrapment-copies 1`              | trypsin                          | 15.6         | 55          | `decoy --help`  |
-| `check`                                    | no rule                          | 2.6          | 6           | `check --help`  |
-| `check --definition`                       | the definition below             | 15.2 to 15.3 | 24          | `check --help`  |
-| `space`                                    | the definition below             | 22.0 to 22.4 | 40          | `space --help`  |
+| `check`                                    | no rule                          | 2.3 to 2.6   | 6           | `check --help`  |
+| `check --definition`                       | the definition below             | 14.6 to 15.0 | 24          | `check --help`  |
+| `space`                                    | the definition below             | 17.4 to 17.9 | 40          | `space --help`  |
 
 The rows that say "the definition below" use this set definition, which `--definition` reads. [Definition files](Definition-Files) explains its fields.
 
@@ -28,9 +28,9 @@ The rows that say "the definition below" use this set definition, which `--defin
 - The limit is the figure `--help` states for the job. `digest`, and `decoy` without `--entrapment-copies` or `--overlap`, state none, so the memory stage uses 8 MiB for them. `space --help` says 40 MiB, the limit the stage compares with. The stage fails a job whose peak is over its limit.
 - The figures `--help` states name no input, and a long protein goes past them ([The longest protein](#the-longest-protein)).
 - `decoy --entrapment-copies N` writes N shuffled copies of each target protein after it. Each piece between cleavage sites is shuffled among letters the rule treats alike. A piece of five or more residues that equals a target piece is shuffled again, up to 20 draws in all, and otherwise kept as the target's, so a copy can keep some pieces unchanged ([Decoys](Decoys#entrapment) explains entrapment). `decoy --overlap` adds a peptide section to its report: the distinct peptides on each side, and how many the two sides share ([The report](Decoys#the-report)). The row writes its report.
-- On whole Swiss-Prot, `space` with `validation/definition.json`, the definition below, peaks at 29.6 MiB writing its table, and at 20.5 MiB with `--format count`. zpx 0.2.0, ReleaseFast, GNU `time`. The other rows are not given for whole Swiss-Prot.
-- `space --format mzpithos` with the same definition peaks at 23.9 to 24.1 MiB on the human proteome, against 21.8 MiB with `--format count` in the same runs, and at 24.9 to 26.0 MiB on whole Swiss-Prot, against 19.4 to 20.3 MiB. The file's buffers come to about 2.3 MiB, which the help rounds up to 2.5 MiB, and 5 bytes a protein, kept in arrays that grow by half again as they fill, so up to 8 bytes a protein, as the help says; Swiss-Prot has 575,748 proteins. Its file is 58.6 MB for the human proteome and 991.8 MB for Swiss-Prot ([Save it as a file](Search-Space#save-it-as-a-file)).
-- On the human proteome, the largest row is `space` at 22.0 to 22.4 MiB, then `decoy --overlap` at 16.1 to 16.2 MiB.
+- On whole Swiss-Prot, `space` with `validation/definition.json`, the definition below, peaks at 24.3 MiB writing its table, and at 18.3 MiB with `--format count`, one run each. The other rows are not given for whole Swiss-Prot.
+- `space --format mzpithos` with the same definition peaks at 19.1 to 19.3 MiB on the human proteome, against 16.0 to 16.2 MiB with `--format count`, and at 22.7 MiB on whole Swiss-Prot, against 18.3 MiB. The file's buffers come to about 2.3 MiB, which the help rounds up to 2.5 MiB, and 5 bytes a protein, kept in arrays that grow by half again as they fill, so up to 8 bytes a protein, as the help says; Swiss-Prot has 575,748 proteins. Its file is 58.6 MB for the human proteome and 991.8 MB for Swiss-Prot ([Save it as a file](Search-Space#save-it-as-a-file)).
+- On the human proteome, the largest row is `space` at 17.4 to 17.9 MiB, then `decoy --overlap` at 15.8 to 15.9 MiB.
 
 ## Two kinds of job
 
@@ -104,14 +104,14 @@ Bytes written to scratch per residue of the human proteome (11,456,418 residues)
 
 | Job                         | Fully tryptic | Semi-specific |
 | --------------------------- | ------------- | ------------- |
-| `space`                     | 9.0           | 160           |
+| `space`                     | 9.2           | 160           |
 | `space --format count`      | 2.8           | 32            |
 | `space --format mzpithos`   | 3.3           | 38            |
 | `check --definition`        | 6.4           | 118           |
 | `decoy --overlap`           | 14.9          | 467           |
 | `decoy --entrapment-copies` | 2.0           | n/a           |
 
-- Scratch is about the bytes per residue times the residues of the input. `space` on the human proteome writes about 103 MB. `decoy --overlap` with semi-specific peptides wrote 5.35 GB.
+- Scratch is about the bytes per residue times the residues of the input. `space` on the human proteome writes about 106 MB. `decoy --overlap` with semi-specific peptides wrote 5.35 GB.
 - The help gives 9 and 160 for `space` (`space --help`), 6.4 and 118 for `check` (`check --help`), and 15 and 470 for the peptide part of `decoy --overlap`, plus about 2.4 bytes per residue for its duplicate counts (`decoy --help`). Only the `space` help names its settings. The figures above are the ones measured here.
 - The help gives about 1 byte per target-side residue, and 1 to 1.6 bytes per residue for each entrapment copy. The measured 2.0 is for one copy.
 - `space` builds its table in slices, up to 1,024 of them from one pass over the proteins; the constant is in `space.zig`.
@@ -119,19 +119,19 @@ Bytes written to scratch per residue of the human proteome (11,456,418 residues)
 
 ## Keeping it in memory
 
-`--in-memory` keeps the scratch data in memory instead, on `decoy`, `check`, and `space`. The help says to use it only where the scratch disk is slow or small. Its effect on the peak, in MiB, on the human proteome and on E. coli (1.35 million residues in 4,403 records). Each figure is three runs; the runs differ by at most 0.7 MiB:
+`--in-memory` keeps the scratch data in memory instead, on `decoy`, `check`, and `space`. The help says to use it only where the scratch disk is slow or small. Its effect on the peak, in MiB, on the human proteome and on E. coli (1.35 million residues in 4,403 records). Each figure is three runs; the runs differ by at most 0.8 MiB:
 
 | Job                           | Human, scratch | Human, in memory | E. coli, scratch | E. coli, in memory |
 | ----------------------------- | -------------- | ---------------- | ---------------- | ------------------ |
-| `space`                       | 22.7           | 38.6             | 18.6             | 7.8 to 8.3         |
-| `decoy --overlap`             | 16.1           | 170.9 to 171.2   | 16.2 to 16.4     | 25.4 to 26.1       |
-| `decoy --entrapment-copies 1` | 15.6           | 31.3 to 31.5     | 8.3              | 8.3                |
-| `check --definition`          | 15.3           | 76.5 to 76.7     | 15.3 to 15.5     | 18.7               |
-| `check`                       | 2.6            | 2.6              | 1.8              | 1.8                |
+| `space`                       | 17.3 to 17.8   | 37.8 to 38.6     | 15.3             | 7.8 to 8.3         |
+| `decoy --overlap`             | 15.7 to 15.9   | 170.5 to 170.8   | 16.3 to 16.5     | 25.5 to 25.6       |
+| `decoy --entrapment-copies 1` | 15.6           | 31.0 to 31.1     | 8.1 to 8.3       | 8.3                |
+| `check --definition`          | 15.3           | 76.3 to 76.4     | 15.4 to 15.5     | 18.4 to 18.7       |
+| `check`                       | 2.6            | 2.1 to 2.6       | 1.5 to 1.6       | 1.6                |
 
-- For `space`, the help says `--in-memory` holds the proteins at one byte per residue, their identifiers, and 16 bytes per record. On the human proteome the peak rises by about 16 MiB, against 10.9 MiB of residues.
+- For `space`, the help says `--in-memory` holds the proteins at one byte per residue, their identifiers, and 16 bytes per record. On the human proteome the peak rises by about 20 MiB, against 10.9 MiB of residues.
 - On the human proteome, the peak of `decoy --overlap` rises by about 155 MiB, about 14 bytes per residue, and that of `check --definition` by about 61 MiB, about 6 bytes per residue.
-- On E. coli, `space` peaks lower in memory, 8.4 against 18.6 MiB, so the effect depends on the input. Plain `check` does not change.
+- On E. coli, `space` peaks lower in memory, at most 8.3 against 15.3 MiB, so the effect depends on the input. Plain `check` does not change.
 - The output does not change. The two runs below print the same count line:
 
 ```console
@@ -173,20 +173,20 @@ with open(out, "w") as f:
 | `digest --format forms`                    | the definition below             | about 19                 | about 175               | about 18          |
 | `decoy`                                    | reverse, no rule                 | about 3                  | about 20                | about 2           |
 | `check`                                    | no rule                          | about 2                  | about 11                | about 1           |
-| `check --definition`                       | the definition below             | about 18                 | about 33                | about 2           |
+| `check --definition`                       | the definition below             | about 17                 | about 32                | about 2           |
 | `decoy --overlap`                          | the definition below             | about 18                 | about 43                | about 3           |
-| `decoy --entrapment-copies 1`              | trypsin                          | about 20                 | about 79                | about 7           |
-| `space`                                    | the definition below             | about 23                 | about 107               | about 10          |
+| `decoy --entrapment-copies 1`              | trypsin                          | about 19                 | about 78                | about 7           |
+| `space`                                    | the definition below             | about 20                 | about 104               | about 10          |
 
 - The inputs have one line per protein, as the generator writes them by default. Bytes per residue is the extra peak, in bytes, divided by the 9 million extra residues.
 - The line layout does not change the cost: the 10-million-residue protein wrapped at 60 columns (`make_proteins.py ... 60`) peaks as it does on one line, at about 18 MiB for `digest --format count, semi` and at about 11 MiB for `check`.
-- One protein of 10 million residues goes past the figures `--help` states: `decoy --entrapment-copies 1` peaks at about 79 MiB against its 55 MiB, and `space` at about 107 MiB against 40 MiB.
-- A long header costs the same way: a record whose header is 50 MB takes `check` to about 97 MiB, about 2 bytes per header byte.
-- With no length maximum, `check --definition` and `decoy --overlap` count peptides by length up to the longest one counted, 8 bytes per residue of it on each side. One protein of 10 million residues with no K or R, under trypsin with lengths from 1 and no maximum, takes `check --definition` to about 88 MiB and `decoy --overlap`, which counts its decoys too, to about 184 MiB.
+- One protein of 10 million residues goes past the figures `--help` states: `decoy --entrapment-copies 1` peaks at about 78 MiB against its 55 MiB, and `space` at about 104 MiB against 40 MiB.
+- A long header costs the same way: a record whose header is 50 MB takes `check` to about 96 MiB, about 2 bytes per header byte.
+- With no length maximum, `check --definition` and `decoy --overlap` count peptides by length up to the longest one counted, 8 bytes per residue of it on each side. One protein of 10 million residues with no K or R, under trypsin with lengths from 1 and no maximum, takes `check --definition` to about 87 MiB and `decoy --overlap`, which counts its decoys too, to about 184 MiB.
 
 ### Long identifiers
 
-The table names the first protein of each row, so `space` holds the identifiers of the proteins in a slice, the range of peptide masses it builds at a time. A slice can draw on every protein of the input. 50,000 proteins of 60 residues, each with an identifier of 1,000 characters, peak at about 62 MiB when the table is written without an enzyme at lengths 8 to 12. `--format count` peaks at about 12 MiB on them and `--format mzpithos` at about 15 MiB, because neither holds identifiers.
+The table names the first protein of each row, so `space` holds the identifiers of the proteins in a slice, the range of peptide masses it builds at a time. A slice can draw on every protein of the input. 50,000 proteins of 60 residues, each with an identifier of 1,000 characters, peak at about 63 MiB when the table is written without an enzyme at lengths 8 to 12. `--format count` peaks at about 13 MiB on them and `--format mzpithos` at about 15 MiB, because neither holds identifiers.
 
 ### Many peptides of one mass
 
