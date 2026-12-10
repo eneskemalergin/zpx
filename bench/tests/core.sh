@@ -134,7 +134,7 @@ expect_invalid 'lane pyopenms equal "{bin} {in}" speed=1' 'lane pyopenms: unknow
 suite ''
 if BENCH_MAX_CORES=16 bash "$work/suite/run.sh" list >/dev/null 2>"$work/err"; then fail 'BENCH_MAX_CORES=16 was accepted'; fi
 grep -qF 'BENCH_MAX_CORES 16 is above BENCH_LIMIT_CORES (8)' "$work/err" || fail "core limit message: $(cat "$work/err")"
-if BENCH_MEM=16G bash "$work/suite/run.sh" list >/dev/null 2>"$work/err"; then fail 'BENCH_MEM=16G was accepted'; fi
+if BENCH_MEM=16X bash "$work/suite/run.sh" list >/dev/null 2>"$work/err"; then fail 'BENCH_MEM=16X was accepted'; fi
 BENCH_MAX_CORES=16 BENCH_LIMIT_CORES=16 bash "$work/suite/run.sh" list >/dev/null || fail 'a raised core limit was refused'
 
 # Two lanes that share a color and a shape cannot share a family.

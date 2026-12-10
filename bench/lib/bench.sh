@@ -21,7 +21,11 @@ DATA="${BENCH_DATA:-$BENCH/data}"
 ZPX_DEFAULT="$REPO/zig-out/bin/zpx"
 ZPX="${ZPX:-$ZPX_DEFAULT}"
 BENCH_CPU="${BENCH_CPU:-4}"
-BENCH_MEM="${BENCH_MEM:-4G}"
+# A timed batch's cap, above what any tool takes: every tool has passed its
+# check on that input under the check's cap. It is this high because the kernel
+# scales vm.dirty_bytes to a scope's cap and pauses a program that writes past
+# the share, so a small cap would time the pauses of the tools that write files.
+BENCH_MEM="${BENCH_MEM:-64G}"
 # Checks and edge runs are not measurements, so they run in parallel: up to
 # BENCH_CHECK_CORES threads at once (a check is two, the lane and zpx beside
 # it; an edge run is one), admitted while the memory caps of the running jobs
@@ -34,7 +38,8 @@ CHECK_ZPX_MEM=256M EDGE_MEM=2G
 BENCH_MAX_CORES="${BENCH_MAX_CORES:-8}"
 # BENCH_RUNS=N gives every batch N measured runs: a smoke run, which the
 # report names as such. Unset, a batch takes 5 or its family's `runs N`.
-# The most cores and memory that any batch, check pool, or memory cap may take.
+# The most cores that any batch, and the most cores and memory that the check
+# pool or one check, may take.
 # A run that needs more raises these for that run alone.
 BENCH_LIMIT_CORES="${BENCH_LIMIT_CORES:-8}"
 BENCH_LIMIT_MEM="${BENCH_LIMIT_MEM:-8G}"
@@ -257,7 +262,7 @@ compare() { in_family compare || return 0; FAM_CMP[$CUR_FAMILY|$1]="$2"; }
 param() { in_family param || return 0; FAM_PARAMS[$CUR_FAMILY]+="$1=$2 "; }
 # vary NAME V1,V2: one case per value on every input, the value in the case id.
 vary() { in_family vary || return 0; FAM_VARY[$CUR_FAMILY]="$1 ${2//,/ }"; }
-# memory SIZE: the family's memory cap per batch, in place of BENCH_MEM.
+# memory SIZE: the memory cap of the family's checks, in place of BENCH_CHECK_MEM.
 memory() { in_family memory || return 0; FAM_MEM[$CUR_FAMILY]="$1"; }
 # input real|shape SOURCES TIERS: the family's inputs, every tier of every source.
 input() { in_family input || return 0; FAM_INPUTS[$CUR_FAMILY]+="$*"$'\n'; }
@@ -494,7 +499,7 @@ validate() {
         errs+=("BENCH_MAX_CORES and BENCH_LIMIT_CORES must be positive counts")
     fi
     size_ok "$BENCH_LIMIT_MEM" || errs+=("BENCH_LIMIT_MEM: $BENCH_LIMIT_MEM is not a byte count or K, M, G, T size")
-    check_size BENCH_MEM "$BENCH_MEM"
+    size_ok "$BENCH_MEM" || errs+=("BENCH_MEM: $BENCH_MEM is not a byte count or K, M, G, T size")
     for name in "${LANES[@]}"; do
         [[ "$LANE_CLASSES" == *" ${LANE_CLASS[$name]} "* ]] || errs+=("lane $name: class ${LANE_CLASS[$name]} is not subject, equal, or descriptive")
         [[ "${LANE_CLASS[$name]}" != subject ]] || subjects=$((subjects + 1))
@@ -1510,7 +1515,7 @@ BATCH_DIR=""
 run_batch() { # family case path params runs lanes
     local fam="$1" case="$2" path="$3" params="$4" runs="$5" lanes="$6" cores=1 name cpus mem meta dir out cmds=() rc
     for name in $lanes; do (($(lane_cores "$name") <= cores)) || cores="$(lane_cores "$name")"; done
-    cpus="$(cpu_set "$cores")" mem="${FAM_MEM[$fam]:-$BENCH_MEM}"
+    cpus="$(cpu_set "$cores")" mem="$BENCH_MEM"
     meta="$(batch_meta "$fam" "$case" "$path" "$params" "$runs" "$lanes" "$cpus" "$mem")"
     dir="$(batch_dir "$fam" "$case" "$meta")"
     local same
