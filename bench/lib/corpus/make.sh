@@ -8,11 +8,13 @@
 #   bench/lib/corpus/make.sh --list
 #
 # A source is downloaded and decompressed, or copied from DIR/ID.fasta with
-# --from, and kept only when its size and SHA-256 match the pins: UniProt
-# replaces its current files in place at each release, and a run must not mix
-# releases. A whole file already present with its pinned size is kept;
-# --verify checks its SHA-256 again. Tiers are rebuilt when the whole file,
-# tiers.awk, or the tier sizes change.
+# --from, and kept only when its size and SHA-256 match the pins, so a run never
+# mixes UniProt releases. The downloads are UniProt's own files, unchanged and
+# under CC BY 4.0, on the page of a zpx release: UniProt replaces its current
+# files in place at each release and archives no reference proteomes. A whole
+# file already present with its pinned size is kept; --verify checks its SHA-256
+# again. Tiers are rebuilt when the whole file, tiers.awk, or the tier sizes
+# change.
 set -euo pipefail
 export LC_ALL=C
 
@@ -83,7 +85,7 @@ for id in "${argv[@]}"; do
         fi
         got_bytes="$(stat -c %s -- "$part")" got_sha="$(sha256sum <"$part" | cut -d' ' -f1)"
         if [[ "$got_bytes" != "$bytes" || "$got_sha" != "$sha" ]]; then
-            die "$id: $got_bytes bytes do not match the pinned UniProt $release file ($bytes bytes and its SHA-256); the source may have moved to a later release"
+            die "$id: $got_bytes bytes do not match the pinned UniProt $release file ($bytes bytes and its SHA-256)"
         fi
         mv -- "$part" "$whole"
         part=""

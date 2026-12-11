@@ -20,7 +20,7 @@ Cite the repository and the version you used, which `zpx --version` prints. The 
 
 - LeDuc RD, et al. Proteomics Standards Initiative's ProForma 2.0: unifying the encoding of proteoforms and peptidoforms. *Journal of Proteome Research* 21, 1189-1195 (2022). doi:10.1021/acs.jproteome.1c00771
 
-**Protein sequences.** The benchmark reports use UniProt release 2026_03: the reference proteomes of human (UP000005640) and mouse (UP000000589), and UniProtKB/Swiss-Prot.
+**Protein sequences.** The benchmark reports use UniProt release 2026_03: the reference proteomes of human (UP000005640) and mouse (UP000000589), and UniProtKB/Swiss-Prot. UniProt publishes them under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Unchanged copies are attached to the [zpx 0.3.0 release](https://github.com/eneskemalergin/zpx/releases/tag/v0.3.0), since UniProt archives no reference proteomes.
 
 - The UniProt Consortium. UniProt: the Universal Protein Knowledgebase in 2025. *Nucleic Acids Research* 53, D609-D617 (2025). doi:10.1093/nar/gkae1010
 
