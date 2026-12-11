@@ -14,14 +14,14 @@ How zpx compares with the tools that do the same jobs in other proteomics softwa
 
 | Job                          | zpx time | zpx memory | Whole-job tool       | Its time | Its memory | Partial tool             | Its time | Its memory |
 | ---------------------------- | -------: | ---------: | -------------------- | -------: | ---------: | ------------------------ | -------: | ---------: |
-| Digest a proteome            |  81.9 ms |    1.2 MiB | Sage                 |       7x |        27x | OpenMS Digestor          |      31x |        31x |
-| Digest, semi-specific        |   900 ms |    1.2 MiB | Sage                 |      11x |        54x | -                        |        - |          - |
-| Peptidoforms with masses     |   461 ms |    1.8 MiB | pyOpenMS             |      38x |        96x | -                        |        - |          - |
-| Target-decoy database        |   7.9 ms |    1.3 MiB | OpenMS DecoyDatabase |      33x |        45x | -                        |        - |          - |
-| Target-decoy peptide overlap |   1.05 s |   15.5 MiB | Pyteomics            |     9.1x |        71x | -                        |        - |          - |
-| Entrapment proteins          |   281 ms |   23.2 MiB | -                    |        - |          - | pyOpenMS shufflePeptides |      14x |       9.9x |
-| Check a database             |  13.6 ms |    2.5 MiB | OpenMS FileInfo      |      26x |        24x | seqkit                   |     3.1x |        11x |
-| Build the search space       |   1.70 s |   22.2 MiB | Sage                 |      11x |        98x | -                        |        - |          - |
+| Digest a proteome            |  93.8 ms |    1.6 MiB | Sage                 |     5.9x |        22x | OpenMS Digestor          |      29x |        26x |
+| Digest, semi-specific        |   1.28 s |    1.6 MiB | Sage                 |      10x |        44x | -                        |        - |          - |
+| Peptidoforms with masses     |   452 ms |    2.1 MiB | pyOpenMS             |      44x |        83x | -                        |        - |          - |
+| Target-decoy database        |   7.4 ms |    1.3 MiB | OpenMS DecoyDatabase |      33x |        46x | -                        |        - |          - |
+| Target-decoy peptide overlap |   950 ms |   15.8 MiB | Pyteomics            |      11x |        70x | -                        |        - |          - |
+| Entrapment proteins          |   270 ms |   15.4 MiB | -                    |        - |          - | pyOpenMS shufflePeptides |      15x |        15x |
+| Check a database             |  20.0 ms |    2.6 MiB | OpenMS FileInfo      |      22x |        25x | seqkit                   |       3x |       9.1x |
+| Build the search space       |   1.34 s |   17.8 MiB | Sage                 |      14x |       122x | -                        |        - |          - |
 
 - A *whole-job* tool writes what zpx writes, and its output passed the check against zpx's. A *partial* tool does part of the job, or writes another format; it is shown and never ranked with the others.
 - zpx's own time and memory first, then each tool's as a multiple of zpx's, every tool on one CPU: geometric means over every timed input of the job. A suite report gives each input on its own, so its figures can differ from these.
@@ -43,18 +43,18 @@ Every tool's output is compared with zpx's on the facts they share before any ti
 
 | Suite  | Tool                 | Does          | Inputs | Time | Memory |
 | ------ | -------------------- | ------------- | -----: | ---: | -----: |
-| digest | Sage                 | the whole job |     10 | 6.4x |    34x |
-| digest | OpenMS Digestor      | part of it    |     10 |  31x |    30x |
-| digest | Pyteomics            | the whole job |      6 |  47x |   103x |
-| digest | pyOpenMS             | the whole job |      6 |  35x |    91x |
-| decoy  | OpenMS DecoyDatabase | the whole job |      9 |  50x |    62x |
-| decoy  | Pyteomics            | the whole job |      7 |  57x |    86x |
-| decoy  | pyOpenMS             | the whole job |      9 |  91x |   131x |
-| decoy  | DecoyPyrat           | the whole job |      6 |  13x |    29x |
-| check  | OpenMS FileInfo      | the whole job |      6 |  22x |    39x |
-| check  | Pyteomics            | the whole job |      6 |  65x |    61x |
-| check  | seqkit               | part of it    |      6 | 2.8x |    11x |
-| space  | Sage                 | the whole job |      8 |  11x |    70x |
+| digest | Sage                 | the whole job |     10 | 6.4x |    28x |
+| digest | OpenMS Digestor      | part of it    |     10 |  31x |    26x |
+| digest | Pyteomics            | the whole job |      6 |  43x |    84x |
+| digest | pyOpenMS             | the whole job |      6 |  34x |    74x |
+| decoy  | OpenMS DecoyDatabase | the whole job |      9 |  54x |    61x |
+| decoy  | Pyteomics            | the whole job |      7 |  59x |    87x |
+| decoy  | pyOpenMS             | the whole job |      9 |  99x |   126x |
+| decoy  | DecoyPyrat           | the whole job |      6 |  13x |    28x |
+| check  | OpenMS FileInfo      | the whole job |      6 |  20x |    40x |
+| check  | Pyteomics            | the whole job |      6 |  60x |    62x |
+| check  | seqkit               | part of it    |      6 | 2.9x |    10x |
+| space  | Sage                 | the whole job |      8 |  13x |    85x |
 
 Each large mark is one tool in one suite, at the geometric mean of its time and memory ratios to zpx over every timed input of that suite: the reference proteomes, the parameter sweeps, and the size tiers. The faint marks are those inputs one by one, the whiskers the 95% interval of the mean, and the ellipse the region where about half the inputs fall, drawn for a tool with four inputs or more. The dashed curves join points of equal cost, C = (time + memory) / 2 in multiples of zpx's; they are a reading aid, not a verdict, and the numbers rank the tools by it. The tinted corner is where a tool would be both faster and smaller than zpx.
 
@@ -70,20 +70,20 @@ Each large mark is one tool in one suite, at the geometric mean of its time and 
 
 | Job             | Tool                 | Smallest | Its memory | Largest | Its memory |
 | --------------- | -------------------- | -------: | ---------: | ------: | ---------: |
-| Digest          | zpx                  |    1 MiB |    1.3 MiB | 275 MiB |    1.3 MiB |
-| Digest          | Sage                 |    1 MiB |    4.7 MiB | 275 MiB |    619 MiB |
-| Digest          | OpenMS Digestor      |    1 MiB |   37.9 MiB | 275 MiB |   38.2 MiB |
+| Digest          | zpx                  |    1 MiB |    1.6 MiB | 275 MiB |    1.6 MiB |
+| Digest          | Sage                 |    1 MiB |    4.8 MiB | 275 MiB |    620 MiB |
+| Digest          | OpenMS Digestor      |    1 MiB |   39.8 MiB | 275 MiB |   40.1 MiB |
 | Decoy database  | zpx                  |    1 MiB |    1.3 MiB | 275 MiB |    1.3 MiB |
-| Decoy database  | OpenMS DecoyDatabase |    1 MiB |   38.9 MiB | 275 MiB |    513 MiB |
-| Decoy database  | Pyteomics            |    1 MiB |    111 MiB | 275 MiB |    112 MiB |
-| Decoy database  | pyOpenMS             |    1 MiB |    161 MiB | 275 MiB |    162 MiB |
-| Check           | zpx                  |    1 MiB |    1.3 MiB | 275 MiB |    4.1 MiB |
-| Check           | OpenMS FileInfo      |    1 MiB |   39.0 MiB | 275 MiB |    604 MiB |
-| Check           | Pyteomics            |    1 MiB |    112 MiB | 275 MiB |    380 MiB |
-| Check           | seqkit               |    1 MiB |   24.1 MiB | 275 MiB |   24.3 MiB |
-| Peptide overlap | zpx                  |    1 MiB |    9.8 MiB | 275 MiB |   18.8 MiB |
-| Peptide overlap | DecoyPyrat           |    1 MiB |   25.1 MiB | 275 MiB |  1,457 MiB |
-| Search space    | zpx                  |    1 MiB |   11.8 MiB |  10 MiB |   21.8 MiB |
+| Decoy database  | OpenMS DecoyDatabase |    1 MiB |   40.5 MiB | 275 MiB |    515 MiB |
+| Decoy database  | Pyteomics            |    1 MiB |    113 MiB | 275 MiB |    113 MiB |
+| Decoy database  | pyOpenMS             |    1 MiB |    162 MiB | 275 MiB |    164 MiB |
+| Check           | zpx                  |    1 MiB |    1.3 MiB | 275 MiB |    3.9 MiB |
+| Check           | OpenMS FileInfo      |    1 MiB |   41.0 MiB | 275 MiB |    605 MiB |
+| Check           | Pyteomics            |    1 MiB |    114 MiB | 275 MiB |    381 MiB |
+| Check           | seqkit               |    1 MiB |   32.4 MiB | 275 MiB |   23.4 MiB |
+| Peptide overlap | zpx                  |    1 MiB |   10.3 MiB | 275 MiB |   19.1 MiB |
+| Peptide overlap | DecoyPyrat           |    1 MiB |   26.9 MiB | 275 MiB |  1,458 MiB |
+| Search space    | zpx                  |    1 MiB |   12.1 MiB |  10 MiB |   17.7 MiB |
 | Search space    | Sage                 |    1 MiB |    176 MiB |  10 MiB |  1,530 MiB |
 
 Swiss-Prot in nested tiers, each holding the one below it. A level line is a tool whose memory does not depend on the size of the database. zpx streams, and where a job's answer spans the whole database it sorts on scratch disk in memory set by constants.
@@ -113,11 +113,11 @@ Small files a FASTA reader must refuse: text before the first header, an empty i
 
 ## Where zpx is not fastest or smallest
 
-Nowhere, on these inputs: on each of the 99 timed comparisons, the other tool takes longer and peaks higher than zpx. That is a statement about these suites, on one CPU; a tool built for many cores may do better with them, and none of the suites times one.
+Nowhere, on these inputs: on each of the 100 timed comparisons, the other tool takes longer and peaks higher than zpx. That is a statement about these suites, on one CPU; a tool built for many cores may do better with them, and none of the suites times one.
 
 ## Agreement
 
-Before any timing, 119 comparisons of a tool's output with zpx's were made across the suites, the screening runs included, and all passed. Rows that differ by a declared cause, which a check accepts, summed over those comparisons, so a suite report, which leaves out its screening, can show fewer:
+Before any timing, 120 comparisons of a tool's output with zpx's were made across the suites, the screening runs included, and all passed. Rows that differ by a declared cause, which a check accepts, summed over those comparisons, so a suite report, which leaves out its screening, can show fewer:
 
 | Suite  | Tool                 | Cause            |       Rows |
 | ------ | -------------------- | ---------------- | ---------: |
@@ -127,7 +127,7 @@ Before any timing, 119 comparisons of a tool's output with zpx's were made acros
 | decoy  | OpenMS DecoyDatabase | `terminal-kept`  |     72,026 |
 | decoy  | DecoyPyrat           | `switch-wrap`    |     18,888 |
 | decoy  | OpenMS DecoyDatabase | `mutated`        |     17,332 |
-| space  | Sage                 | `f32-mass`       | 11,995,438 |
+| space  | Sage                 | `f32-mass`       | 12,572,628 |
 | space  | Crux                 | `f32-mass`       |    321,036 |
 | space  | Crux                 | `mass-window`    |      3,637 |
 | space  | Crux                 | `rare-residue`   |        116 |
@@ -136,17 +136,17 @@ Each suite report says what its causes mean and which inputs they come from.
 
 ## Suite reports
 
-- [digest](digest/README.md): Digestion; zpx 0.0.1-dev at `3451d86`, 2026-11-16.
-- [decoy](decoy/README.md): Decoys; zpx 0.0.1-dev at `3451d86`, 2026-11-16.
-- [check](check/README.md): Database checks; zpx 0.0.1-dev at `3451d86`, 2026-11-16.
-- [space](space/README.md): Search spaces; zpx 0.0.1-dev at `3451d86`, 2026-11-16.
+- [digest](digest/README.md): Digestion; zpx 0.3.0 at `e370321`, 2026-12-27.
+- [decoy](decoy/README.md): Decoys; zpx 0.3.0 at `e370321`, 2026-12-27.
+- [check](check/README.md): Database checks; zpx 0.3.0 at `e370321`, 2026-12-27.
+- [space](space/README.md): Search spaces; zpx 0.3.0 at `e370321`, 2026-12-27.
 
 `zpx mods` and `zpx rules` have no suite yet.
 
 ## Levels
 
 - **Routine** (the default): the families run on every version or feature, a few minutes a suite.
-- **Heavy** (`BENCH_LEVEL=heavy`): the search-space suite adds the spaces of whole Swiss-Prot and of semi-specific digestion, where a peer needs tens of GiB. The other suites have no heavy families and run whole Swiss-Prot at the routine level.
+- **Heavy** (`BENCH_LEVEL=heavy`): the search-space suite adds the spaces of whole Swiss-Prot and of semi-specific digestion, where a peer needs tens of GiB, and of HLA class II lengths without an enzyme. The other suites have no heavy families and run whole Swiss-Prot at the routine level.
 
 ## Limits
 

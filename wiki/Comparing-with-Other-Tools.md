@@ -2,7 +2,7 @@
 
 The bench suites in the repository's `bench/` folder compare zpx with other tools for four jobs: digestion (`bench/digest`), decoys (`bench/decoy`), search spaces (`bench/space`), and database checks (`bench/check`). In each suite, a tool's output is compared with zpx's under the zpx settings that reproduce it. The differences that remain are declared with a cause in the suite's `run.sh`. Each suite's `README.md` reports the settings, the row counts, and the malformed-input rows. Those files are in the repository, not on this wiki.
 
-The comparisons were made with zpx 0.0.1-dev at 3451d86, one CPU per run. Each suite's screening note says that its zpx row may come from an earlier zpx build than the rest of the page. The transcripts on this page run on the current build, zpx 0.2.0. This page gives the settings that match each tool, and where the outputs still differ, the declared reason.
+The comparisons were made with zpx 0.3.0 at e370321, one CPU per run, and the transcripts on this page run on the same version. This page gives the settings that match each tool, and where the outputs still differ, the declared reason.
 
 ```mermaid
 flowchart TD
@@ -33,6 +33,7 @@ A `--digest NAME` option picks a named cleavage rule, called a profile ([Enzyme 
 | Database facts   | OpenMS FileInfo      | `check`: records, residues, letters, duplicate sequences           |
 | Database facts   | Pyteomics            | `check`: the same, and duplicate identifiers                       |
 | Search space     | Sage                 | `space --digest trypsin-low`                                       |
+| Without enzyme   | Sage                 | `space --specificity none --decoys both-ends-reverse`              |
 
 - `--order decoys-only` writes the decoys alone. The default, `interleaved`, writes each target followed by its decoy ([Decoys](Decoys#tags-and-order)). The OpenMS row compares the decoys alone, as its suite does.
 - The `-no-proline` profiles cut before a P that follows K or R, and `trypsin-low` does not ([Enzyme rules](Enzyme-Rules#which-trypsin-is-whose)). The difference shows on one protein, in a file named `proline.fasta`:
@@ -53,7 +54,8 @@ A `--digest NAME` option picks a named cleavage rule, called a profile ([Enzyme 
   0       P1          0      10   0       AAAKPAAAAR
   ```
 
-- The search-space row is `zpx space` with Sage's defaults: `--length 7:50 --mass 500:5000`, C +57.0216 fixed, and M +15.9949 variable. The space suite's `run.sh` sets the missed cleavages to 2 in every family. The variable limit varies in one family, and one family is semi-specific. Sage's defaults cut after K or R and not before P, the rule of `trypsin-low` ([Enzyme rules](Enzyme-Rules#the-catalog)). The search-space suite turns zpx's targets into each tool's decoys before comparing, since each tool makes its decoys by its own convention.
+- The search-space row is `zpx space` with Sage's defaults: `--length 7:50 --mass 500:5000`, C +57.0216 fixed, and M +15.9949 variable. The space suite's `run.sh` sets the missed cleavages to 2 wherever an enzyme cuts. The variable limit varies in one family, and one family is semi-specific. Sage's defaults cut after K or R and not before P, the rule of `trypsin-low` ([Enzyme rules](Enzyme-Rules#the-catalog)). The search-space suite turns zpx's targets into each tool's decoys before comparing, since each tool makes its decoys by its own convention.
+- Without an enzyme, both tools take every span of 8 to 12 residues within the same mass window and modifications, with at most one oxidation, on 1 MiB of Swiss-Prot. All 8,997,654 targets and decoys agree, but for the masses declared below.
 - DecoyPyrat runs with `-x`, which turns off its shuffling of decoy peptides found in the targets, and with `-i`, which turns off its isobaric step. That step replaces each I in a decoy with L, which has the same mass. The row therefore covers only the reverse-and-switch step.
 - OpenMS Digestor writes its peptides to a FASTA file and has no semi-specific mode, where a peptide needs only one end at a cleavage site ([Digestion](Digestion#specificity)).
 - pyOpenMS's peptidoforms, which are peptides with their modifications placed ([Modifications and masses](Modifications-and-Masses)), match zpx's `--digest trypsin` on the human proteome, except for the mass differences declared below.
