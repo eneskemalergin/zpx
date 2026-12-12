@@ -1224,6 +1224,7 @@ test "[property] - [space file]: the table and count line match the job's output
         }
         const settings = try definition.init(case.fields, null);
         var failure: Failure = .{};
+        const job_inputs = try streams.Inputs.order(list);
         const table = try spaceOutput(allocator, list, &settings, null, null, .tsv, &failure);
         const count = try spaceOutput(allocator, list, &settings, null, null, .count, &failure);
         var bytes: zpx_mzpithos.Bytes = .empty;
@@ -1236,8 +1237,7 @@ test "[property] - [space file]: the table and count line match the job's output
         try std.testing.expectEqualStrings(table, rendered.written());
         var line: std.Io.Writer.Allocating = .init(allocator);
         try reader.writeCountLine(&line.writer);
-        const job_inputs = try streams.Inputs.init(list);
-        if (try reader.holdings()) |holdings| try space.writeHoldings(&line.writer, &holdings, &job_inputs);
+        if (try reader.holdings(allocator)) |holdings| try space.writeHoldings(&line.writer, &holdings, &job_inputs);
         try std.testing.expectEqualStrings(count, line.written());
 
         var entries = try space.FileEntries.init(allocator, io, &reader, .{ .start = 0, .end = reader.rowCount() });
@@ -1654,27 +1654,6 @@ test "[integration] - [space file]: a mapped file reads as the bytes it holds, m
     try std.testing.expectError(error.NotMzpithos, space.FileReader.openPath(allocator, io, empty, &diagnostic));
 }
 
-test "[failure] - [space file]: a definition section past the definition file limit is refused before it is parsed, and one at the limit is read" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const settings = try definition.init(.{ .rule = try rules.resolve("trypsin") }, null);
-    const inputs = [_]Input{.{ .role = .target, .text = ">r\nMKLLPRAKWVTFISLLK\n" }};
-    const good = try spaceFile(allocator, &settings, &inputs);
-    var diagnostic: zpx_mzpithos.Diagnostic = .{};
-    var opened = try space.FileReader.open(allocator, good, &diagnostic);
-    const index = opened.frame.find("definition").?;
-    const text = opened.frame.sectionBytes(index);
-    const padded = try allocator.alloc(u8, definition.MAX_BYTES + 1);
-    @memcpy(padded[0..text.len], text);
-    @memset(padded[text.len..], ' ');
-    opened.deinit();
-    try std.testing.expectError(error.BadSpaceFile, space.FileReader.open(allocator, try withData(allocator, good, index, padded), &diagnostic));
-    try std.testing.expectEqual(@as(?u32, index), diagnostic.section);
-    var fits = try space.FileReader.open(allocator, try withData(allocator, good, index, padded[0 .. padded.len - 1]), &diagnostic);
-    fits.deinit();
-}
-
 fn sectionAt(reader: *const space.FileReader, name: []const u8) struct { index: u32, offset: u64 } {
     const index = reader.frame.find(name).?;
     return .{ .index = index, .offset = reader.frame.entry(index).offset };
@@ -1921,7 +1900,7 @@ test "[failure] - [space file]: counting by input refuses damaged records, input
     const good = try spaceFile(allocator, &settings, &inputs);
     var diagnostic: zpx_mzpithos.Diagnostic = .{};
     var whole = try space.FileReader.open(allocator, good, &diagnostic);
-    const held = (try whole.holdings()).?;
+    const held = (try whole.holdings(allocator)).?;
     try std.testing.expectEqual(space.Holding{ .peptides = 18, .only = 0 }, held.inputs[1]);
     const row = for (0..whole.rowCount()) |index| {
         if (std.mem.eql(u8, try whole.rowResidues(index), "PEPTL")) break index;
@@ -1949,7 +1928,7 @@ test "[failure] - [space file]: counting by input refuses damaged records, input
             try std.testing.expectError(error.BadSpaceFile, reader.rowResidues(0));
             continue;
         }
-        try std.testing.expectError(error.BadSpaceFile, reader.holdings());
+        try std.testing.expectError(error.BadSpaceFile, reader.holdings(allocator));
         try std.testing.expect(reader.diagnostic.section != null);
     }
     const sourceless = try withBytes(allocator, good, whole.frame.find("peptide.row").?, width * row + 11, &.{0});
@@ -2080,7 +2059,10 @@ fn readSpaceFile(allocator: std.mem.Allocator, reader: *space.FileReader) !void 
         while (each.next() catch null) |_| {}
     }
     for (0..reader.record_roles.len) |index| _ = reader.record(index) catch continue;
-    _ = reader.holdings() catch null;
+    if (reader.holdings(allocator) catch null) |found| {
+        var held = found;
+        held.deinit(allocator);
+    }
     const range = reader.massRange() orelse return;
     var candidates = space.FileCandidates.init(reader, range.low, range.high, decoys);
     while (candidates.next() catch null) |_| {}
@@ -2460,7 +2442,7 @@ test "[failure] - [space job]: a scratch parent that cannot be opened is named w
 }
 
 test "[failure] - [space job]: a protein whose mass sum overflows names its record" {
-    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+500000000]@W" }};
+    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+280000000]@W" }};
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &heavy }, null);
     const input = [_]streams.Input{.{ .path = "tests/data/mass-overflow.fa", .role = .target }};
     var failure: Failure = .{};

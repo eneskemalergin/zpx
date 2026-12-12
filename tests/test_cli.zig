@@ -23,14 +23,12 @@ const space_command = @import("main").space_command;
 test "[unit] - [failures]: the limits a failure's text states are the library's constants" {
     const Limit = struct { err: anyerror, stated: []const u8 };
     const limits = [_]Limit{
-        .{ .err = error.TooManyInputs, .stated = std.fmt.comptimePrint("more than {d} inputs", .{zpx.streams.MAX_INPUTS}) },
+        .{ .err = error.TooManyInputs, .stated = std.fmt.comptimePrint("more than {d},{d} inputs", .{ zpx.streams.MAX_INPUTS / 1000, zpx.streams.MAX_INPUTS % 1000 }) },
         .{ .err = error.TooManyModifications, .stated = std.fmt.comptimePrint("{d} fixed or {d} variable", .{ zpx.mods.MAX_DECLARATIONS, zpx.mods.MAX_DECLARATIONS }) },
         .{ .err = error.InvalidVariableLimit, .stated = std.fmt.comptimePrint("0 to {d}", .{zpx.mods.MAX_VARIABLE_LIMIT}) },
         .{ .err = error.InvalidEntrapmentCopies, .stated = std.fmt.comptimePrint("1 to {d}", .{zpx.decoy.MAX_ENTRAPMENT_COPIES}) },
-        .{ .err = error.InvalidTag, .stated = std.fmt.comptimePrint("1 to {d} bytes", .{zpx.decoy.MAX_TAG_LEN}) },
+        .{ .err = error.TooManyTags, .stated = std.fmt.comptimePrint("more than {d} tags", .{zpx.check.MAX_EXTRA_TAGS}) },
         .{ .err = error.PeptideTooLong, .stated = std.fmt.comptimePrint("{d},{d:0>3} residues", .{ zpx.mods.MAX_PEPTIDE_LEN / 1000, zpx.mods.MAX_PEPTIDE_LEN % 1000 }) },
-        .{ .err = error.RuleFileTooLarge, .stated = std.fmt.comptimePrint("{d} MiB", .{zpx.rules.MAX_BYTES >> 20}) },
-        .{ .err = error.DefinitionFileTooLarge, .stated = std.fmt.comptimePrint("{d} MiB", .{zpx.definition.MAX_BYTES >> 20}) },
         .{ .err = error.TooManyRecords, .stated = "more than 4,294,967,295 records" },
     };
     for (limits) |limit| {
@@ -131,10 +129,6 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
     const long = try std.mem.concat(allocator, u8, &.{ ">short\nMK\n>long\n", protein, "\n" });
     defer allocator.free(long);
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "long.fa", .data = long });
-    const big = try allocator.alloc(u8, zpx.rules.MAX_BYTES + 1);
-    defer allocator.free(big);
-    @memset(big, ' ');
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "big.json", .data = big });
     const dir = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir);
     const dir_slash = try std.fmt.allocPrint(allocator, "{s}/", .{dir});
@@ -151,8 +145,8 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--format", "mzpithos", "--output", "tests/data" }, .status = .usage, .stderr = "zpx: usage error: --output needs a regular file or a path that names nothing yet; got tests/data [usage.output]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--format", "bogus" }, .status = .usage, .stderr = "zpx: --format bogus: settings error: expected tsv, fasta, count, or forms [settings.choice]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--missed", "two" }, .status = .usage, .stderr = "zpx: --missed two: settings error: expected a non-negative integer [settings.number]\n" },
-        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "9", "--format", "count" }, .status = .usage, .stderr = "zpx: --max-variable 9: settings error: expected 0 to 5 [settings.range]\n" },
-        .{ .args = &.{ "decoy", "%seq.fa", "--digest", "trypsin", "--entrapment-copies", "40" }, .status = .usage, .stderr = "zpx: --entrapment-copies 40: settings error: expected 1 to 16 [settings.range]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "13", "--format", "count" }, .status = .usage, .stderr = "zpx: --max-variable 13: settings error: expected 0 to 12 [settings.range]\n" },
+        .{ .args = &.{ "decoy", "%seq.fa", "--digest", "trypsin", "--entrapment-copies", "300" }, .status = .usage, .stderr = "zpx: --entrapment-copies 300: settings error: expected 1 to 255 [settings.range]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--length", "5" }, .status = .usage, .stderr = "zpx: --length 5: settings error: expected MIN:MAX, such as 7:50 or 7: [settings.length]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--length", "9:3" }, .status = .usage, .stderr = "zpx: --length 9:3: settings error: the minimum is above the maximum [settings.length]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--mass", "1.0000000001:" }, .status = .usage, .stderr = "zpx: --mass 1.0000000001:: settings error: expected MIN:MAX in daltons, with at most nine decimals [settings.mass-text]\n" },
@@ -185,12 +179,12 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C" }, .status = .usage, .stderr = "zpx: settings error: a fixed modification changes span output only with --mass [settings.needs-mass]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "1" }, .status = .usage, .stderr = "zpx: settings error: variable and terminal modifications need --format forms or count [settings.needs-forms]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--format", "count" }, .status = .usage, .stderr = "zpx: usage error: --variable needs --max-variable [usage.needs]\n" },
-        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M^6", "--max-variable", "2", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Oxidation]@M^6: settings error: a cap ^N takes 1 to 5 [settings.modification]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M^13", "--max-variable", "2", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Oxidation]@M^13: settings error: a cap ^N takes 1 to 12 [settings.modification]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[+1.0000000001]@M", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [+1.0000000001]@M: settings error: a mass delta takes at most nine decimals [settings.modification]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M,M", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Oxidation]@M,M: settings error: names one position twice [settings.modification]\n" },
         .{ .args = &.{ "space", "%seq.fa", "--digest", "trypsin", "--fixed", "[+1]@I", "--identity", "il" }, .status = .usage, .stderr = "zpx: settings error: I and L weigh differently after the fixed modifications [settings.il-mass]\n" },
-        .{ .args = &.{ "check", "%seq.fa", "--tag", "rev P" }, .status = .usage, .stderr = "zpx: --tag \"rev P\": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
-        .{ .args = &.{ "check", "%seq.fa", "--tag", "", "--definition", "%absent.json" }, .status = .usage, .stderr = "zpx: --tag \"\": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
+        .{ .args = &.{ "check", "%seq.fa", "--tag", "rev P" }, .status = .usage, .stderr = "zpx: --tag \"rev P\": settings error: a tag is not empty and holds no space or control byte [settings.tag]\n" },
+        .{ .args = &.{ "check", "%seq.fa", "--tag", "", "--definition", "%absent.json" }, .status = .usage, .stderr = "zpx: --tag \"\": settings error: a tag is not empty and holds no space or control byte [settings.tag]\n" },
         .{ .args = &.{ "rules", "--explain", "--rule-file", "%custom.json" }, .status = .usage, .stderr = "zpx: %custom.json:3:3: settings error: \"kind\": expected pockets, context, or no_cleavage [settings.rule-file]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--definition", "%def2.json" }, .status = .usage, .stderr = "zpx: %def2.json:2:2: settings error: \"missed\": expected a non-negative integer [settings.definition-file]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--definition", "%def.json" }, .status = .usage, .stderr = "zpx: %def.json:1:66: settings error: \"length.max\": expected null or at least min [settings.definition-file]\n" },
@@ -203,10 +197,9 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "digest", "%desc.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %desc.fa:5:7: input error: description byte 0x07, in record 3 (P3) [input.description-byte]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %seq.fa:5:3: input error: byte '1' is not a residue, in record 2 (P2) [input.sequence-byte]\n" },
         .{ .args = &.{ "decoy", "%tagged.fa" }, .status = .failure, .stderr = "zpx: %tagged.fa: input error: record 1 (rev_P1) already carries the decoy tag rev_ [input.decoy-tag]\n  hint: pass --tagged pass, or give its decoys with --decoy-input\n" },
-        .{ .args = &.{ "digest", "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+500000000]@W", "--mass", "1:" }, .status = .failure, .stderr = "zpx: tests/data/mass-overflow.fa: input error: record 2 (heavy) weighs more than 2^64 nanodaltons [input.protein-mass]\n" },
+        .{ .args = &.{ "digest", "tests/data/mass-overflow.fa", "--digest", "trypsin", "--fixed", "[+280000000]@W", "--mass", "1:" }, .status = .failure, .stderr = "zpx: tests/data/mass-overflow.fa: input error: record 2 (heavy) weighs more than 2^64 nanodaltons [input.protein-mass]\n" },
         .{ .args = &.{ "digest", "%long.fa", "--digest", "trypsin", "--length", "1:70000", "--variable", "[Oxidation]@M", "--max-variable", "1", "--format", "forms" }, .status = .usage, .stderr = "zpx: settings error: peptidoforms and the search space hold peptides of at most 65,534 residues [settings.length]\n" },
         .{ .args = &.{ "space", "%long.fa", "--digest", "trypsin", "--length", "1:70000", "--format", "count" }, .status = .usage, .stderr = "zpx: settings error: peptidoforms and the search space hold peptides of at most 65,534 residues [settings.length]\n" },
-        .{ .args = &.{ "rules", "--explain", "--rule-file", "%big.json" }, .status = .failure, .stderr = "zpx: %big.json: limit error: a rule file holds at most 1 MiB [limit.file-size]\n" },
         .{ .args = &.{ "digest", "%missing.fa", "--digest", "trypsin" }, .status = .failure, .stderr = "zpx: %missing.fa: system error: cannot open: no such file [system.open]\n" },
         .{ .args = &.{ "rules", "--compare", "trypsin", "lys-c", "%missing.fa" }, .status = .failure, .stderr = "zpx: %missing.fa: system error: cannot open: no such file [system.open]\n" },
         .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--report", "%missing/report.json" }, .status = .failure, .stderr = "zpx: %missing/report.json: system error: cannot write the report: no such file [system.write]\n", .quiet = true },
@@ -514,12 +507,43 @@ test "[cli] - [usage]: rejects unknown or extra top-level arguments with usage s
     try std.testing.expectEqualStrings("zpx: usage error: unexpected argument extra [usage.unexpected-argument]\n" ++ cli.USAGE_TEXT, extra.stderr);
 }
 
+test "[cli] - [inputs]: more inputs than a word has bits are each read, listed, and counted" {
+    const allocator = std.testing.allocator;
+    const count = 65;
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(allocator);
+    try args.appendSlice(allocator, &.{ "space", "--contaminants", "tests/data/decoy-contaminants.fa" });
+    try args.appendNTimes(allocator, "tests/data/digest.fa", count - 1);
+    try args.appendSlice(allocator, &.{ "--digest", "trypsin", "--format", "count" });
+    const buffer = try allocator.alloc(u8, 1 << 16);
+    defer allocator.free(buffer);
+    var stderr_buffer: [1024]u8 = undefined;
+    const counted = try command.run(args.items, buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, counted.exit_code);
+    var lines = std.mem.splitScalar(u8, counted.stdout, '\n');
+    _ = lines.next();
+    for (0..count) |index| {
+        const role = if (index < count - 1) "target" else "contaminant";
+        var start: [64]u8 = undefined;
+        try std.testing.expectStringStartsWith(lines.next().?, try std.fmt.bufPrint(&start, "input={d}\trole={s}\tpeptides=", .{ index, role }));
+    }
+    try std.testing.expectStringStartsWith(lines.next().?, "role=target\tpeptides=");
+
+    args.items[0] = "check";
+    args.shrinkRetainingCapacity(args.items.len - 4);
+    const checked = try command.run(args.items, buffer, &stderr_buffer);
+    try std.testing.expectEqual(cli.Status.success, checked.exit_code);
+    const report = try std.json.parseFromSlice(std.json.Value, allocator, checked.stdout, .{});
+    defer report.deinit();
+    try std.testing.expectEqual(count, report.value.object.get("inputs").?.array.items.len);
+}
+
 test "[cli] - [limits]: too many inputs, tags, and modifications exit 1, as limits" {
-    const input_count = zpx.streams.MAX_INPUTS + 1;
-    var inputs: [1 + input_count][]const u8 = undefined;
+    const inputs = try std.testing.allocator.alloc([]const u8, 2 + zpx.streams.MAX_INPUTS);
+    defer std.testing.allocator.free(inputs);
     inputs[0] = "check";
-    for (inputs[1..]) |*input| input.* = "tests/data/decoy.fa";
-    var tag_names: [17][4]u8 = undefined;
+    @memset(inputs[1..], "tests/data/decoy.fa");
+    var tag_names: [zpx.check.MAX_EXTRA_TAGS + 1][4]u8 = undefined;
     var tags: [2 + 2 * tag_names.len][]const u8 = undefined;
     tags[0..2].* = .{ "check", "tests/data/decoy.fa" };
     for (&tag_names, 0..) |*name, index| tags[2 + 2 * index ..][0..2].* = .{ "--tag", std.fmt.bufPrint(name, "t{d}_", .{index}) catch unreachable };
@@ -529,8 +553,8 @@ test "[cli] - [limits]: too many inputs, tags, and modifications exit 1, as limi
     declarations[5] = "1";
     for (&masses, 0..) |*text, index| declarations[6 + 2 * index ..][0..2].* = .{ "--variable", std.fmt.bufPrint(text, "[+{d}]@M", .{index + 1}) catch unreachable };
     const cases = [_]struct { args: []const []const u8, first_line: []const u8 }{
-        .{ .args = &inputs, .first_line = "zpx: limit error: more than 64 inputs given [limit.inputs]\n" },
-        .{ .args = &tags, .first_line = "zpx: --tag: limit error: more than 16 tags given [limit.tags]\n" },
+        .{ .args = inputs, .first_line = "zpx: limit error: more than 65,535 inputs given [limit.inputs]\n" },
+        .{ .args = &tags, .first_line = "zpx: --tag: limit error: more than 49 tags given [limit.tags]\n" },
         .{ .args = &declarations, .first_line = "zpx: --variable [+33]@M: limit error: more than 32 fixed or 32 variable modifications declared [limit.modifications]\n" },
     };
     for (cases) |case| {
@@ -598,7 +622,7 @@ test "[cli] - [check]: exits 0 for a clean database, 3 for malformed records, 2 
 
     const usage_cases = [_]struct { args: []const []const u8, message: []const u8 }{
         .{ .args = &.{ "check", "-", "--decoy-input", "-" }, .message = "zpx: usage error: standard input (-) given for two inputs [usage.stdin]\n" },
-        .{ .args = &.{ "check", "tests/data/decoy.fa", "--tag", "rev " }, .message = "zpx: --tag \"rev \": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
+        .{ .args = &.{ "check", "tests/data/decoy.fa", "--tag", "rev " }, .message = "zpx: --tag \"rev \": settings error: a tag is not empty and holds no space or control byte [settings.tag]\n" },
     };
     for (usage_cases) |case| {
         try command.expectUsageRefusal(case.args, case.message);
@@ -648,7 +672,7 @@ test "[failure] - [decoy report]: a report that cannot be made, written, or put 
     var many: std.ArrayList([]const u8) = .empty;
     defer many.deinit(allocator);
     try many.append(allocator, "decoy");
-    try many.appendNTimes(allocator, "tests/data/digest.fa", zpx.streams.MAX_INPUTS);
+    try many.appendNTimes(allocator, "tests/data/digest.fa", 65);
     const one = [_][]const u8{ "decoy", "tests/data/digest.fa" };
     const full = if (std.Io.Dir.cwd().access(std.testing.io, "/dev/full", .{})) true else |_| false;
     for ([_]struct { args: []const []const u8, path: []const u8, cause: []const u8, runs: bool }{
@@ -764,16 +788,19 @@ fn fuzzArguments(_: void, smith: *std.testing.Smith) !void {
     const outcome = blk: {
         if (std.mem.eql(u8, name, "decoy")) {
             var arguments: decoy_command.Arguments = .{};
+            defer arguments.inputs.deinit(allocator);
             break :blk cli.parse(decoy_command.GRAMMAR, allocator, &cursor, &arguments, &failure);
         }
         if (std.mem.eql(u8, name, "check")) {
             var arguments: check_command.Arguments = .{};
             defer arguments.tags.deinit(allocator);
+            defer arguments.inputs.deinit(allocator);
             break :blk cli.parse(check_command.GRAMMAR, allocator, &cursor, &arguments, &failure);
         }
         if (std.mem.eql(u8, name, "space")) {
             var arguments: space_command.Arguments = .{};
             defer arguments.set.deinit(allocator);
+            defer arguments.inputs.deinit(allocator);
             break :blk cli.parse(space_command.GRAMMAR, allocator, &cursor, &arguments, &failure);
         }
         if (std.mem.eql(u8, name, "mods")) {
@@ -795,7 +822,7 @@ fn fuzzArguments(_: void, smith: *std.testing.Smith) !void {
     };
     if (cursor.index > 0) parsed += 1;
     outcome catch |err| switch (err) {
-        error.MissingInput, error.TooManyInputs => {},
+        error.MissingInput => {},
         error.UnknownOption, error.UnexpectedArgument, error.MissingOptionValue, error.RepeatedOption => try expectNamed(failure.value, args[1..count]),
         error.InvalidChoice, error.InvalidValue, error.InvalidDaltons, error.InvalidLength, error.InvalidMass => {
             try expectNamed(failure.option, args[1..count]);

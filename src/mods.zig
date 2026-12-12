@@ -14,8 +14,12 @@
 //!   is its N-terminal group, `i + 1` its residue `i`, and `len + 1` its C-terminal group. Each
 //!   slot carries at most one modification. Fixed modifications take every slot they match; a
 //!   variable one may take any slot it matches, replacing a fixed one there, at most
-//!   `max_variable` per peptidoform and at most its cap of each capped one. Counts by mass
-//!   (`Placer.spreadWithin`) are exact up to 2^128.
+//!   `max_variable` per peptidoform and at most its cap of each capped one. A `Placement` is a
+//!   value of fixed size, 16 marks: `MAX_VARIABLE_LIMIT` variable ones, and the fixed ones of
+//!   the two terminal groups and the two end residues. Up to `CLOSED_LIMIT` variable ones, forms
+//!   are counted by closed formulas whose terms fit their integers for every span; past it, by
+//!   walking the choices, where a count past 64 bits is an error. Counts by mass
+//!   (`Placer.spreadWithin`) are exact up to 2^128 and stop there.
 //! - Counts from letters: where every modification takes residues anywhere, a peptide's forms
 //!   follow from how many letters it has of each group, the letters that take the same
 //!   modifications and displace the same fixed one (`LetterGroups`). `LetterSpread` remembers the
@@ -37,8 +41,10 @@ const tsv = @import("tsv.zig");
 const unimod = @import("unimod.zig");
 
 pub const MAX_DECLARATIONS = 32;
-pub const MAX_VARIABLE_LIMIT = 5;
-const MAX_DELTA = std.math.maxInt(mass.Delta) / 16;
+pub const MAX_VARIABLE_LIMIT = Placement.CAPACITY - MAX_END_MARKS;
+const MAX_END_MARKS = 4;
+const CLOSED_LIMIT = 5;
+const MAX_DELTA = std.math.maxInt(mass.Delta) / (2 * Placement.CAPACITY);
 
 const Delta = mass.Delta;
 
@@ -469,7 +475,7 @@ pub const Placement = struct {
     ids: [CAPACITY]Id = @splat(.variable(0)),
     len: u8 = 0,
 
-    pub const CAPACITY = MAX_VARIABLE_LIMIT + 4;
+    pub const CAPACITY = 16;
 
     pub fn push(self: *Placement, slot: u32, id: Id) void {
         self.slots[self.len] = @intCast(slot);
@@ -858,7 +864,7 @@ pub const Counter = struct {
     classes: [256]u8,
 
     pub fn init(allocator: std.mem.Allocator, plan: *const Plan, min_len: usize) ?Counter {
-        if (plan.capped or !(plan.formsHaveMass(min_len) catch false)) return null;
+        if (plan.capped or plan.max_variable > CLOSED_LIMIT or !(plan.formsHaveMass(min_len) catch false)) return null;
         var single = true;
         for (plan.variable_residue[0]) |mask| {
             if (@popCount(mask) > 1) single = false;
@@ -880,7 +886,7 @@ pub const Counter = struct {
     pub fn prepare(self: *Counter, sequence: []const u8) error{OutOfMemory}!void {
         if (self.single_choice) return self.prepareSingle(sequence);
         switch (self.plan.max_variable) {
-            inline 0...MAX_VARIABLE_LIMIT => |limit| return self.prepareSums(@max(limit, 1), sequence),
+            inline 0...CLOSED_LIMIT => |limit| return self.prepareSums(@max(limit, 1), sequence),
             else => unreachable,
         }
     }
@@ -892,7 +898,7 @@ pub const Counter = struct {
         try self.unknown.resize(self.allocator, sequence.len + 1);
         const anywhere = &self.plan.variable_residue[0];
         const standard = mass.Residues.standard();
-        var sum: [MAX_VARIABLE_LIMIT]u64 = @splat(0);
+        var sum: [CLOSED_LIMIT]u64 = @splat(0);
         var unknown: u32 = 0;
         for (sequence, self.unknown.items[0..sequence.len], 0..) |letter, *unknown_slot, at| {
             self.sums.items[at * width ..][0..width].* = sum[0..width].*;
@@ -958,7 +964,7 @@ pub const Counter = struct {
 
     inline fn countSpanIn(self: *const Counter, comptime T: type, span: ProteinSpan) error{CounterOverflow}!SpanCount {
         switch (self.plan.max_variable) {
-            inline 0...MAX_VARIABLE_LIMIT => |limit| return self.countSpanUpTo(T, limit, span),
+            inline 0...CLOSED_LIMIT => |limit| return self.countSpanUpTo(T, limit, span),
             else => unreachable,
         }
     }
@@ -988,7 +994,7 @@ pub const Counter = struct {
                 std.debug.assert(self.width == width);
                 const high = self.sums.items[interior_end * width ..][0..width];
                 const low = self.sums.items[interior_start * width ..][0..width];
-                var power: [MAX_VARIABLE_LIMIT]u64 = @splat(0);
+                var power: [CLOSED_LIMIT]u64 = @splat(0);
                 for (power[0..width], high, low) |*slot, h, l| slot.* = h - l;
                 if (power[0] > 0) modifiable = true;
                 const e = elementary(T, limit, power) orelse return error.CounterOverflow;
@@ -1225,7 +1231,7 @@ pub const Placer = struct {
         const low = start + lowest * limit;
         const high = start + highest * limit;
         if (high < min or low > max) return 0;
-        if (single and !self.plan.capped and low > 0 and low >= min and high <= max and self.candidates.items.len <= SHORT_SPAN) {
+        if (single and !self.plan.capped and self.plan.max_variable <= CLOSED_LIMIT and low > 0 and low >= min and high <= max and self.candidates.items.len <= SHORT_SPAN) {
             return binomialSum(u64, self.candidates.items.len, self.plan.max_variable);
         }
         if (batches.len == 0) return @intFromBool(start > 0 and start >= min and start <= max);
@@ -1279,8 +1285,14 @@ pub const Placer = struct {
             self.used[id] -= @intCast(c);
             if (c == limit) break;
             c += 1;
-            choices = choices * (free - c + 1) / c;
+            choices = moreChoices(choices, free, c);
         }
+    }
+
+    inline fn moreChoices(choices: u128, free: u64, c: u64) u128 {
+        if (c <= CLOSED_LIMIT) return choices * (free - c + 1) / c;
+        if (choices == std.math.maxInt(u128)) return choices;
+        return std.math.lossyCast(u128, @as(u256, choices) * (free - c + 1) / c);
     }
 
     const Batch = struct { mask: u32, displaced: Delta, slots: u64 };
@@ -1753,7 +1765,7 @@ inline fn renderMark(sink: anytype, peptide: []const u8, written: *usize, slot: 
 
 inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
     switch (limit) {
-        inline 0...MAX_VARIABLE_LIMIT => |top| {
+        inline 0...CLOSED_LIMIT => |top| {
             var total: T = 1;
             var term: T = 1;
             inline for (1..top + 1) |k| {
@@ -1766,7 +1778,7 @@ inline fn binomialSum(comptime T: type, n: T, limit: usize) T {
     }
 }
 
-inline fn elementary(comptime T: type, comptime limit: usize, power: [MAX_VARIABLE_LIMIT]u64) ?[limit + 1]T {
+inline fn elementary(comptime T: type, comptime limit: usize, power: [CLOSED_LIMIT]u64) ?[limit + 1]T {
     const S = if (T == u64) i128 else i256;
     var e: [limit + 1]S = undefined;
     e[0] = 1;
@@ -2136,7 +2148,7 @@ test "[property] - [placements]: a span of up to 6000 residues counts the same b
         letter.* = "MSTKAGPE"[(state >> 33) % 8];
     }
     for (plans) |declarations| {
-        for (0..MAX_VARIABLE_LIMIT + 1) |limit| {
+        for (0..CLOSED_LIMIT + 1) |limit| {
             var plan = Plan{};
             for (declarations) |text| try plan.add(.variable, text);
             try plan.setMaxVariable(limit);
@@ -2152,6 +2164,40 @@ test "[property] - [placements]: a span of up to 6000 residues counts the same b
                 try std.testing.expectEqual(countByChoices(&placer), (try counter.countSpan(span)).peptidoforms);
             }
         }
+    }
+}
+
+test "[edge] - [placements]: counts past the closed formulas are exact, and one past 64 bits is an error or stops at the largest count, never a wrong number" {
+    const allocator = std.testing.allocator;
+    const sequence: [60_000]u8 = @splat('S');
+    const Case = struct { residues: usize, limit: usize, forms: ?u64 };
+    for ([_]Case{
+        .{ .residues = 40, .limit = 12, .forms = 9_119_901_052 },
+        .{ .residues = 64, .limit = 7, .forms = 704_494_193 },
+        .{ .residues = 200, .limit = 12, .forms = 6_519_167_664_139_368_296 },
+        .{ .residues = 4096, .limit = 6, .forms = 6_544_452_312_920_894_465 },
+        .{ .residues = 250, .limit = 12, .forms = null },
+        .{ .residues = 60_000, .limit = 12, .forms = null },
+    }) |case| {
+        var plan = Plan{};
+        try plan.add(.variable, "[Phospho]@S");
+        try plan.setMaxVariable(case.limit);
+        try std.testing.expectEqual(null, Counter.init(allocator, &plan, 1));
+        var placer = Placer.init(allocator, &plan);
+        defer placer.deinit();
+        try placer.selectPeptide(sequence[0..case.residues], false, false);
+        const counted = placer.countWithin(mass.PER_DALTON, 0, std.math.maxInt(u64));
+        try if (case.forms) |forms| std.testing.expectEqual(forms, counted) else std.testing.expectError(error.CounterOverflow, counted);
+        const Total = struct {
+            forms: *u128,
+            pub fn add(self: @This(), _: u64, forms: u128) error{}!void {
+                self.forms.* +|= forms;
+            }
+        };
+        var total: u128 = 0;
+        try placer.spreadWithin(mass.PER_DALTON, 0, std.math.maxInt(u64), Total{ .forms = &total });
+        try std.testing.expectEqual(case.forms, std.math.cast(u64, total));
+        if (case.residues == 60_000) try std.testing.expectEqual(std.math.maxInt(u128), total);
     }
 }
 

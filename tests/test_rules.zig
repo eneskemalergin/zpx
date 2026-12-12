@@ -890,7 +890,6 @@ test "[failure] - [custom rule file]: identifies nested fields and array element
         .{ .body = "\"accept\":[{\"before\":[\"K\"]}],\"reject\":[{\"before\":[\"K\"],\"reject\":[{\"after\":[\"P\"]}]}]}", .field = "reject[0].reject", .message = "unknown field" },
         .{ .body = "\"accept\":[{\"before\":[\"K\"],\"anchor\":\"middle\"}]}", .field = "accept[0].anchor", .message = "expected none or start" },
         .{ .body = "\"accept\":[{\"after\":[\"P\"],\"anchor\":\"start\"}]}", .field = "accept[0].anchor", .message = "start requires a nonempty before array" },
-        .{ .body = "\"accept\":[{\"before\":[\"K\",\"K\",\"K\",\"K\",\"K\",\"K\",\"K\",\"K\",\"K\"]}]}", .field = "accept[0].before", .message = "expected at most 8 positions" },
         .{ .body = "\"accept\":[{\"before\":[{\"include\":17}]}]}", .field = "accept[0].before[0].include", .message = "expected a string" },
         .{ .body = "\"accept\":[{\"before\":[\"K\"]}],\"reject\":false}", .field = "reject", .message = "expected an array" },
     };
@@ -935,7 +934,7 @@ test "[failure] - [custom rule file]: names a pocket restrict, a context accept,
         .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"after\",\"cut\":\"K\",\"accept\":[]}", .field = "accept", .message = "unknown field" },
         .{ .document = head ++ "\"kind\":\"pockets\",\"direction\":\"after\",\"cut\":\"K\",\"regex\":\"K\"}", .field = "regex", .message = "unknown field" },
         .{ .document = head ++ "\"kind\":\"context\",\"reject\":[]}", .field = "accept", .message = "required field" },
-        .{ .document = head ++ "\"kind\":\"context\",\"accept\":[]}", .field = "accept", .message = "expected 1 through 64 alternatives" },
+        .{ .document = head ++ "\"kind\":\"context\",\"accept\":[]}", .field = "accept", .message = "expected at least one alternative" },
         .{ .document = head ++ "\"kind\":\"context\",\"accept\":[{\"before\":[\"K\"]}],\"direction\":\"after\"}", .field = "direction", .message = "unknown field" },
     };
     for (cases) |case| {
@@ -963,7 +962,7 @@ test "[failure] - [custom rule file]: a repeated key refuses the document with D
 
 test "[failure] - [custom rule file]: refuses a schema, alphabet, boundary, or name outside its accepted form, naming the field" {
     const tail = "\"kind\":\"pockets\",\"alphabet\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"K\"}";
-    const name_message = "expected 1 through 128 bytes without ASCII whitespace or control bytes";
+    const name_message = "expected a nonempty name without ASCII whitespace or control bytes";
     const cases = [_]struct { document: []const u8, field: []const u8, message: []const u8 }{
         .{ .document = "{\"schema\":\"zpx.rule.v2\",\"name\":\"own\"," ++ tail, .field = "schema", .message = "expected zpx.rule.v1" },
         .{ .document = "{\"schema\":\"zpx.rule.v1\",\"name\":\"own\",\"kind\":\"pockets\",\"alphabet\":\"ACDEFGHIKLMNPQRSTVWY\",\"boundary\":\"internal\",\"direction\":\"after\",\"cut\":\"K\"}", .field = "alphabet", .message = "expected ABCDEFGHIJKLMNOPQRSTUVWXYZ" },
@@ -995,7 +994,7 @@ test "[failure] - [custom rule file]: refuses a schema, alphabet, boundary, or n
     }
 }
 
-test "[edge] - [custom rule file]: enforces alternative, pattern, width, and name limits" {
+test "[edge] - [custom rule file]: takes any number of alternatives, patterns, and positions and a name of any length, and needs one alternative and a name" {
     const cases = [_]struct {
         alternatives: usize = 1,
         local_reject: usize = 0,
@@ -1007,23 +1006,15 @@ test "[edge] - [custom rule file]: enforces alternative, pattern, width, and nam
     }{
         .{},
         .{ .alternatives = 0, .valid = false },
-        .{ .alternatives = 64 },
-        .{ .alternatives = 65, .valid = false },
-        .{ .alternatives = 64, .global_reject = 64 },
-        .{ .alternatives = 64, .global_reject = 65, .valid = false },
-        .{ .local_reject = 127 },
-        .{ .local_reject = 128, .valid = false },
-        .{ .alternatives = 2, .local_reject = 63 },
-        .{ .alternatives = 2, .local_reject = 64, .valid = false },
-        .{ .before = 8 },
-        .{ .before = 9, .valid = false },
-        .{ .before = 0, .after = 8 },
-        .{ .before = 0, .after = 9, .valid = false },
+        .{ .alternatives = 300 },
+        .{ .alternatives = 64, .global_reject = 300 },
+        .{ .alternatives = 2, .local_reject = 300 },
+        .{ .before = 40 },
+        .{ .before = 0, .after = 40 },
         .{ .name_bytes = 0, .valid = false },
-        .{ .name_bytes = 128 },
-        .{ .name_bytes = 129, .valid = false },
+        .{ .name_bytes = 500 },
     };
-    const name = "n" ** 129;
+    const name = "n" ** 500;
     for (cases) |case| {
         var buffer: [16384]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
@@ -1330,16 +1321,6 @@ test "[property] - [rule comparison]: rows are the bonds where exactly one rule'
         compared += @intFromBool(first_only + second_only > 0);
     }
     try std.testing.expect(compared > 200);
-}
-
-test "[edge] - [rule file]: a document of 1 MiB is parsed, and one byte more is refused before parsing" {
-    const bytes = try std.testing.allocator.alloc(u8, rules.MAX_BYTES + 1);
-    defer std.testing.allocator.free(bytes);
-    @memset(bytes, ' ');
-    try std.testing.expectError(error.InvalidRuleFile, rules.compile(std.testing.allocator, bytes[0..rules.MAX_BYTES], null));
-    var owned: ?rules.OwnedRule = null;
-    try std.testing.expectError(error.RuleFileTooLarge, rules.load(std.testing.allocator, .{ .document = bytes }, &owned, null));
-    try std.testing.expectEqual(null, owned);
 }
 
 fn writtenAndRead(allocator: std.mem.Allocator, profile: rules.Profile, text: *std.Io.Writer.Allocating) !rules.OwnedRule {
@@ -1881,13 +1862,12 @@ test "[cli] - [rule comparison]: rejects incomplete and unknown requests with us
         try command.expectUsageRefusal(case.args, case.message);
     }
 }
-test "[edge] - [custom rule file]: accepts a document up to the byte limit and refuses one that is empty or longer" {
+test "[edge] - [custom rule file]: accepts a document of any size and refuses an empty one" {
     var failure: Failure = .{};
     const document =
         \\{"schema":"zpx.rule.v1","name":"bounded","kind":"no_cleavage","alphabet":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","boundary":"internal"}
     ;
-    const limit = 1 << 20;
-    const bytes = try std.testing.allocator.alloc(u8, limit + 1);
+    const bytes = try std.testing.allocator.alloc(u8, 3 << 20);
     defer std.testing.allocator.free(bytes);
     @memset(bytes, ' ');
     @memcpy(bytes[0..document.len], document);
@@ -1901,14 +1881,13 @@ test "[edge] - [custom rule file]: accepts a document up to the byte limit and r
     const input_path = try directory.dir.realPathFileAlloc(std.testing.io, "input.fa", std.testing.allocator);
     defer std.testing.allocator.free(input_path);
 
-    for ([_]usize{ 0, limit, limit + 1 }) |length| {
+    for ([_]usize{ 0, document.len, bytes.len }) |length| {
         try directory.dir.writeFile(std.testing.io, .{ .sub_path = "rule.json", .data = bytes[0..length] });
         var args = cli.Args.init(&.{ input_path, "--rule-file", rule_path, "--format", "count" });
         var buffer: [128]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        if (length == 0 or length > limit) {
-            const expected = if (length == 0) error.InvalidRuleFile else error.RuleFileTooLarge;
-            try std.testing.expectError(expected, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &failure));
+        if (length == 0) {
+            try std.testing.expectError(error.InvalidRuleFile, digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &failure));
             try std.testing.expectEqualStrings("", writer.buffered());
         } else {
             _ = try digest_command.run(std.testing.allocator, std.testing.io, &args, &writer, &failure);

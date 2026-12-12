@@ -32,8 +32,6 @@ const Text = @import("failure.zig").Text;
 const SCHEMA = "zpx.definition.v3";
 const SCHEMA_V2 = "zpx.definition.v2";
 
-pub const MAX_BYTES: usize = 1 << 20;
-
 pub const Ambiguity = enum { skip, reject };
 
 const AMBIGUITY_CODES = "BJXZ";
@@ -228,7 +226,7 @@ pub fn init(fields: Fields, fault: ?*Fault) Error!Definition {
     plan.finish(fields.max_variable, fields.strict_sites) catch |err| return switch (err) {
         error.LimitWithoutVariable => refuse(fault, err, null, "max_variable", "requires variable modifications", null),
         error.VariableWithoutLimit => refuse(fault, err, null, "max_variable", "required with variable modifications", null),
-        error.InvalidVariableLimit => refuse(fault, err, null, "max_variable", "expected 0 to 5", null),
+        error.InvalidVariableLimit => refuse(fault, err, null, "max_variable", "expected 0 to 12", null),
         error.ResidueWithoutMass => refuse(fault, err, null, "fixed", "leaves a residue weighing zero or less", declaredText(fields, plan.residueWithoutMass())),
         error.OutsideUnimodSites => refuse(fault, err, null, "strict_sites", "a modification is declared outside its Unimod sites", declaredText(fields, plan.outsideUnimodSites())),
     };
@@ -401,9 +399,9 @@ fn modificationMessage(err: mods.Plan.AddError) []const u8 {
         error.InvalidAccession => "UNIMOD: takes an accession number, such as UNIMOD:35",
         error.UnknownModification => "names no Unimod record",
         error.RepeatedPosition => "names one position twice",
-        error.InvalidCap => "a cap ^N takes 1 to 5",
+        error.InvalidCap => "a cap ^N takes 1 to 12",
         error.InvalidDelta => "a mass delta takes at most nine decimals",
-        error.DeltaTooLarge => "a mass delta lies within 576,460,752 Da of zero",
+        error.DeltaTooLarge => "a mass delta lies within 288,230,376 Da of zero",
         error.ConflictingFixedModifications => "two fixed modifications on one position",
         error.CappedFixedModification => "a fixed modification takes no cap",
         error.RepeatedModification => "declared twice; one declaration lists every site, as in [Phospho]@S,T,Y",

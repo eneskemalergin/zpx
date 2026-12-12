@@ -332,7 +332,7 @@ pub const cli = struct {
                     }
                     slot.* = arg;
                 },
-                .input => |role| try slot.add(.{ .path = arg, .role = role }),
+                .input => |role| try slot.append(allocator, .{ .path = arg, .role = role }),
                 else => comptime unreachable,
             }
             positionals += 1;
@@ -365,7 +365,7 @@ pub const cli = struct {
             },
             .texts => return slot.append(allocator, try valueOf(option, args, failure)),
             .declaration => |kind| return slot.append(allocator, .{ .kind = kind, .text = try valueOf(option, args, failure) }),
-            .input => |role| return slot.add(.{ .path = try valueOf(option, args, failure), .role = role }),
+            .input => |role| return slot.append(allocator, .{ .path = try valueOf(option, args, failure), .role = role }),
             else => {},
         }
         if (slot.* != null) return repeated(option, failure);
@@ -760,15 +760,9 @@ pub const cli = struct {
     ) (error{
         RuleFileOpenFailed,
         RuleFileReadFailed,
-        RuleFileTooLarge,
         DefinitionFileOpenFailed,
         DefinitionFileReadFailed,
-        DefinitionFileTooLarge,
     } || std.mem.Allocator.Error)![]u8 {
-        const limit = switch (kind) {
-            .rule_file => rules.MAX_BYTES,
-            .definition => definition.MAX_BYTES,
-        };
         const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
             failure.cause = err;
             return if (kind == .rule_file) error.RuleFileOpenFailed else error.DefinitionFileOpenFailed;
@@ -777,18 +771,13 @@ pub const cli = struct {
 
         var read_buffer: [8192]u8 = undefined;
         var file_reader = std.Io.File.readerStreaming(file, io, &read_buffer);
-        const too_large = if (kind == .rule_file) error.RuleFileTooLarge else error.DefinitionFileTooLarge;
-        const bytes = file_reader.interface.allocRemaining(allocator, .limited(limit + 1)) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.StreamTooLong => too_large,
-            else => blk: {
+        return file_reader.interface.allocRemaining(allocator, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory, error.StreamTooLong => error.OutOfMemory,
+            error.ReadFailed => blk: {
                 failure.cause = file_reader.err;
                 break :blk if (kind == .rule_file) error.RuleFileReadFailed else error.DefinitionFileReadFailed;
             },
         };
-        errdefer allocator.free(bytes);
-        if (bytes.len > limit) return too_large;
-        return bytes;
     }
 
     fn noteDocument(document: *const definition.Diagnostic, failure: *Failure) void {
@@ -858,7 +847,7 @@ pub const digest_command = struct {
         "Masses are exact decimals with at most nine places; residue masses sum AME2020 monoisotopic element masses.\n" ++
         "\n" ++
         "MOD is a ProForma 2.1 global modification without its angle brackets: [TERM]@POSITIONS, and for a variable one optionally ^N.\n" ++
-        "TERM is a Unimod name (Oxidation, optionally U:Oxidation), a Unimod accession (UNIMOD:35), a formula (Formula:C2H3NO, isotopes as [13C2]), or a signed mass in daltons (+15.994915); its delta is within 576,460,752 Da of zero.\n" ++
+        "TERM is a Unimod name (Oxidation, optionally U:Oxidation), a Unimod accession (UNIMOD:35), a formula (Formula:C2H3NO, isotopes as [13C2]), or a signed mass in daltons (+15.994915); its delta is within 288,230,376 Da of zero.\n" ++
         "POSITIONS lists residues and termini: M, S,T,Y, N-term, C-term, N-term:Q (a Q at the peptide's start), Protein-N-term, Protein-C-term, Protein-N-term:M.\n" ++
         "--fixed MOD places the modification on every position it matches; --variable MOD makes it optional there. Each repeats.\n" ++
         "A position takes at most one modification; a variable one placed on a fixed one's position replaces it.\n" ++
@@ -1003,7 +992,9 @@ pub const decoy_command = struct {
 
         var owned_rule: ?rules.OwnedRule = null;
         defer if (owned_rule) |*rule| rule.deinit();
-        const request = try parse(allocator, io, args, &owned_rule, failure);
+        var arguments: Arguments = .{};
+        defer arguments.inputs.deinit(allocator);
+        const request = try parse(allocator, io, args, &arguments, &owned_rule, failure);
 
         decoy.validate(request.options, &request.inputs, failure) catch |err| {
             if (err == error.InvalidTag) failure.option = if (failure.value != null and failure.value.?.ptr == request.options.tag.ptr) "--tag" else "--entrapment-tag";
@@ -1096,7 +1087,7 @@ pub const decoy_command = struct {
         "Output from a failed command may be partial and must be discarded.\n";
 
     const Request = struct {
-        inputs: streams.Inputs = .{},
+        inputs: streams.Inputs,
         options: decoy.Options,
         order: decoy.Order,
         report: ?[]const u8,
@@ -1107,7 +1098,7 @@ pub const decoy_command = struct {
     const Answer = enum { yes, no };
 
     pub const Arguments = struct {
-        inputs: streams.Inputs = .{},
+        inputs: std.ArrayList(streams.Input) = .empty,
         rule: cli.RuleOptions = .{},
         method: ?std.meta.Tag(decoy.Method) = null,
         order: ?decoy.Order = null,
@@ -1117,7 +1108,7 @@ pub const decoy_command = struct {
         keep_initiator: bool = false,
         report: ?[]const u8 = null,
         contaminant_decoys: ?Answer = null,
-        entrapment_copies: ?u8 = null,
+        entrapment_copies: ?u16 = null,
         entrapment_tag: ?[]const u8 = null,
         overlap: ?[]const u8 = null,
         in_memory: bool = false,
@@ -1146,11 +1137,11 @@ pub const decoy_command = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         args: *cli.Args,
+        arguments: *Arguments,
         owned_rule: *?rules.OwnedRule,
         failure: *Failure,
     ) !Request {
-        var arguments: Arguments = .{};
-        try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
+        try cli.parse(GRAMMAR, allocator, args, arguments, failure);
 
         const chosen = arguments.method orelse std.meta.activeTag((decoy.Options{}).method);
         const uses_rule = chosen == .@"reverse-switch" or chosen == .@"pseudo-reverse";
@@ -1185,12 +1176,16 @@ pub const decoy_command = struct {
         if (arguments.tag) |value| options.tag = value;
         if (arguments.tagged) |value| options.tagged = value;
         if (arguments.contaminant_decoys) |value| options.contaminant_decoys = value == .yes;
-        if (arguments.entrapment_copies) |copies| {
+        if (arguments.entrapment_copies) |given| {
+            const copies = std.math.cast(u8, given) orelse {
+                failure.* = .{ .option = "--entrapment-copies", .value = cli.valueGiven(GRAMMAR.options, args.values, "--entrapment-copies") };
+                return error.InvalidEntrapmentCopies;
+            };
             options.entrapment = .{ .copies = copies, .rule = profile.?, .seed = seed };
             if (arguments.entrapment_tag) |value| options.entrapment.?.tag = value;
         }
         return .{
-            .inputs = arguments.inputs,
+            .inputs = try streams.Inputs.order(arguments.inputs.items),
             .options = options,
             .order = arguments.order orelse .interleaved,
             .report = arguments.report,
@@ -1220,9 +1215,11 @@ pub const check_command = struct {
 
         var arguments: Arguments = .{};
         defer arguments.tags.deinit(allocator);
+        defer arguments.inputs.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
+        const job_inputs = try streams.Inputs.order(arguments.inputs.items);
         if (arguments.decoy_tag != null and arguments.definition_path == null) return error.DecoyTagWithoutDefinition;
-        check.validate(&arguments.inputs, arguments.tags.items, arguments.decoy_tag, failure) catch |err| {
+        check.validate(&job_inputs, arguments.tags.items, arguments.decoy_tag, failure) catch |err| {
             if (err == error.InvalidTag) failure.option = if (failure.value != null and arguments.decoy_tag != null and failure.value.?.ptr == arguments.decoy_tag.?.ptr) "--decoy-tag" else "--tag";
             return err;
         };
@@ -1233,10 +1230,10 @@ pub const check_command = struct {
         defer if (owned_definition) |*parsed| parsed.deinit();
         const set = if (arguments.definition_path) |path| try cli.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
-        try cli.keepReadFiles(arguments.inputs.items(), &.{arguments.definition_path}, null, failure);
+        try cli.keepReadFiles(job_inputs.items(), &.{arguments.definition_path}, null, failure);
         interrupts.clean(&scratch, null);
         defer interrupts.done();
-        const request = check.Request{ .inputs = &arguments.inputs, .extra_tags = arguments.tags.items, .decoy_tag = arguments.decoy_tag, .definition = set, .scratch = &scratch };
+        const request = check.Request{ .inputs = &job_inputs, .extra_tags = arguments.tags.items, .decoy_tag = arguments.decoy_tag, .definition = set, .scratch = &scratch };
         const summary = check.run(allocator, io, request, writer, failure) catch |err| {
             switch (err) {
                 error.TooManyTags => failure.option = "--tag",
@@ -1248,7 +1245,7 @@ pub const check_command = struct {
     }
 
     pub const Arguments = struct {
-        inputs: streams.Inputs = .{},
+        inputs: std.ArrayList(streams.Input) = .empty,
         tags: std.ArrayList([]const u8) = .empty,
         decoy_tag: ?[]const u8 = null,
         definition_path: ?[]const u8 = null,
@@ -1381,11 +1378,13 @@ pub const space_command = struct {
         defer if (owned_definition) |*parsed| parsed.deinit();
         var arguments: Arguments = .{};
         defer arguments.set.deinit(allocator);
+        defer arguments.inputs.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
+        const job_inputs = try streams.Inputs.order(arguments.inputs.items);
         const made = try arguments.set.finish(allocator, io, GRAMMAR.options, args, &owned_definition, failure);
         const format = arguments.format orelse .tsv;
         if (arguments.output != null and format != .mzpithos) return error.OutputWithoutMzpithos;
-        try cli.keepReadFiles(arguments.inputs.items(), &.{ arguments.set.definition_path, arguments.set.rule.rule_file }, if (arguments.output) |path| .{ .option = "--output", .path = path } else null, failure);
+        try cli.keepReadFiles(job_inputs.items(), &.{ arguments.set.definition_path, arguments.set.rule.rule_file }, if (arguments.output) |path| .{ .option = "--output", .path = path } else null, failure);
 
         var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
@@ -1393,8 +1392,10 @@ pub const space_command = struct {
         defer if (output) |*file| file.deinit(io);
         interrupts.clean(&scratch, &output);
         defer interrupts.done();
+        var holdings: ?space.Holdings = null;
+        defer if (holdings) |*held| held.deinit(allocator);
         const job = space.Request{
-            .inputs = &arguments.inputs,
+            .inputs = &job_inputs,
             .definition = made.definition,
             .decoys = arguments.decoys,
             .identity = arguments.identity,
@@ -1403,6 +1404,7 @@ pub const space_command = struct {
                 inline else => |plain| plain,
             },
             .scratch = &scratch,
+            .holdings = &holdings,
         };
         const summary = space.run(allocator, io, job, writer, failure) catch |err| {
             if (err == error.WriteFailed and output != null) failure.path = arguments.output;
@@ -1416,7 +1418,7 @@ pub const space_command = struct {
         };
         if (summary == .file) {
             try space.writeFileLine(writer, summary.file, job.definition);
-            if (summary.file.built.holdings) |*holdings| try space.writeHoldings(writer, holdings, job.inputs);
+            if (holdings) |*held| try space.writeHoldings(writer, held, job.inputs);
         }
     }
 
@@ -1440,7 +1442,7 @@ pub const space_command = struct {
     }
 
     pub const Arguments = struct {
-        inputs: streams.Inputs = .{},
+        inputs: std.ArrayList(streams.Input) = .empty,
         set: cli.SetOptions = .{},
         decoys: ?definition.Decoys.Method = null,
         identity: ?overlap.Policy = null,

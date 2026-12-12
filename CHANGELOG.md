@@ -8,7 +8,19 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ### Added
 
+- **More input files** (`zpx decoy`, `zpx check`, `zpx space`): a job takes up to 65,535 files instead of 64, such as a metaproteome with one file an organism. `zpx space` counts the peptides of each file, and the peptides only that file holds, for any number of them.
+- **More modifications** (`--max-variable`, `^N`): a peptide may carry up to 12 variable modifications instead of 5. Searches with 5 or fewer take the same time.
 - **Stop codons counted** (`zpx check`): each input of the report has `ending_stops`, the proteins that end in a `*`, and `inside_stops`, the `*` inside a protein.
+
+### Changed
+
+- **Lifted limits**: rule files and definition files may be of any size, a rule may have any number of patterns and positions, and a tag may be of any length. `--entrapment-copies` takes up to 255, and `zpx check` up to 49 extra tags.
+- **Largest mass change**: a modification may change the mass by up to 288,230,376 Da. It was twice that.
+- **Library**:
+  - `streams.Inputs` points at the caller's list, which has to be in the order of the roles. `Inputs.order` sorts one, and takes the place of `Inputs.add`.
+  - `space.Space.holdings` takes the place of `space.Built.holdings`. `space.run` copies the counts to `Request.holdings`, and `space.FileReader.holdings` takes an allocator. `Holdings.deinit` frees them.
+  - `mods.Placement` has 16 places instead of 9.
+  - `space.FilePeptidoforms` reads faster.
 
 ### Fixed
 

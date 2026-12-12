@@ -677,7 +677,7 @@ test "[edge] - [decoy job]: a rule with no cleavage sites reverses each record w
     }
 }
 
-test "[failure] - [decoy job]: refuses entrapment copies of zero and of more than MAX_ENTRAPMENT_COPIES" {
+test "[failure] - [decoy job]: refuses entrapment copies of zero" {
     const allocator = std.testing.allocator;
     var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -687,10 +687,8 @@ test "[failure] - [decoy job]: refuses entrapment copies of zero and of more tha
     defer spill_area.deinit();
     const one = try streams.Inputs.init(&.{input});
     const trypsin = try rules.resolve("trypsin");
-    for ([_]u8{ 0, decoy.MAX_ENTRAPMENT_COPIES + 1 }) |copies| {
-        const options: decoy.Options = .{ .entrapment = .{ .copies = copies, .rule = trypsin } };
-        try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .inputs = &one, .settings = options, .scratch = &spill_area }, .{ .data = &writer }, &failure));
-    }
+    const options: decoy.Options = .{ .entrapment = .{ .copies = 0, .rule = trypsin } };
+    try std.testing.expectError(error.InvalidEntrapmentCopies, decoy.run(allocator, std.testing.io, .{ .inputs = &one, .settings = options, .scratch = &spill_area }, .{ .data = &writer }, &failure));
 }
 
 test "[failure] - [decoy job]: refuses a method and entrapment that disagree, and accepts ones that agree" {
@@ -753,11 +751,11 @@ test "[failure] - [decoy job]: a scratch parent that cannot be opened is named w
     try std.testing.expectEqual(error.FileNotFound, failure.cause.?);
 }
 
-test "[edge] - [decoy job]: entrapment names keep their copy numbers with the longest tags" {
+test "[edge] - [decoy job]: entrapment names keep their copy numbers with long tags and the most copies" {
     const allocator = std.testing.allocator;
     const options: decoy.Options = .{
-        .tag = "t" ** decoy.MAX_TAG_LEN,
-        .entrapment = .{ .copies = decoy.MAX_ENTRAPMENT_COPIES, .tag = "e" ** decoy.MAX_TAG_LEN, .rule = try rules.resolve("trypsin") },
+        .tag = "t" ** 200,
+        .entrapment = .{ .copies = decoy.MAX_ENTRAPMENT_COPIES, .tag = "e" ** 200, .rule = try rules.resolve("trypsin") },
     };
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
@@ -777,7 +775,7 @@ test "[edge] - [decoy job]: entrapment names keep their copy numbers with the lo
         }
     }.lessThan);
     for (names.items[1..], names.items[0 .. names.items.len - 1]) |name, previous| try std.testing.expect(!std.mem.eql(u8, name, previous));
-    const last = "t" ** decoy.MAX_TAG_LEN ++ "e" ** decoy.MAX_TAG_LEN ++ std.fmt.comptimePrint("{d}_", .{decoy.MAX_ENTRAPMENT_COPIES});
+    const last = "t" ** 200 ++ "e" ** 200 ++ std.fmt.comptimePrint("{d}_", .{decoy.MAX_ENTRAPMENT_COPIES});
     var found = false;
     for (names.items) |name| found = found or std.mem.startsWith(u8, name, last);
     try std.testing.expect(found);
@@ -787,7 +785,7 @@ test "[failure] - [decoy job]: rejects each unusable tag by name, and a rule wit
     var buffer: [64]u8 = undefined;
     const trypsin = try rules.resolve("trypsin");
     var path: [std.fs.max_path_bytes]u8 = undefined;
-    for ([_][]const u8{ "", "rev ", "a\tb", "x\x01", "x\x7fy", "x" ** (decoy.MAX_TAG_LEN + 1) }) |tag| {
+    for ([_][]const u8{ "", "rev ", "a\tb", "x\x01", "x\x7fy" }) |tag| {
         var failure: Failure = .{};
         try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .tag = tag }, .interleaved, &buffer, &path, &failure));
         try std.testing.expectEqualStrings(tag, failure.value.?);
@@ -795,8 +793,8 @@ test "[failure] - [decoy job]: rejects each unusable tag by name, and a rule wit
         try std.testing.expectError(error.InvalidTag, runFailing(">P1\nAK\n", .target, .{ .entrapment = .{ .copies = 1, .rule = trypsin, .tag = tag } }, .interleaved, &buffer, &path, &failure));
         try std.testing.expectEqualStrings(tag, failure.value.?);
     }
-    var wide: [128]u8 = undefined;
-    _ = try runJob(">P1\nAK\n", .{ .tag = "t" ** decoy.MAX_TAG_LEN }, .@"decoys-only", &wide);
+    var wide: [512]u8 = undefined;
+    _ = try runJob(">P1\nAK\n", .{ .tag = "t" ** 200 }, .@"decoys-only", &wide);
     try std.testing.expectError(error.RuleWithoutCleavageSide, runJob(">P1\nAK\n", .{ .method = .{ .@"pseudo-reverse" = try rules.resolve("formic-acid") } }, .interleaved, &buffer));
 }
 
@@ -1053,7 +1051,7 @@ test "[cli] - [decoy]: a refused request leaves the report path as it was" {
     const refusals = [_][]const []const u8{
         &.{ "--tag", "a b" },
         &.{ "--method", "reverse-switch", "--digest", "formic-acid" },
-        &.{ "--digest", "trypsin", "--entrapment-copies", "17" },
+        &.{ "--digest", "trypsin", "--entrapment-copies", "256" },
         &.{ "--digest", "trypsin", "--entrapment-copies", "1", "--entrapment-tag", "e e" },
     };
     for (refusals) |refusal| {
@@ -1167,7 +1165,9 @@ test "[unit] - [decoy]: the command's defaults are the library's" {
     defer if (owned) |*rule| rule.deinit();
     var failure: Failure = .{};
     var plain_args = cli.Args.init(&.{"tests/data/decoy.fa"});
-    const plain = (try decoy_command.parse(std.testing.allocator, std.testing.io, &plain_args, &owned, &failure)).options;
+    var arguments: decoy_command.Arguments = .{};
+    defer arguments.inputs.deinit(std.testing.allocator);
+    const plain = (try decoy_command.parse(std.testing.allocator, std.testing.io, &plain_args, &arguments, &owned, &failure)).options;
     const defaults = decoy.Options{};
     try std.testing.expectEqual(std.meta.activeTag(defaults.method), std.meta.activeTag(plain.method));
     try std.testing.expectEqual(defaults.method.keepsInitiator(), plain.method.keepsInitiator());
@@ -1176,7 +1176,7 @@ test "[unit] - [decoy]: the command's defaults are the library's" {
     try std.testing.expectEqual(defaults.contaminant_decoys, plain.contaminant_decoys);
     try std.testing.expectEqual(null, plain.entrapment);
     var entrapment_args = cli.Args.init(&.{ "tests/data/decoy.fa", "--entrapment-copies", "1", "--digest", "trypsin" });
-    const entrapment = (try decoy_command.parse(std.testing.allocator, std.testing.io, &entrapment_args, &owned, &failure)).options.entrapment.?;
+    const entrapment = (try decoy_command.parse(std.testing.allocator, std.testing.io, &entrapment_args, &arguments, &owned, &failure)).options.entrapment.?;
     const library = decoy.Entrapment{ .copies = 1, .rule = entrapment.rule };
     try std.testing.expectEqualStrings(library.tag, entrapment.tag);
     try std.testing.expectEqual(library.seed, entrapment.seed);
@@ -1185,7 +1185,7 @@ test "[unit] - [decoy]: the command's defaults are the library's" {
 test "[cli] - [decoy]: reports usage errors and tagged input with its record" {
     const usage_cases = [_]struct { args: []const []const u8, message: []const u8 }{
         .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--method", "pseudo-reverse" }, .message = "zpx: usage error: --method pseudo-reverse needs a rule [usage.missing-rule]\n" },
-        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--tag", "rev " }, .message = "zpx: --tag \"rev \": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]\n" },
+        .{ .args = &.{ "decoy", "tests/data/decoy.fa", "--tag", "rev " }, .message = "zpx: --tag \"rev \": settings error: a tag is not empty and holds no space or control byte [settings.tag]\n" },
     };
     for (usage_cases) |case| {
         try command.expectUsageRefusal(case.args, case.message);
@@ -1226,7 +1226,7 @@ test "[failure] - [decoy command]: rejects requests that do not fit the method" 
         .{ .args = &.{ FIXTURE_PATH, "--contaminant-decoys", "no", "--contaminant-decoys", "yes" }, .err = error.RepeatedOption },
         .{ .args = &.{ FIXTURE_PATH, "--contaminants" }, .err = error.MissingOptionValue },
         .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "0" }, .err = error.InvalidEntrapmentCopies },
-        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "17" }, .err = error.InvalidEntrapmentCopies },
+        .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "256" }, .err = error.InvalidEntrapmentCopies },
         .{ .args = &.{ FIXTURE_PATH, "--digest", "trypsin", "--entrapment-copies", "0_2" }, .err = error.InvalidValue },
         .{ .args = &.{ FIXTURE_PATH, "--entrapment-copies", "1" }, .err = error.EntrapmentWithoutRule },
         .{ .args = &.{ FIXTURE_PATH, "--entrapment-tag", "e_" }, .err = error.EntrapmentTagWithoutCopies },

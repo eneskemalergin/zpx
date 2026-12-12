@@ -439,7 +439,7 @@ pub const Options = struct {
     }
 };
 
-pub const MAX_ENTRAPMENT_COPIES: u8 = 16;
+pub const MAX_ENTRAPMENT_COPIES: u8 = std.math.maxInt(u8);
 pub const ENTRAPMENT_FILTER_BYTES = Entrapper.BLOOM_MAX_BITS / 8;
 
 pub const RoleCounts = struct {
@@ -542,6 +542,7 @@ const Entrapper = struct {
     retried_reader: ?spill.Reader = null,
     read_buffer: []u8 = &.{},
     next_retried: ?[POSITION_LEN + 1 + 8]u8 = null,
+    name: std.ArrayList(u8) = .empty,
     stage: enum { target_side, targets, writing } = .target_side,
     boundaries: std.ArrayList(usize) = .empty,
     positions: std.ArrayList(u32) = .empty,
@@ -612,6 +613,7 @@ const Entrapper = struct {
         self.allocator.free(self.fives);
         self.allocator.free(self.bloom);
         self.allocator.free(self.read_buffer);
+        self.name.deinit(self.allocator);
         self.boundaries.deinit(self.allocator);
         self.positions.deinit(self.allocator);
         self.out.deinit(self.allocator);
@@ -926,10 +928,8 @@ fn targetSideBytes(io: std.Io, list: *const streams.Inputs, spooled: ?*const str
     return total;
 }
 
-pub const MAX_TAG_LEN = 64;
-
 pub fn checkTag(tag: []const u8) error{InvalidTag}!void {
-    if (tag.len == 0 or tag.len > MAX_TAG_LEN) return error.InvalidTag;
+    if (tag.len == 0) return error.InvalidTag;
     for (tag) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidTag;
     }
@@ -1087,7 +1087,7 @@ pub const SettingsError = error{ InvalidEntrapmentCopies, InvalidTag, Conflictin
 
 pub fn validate(settings: Options, job_inputs: *const streams.Inputs, failure: *Failure) SettingsError!void {
     if (settings.entrapment) |entrapment| {
-        if (entrapment.copies == 0 or entrapment.copies > MAX_ENTRAPMENT_COPIES) return error.InvalidEntrapmentCopies;
+        if (entrapment.copies == 0) return error.InvalidEntrapmentCopies;
         try requireTag(entrapment.tag, failure);
         const same_rule = if (settings.method.rule()) |profile| sameProfile(profile, entrapment.rule) else true;
         const same_seed = if (settings.method.seed()) |method_seed| method_seed == entrapment.seed else true;
@@ -1188,18 +1188,24 @@ fn sameProfile(a: rules.Profile, b: rules.Profile) bool {
     return std.mem.eql(u8, a.canonical_id, b.canonical_id) and std.meta.eql(a.rule, b.rule);
 }
 
+const ReportInputs = struct {
+    list: []const streams.Input,
+
+    pub fn jsonStringify(self: ReportInputs, jw: anytype) !void {
+        try jw.beginArray();
+        for (self.list) |input| try jw.write(.{ .path = ReportText{ .bytes = input.path }, .role = input.role });
+        try jw.endArray();
+    }
+};
+
 fn writeReport(writer: *std.Io.Writer, request: Request, summary: Summary) std.Io.Writer.Error!void {
     const options = request.settings;
     const counts = summary.counts;
-    const job_inputs = request.inputs.items();
-    const ReportInput = struct { path: ReportText, role: []const u8 };
-    var listed: [streams.MAX_INPUTS]ReportInput = undefined;
-    for (job_inputs, 0..) |input, index| listed[index] = .{ .path = .{ .bytes = input.path }, .role = @tagName(input.role) };
     try std.json.Stringify.value(.{
         .schema = "zpx.decoy-report.v4",
         .definition = request.overlap,
         .settings = .{
-            .inputs = listed[0..job_inputs.len],
+            .inputs = ReportInputs{ .list = request.inputs.items() },
             .method = @tagName(options.method),
             .rule = if (options.rule()) |profile| profile.canonical_id else null,
             .seed = options.seed(),
@@ -1233,8 +1239,10 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Recor
     const counts = output.counts;
     const counting = pass != .targets;
     for (1..@as(usize, settings.copies) + 1) |copy| {
-        var name_buffer: [3 * MAX_TAG_LEN + 8]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buffer, "{s}{d}_", .{ settings.tag, copy }) catch unreachable;
+        entrapper.name.clearRetainingCapacity();
+        try entrapper.name.print(entrapper.allocator, "{s}{s}{d}_", .{ options.tag, settings.tag, copy });
+        const decoy_name = entrapper.name.items;
+        const name = decoy_name[options.tag.len..];
         const sequence = try entrapper.make(record, @intCast(copy));
         const entrapment = fasta.Record{
             .input = record.input,
@@ -1247,7 +1255,6 @@ fn writeEntrapment(decoyer: *Decoyer, entrapper: *Entrapper, record: fasta.Recor
         if (counting) {
             try counts.add(.entrapment, .generated, sequence.len);
             try output.analyze(.entrapment, name, record.identifier, sequence);
-            const decoy_name = std.fmt.bufPrint(name_buffer[name.len..], "{s}{s}", .{ options.tag, name }) catch unreachable;
             const decoy = try decoyer.apply(entrapment);
             try fasta.writeRecord(output.writer, &.{ decoy_name, record.identifier }, record.description, decoy);
             try output.analyze(.decoy, decoy_name, record.identifier, decoy);

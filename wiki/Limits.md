@@ -1,12 +1,12 @@
 # Limits
 
-The hard bounds on what zpx accepts. Passing one is an error, and a setting outside its range is refused, never clamped. Malformed input is the one place `check` differs: it logs each problem and reads on ([Checking a database](Checking-a-Database#malformed-records)). Two lists in the `check` report are capped, and say so only in their counts: the first 100 problems, and the first 20 examples of each kind of duplicate.
+What zpx cannot hold. Each bound comes from the size of a number that stores the value, or from the space file, and the lists below say which. Passing one is an error, and a setting outside its range is refused, never clamped. Malformed input is the one place `check` differs: it logs each problem and reads on ([Checking a database](Checking-a-Database#malformed-records)). Two lists in the `check` report are capped, and say so only in their counts: the first 100 problems, and the first 20 examples of each kind of duplicate.
 
 ## Inputs
 
 | What                                   | Limit                       |
 | -------------------------------------- | --------------------------- |
-| Input files in one job, all roles      | 64                          |
+| Input files in one job, all roles      | 65,535                      |
 | Inputs read from standard input (`-`)  | 1                           |
 | Records in one input                   | 2^32 - 1                    |
 | Residues in one protein                | 2^32 - 1                    |
@@ -19,8 +19,8 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Counts in a count line                 | 2^64 - 1                    |
 | Sequence alphabet                      | letters A to Z, either case |
 | Peptide length in `space`, or modified | 65,534 residues             |
-| Rule file, definition file             | 1 MiB                       |
 
+- A record names its input in 16 bits, so a job takes 65,535 inputs. `zpx space` counts the peptides of each of them ([Search space](Search-Space#what-each-input-holds)).
 - A record past the 2^32 - 1 of one input stops the job with `limit.records`.
 - `space` and peptidoforms leave out a peptide longer than 65,534 residues, as if `--length` ended there when its maximum is open; a `--length` maximum above 65,534 is refused as [`settings.length`](Errors-and-Exit-Codes#settingslength). Plain `digest`, `check`, and `decoy` have no such limit.
 - A `space` job counts the records it keeps: those `--ambiguity reject` leaves out do not count.
@@ -37,15 +37,14 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 
 | Setting                               | Range                          |
 | ------------------------------------- | ------------------------------ |
-| `--max-variable`                      | 0 to 5                         |
-| a variable modification's cap, `^N`   | 1 to 5                         |
+| `--max-variable`                      | 0 to 12                        |
+| a variable modification's cap, `^N`   | 1 to 12                        |
 | variable modifications declared       | 32                             |
 | fixed modifications                   | one per residue or terminus    |
 | positions in one declaration          | 114, each once                 |
 | a mass in daltons                     | up to 9,223,372,036.854775807  |
-| `--entrapment-copies`                 | 1 to 16                        |
-| `--tag` in `check`, extra prefixes    | up to 16                       |
-| `--tag`, `--entrapment-tag`, length   | 1 to 64 bytes                  |
+| `--entrapment-copies`                 | 1 to 255                       |
+| `--tag` in `check`, extra prefixes    | up to 49                       |
 | `--seed`, `--missed`                  | 0 to 2^64 - 1                  |
 | `--length MIN:MAX`                    | MIN at least 1, MAX 2^64 - 1   |
 | `--tolerance` in `mods --mass`        | daltons, default 0.01          |
@@ -54,11 +53,14 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 | Duplicate examples listed by `check`  | 20 of each kind, sorted        |
 | Entrapment draws for one piece        | 20                             |
 
-- The declarations of one job share 4 KiB of text.
+- A peptidoform keeps its modifications with it, in 16 places of fixed size: 12 for variable ones, and 4 for fixed ones at the ends of the peptide. More places would slow every search. The number of forms grows faster than the places: a peptide with 20 serines and up to 12 phosphates has 910,596.
+- A modification is one bit of a 32-bit word, so 32 variable ones can be declared. The declarations of one job share 4 KiB of text.
+- A mass change lies within 288,230,376 Da of zero, so the 16 of one peptidoform cannot overflow its mass.
+- A copy number of `--entrapment-copies` is 8 bits.
 - An entrapment piece still equal to a target-side piece after 20 draws keeps the target's residues; the report counts it as `pieces_kept` ([Decoys](Decoys#entrapment)).
-- A `--tag` that repeats a tag `check` already holds adds nothing, so it is accepted even when 16 extra prefixes are held. A 17th distinct extra prefix is refused.
+- `check` keeps one bit of a 64-bit word for each tag it looks for, 15 of them its own, which leaves 49. A `--tag` that repeats one adds nothing and is always accepted.
 - A tag may not hold a space, a tab, or a control byte.
-- A rule file holds at most 64 accepted alternatives, 128 patterns in all, and 8 positions on each side of a pattern. Its name is 1 to 128 bytes with no ASCII whitespace or control byte, and may not be a catalog profile's name or `custom`.
+- A rule file's name has no ASCII whitespace or control byte, and may not be a catalog profile's name or `custom`. Rule and definition files may be of any size, and a rule may have any number of patterns and positions.
 
 ## Formats
 

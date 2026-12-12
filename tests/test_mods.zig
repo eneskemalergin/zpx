@@ -403,7 +403,7 @@ test "[failure] - [definition file]: a definition file names the field of each i
         .{ .document = prefix ++ "\"fixed\":[\"[-200]@M\"]}", .field = "fixed[0]", .message = "leaves a residue weighing zero or less" },
         .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"]}", .field = "max_variable", .message = "required with variable modifications" },
         .{ .document = prefix ++ "\"max_variable\":1}", .field = "max_variable", .message = "requires variable modifications" },
-        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"],\"max_variable\":6}", .field = "max_variable", .message = "expected 0 to 5" },
+        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\"],\"max_variable\":13}", .field = "max_variable", .message = "expected 0 to 12" },
         .{ .document = prefix ++ "\"fixed\":[\"[Oxidation]@M^1\"]}", .field = "fixed[0]", .message = "a fixed modification takes no cap" },
         .{ .document = prefix ++ "\"variable\":[\"[Phospho]@G\"],\"max_variable\":1,\"strict_sites\":true}", .field = "variable[0]", .message = "a modification is declared outside its Unimod sites" },
         .{ .document = prefix ++ "\"strict_sites\":1}", .field = "strict_sites", .message = "expected true or false" },
@@ -650,7 +650,7 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
         var plan = mods.Plan{};
         try std.testing.expectError(error.RepeatedPosition, plan.add(.variable, text));
     }
-    for ([_][]const u8{ "[Oxidation]@M^0", "[Oxidation]@M^6", "[Oxidation]@M^255" }) |text| {
+    for ([_][]const u8{ "[Oxidation]@M^0", "[Oxidation]@M^13", "[Oxidation]@M^255" }) |text| {
         var plan = mods.Plan{};
         try std.testing.expectError(error.InvalidCap, plan.add(.variable, text));
     }
@@ -658,7 +658,7 @@ test "[unit] - [declarations]: ProForma 2.1 global-modification forms, and failu
         var plan = mods.Plan{};
         try std.testing.expectError(error.InvalidDelta, plan.add(.variable, text));
     }
-    for ([_][]const u8{ "[+576460753]@M", "[-9999999999]@M", "[+99999999999999999999.5]@M" }) |text| {
+    for ([_][]const u8{ "[+288230377]@M", "[-9999999999]@M", "[+99999999999999999999.5]@M" }) |text| {
         var plan = mods.Plan{};
         try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, text));
     }
@@ -735,8 +735,8 @@ test "[edge] - [unimod]: a tolerance past 2^63 - 1 nDa searches as that toleranc
     }
 }
 
-test "[edge] - [plans]: a modification's delta is refused past a sixteenth of the delta range, so no placement's sum overflows" {
-    const largest = (std.math.maxInt(mass.Delta) / 16) / mass.PER_DALTON;
+test "[edge] - [plans]: a modification's delta is refused past a 32nd of the delta range, so no placement's sum overflows" {
+    const largest = (std.math.maxInt(mass.Delta) / 32) / mass.PER_DALTON;
     var plan = mods.Plan{};
     var text: [64]u8 = undefined;
     try plan.add(.variable, try std.fmt.bufPrint(&text, "[+{d}]@M", .{largest}));
@@ -746,9 +746,9 @@ test "[edge] - [plans]: a modification's delta is refused past a sixteenth of th
     var formula: [64]u8 = undefined;
     try std.testing.expectError(error.DeltaTooLarge, plan.add(.variable, try std.fmt.bufPrint(&formula, "[Formula:C{d}]@S", .{largest / 12 + 1})));
     var nanodalton = mods.Plan{};
-    try nanodalton.add(.variable, "[+576460752.303423487]@M");
+    try nanodalton.add(.variable, "[+288230376.151711743]@M");
     var past = mods.Plan{};
-    try std.testing.expectError(error.DeltaTooLarge, past.add(.variable, "[+576460752.303423488]@M"));
+    try std.testing.expectError(error.DeltaTooLarge, past.add(.variable, "[+288230376.151711744]@M"));
 }
 
 test "[failure] - [counting]: the prefix-sum counter is made only for plans it counts exactly" {
@@ -912,7 +912,7 @@ test "[edge] - [plans]: a variable limit caps the plan only while a declared cap
     var plan = mods.Plan{};
     try plan.add(.variable, "[Oxidation]@C,M");
     try plan.add(.variable, "[Acetyl]@Protein-N-term^1");
-    try std.testing.expectError(error.InvalidVariableLimit, plan.finish(6, false));
+    try std.testing.expectError(error.InvalidVariableLimit, plan.finish(13, false));
     try plan.finish(1, false);
     try std.testing.expect(!plan.capped);
     var wider = mods.Plan{};

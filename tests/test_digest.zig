@@ -567,7 +567,7 @@ test "[failure] - [definition]: the validator names the field of every refused s
         .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .variable, .text = "[NoSuchName]@K" }}, .max_variable = 1 }, .err = error.UnknownModification, .key = "variable", .declaration = "[NoSuchName]@K" },
         .{ .fields = .{ .rule = trypsin, .modifications = &oxidation }, .err = error.VariableWithoutLimit, .key = "max_variable" },
         .{ .fields = .{ .rule = trypsin, .max_variable = 1 }, .err = error.LimitWithoutVariable, .key = "max_variable" },
-        .{ .fields = .{ .rule = trypsin, .modifications = &oxidation, .max_variable = 6 }, .err = error.InvalidVariableLimit, .key = "max_variable" },
+        .{ .fields = .{ .rule = trypsin, .modifications = &oxidation, .max_variable = 13 }, .err = error.InvalidVariableLimit, .key = "max_variable" },
         .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[-60]@G" }} }, .err = error.ResidueWithoutMass, .key = "fixed", .declaration = "[-60]@G" },
         .{ .fields = .{ .rule = trypsin, .modifications = &.{.{ .kind = .fixed, .text = "[Carbamidomethyl]@W" }}, .strict_sites = true }, .err = error.OutsideUnimodSites, .key = "strict_sites", .declaration = "[Carbamidomethyl]@W" },
         .{ .fields = .{ .rule = try rules.resolve("formic-acid"), .decoys = .{} }, .err = error.RuleWithoutCleavageSide, .parent = "decoys", .key = "method" },
@@ -1063,7 +1063,7 @@ test "[failure] - [digest job]: a missing input fails as InputOpenFailed, and a 
 }
 
 test "[failure] - [digest job]: a protein whose mass sum overflows names its record only under a mass window" {
-    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+500000000]@W" }};
+    const heavy = [_]definition.Declaration{.{ .kind = .fixed, .text = "[+280000000]@W" }};
     const set = try definition.init(.{ .rule = try rules.resolve("trypsin"), .modifications = &heavy, .mass = .{ .min = mass.PER_DALTON } }, null);
     var buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -1076,7 +1076,7 @@ test "[failure] - [digest job]: a protein whose mass sum overflows names its rec
     var counted: [128]u8 = undefined;
     var counted_writer = std.Io.Writer.fixed(&counted);
     _ = try digest.run(std.testing.allocator, std.testing.io, .{ .input = "tests/data/mass-overflow.fa", .definition = &unweighed, .format = .count }, &counted_writer, &failure);
-    try std.testing.expectEqualStrings("records=2\tresidues=48\tsites=0\toccurrences=2\n", counted_writer.buffered());
+    try std.testing.expectEqualStrings("records=2\tresidues=88\tsites=0\toccurrences=2\n", counted_writer.buffered());
 }
 
 test "[integration] - [digest]: propagates a read failure after a complete record" {
@@ -2013,12 +2013,11 @@ test "[cli] - [digest]: counts a custom --cut-after rule, and refuses a lowercas
     try std.testing.expectEqual(cli.Status.usage, invalid_result.exit_code);
     try std.testing.expectEqualStrings("zpx: --cut-after k: settings error: 'k' is no residue; residues are A to Z [settings.residues]\n", invalid_result.stderr);
 }
-test "[edge] - [definition file]: accepts a document up to the byte limit and refuses one byte more" {
+test "[edge] - [definition file]: accepts a document of any size" {
     const document =
         \\{"schema":"zpx.definition.v3","rule":"trypsin"}
     ;
-    const limit = definition.MAX_BYTES;
-    const bytes = try std.testing.allocator.alloc(u8, limit + 1);
+    const bytes = try std.testing.allocator.alloc(u8, 3 << 20);
     defer std.testing.allocator.free(bytes);
     @memset(bytes, ' ');
     @memcpy(bytes[0..document.len], document);
@@ -2034,22 +2033,14 @@ test "[edge] - [definition file]: accepts a document up to the byte limit and re
     const definition_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "definition.json" });
     defer std.testing.allocator.free(definition_path);
 
-    for ([_]usize{ limit, limit + 1 }) |length| {
+    for ([_]usize{ document.len, bytes.len }) |length| {
         try directory.dir.writeFile(std.testing.io, .{ .sub_path = "definition.json", .data = bytes[0..length] });
         var stdout_buffer: [128]u8 = undefined;
         var stderr_buffer: [256]u8 = undefined;
         const result = try command.run(&.{ "digest", input_path, "--definition", definition_path, "--format", "count" }, &stdout_buffer, &stderr_buffer);
-        if (length > limit) {
-            try std.testing.expectEqual(cli.Status.failure, result.exit_code);
-            try std.testing.expectEqualStrings("", result.stdout);
-            var expected_buffer: [512]u8 = undefined;
-            const expected = try std.fmt.bufPrint(&expected_buffer, "zpx: {s}: limit error: a definition file holds at most 1 MiB [limit.file-size]\n", .{definition_path});
-            try std.testing.expectEqualStrings(expected, result.stderr);
-        } else {
-            try std.testing.expectEqual(cli.Status.success, result.exit_code);
-            try std.testing.expectEqualStrings("records=1\tresidues=2\tsites=0\toccurrences=1\n", result.stdout);
-            try std.testing.expectEqualStrings("", result.stderr);
-        }
+        try std.testing.expectEqual(cli.Status.success, result.exit_code);
+        try std.testing.expectEqualStrings("records=1\tresidues=2\tsites=0\toccurrences=1\n", result.stdout);
+        try std.testing.expectEqualStrings("", result.stderr);
     }
 }
 test "[failure] - [mass window]: rejects malformed mass and modification options" {
@@ -2060,7 +2051,7 @@ test "[failure] - [mass window]: rejects malformed mass and modification options
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "1" }, .err = error.ModificationsNeedForms },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--format", "forms" }, .err = error.VariableWithoutLimit },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--max-variable", "1", "--format", "forms" }, .err = error.LimitWithoutVariable },
-        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "6", "--format", "forms" }, .err = error.InvalidVariableLimit },
+        .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M", "--max-variable", "13", "--format", "forms" }, .err = error.InvalidVariableLimit },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidised]@M", "--max-variable", "1", "--format", "forms" }, .err = error.UnknownModification },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--fixed", "[-60]@G", "--format", "forms" }, .err = error.ResidueWithoutMass },
         .{ .args = &.{ "tests/data/digest.fa", "--digest", "trypsin", "--mass", "5:1" }, .err = error.InvertedMass },

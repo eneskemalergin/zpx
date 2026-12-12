@@ -59,8 +59,8 @@ const Checked = struct {
 fn checkRecords(allocator: std.mem.Allocator, directory: std.Io.Dir, set: *const definition.Definition, records: []const Record) !Checked {
     const io = std.testing.io;
     var paths: [4][std.fs.max_path_bytes]u8 = undefined;
-    var job_inputs: streams.Inputs = .{};
-    for (std.enums.values(fasta.Role), &paths) |role, *path| {
+    var listed: [4]streams.Input = undefined;
+    for (std.enums.values(fasta.Role), &paths, &listed) |role, *path, *input| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(allocator);
         for (records) |record| {
@@ -68,8 +68,9 @@ fn checkRecords(allocator: std.mem.Allocator, directory: std.Io.Dir, set: *const
         }
         try directory.writeFile(io, .{ .sub_path = @tagName(role), .data = text.items });
         const len = try directory.realPathFile(io, @tagName(role), path);
-        try job_inputs.add(.{ .path = path[0..len], .role = role });
+        input.* = .{ .path = path[0..len], .role = role };
     }
+    const job_inputs = try streams.Inputs.init(&listed);
     var scratch = spill.Scratch.init(allocator, io, .memory);
     defer scratch.deinit();
     var report: std.Io.Writer.Allocating = .init(allocator);
@@ -356,11 +357,12 @@ test "[unit] - [check]: notes each input that starts with a byte-order mark, and
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     var paths: [2][std.fs.max_path_bytes]u8 = undefined;
-    var job_inputs: streams.Inputs = .{};
-    for ([_][]const u8{ "\xEF\xBB\xBF>a\nACDK\n", ">b\nRR\n" }, [_][]const u8{ "marked.fa", "plain.fa" }, &paths) |text, name, *path| {
+    var given: [2]streams.Input = undefined;
+    for ([_][]const u8{ "\xEF\xBB\xBF>a\nACDK\n", ">b\nRR\n" }, [_][]const u8{ "marked.fa", "plain.fa" }, &paths, &given) |text, name, *path, *input| {
         try directory.dir.writeFile(io, .{ .sub_path = name, .data = text });
-        try job_inputs.add(.{ .path = path[0..try directory.dir.realPathFile(io, name, path)], .role = .target });
+        input.* = .{ .path = path[0..try directory.dir.realPathFile(io, name, path)], .role = .target };
     }
+    const job_inputs = try streams.Inputs.init(&given);
     var scratch = spill.Scratch.init(allocator, io, .memory);
     defer scratch.deinit();
     var report: std.Io.Writer.Allocating = .init(allocator);
@@ -429,19 +431,19 @@ test "[failure] - [check]: a scratch parent that cannot be opened is named with 
     try std.testing.expectEqual(error.FileNotFound, failure.cause.?);
 }
 
-test "[edge] - [check]: a repeated extra tag is accepted at the cap, and a 17th distinct tag is refused" {
+test "[edge] - [check]: a repeated extra tag is accepted at the cap, and one more distinct tag is refused" {
     const allocator = std.testing.allocator;
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
-    var names: [17][4]u8 = undefined;
-    var tags: [17][]const u8 = undefined;
+    var names: [check.MAX_EXTRA_TAGS + 1][4]u8 = undefined;
+    var tags: [names.len][]const u8 = undefined;
     for (&names, &tags, 0..) |*name, *tag, index| tag.* = std.fmt.bufPrint(name, "t{d}_", .{index}) catch unreachable;
     const one = try streams.Inputs.init(&.{.{ .path = "tests/data/decoy.fa", .role = .target }});
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var failure: Failure = .{};
 
     var at_cap = tags;
-    at_cap[16] = tags[5];
+    at_cap[names.len - 1] = tags[5];
     _ = try check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &at_cap, .scratch = &spill_area }, &discard.writer, &failure);
     try std.testing.expectError(error.TooManyTags, check.run(allocator, std.testing.io, .{ .inputs = &one, .extra_tags = &tags, .scratch = &spill_area }, &discard.writer, &failure));
 }

@@ -76,7 +76,7 @@ A definition is one JSON object.
 | `ambiguity`     | `"skip"` or `"reject"`                           | `"skip"`     |
 | `fixed`         | an array of modifications                        | none         |
 | `variable`      | an array of modifications                        | none         |
-| `max_variable`  | 0 to 5; required with `variable`                 | no default   |
+| `max_variable`  | 0 to 12; required with `variable`                | no default   |
 | `strict_sites`  | `true` or `false`                                | `false`      |
 | `decoys`        | `{"method": ..., "collisions": "flag"}`          | not stated   |
 | `identity`      | `"exact"` or `"il"`                              | not stated   |
@@ -87,7 +87,7 @@ A definition is one JSON object.
 - `ambiguity` sets what happens to a peptide that holds B, J, X, or Z, which has no mass. A peptide needs a mass when the output writes one: `forms` always does, `count` does when the file declares a variable modification or a fixed one that is not on residues, such as `[Acetyl]@N-term`, and `tsv` and `fasta` do when the file sets `mass`. `skip` leaves out the peptides that need a mass and keeps the others. `reject` leaves out every record that holds one of those letters, whether or not a mass is needed. A record is one FASTA entry. [Digestion](Digestion#ambiguity-codes) has the codes.
 - `initiator_met` also starts a peptide after the first residue of a protein, when that residue is M: `MSGK` also gives `SGK`. An M elsewhere in a protein has no effect. Under `trypsin`, that bond is not a cleavage site, and the peptide it starts counts no missed cleavage. A rule that cuts after M already cuts that bond, so the flag adds nothing there.
 - `strict_sites` refuses a Unimod modification on a residue or terminus that Unimod does not list for it, such as `[Acetyl]@W`. [Modifications and masses](Modifications-and-Masses) explains the sites.
-- `fixed` puts each modification on every position it matches. `variable` makes it optional at each position, and each choice is a separate [peptidoform](Modifications-and-Masses). `max_variable` is the most variable modifications one peptidoform carries, from 0 to 5.
+- `fixed` puts each modification on every position it matches. `variable` makes it optional at each position, and each choice is a separate [peptidoform](Modifications-and-Masses). `max_variable` is the most variable modifications one peptidoform carries, from 0 to 12.
 - Modifications are written as on the command line. A variable one can end in `^N`, a cap: `"[Phospho]@S,T,Y^2"` allows at most two phosphates in one peptidoform ([Modifications and masses](Modifications-and-Masses)).
 - An omitted field takes the default of its command-line option, so the same settings given as options and in a file write the same table line ([below](#the-tables-record-their-definition)). Each field is the option of the same meaning: `specificity`, `missed`, `length`, `initiator_met`, `ambiguity`, `mass`, `fixed`, `variable`, `max_variable`, and `strict_sites` take `--specificity`, `--missed`, `--length MIN:MAX`, `--initiator-met`, `--ambiguity`, `--mass MIN:MAX`, `--fixed`, `--variable`, `--max-variable`, and `--strict-sites`; `rule` takes `--digest`, `--cut-after` with `--restrict`, `--cut-before` with `--restrict`, or `--rule-file`.
 - `decoys` and `identity` belong to the [search space](Search-Space). `decoys.method` is `"enzyme-reverse"`, `"both-ends-reverse"`, or `"none"`, and an empty object `{}` takes both defaults. `collisions` takes only `"flag"`: a decoy whose residues equal a target's is kept and flagged. `identity` `"il"` reads I as L when a decoy is compared with the targets, and `"exact"` compares residues as written ([Decoys and collisions](Search-Space#decoys-and-collisions)).
@@ -168,14 +168,6 @@ Every command checks the whole file, also the fields it does not use, so a file 
 ```console
 $ zpx digest example.fasta --definition unused.json --format count
 zpx: unused.json:4:15: settings error: "decoys.method": expected enzyme-reverse, both-ends-reverse, or none [settings.definition-file]
-```
-
-A file may be up to 1 MiB, which is 1,048,576 bytes. A larger file is refused:
-
-```console
-$ { printf '{"schema":"zpx.definition.v3","rule":"trypsin"}'; head -c 1048576 /dev/zero | tr '\0' ' '; } > big.json
-$ zpx digest example.fasta --definition big.json --format count
-zpx: big.json: limit error: a definition file holds at most 1 MiB [limit.file-size]
 ```
 
 With `--definition`, `digest` accepts only `--format` beside it. The settings belong to the file:

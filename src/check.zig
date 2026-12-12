@@ -26,12 +26,8 @@ const ReportText = @import("failure.zig").ReportText;
 
 const Tag = decoy.Tag;
 
-pub const MAX_EXTRA_TAGS = 16;
-const MAX_TAGS = COMMON_TAGS.len + MAX_EXTRA_TAGS;
-
-comptime {
-    std.debug.assert(MAX_TAGS <= 64);
-}
+const MAX_TAGS = @bitSizeOf(u64);
+pub const MAX_EXTRA_TAGS = MAX_TAGS - COMMON_TAGS.len;
 
 pub const RARE_LETTERS = "BJOUXZ";
 
@@ -379,7 +375,8 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
     defer copies.deinit();
     const buffer = try allocator.alloc(u8, streams.READ_BYTES);
     defer allocator.free(buffer);
-    var counts: [streams.MAX_INPUTS]InputCounts = undefined;
+    const counts = try allocator.alloc(InputCounts, job_inputs.items().len);
+    defer allocator.free(counts);
     for (job_inputs.items(), 0..) |input, index| {
         counts[index] = .{ .path = input.path, .role = input.role };
         var source: Source = .{};
@@ -398,7 +395,7 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
         try checker.hashed.collect(&candidates);
         try confirmCandidates(allocator, io, job_inputs, &checker, &candidates, &copies, buffer, failure);
     }
-    var report = try checker.finish(counts[0..job_inputs.len]);
+    var report = try checker.finish(counts);
     defer report.deinit(allocator);
     try writeReport(writer, &report);
     return checker.summary;
@@ -531,8 +528,7 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     try directory.dir.writeFile(std.testing.io, .{ .sub_path = "db.fa", .data = ">a\nMKRA\n>b\nMKRA\n>c\nGGGG\n" });
     const path = try directory.dir.realPathFileAlloc(std.testing.io, "db.fa", allocator);
     defer allocator.free(path);
-    var job_inputs: streams.Inputs = .{};
-    try job_inputs.add(.{ .path = path, .role = .target });
+    const job_inputs = try streams.Inputs.init(&.{.{ .path = path, .role = .target }});
 
     var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
     defer spill_area.deinit();
@@ -550,7 +546,8 @@ test "[failure] - [check]: an input changed between the two reads fails the chec
     defer candidates.deinit();
     try checker.hashed.collect(&candidates);
     var read_buffer: [streams.READ_BYTES]u8 = undefined;
-    const no_copies: streams.Spools = .{};
+    var no_copies = try streams.Spools.init(allocator, 1);
+    defer no_copies.deinit();
     try std.testing.expectError(error.InputChangedDuringCheck, confirmCandidates(allocator, std.testing.io, &job_inputs, &checker, &candidates, &no_copies, &read_buffer, &failure));
 }
 
@@ -580,11 +577,10 @@ test "[property] - [check]: standard input's copy reads twice like a path, count
             try names.append(scratch_memory, name);
             try sequences.append(scratch_memory, sequence);
         }
-        var job_inputs: streams.Inputs = .{};
-        try job_inputs.add(.{ .path = "-", .role = .target });
+        const job_inputs = try streams.Inputs.init(&.{.{ .path = "-", .role = .target }});
         var spill_area = spill.Scratch.init(allocator, std.testing.io, .memory);
         defer spill_area.deinit();
-        var copies: streams.Spools = .{};
+        var copies = try streams.Spools.init(allocator, 1);
         defer copies.deinit();
         copies.logs[0] = try spill.Log.init(allocator, &spill_area, 4096);
         const copy = &copies.logs[0].?;

@@ -1,8 +1,9 @@
 //! Streams: the inputs a job reads and how each is opened.
 //!
 //! - Inputs: FASTA paths, or `-` for standard input, each with the role it is declared with
-//!   (`fasta.Role`), kept in reading order by role, at most `MAX_INPUTS`. `open` opens one as a
-//!   FASTA reader with a 64 KiB buffer. Commands open their inputs here, except `check`, which
+//!   (`fasta.Role`). `Inputs` points at a list its caller holds, in reading order by role, at
+//!   most `MAX_INPUTS` long, since a record names its input in 16 bits; `Inputs.order` sorts a
+//!   list first. `open` opens one as a FASTA reader with a 64 KiB buffer. Commands open their inputs here, except `check`, which
 //!   opens its own for its two reads, and `decoy`, which sizes them. A job that reads its inputs
 //!   more than once first copies each input that cannot be read twice, standard input and any
 //!   named pipe (a shell's `<(...)` among them), to scratch once (`spoolStreams`), and `open`,
@@ -39,30 +40,33 @@ pub const Input = struct {
     role: fasta.Role,
 };
 
-pub const MAX_INPUTS = 64;
+pub const MAX_INPUTS = std.math.maxInt(u16);
 
 pub const Inputs = struct {
-    list: [MAX_INPUTS]Input = undefined,
-    len: usize = 0,
+    list: []const Input = &.{},
 
-    pub fn init(list: []const Input) error{TooManyInputs}!Inputs {
-        var result: Inputs = .{};
-        for (list) |input| try result.add(input);
-        return result;
+    pub fn init(list: []const Input) error{ TooManyInputs, InputsOutOfOrder }!Inputs {
+        if (list.len > MAX_INPUTS) return error.TooManyInputs;
+        for (list[@min(1, list.len)..], 0..) |input, before| {
+            if (@intFromEnum(list[before].role) > @intFromEnum(input.role)) return error.InputsOutOfOrder;
+        }
+        return .{ .list = list };
     }
 
-    pub fn add(self: *Inputs, input: Input) error{TooManyInputs}!void {
-        if (self.len == MAX_INPUTS) return error.TooManyInputs;
-        var at = self.len;
-        while (at > 0 and @intFromEnum(self.list[at - 1].role) > @intFromEnum(input.role)) : (at -= 1) {
-            self.list[at] = self.list[at - 1];
-        }
-        self.list[at] = input;
-        self.len += 1;
+    pub fn order(list: []Input) error{TooManyInputs}!Inputs {
+        std.mem.sort(Input, list, {}, struct {
+            fn lessThan(_: void, a: Input, b: Input) bool {
+                return @intFromEnum(a.role) < @intFromEnum(b.role);
+            }
+        }.lessThan);
+        return init(list) catch |err| switch (err) {
+            error.InputsOutOfOrder => unreachable,
+            error.TooManyInputs => error.TooManyInputs,
+        };
     }
 
     pub fn items(self: *const Inputs) []const Input {
-        return self.list[0..self.len];
+        return self.list;
     }
 
     pub fn standardInputCount(self: *const Inputs) usize {
@@ -175,25 +179,33 @@ fn openSpooled(allocator: std.mem.Allocator, io: std.Io, path: []const u8, log: 
 }
 
 pub const Spools = struct {
-    logs: [MAX_INPUTS]?spill.Log = @splat(null),
+    allocator: std.mem.Allocator,
+    logs: []?spill.Log,
+
+    pub fn init(allocator: std.mem.Allocator, inputs: usize) error{OutOfMemory}!Spools {
+        const logs = try allocator.alloc(?spill.Log, inputs);
+        @memset(logs, null);
+        return .{ .allocator = allocator, .logs = logs };
+    }
 
     pub fn of(self: *const Spools, index: usize) ?*const spill.Log {
         return if (self.logs[index]) |*log| log else null;
     }
 
     pub fn deinit(self: *Spools) void {
-        for (&self.logs) |*slot| {
+        for (self.logs) |*slot| {
             if (slot.*) |*log| log.deinit();
         }
+        self.allocator.free(self.logs);
     }
 };
 
 pub fn spoolStreams(allocator: std.mem.Allocator, io: std.Io, list: *const Inputs, scratch: *spill.Scratch, failure: *Failure) (spill.Error || error{ ReadFailed, InputOpenFailed })!Spools {
-    var spools: Spools = .{};
+    var spools = try Spools.init(allocator, list.items().len);
     errdefer spools.deinit();
     const buffer = try allocator.alloc(u8, READ_BYTES);
     defer allocator.free(buffer);
-    for (list.items(), spools.logs[0..list.len]) |input, *slot| {
+    for (list.items(), spools.logs) |input, *slot| {
         const is_stdin = std.mem.eql(u8, input.path, "-");
         if (!is_stdin and !isPipe(io, input.path)) continue;
         const file = if (is_stdin) std.Io.File.stdin() else std.Io.Dir.cwd().openFile(io, input.path, .{}) catch |err| {
@@ -400,24 +412,27 @@ test "[unit] - [outputs]: a file has one key by every path, link, and handle, an
     try std.testing.expectEqual(null, FileKey.at("no/such/file"));
 }
 
-test "[unit] - [inputs]: inputs keep reading order by role, each role in the order added" {
-    var list: Inputs = .{};
-    try list.add(.{ .path = "decoys.fa", .role = .decoy });
-    try list.add(.{ .path = "crap.fa", .role = .contaminant });
-    try list.add(.{ .path = "human.fa", .role = .target });
-    try list.add(.{ .path = "more.fa", .role = .contaminant });
-    try list.add(.{ .path = "-", .role = .entrapment });
+test "[unit] - [inputs]: any number of inputs is ordered by role, each role in the order given, up to the input number a space file holds" {
+    var given = [_]Input{
+        .{ .path = "decoys.fa", .role = .decoy },
+        .{ .path = "crap.fa", .role = .contaminant },
+        .{ .path = "human.fa", .role = .target },
+        .{ .path = "more.fa", .role = .contaminant },
+        .{ .path = "-", .role = .entrapment },
+    };
+    try std.testing.expectError(error.InputsOutOfOrder, Inputs.init(&given));
+    const ordered = try Inputs.order(&given);
     const expected = [_][]const u8{ "human.fa", "crap.fa", "more.fa", "-", "decoys.fa" };
-    for (expected, list.items()) |path, input| try std.testing.expectEqualStrings(path, input.path);
-    try std.testing.expectEqual(@as(usize, 1), list.standardInputCount());
-}
+    for (expected, ordered.items()) |path, input| try std.testing.expectEqualStrings(path, input.path);
+    try std.testing.expectEqual(@as(usize, 1), ordered.standardInputCount());
+    try std.testing.expectEqual(5, (try Inputs.init(ordered.items())).items().len);
 
-test "[failure] - [inputs]: refuses an input past MAX_INPUTS, from add and from init" {
-    var list: Inputs = .{};
-    for (0..MAX_INPUTS) |_| try list.add(.{ .path = "x.fa", .role = .target });
-    try std.testing.expectError(error.TooManyInputs, list.add(.{ .path = "x.fa", .role = .target }));
-    const many = [_]Input{.{ .path = "x.fa", .role = .target }} ** (MAX_INPUTS + 1);
-    try std.testing.expectError(error.TooManyInputs, Inputs.init(&many));
+    const many = try std.testing.allocator.alloc(Input, MAX_INPUTS + 1);
+    defer std.testing.allocator.free(many);
+    @memset(many, .{ .path = "x.fa", .role = .target });
+    try std.testing.expectEqual(MAX_INPUTS, (try Inputs.init(many[1..])).items().len);
+    try std.testing.expectError(error.TooManyInputs, Inputs.init(many));
+    try std.testing.expectError(error.TooManyInputs, Inputs.order(many));
 }
 
 fn proteinText(allocator: std.mem.Allocator, random: std.Random, records: usize) !std.ArrayList(u8) {
@@ -481,7 +496,7 @@ test "[property] - [inputs]: spooled standard input reads back as its records in
         for ([_]spill.Place{ .memory, .{ .disk = parent } }) |place| {
             var scratch = spill.Scratch.init(allocator, io, place);
             defer scratch.deinit();
-            var spools: Spools = .{};
+            var spools = try Spools.init(allocator, 1);
             defer spools.deinit();
             spools.logs[0] = try spill.Log.init(allocator, &scratch, READ_BYTES);
             var source = std.Io.Reader.fixed(text.items[0..len]);

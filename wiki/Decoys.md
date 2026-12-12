@@ -269,7 +269,7 @@ RSSFQRSM
 
 An entrapment protein is absent from the sample but goes on the target side. A search that matches one of its peptides has made a false match, unless that peptide is also a target or contaminant peptide, reading I as L: isoleucine and leucine have the same mass, so the comparison treats them as one letter, while the decoys keep both. The peptide section counts those matches as `entrapment_known_il`.
 
-`zpx decoy` can make entrapment proteins from the targets. `--entrapment-copies N`, from 1 to 16, writes N of them after each target, each with its own decoy. It needs the rule the search digests with, and `--digest no-cleavage` for a search without an enzyme ([why](HLA-Spaces#entrapment)):
+`zpx decoy` can make entrapment proteins from the targets. `--entrapment-copies N`, from 1 to 255, writes N of them after each target, each with its own decoy. It needs the rule the search digests with, and `--digest no-cleavage` for a search without an enzyme ([why](HLA-Spaces#entrapment)):
 
 ```console
 $ zpx decoy example.fasta --entrapment-copies 1 > out.txt; echo $?

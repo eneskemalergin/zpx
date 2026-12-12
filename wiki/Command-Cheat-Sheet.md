@@ -39,7 +39,7 @@ zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]
 | `--mass MIN:MAX`                    | neutral mass window, daltons                       | none                       |
 | `--fixed MOD`                       | a modification on every matching position; repeats | none                       |
 | `--variable MOD`                    | an optional modification; repeats                  | none                       |
-| `--max-variable N`                  | most variable modifications per form, 0 to 5       | required with `--variable` |
+| `--max-variable N`                  | most variable modifications per form, 0 to 12      | required with `--variable` |
 | `--strict-sites`                    | refuse a [Unimod](Modifications-and-Masses) modification off its known sites | off |
 | `--ambiguity skip\|reject`          | what to do with [B, J, X, and Z](Digestion#ambiguity-codes) | `skip`     |
 | `--format tsv\|fasta\|count\|forms` | what to write                                      | `tsv`                      |
@@ -52,7 +52,7 @@ zpx digest INPUT --definition PATH [--format tsv|fasta|count|forms]
 - `--ambiguity skip` keeps a peptide holding B, J, X, or Z in `tsv` and `fasta` output, unless `--mass` is given, which leaves it out. `--format forms` leaves it out either way.
 - `--ambiguity reject` leaves out every record (a protein) holding one of those letters, with or without `--mass`. `--format count` reports those records as `rejected`.
 - `--format count` adds `skipped` for the B, J, X, and Z occurrences only with `--mass`, or with a modification other than a fixed one on a residue. See [Digestion](Digestion) for what each format does with them.
-- `--variable` needs `--max-variable`, and `--max-variable` needs `--variable`. `--max-variable` takes 0 to 5.
+- `--variable` needs `--max-variable`, and `--max-variable` needs `--variable`. `--max-variable` takes 0 to 12.
 - `--variable` and terminal modifications need `--format forms` or `count`. A fixed modification on a residue needs `--mass` with `tsv` or `fasta`.
 - `--strict-sites` refuses a modification on a residue outside its Unimod sites, such as `[Carbamidomethyl]@A`. `zpx mods --explain` lists the sites.
 - `tsv` and `forms` output with at least one row starts with a `#` line that holds the whole set definition as JSON; with no rows they write nothing. A reader of the table skips lines that start with `#`.
@@ -129,7 +129,7 @@ zpx decoy INPUT... [RULE] [options]
 | `--contaminant-decoys yes\|no`                              | whether contaminants get decoys                | `yes`         |
 | `--entrapment PATH`                                         | an entrapment input; repeats                   | none          |
 | `--decoy-input PATH`                                        | decoys made elsewhere; repeats                 | none          |
-| `--entrapment-copies N`                                     | make N entrapment proteins per target, 1 to 16 | none          |
+| `--entrapment-copies N`                                     | make N entrapment proteins per target, 1 to 255 | none          |
 | `--entrapment-tag TEXT`                                     | what their identifiers start with              | `entrap_`     |
 | `--report PATH`                                             | write the JSON report                          | none          |
 | `--overlap DEFINITION`                                      | add the [peptide section](Output-Reference#the-peptide-section); needs `--report` | none |
@@ -146,7 +146,7 @@ zpx decoy INPUT... [RULE] [options]
 - `--report` writes a JSON document with the settings, the records and residues read per role, the decoys written, and the tagged records. With `--overlap`, it adds a peptide section and a duplicates section. `--overlap` takes a definition file, and every record read and decoy written is digested under it.
 - `--entrapment-tag` needs `--entrapment-copies`, and `--overlap` needs `--report`.
 - With `--order targets-first` or `--entrapment-copies`, a `-` input or a named pipe such as `<(zcat db.fa.gz)` is first copied to scratch and each pass reads the copy.
-- A tag (`--tag`, `--entrapment-tag`) is 1 to 64 bytes, with no space or control character.
+- A tag (`--tag`, `--entrapment-tag`) holds no space or control character.
 
 ## check
 

@@ -30,7 +30,7 @@ flowchart TD
 | 3      | `check` only: report complete, a problem was logged            |
 | 141    | the reader of the output closed it early                       |
 
-- Status 2 covers the command line, its settings, and a rule file or definition file ([below](#settings)) whose contents are wrong. One that cannot be opened or read, or is larger than 1 MiB, is status 1, as is every other limit ([Limits](#limits)).
+- Status 2 covers the command line, its settings, and a rule file or definition file ([below](#settings)) whose contents are wrong. One that cannot be opened or read is status 1, as is every limit ([Limits](#limits)).
 - Status 3 comes from `check` alone: its report is complete and logs a problem, so the report's `valid` key, its last key, is `false`. That covers malformed records and a line of text before the first header, which is not a record. A pipeline can read the report of a status-3 run and then stop on the status ([Checking a database](Checking-a-Database#exit-status)).
 - Status 141 is what a shell reports for a program stopped by a closed pipe, as in `zpx digest ... | head`. A job that finishes while its reader has closed exits 141 with no message, and so does a job stopped by a write to the closed pipe. A job that fails for another reason keeps its message and its status. A flush failure that is not a closed pipe is status 1 ([`system.write`](#systemwrite)).
 
@@ -153,7 +153,6 @@ The table lists every code in `src/failure.zig`, with the fault it belongs to an
 | `limit.inputs` | limit | 1 |
 | `limit.tags` | limit | 1 |
 | `limit.modifications` | limit | 1 |
-| `limit.file-size` | limit | 1 |
 | `system.open` | system | 1 |
 | `system.read` | system | 1 |
 | `system.write` | system | 1 |
@@ -365,15 +364,15 @@ zpx: --order sideways: settings error: expected interleaved, targets-first, or d
 $ zpx decoy example.fasta --tagged maybe
 zpx: --tagged maybe: settings error: expected fail or pass [settings.choice]
 $ zpx check example.fasta --tag "rev "
-zpx: --tag "rev ": settings error: a tag is 1 to 64 bytes, with no space or control byte [settings.tag]
+zpx: --tag "rev ": settings error: a tag is not empty and holds no space or control byte [settings.tag]
 $ zpx rules --compare trypsin trypsin example.fasta
 zpx: settings error: both compared rules are named trypsin [settings.same-rule]
 $ zpx mods --mass 1 --combinations 3
 zpx: --combinations 3: settings error: expected 1 or 2 [settings.choice]
-$ zpx digest example.fasta --digest trypsin --variable "[Phospho]@S" --max-variable 6 --format count
-zpx: --max-variable 6: settings error: expected 0 to 5 [settings.range]
-$ zpx decoy example.fasta --digest trypsin --entrapment-copies 17
-zpx: --entrapment-copies 17: settings error: expected 1 to 16 [settings.range]
+$ zpx digest example.fasta --digest trypsin --variable "[Phospho]@S" --max-variable 13 --format count
+zpx: --max-variable 13: settings error: expected 0 to 12 [settings.range]
+$ zpx decoy example.fasta --digest trypsin --entrapment-copies 256
+zpx: --entrapment-copies 256: settings error: expected 1 to 255 [settings.range]
 $ zpx rules --explain --rule-file bad-rule.json
 zpx: bad-rule.json:1:100: settings error: "kind": expected pockets, context, or no_cleavage [settings.rule-file]
 $ zpx rules --explain --rule-file dup-rule.json
@@ -402,7 +401,7 @@ Status 2. A number option, such as `--missed`, `--max-variable`, or `--seed`, go
 
 ### `settings.range`
 
-Status 2. A number option is outside its range. `--max-variable` takes 0 to 5, the limit on variable modifications per peptidoform, and `--entrapment-copies` takes 1 to 16. WHAT gives the range, as `expected 0 to 5`.
+Status 2. A number option is outside its range. `--max-variable` takes 0 to 12, the limit on variable modifications per peptidoform, and `--entrapment-copies` takes 1 to 255. WHAT gives the range, as `expected 0 to 12`.
 
 ### `settings.length`
 
@@ -438,7 +437,7 @@ Status 2. `--missed` was given with `--specificity none`. Remove `--missed`.
 
 ### `settings.modification`
 
-Status 2. A declaration is not in the form `[TERM]@POSITIONS`, such as `[Oxidation]@M`. A name without brackets, as in `--fixed Oxidation`, is refused the same way. A declaration in the form is refused with what is wrong in it: a position named twice, as in `[Oxidation]@M,M`; a cap outside 1 to 5, as in `^6`; a mass delta with more than nine decimals, or one past 576,460,752 Da either way; an accession that is not a number, as in `UNIMOD:x`, gets `UNIMOD: takes an accession number, such as UNIMOD:35`. A declaration that is well formed can still fail on its term or its sites: see [`settings.formula`](#settingsformula), [`settings.unknown-modification`](#settingsunknown-modification), [`settings.repeated-modification`](#settingsrepeated-modification), [`settings.fixed-clash`](#settingsfixed-clash), and [`settings.fixed-cap`](#settingsfixed-cap).
+Status 2. A declaration is not in the form `[TERM]@POSITIONS`, such as `[Oxidation]@M`. A name without brackets, as in `--fixed Oxidation`, is refused the same way. A declaration in the form is refused with what is wrong in it: a position named twice, as in `[Oxidation]@M,M`; a cap outside 1 to 12, as in `^13`; a mass delta with more than nine decimals, or one past 288,230,376 Da either way; an accession that is not a number, as in `UNIMOD:x`, gets `UNIMOD: takes an accession number, such as UNIMOD:35`. A declaration that is well formed can still fail on its term or its sites: see [`settings.formula`](#settingsformula), [`settings.unknown-modification`](#settingsunknown-modification), [`settings.repeated-modification`](#settingsrepeated-modification), [`settings.fixed-clash`](#settingsfixed-clash), and [`settings.fixed-cap`](#settingsfixed-cap).
 
 ### `settings.formula`
 
@@ -482,15 +481,15 @@ Status 2. Under the identity policy `il`, which is the default, the collision ch
 
 ### `settings.tag`
 
-Status 2. A tag is 1 to 64 bytes, with no space, control byte, or DEL. The empty string and `rev ` with a space are refused.
+Status 2. A tag holds at least one byte, and no space, control byte, or DEL. The empty string and `rev ` with a space are refused.
 
 ### `settings.rule-file`
 
-Status 2. A rule file holds one cleavage rule, as one JSON document of at most 1 MiB ([Enzyme rules](Enzyme-Rules#rule-files)). The file is read, then parsed. A JSON error is `invalid JSON` with the cause in words, such as `syntax error`, `unexpected end of input`, or `duplicate field`, and the position of the error. A wrong field is named in WHAT, in quotes, with its detail after it. A key repeated in the same object gives a line and column and `invalid JSON: duplicate field`, and does not name the field. `zpx rules --explain --rule-file FILE` prints the rule as zpx read it. A file that cannot be opened or read is status 1 ([`system.open`](#systemopen)), and one larger than 1 MiB is status 1 ([`limit.file-size`](#limitfile-size)).
+Status 2. A rule file holds one cleavage rule, as one JSON document ([Enzyme rules](Enzyme-Rules#rule-files)). The file is read, then parsed. A JSON error is `invalid JSON` with the cause in words, such as `syntax error`, `unexpected end of input`, or `duplicate field`, and the position of the error. A wrong field is named in WHAT, in quotes, with its detail after it. A key repeated in the same object gives a line and column and `invalid JSON: duplicate field`, and does not name the field. `zpx rules --explain --rule-file FILE` prints the rule as zpx read it. A file that cannot be opened or read is status 1 ([`system.open`](#systemopen)).
 
 ### `settings.definition-file`
 
-Status 2. A definition file holds a rule and every digestion setting, as one JSON document of at most 1 MiB ([Definition files](Definition-Files)). Either the field named in WHAT is not one zpx reads, and unknown fields are refused, not ignored (a misspelled field is the usual cause), or a known field has a value of the wrong type or range, with its own detail. A `missed` given as text gets `"missed": expected a non-negative integer`. A refused modification is named by its entry, as `"fixed[1]"`. A key repeated in an object gives a position and `invalid JSON: duplicate field`, with no field name, as for `settings.rule-file`. `zpx rules --explain --definition FILE` prints the definition as zpx read it.
+Status 2. A definition file holds a rule and every digestion setting, as one JSON document ([Definition files](Definition-Files)). Either the field named in WHAT is not one zpx reads, and unknown fields are refused, not ignored (a misspelled field is the usual cause), or a known field has a value of the wrong type or range, with its own detail. A `missed` given as text gets `"missed": expected a non-negative integer`. A refused modification is named by its entry, as `"fixed[1]"`. A key repeated in an object gives a position and `invalid JSON: duplicate field`, with no field name, as for `settings.rule-file`. `zpx rules --explain --definition FILE` prints the definition as zpx read it.
 
 ## Input
 
@@ -602,20 +601,15 @@ Status 1. Only a library caller meets it: `mods.Placer` and `mods.Counter` hold 
 
 ## Limits
 
-A value past a fixed limit. The limits are constants in the source.
+A value past what a number of its size, or a space file, can hold ([Limits](Limits)).
 
 ```console
-$ zpx check example.fasta $(printf -- '--contaminants example.fasta %.0s' $(seq 1 64))
-zpx: limit error: more than 64 inputs given [limit.inputs]
-$ zpx check example.fasta $(seq -f '--tag t%g' 1 17)
-zpx: --tag: limit error: more than 16 tags given [limit.tags]
+$ zpx check $(yes example.fasta | head -n 65536)
+zpx: limit error: more than 65,535 inputs given [limit.inputs]
+$ zpx check example.fasta $(seq -f '--tag t%g' 1 50)
+zpx: --tag: limit error: more than 49 tags given [limit.tags]
 $ zpx digest example.fasta --digest trypsin $(seq -f '--variable [+1.00%g]@S' 1 33) --max-variable 2 --format count
 zpx: --variable [+1.0033]@S: limit error: more than 32 fixed or 32 variable modifications declared [limit.modifications]
-$ head -c 1048577 /dev/zero | tr '\0' x > big-rule.json
-$ zpx rules --explain --rule-file big-rule.json
-zpx: big-rule.json: limit error: a rule file holds at most 1 MiB [limit.file-size]
-$ zpx rules --explain --definition big-rule.json
-zpx: big-rule.json: limit error: a definition file holds at most 1 MiB [limit.file-size]
 $ { echo '>s'; head -c 65534 /dev/zero | tr '\0' S; echo; } > polyS.fasta
 $ zpx digest polyS.fasta --cut-after K --variable "[Phospho]@S" --max-variable 5 --format count
 zpx: limit error: a count passed 2^64 - 1 [limit.count]
@@ -653,19 +647,15 @@ Status 1. A count passed 2^64 - 1. A peptide of 65,534 serines with up to five v
 
 ### `limit.inputs`
 
-Status 1. A command takes at most 64 inputs, counting targets, contaminants, entrapment, and decoy inputs together. Split the job.
+Status 1. A command takes at most 65,535 inputs, counting targets, contaminants, entrapment, and decoy inputs together, because a record names its input in 16 bits. Join some of the files.
 
 ### `limit.tags`
 
-Status 1. `check` has built-in tags and takes up to 16 distinct `--tag` values in addition. A repeat of one of them is accepted; a 17th distinct value is refused.
+Status 1. `check` has built-in tags and takes up to 49 distinct `--tag` values in addition: one bit of a 64-bit word stands for each tag. A repeat of one of them is accepted; a 50th distinct value is refused.
 
 ### `limit.modifications`
 
 Status 1. A `--variable` set holds at most 32 declarations, and the 33rd is refused with this limit. The same limit applies to `--fixed` (`src/mods.zig`). All the declarations' text together holds at most 4,096 bytes, and past it the message names that limit instead. A cap on a fixed declaration is a different error: [`settings.fixed-cap`](#settingsfixed-cap).
-
-### `limit.file-size`
-
-Status 1. A rule file is read up to 1 MiB, which is 1,048,576 bytes. A larger file is refused before it is parsed. A definition file has the same 1 MiB limit.
 
 ## System
 

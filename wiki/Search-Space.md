@@ -268,7 +268,7 @@ EDLTR        3        target,contaminant
 
 ### What each input holds
 
-With two inputs or more, `--format count` and `--format mzpithos` also say how many distinct peptides each input holds, and how many it alone holds:
+With two inputs or more, `--format count` and `--format mzpithos` also say how many distinct peptides each input holds, and how many it alone holds. For a metaproteome with one file an organism, that is the number of peptides that tell each organism from the others:
 
 ```console
 $ zpx space two.fasta --contaminants contaminants.fasta --digest trypsin --length 3: --format count | sed 1d

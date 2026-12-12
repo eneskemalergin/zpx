@@ -187,7 +187,7 @@ The counts are exact. A hash is a number computed from a record's bytes, and rec
 
 ## Decoy tags
 
-`check` looks for the common decoy tags: the prefixes `rev_`, `REV_`, `DECOY_`, `decoy_`, `XXX_`, `##`, `shuffled_`, and `random_`, and the suffixes `_REVERSED`, `-REVERSED`, `_reversed`, `_DECOY`, `_decoy`, `_shuffled`, and `_random`. `--tag TEXT` adds a prefix of your own. Up to 16 distinct extra prefixes are held. A repeat of one adds nothing and is always accepted; a 17th distinct prefix is refused (`limit.tags`, exit 1). A tag is 1 to 64 bytes with no space or control byte.
+`check` looks for the common decoy tags: the prefixes `rev_`, `REV_`, `DECOY_`, `decoy_`, `XXX_`, `##`, `shuffled_`, and `random_`, and the suffixes `_REVERSED`, `-REVERSED`, `_reversed`, `_DECOY`, `_decoy`, `_shuffled`, and `_random`. `--tag TEXT` adds a prefix of your own. Up to 49 distinct extra prefixes are held. A repeat of one adds nothing and is always accepted; a 50th distinct prefix is refused (`limit.tags`, exit 1). A tag holds no space or control byte.
 
 A tag that is found is counted and reported. It moves no record, unless `--decoy-tag` declares it for [the peptide section](#peptides). Save this as `target-decoy.fasta`:
 
@@ -270,7 +270,7 @@ Per role, the peptide section gives `occurrences`, `distinct`, `shared`, and `un
 
 ## More inputs
 
-`check` takes up to 64 inputs, each with a role. Plain arguments are targets, and `--contaminants`, `--entrapment`, and `--decoy-input` add the others; each may repeat. Duplicates are counted across all the inputs. One input may be `-` for standard input. A stream can be read only once, so the check first copies it to scratch and then reads the copy twice, like a file, for the second read of duplicates:
+`check` takes any number of inputs up to 65,535, each with a role. Plain arguments are targets, and `--contaminants`, `--entrapment`, and `--decoy-input` add the others; each may repeat. Duplicates are counted across all the inputs. One input may be `-` for standard input. A stream can be read only once, so the check first copies it to scratch and then reads the copy twice, like a file, for the second read of duplicates:
 
 ```console
 $ zpx check - < example.fasta | jq '.inputs[0].path'

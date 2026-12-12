@@ -55,7 +55,7 @@ delta: 57.021464000
 positions: K
 ```
 
-Every term's delta, whatever its kind, is within 576,460,752 Da of zero, so no sum of a peptidoform's modifications overflows.
+Every term's delta, whatever its kind, is within 288,230,376 Da of zero, so no sum of a peptidoform's modifications overflows.
 
 **The positions** are residues and termini, separated by commas:
 
@@ -98,7 +98,7 @@ Quote the whole declaration in a shell, since brackets and `>` mean something th
 
 - `--fixed MOD` puts the modification on every position it matches. It adds no forms, only mass.
 - `--variable MOD` makes it optional at each position. Each choice is a separate form.
-- `--max-variable N`, from 0 to 5, is the most variable modifications one form carries. It is required with `--variable` and refused without one.
+- `--max-variable N`, from 0 to 12, is the most variable modifications one form carries. It is required with `--variable` and refused without one.
 
 `--fixed` and `--variable` can repeat; the other options are refused when given twice. The command behind Figure 1 is below, on `peptide.fasta`. The `forms` table starts with a `#` line: the whole digestion settings as a zpx.definition.v3 document. `sed 1d` leaves that line out, and `column` aligns the columns. Saved without the `#`, that line is a definition file that gives the same peptides ([Definition files](Definition-Files#the-tables-record-their-definition)).
 
@@ -144,7 +144,7 @@ record  identifier  start  end  missed  peptidoform                       mass
 
 The protein's first peptide, `MSGK`, appears twice: with TMT on both ends, and with acetyl in place of its N-terminal TMT.
 
-**A cap on one modification.** A variable declaration may end in `^N`, from 1 to 5, the most of that modification one form carries. zpx's cap is not ProForma's: in ProForma 2.1, a `^N` before a `?` says how many times an unlocalised modification, one whose position is not known, occurs, as in `[Phospho]^2?` ([References](References)); zpx refuses that form. `sty.fasta` holds one peptide, `STSYK`, with four residues a phosphate can take:
+**A cap on one modification.** A variable declaration may end in `^N`, from 1 to 12, the most of that modification one form carries. zpx's cap is not ProForma's: in ProForma 2.1, a `^N` before a `?` says how many times an unlocalised modification, one whose position is not known, occurs, as in `[Phospho]^2?` ([References](References)); zpx refuses that form. `sty.fasta` holds one peptide, `STSYK`, with four residues a phosphate can take:
 
 <!-- file: sty.fasta -->
 ```text

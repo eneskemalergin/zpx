@@ -46,16 +46,20 @@
 //!     hold more spans or forms than the tables take stops the build with `TooCrowded`; the
 //!     slices build it then. It takes a space with scratch in use, no peptide past 63 residues, at
 //!     most four groups of letters that variable modifications take anywhere, no supplied decoys,
-//!     at most 64 inputs, at most 28 MiB for the residues and what the file's rows need (a bit a
+//!     at most 28 MiB for the residues and what the file's rows need (a bit a
 //!     residue, 8 bytes a protein, and two 8-byte buckets for 512 spans), and no bin of 2^30 nDa
 //!     with more than a region's 2^19 spans.
 //!   - Damage: a region's spans are summed as they are written and as they are read, each mixed
 //!     again after its product so that two spans trading a bit change the sum, and a peptide's
 //!     mass is added again from its letters, so what changed in between stops the build.
-//! - Peptides by input: with 2 to 64 inputs, a build also counts, for each input and each role, the
-//!   distinct peptides it holds and those it holds alone (`Built.holdings`). An input holds a
-//!   peptide of the space that occurs in it; under `il`, spellings that differ in I and L are one
-//!   peptide. Each side is counted apart, so a target is alone among target-side inputs.
+//! - Peptides by input: with two inputs or more, a build also counts, for each input and each
+//!   role, the distinct peptides it holds and those it holds alone (`Space.holdings`, which the
+//!   space owns until its next build or `deinit`). An input holds a peptide of the space that
+//!   occurs in it; under `il`, spellings that differ in I and L are one peptide. Each side is
+//!   counted apart, so a target is alone among target-side inputs. Up to 64 inputs, the holders
+//!   of a peptide are a word with a bit for each (`InputTally.add`); past that, each input keeps
+//!   the number of the last peptide it was counted for (`InputTally.hold`), so memory is 20
+//!   bytes an input and a peptide costs one step an occurrence.
 //! - The space job: `run`, what `zpx space` runs, reads its inputs into one space, fills the
 //!   decoys and identity the definition leaves unstated, writes the table, the count line, the
 //!   plan line, or the file, and returns the counts. When it stops at a record it names it in its
@@ -156,55 +160,156 @@ pub const Built = struct {
     decoys: u64 = 0,
     collisions: u64 = 0,
     scratch_bytes: u64 = 0,
-    holdings: ?Holdings = null,
 };
 
 pub const Holding = struct { peptides: u64 = 0, only: u64 = 0 };
 
 pub const Holdings = struct {
-    inputs: [streams.MAX_INPUTS]Holding = @splat(.{}),
+    inputs: []Holding,
     roles: std.EnumArray(fasta.Role, Holding) = .initFill(.{}),
 
-    fn add(self: *Holdings, parts: *const InputParts, holders: u64, peptides: u64) void {
-        const alone = if (holders & (holders - 1) == 0) peptides else 0;
-        var rest = holders;
-        while (rest != 0) : (rest &= rest - 1) {
-            const input = &self.inputs[@ctz(rest)];
-            input.peptides += peptides;
-            input.only += alone;
-        }
-        for (&self.roles.values, parts.of_role) |*role, inputs| {
-            if (holders & inputs != 0) role.peptides += peptides;
-            if (holders & ~inputs == 0) role.only += peptides;
-        }
+    fn init(allocator: std.mem.Allocator, inputs: usize) error{OutOfMemory}!Holdings {
+        const counts = try allocator.alloc(Holding, inputs);
+        @memset(counts, .{});
+        return .{ .inputs = counts };
+    }
+
+    pub fn deinit(self: *Holdings, allocator: std.mem.Allocator) void {
+        allocator.free(self.inputs);
+    }
+
+    fn clone(self: *const Holdings, allocator: std.mem.Allocator) error{OutOfMemory}!Holdings {
+        return .{ .inputs = try allocator.dupe(Holding, self.inputs), .roles = self.roles };
     }
 };
 
-const InputParts = struct {
-    starts: [streams.MAX_INPUTS]u64 = @splat(std.math.maxInt(u64)),
-    of_role: [std.enums.values(fasta.Role).len]u64 = @splat(0),
-    count: usize = 0,
-    widest_step: usize = 0,
+const WORD_INPUTS = 64;
 
-    fn add(self: *InputParts, start: u64, role: fasta.Role) void {
-        self.starts[self.count] = start;
-        self.of_role[@intFromEnum(role)] |= @as(u64, 1) << @intCast(self.count);
-        self.count += 1;
-        self.widest_step = std.math.ceilPowerOfTwoAssert(usize, self.count) / 2;
+const InputParts = struct {
+    starts: std.ArrayList(u64) = .empty,
+    roles: std.ArrayList(u8) = .empty,
+    of_role: [std.enums.values(fasta.Role).len]u64 = @splat(0),
+
+    fn deinit(self: *InputParts, allocator: std.mem.Allocator) void {
+        self.starts.deinit(allocator);
+        self.roles.deinit(allocator);
     }
 
-    inline fn holder(self: *const InputParts, at: u64) u64 {
-        if (self.count == 2) return @as(u64, 1) + @intFromBool(self.starts[1] <= at);
+    fn clone(self: *const InputParts, allocator: std.mem.Allocator) error{OutOfMemory}!InputParts {
+        var result = self.*;
+        result.starts = try self.starts.clone(allocator);
+        errdefer result.starts.deinit(allocator);
+        result.roles = try self.roles.clone(allocator);
+        return result;
+    }
+
+    inline fn count(self: *const InputParts) usize {
+        return self.roles.items.len;
+    }
+
+    fn add(self: *InputParts, allocator: std.mem.Allocator, start: u64, role: fasta.Role) error{OutOfMemory}!void {
+        const input = self.count();
+        try self.roles.append(allocator, @intFromEnum(role));
+        if (input == self.starts.items.len) try self.starts.appendNTimes(allocator, std.math.maxInt(u64), @max(1, input));
+        self.starts.items[input] = start;
+        if (input < WORD_INPUTS) self.of_role[@intFromEnum(role)] |= @as(u64, 1) << @intCast(input);
+    }
+
+    inline fn at(self: *const InputParts, place: u64) usize {
+        return inputAt(self.starts.items, place);
+    }
+
+    inline fn holder(self: *const InputParts, place: u64) u64 {
+        return holderAt(self.starts.items, place);
+    }
+
+    inline fn inputAt(starts: []const u64, place: u64) usize {
         var input: usize = 0;
-        var step = self.widest_step;
-        while (step > 0) : (step /= 2) input += step * @intFromBool(self.starts[input + step] <= at);
-        return @as(u64, 1) << @intCast(input);
+        var step = starts.len / 2;
+        while (step > 0) : (step /= 2) input += step * @intFromBool(starts[input + step] <= place);
+        return input;
+    }
+
+    inline fn holderAt(starts: []const u64, place: u64) u64 {
+        if (starts.len == 2) return @as(u64, 1) + @intFromBool(starts[1] <= place);
+        return @as(u64, 1) << @intCast(inputAt(starts, place));
     }
 
     inline fn sources(self: *const InputParts, holders: u64) u8 {
         var found: u8 = 0;
         for (self.of_role, 0..) |inputs, role| found |= @as(u8, @intFromBool(holders & inputs != 0)) << @intCast(role);
         return found;
+    }
+};
+
+const InputTally = struct {
+    counts: Holdings,
+    seen: []u32 = &.{},
+    peptide: u32 = 1,
+    held: u32 = 0,
+    last: usize = 0,
+    roles: u8 = 0,
+
+    fn init(allocator: std.mem.Allocator, inputs: usize) error{OutOfMemory}!InputTally {
+        var counts = try Holdings.init(allocator, inputs);
+        errdefer counts.deinit(allocator);
+        const seen = try allocator.alloc(u32, if (inputs > WORD_INPUTS) inputs else 0);
+        @memset(seen, 0);
+        return .{ .counts = counts, .seen = seen };
+    }
+
+    fn deinit(self: *InputTally, allocator: std.mem.Allocator) void {
+        self.counts.deinit(allocator);
+        allocator.free(self.seen);
+    }
+
+    fn take(self: *InputTally, allocator: std.mem.Allocator) Holdings {
+        allocator.free(self.seen);
+        return self.counts;
+    }
+
+    inline fn many(self: *const InputTally) bool {
+        return self.seen.len > 0;
+    }
+
+    fn add(self: *InputTally, parts: *const InputParts, holders: u64, peptides: u64) void {
+        const alone = if (holders & (holders - 1) == 0) peptides else 0;
+        var rest = holders;
+        while (rest != 0) : (rest &= rest - 1) {
+            const input = &self.counts.inputs[@ctz(rest)];
+            input.peptides += peptides;
+            input.only += alone;
+        }
+        for (&self.counts.roles.values, parts.of_role) |*role, inputs| {
+            if (holders & inputs != 0) role.peptides += peptides;
+            if (holders & ~inputs == 0) role.only += peptides;
+        }
+    }
+
+    fn hold(self: *InputTally, parts: *const InputParts, input: usize) void {
+        if (self.seen[input] == self.peptide) return;
+        self.seen[input] = self.peptide;
+        self.counts.inputs[input].peptides += 1;
+        self.held += 1;
+        self.last = input;
+        self.roles |= @as(u8, 1) << @intCast(parts.roles.items[input]);
+    }
+
+    fn endPeptide(self: *InputTally) void {
+        if (self.held == 0) return;
+        if (self.held == 1) self.counts.inputs[self.last].only += 1;
+        for (&self.counts.roles.values, 0..) |*role, index| {
+            const bit = @as(u8, 1) << @intCast(index);
+            if (self.roles & bit == 0) continue;
+            role.peptides += 1;
+            role.only += @intFromBool(self.roles == bit);
+        }
+        self.held = 0;
+        self.roles = 0;
+        self.peptide +%= 1;
+        if (self.peptide != 0) return;
+        @memset(self.seen, 0);
+        self.peptide = 1;
     }
 };
 
@@ -633,6 +738,7 @@ pub const Space = struct {
     stored: usize = 0,
     inputs: u16 = 0,
     parts: InputParts = .{},
+    counted: ?Holdings = null,
     plan_counts: Plan = .{},
     largest: u64 = 0,
     slices: std.ArrayList(Slice) = .empty,
@@ -697,6 +803,8 @@ pub const Space = struct {
         self.residues.deinit(self.allocator);
         self.names.deinit(self.allocator);
         self.records.deinit(self.allocator);
+        self.parts.deinit(self.allocator);
+        if (self.counted) |*counted| counted.deinit(self.allocator);
         self.slices.deinit(self.allocator);
         self.part_counts.deinit(self.allocator);
         self.record_index.deinit(self.allocator);
@@ -712,7 +820,7 @@ pub const Space = struct {
         if (self.inputs == std.math.maxInt(u16)) return error.TooManyInputs;
         const input = self.inputs;
         self.inputs += 1;
-        if (input < streams.MAX_INPUTS) self.parts.add(self.stored, role);
+        try self.parts.add(self.allocator, self.stored, role);
         while (try reader.next()) |protein| {
             if (self.definition.rejects(protein.sequence)) {
                 self.plan_counts.records += 1;
@@ -746,7 +854,18 @@ pub const Space = struct {
     }
 
     fn countsHoldings(self: *const Space) bool {
-        return self.inputs > 1 and self.inputs <= streams.MAX_INPUTS;
+        return self.inputs > 1;
+    }
+
+    pub fn holdings(self: *const Space) ?Holdings {
+        return self.counted;
+    }
+
+    fn keep(self: *Space, tally: *?InputTally) void {
+        const found = if (tally.*) |*held| held else return;
+        if (self.counted) |*before| before.deinit(self.allocator);
+        self.counted = found.take(self.allocator);
+        tally.* = null;
     }
 
     fn spoolProtein(self: *Space, residues: []const u8, identifier: []const u8, input: u16, number: u32, role: fasta.Role) !void {
@@ -1147,6 +1266,7 @@ pub const Space = struct {
         defer rows.deinit();
         file.chooseWidth(self.plan_counts.occurrences, self.tuning.wide_file);
         while (try rows.nextPeptide()) |found| try file.peptide(found);
+        self.keep(&rows.tally);
         return .{ .built = rows.built, .identity = try file.finish(rows.built, self.inputs) };
     }
 
@@ -1169,14 +1289,18 @@ pub const Space = struct {
         errdefer allocator.free(read_buffer);
         const expander = mods.Placer.init(allocator, self.modifications);
         const planned = self.plan_counts;
-        var parts = self.parts;
-        if (self.layout == .store) for (parts.starts[0..parts.count]) |*start| {
+        var parts = try self.parts.clone(allocator);
+        errdefer parts.deinit(allocator);
+        var tally: ?InputTally = if (self.countsHoldings()) try .init(allocator, self.inputs) else null;
+        errdefer if (tally) |*held| held.deinit(allocator);
+        if (self.layout == .store) for (parts.starts.items[0..parts.count()]) |*start| {
             start.* = if (start.* < self.records.items.len) self.records.items[@intCast(start.*)].offset else self.residues.items.len;
         };
         return .{
             .space = self,
-            .built = .{ .records = planned.records, .residues = planned.residues, .skipped = planned.skipped, .rejected = planned.rejected, .holdings = if (self.countsHoldings()) .{} else null },
+            .built = .{ .records = planned.records, .residues = planned.residues, .skipped = planned.skipped, .rejected = planned.rejected },
             .parts = parts,
+            .tally = tally,
             .starts = starts,
             .cursors = cursors,
             .slice_of = slice_of,
@@ -1242,6 +1366,7 @@ pub const Iterator = struct {
     crowded: ?CrowdedMass = null,
     disk_runs: std.ArrayList(DiskRun) = .empty,
     parts: InputParts = .{},
+    tally: ?InputTally = null,
 
     pub fn deinit(self: *Iterator) void {
         const allocator = self.space.allocator;
@@ -1266,6 +1391,8 @@ pub const Iterator = struct {
         self.sites_before.deinit(allocator);
         if (self.crowded) |*crowded| crowded.deinit();
         self.disk_runs.deinit(allocator);
+        self.parts.deinit(allocator);
+        if (self.tally) |*tally| tally.deinit(allocator);
     }
 
     pub fn next(self: *Iterator) !?Entry {
@@ -1284,8 +1411,10 @@ pub const Iterator = struct {
         self.mode = .count;
         while (true) {
             self.emit_at = self.emission.items.len;
-            if (!try self.refill()) return self.built;
+            if (!try self.refill()) break;
         }
+        self.space.keep(&self.tally);
+        return self.built;
     }
 
     fn sitesOf(self: *Iterator, spans: *const digest.Spans, len: usize) ![]const u32 {
@@ -1727,26 +1856,28 @@ pub const Iterator = struct {
         self.finishGroup(position, target_forms, target_runs);
     }
 
-    noinline fn addHoldings(self: *Iterator, holdings: *Holdings) void {
+    noinline fn addHoldings(self: *Iterator, tally: *InputTally) void {
         const arena = self.space.layout == .arena;
+        const many = tally.many();
         var holders: u64 = 0;
         var before: ?*const Run = null;
         for (self.runs.items[0 .. self.runs.items.len - self.order.items.len]) |*peptide_run| {
             if (peptide_run.forms_len == 0) continue;
             if (before) |last| if (last.side != peptide_run.side or self.space.policy == .exact or self.foldedOrder(last, peptide_run) != .eq) {
-                holdings.add(&self.parts, holders, 1);
+                if (many) tally.endPeptide() else tally.add(&self.parts, holders, 1);
                 holders = 0;
             };
             for (self.items.items[peptide_run.start..][0..peptide_run.len]) |*item| {
-                holders |= self.parts.holder(if (arena) headerRecord(self.arena.items, item.offset) else item.offset);
+                const from = if (arena) headerRecord(self.arena.items, item.offset) else item.offset;
+                if (many) tally.hold(&self.parts, self.parts.at(from)) else holders |= self.parts.holder(from);
             }
             before = peptide_run;
         }
-        if (holders != 0) holdings.add(&self.parts, holders, 1);
+        if (many) tally.endPeptide() else if (holders != 0) tally.add(&self.parts, holders, 1);
     }
 
     fn finishGroup(self: *Iterator, forms: u64, target_forms: u64, target_runs: usize) void {
-        if (self.built.holdings) |*holdings| self.addHoldings(holdings);
+        if (self.tally) |*tally| self.addHoldings(tally);
         self.next_id += forms;
         self.built.targets += target_forms;
         self.built.decoys += forms - target_forms;
@@ -1829,7 +1960,7 @@ pub const Iterator = struct {
         }
         for (0..source.forms_len) |at| {
             const target = self.forms.items[source.forms_start + at];
-            const mirrored = mirror(target.placement, source.residues_len, space.kept);
+            const mirrored = mirror(&target.placement, source.residues_len, space.kept);
             try self.forms.append(allocator, .{
                 .placement = mirrored,
                 .key = placementKey(&mirrored),
@@ -1952,9 +2083,10 @@ pub const Iterator = struct {
         peptide_run.forms_len = std.math.lossyCast(u32, forms);
     }
 
-    fn pushForm(self: *Iterator, form: Form) !void {
+    inline fn formSlot(self: *Iterator) !*Form {
         if (self.forms.items.len == self.form_limit) try self.formsFull();
-        try self.forms.append(self.space.allocator, form);
+        if (self.forms.items.len == self.forms.capacity) try self.forms.ensureUnusedCapacity(self.space.allocator, 1);
+        return self.forms.addOneAssumeCapacity();
     }
 
     noinline fn formsFull(self: *Iterator) !void {
@@ -2152,7 +2284,7 @@ pub const Iterator = struct {
             var peptide_run = record.run;
             const with_decoy = generate and peptide_run.side == @intFromEnum(fasta.Side.target);
             const found_forms = try self.expandCrowdedRun(&record, with_decoy);
-            if (found_forms.count > 0) try held.add(&peptide_run, record.residues);
+            if (found_forms.count > 0) try held.add(&record);
             peptide_run.forms = found_forms.count;
             peptide_run.first = position;
             peptide_run.decoy_offset = found_forms.decoy_offset;
@@ -2172,11 +2304,11 @@ pub const Iterator = struct {
                 try crowded.spreads.appendSlice(allocator, std.mem.asBytes(&spread));
                 try crowded.spreads.appendSlice(allocator, view.identifier);
             }
-            try CrowdedRecord.write(allocator, &crowded.record, peptide_run, record.residues, &.{}, crowded.spreads.items);
+            try CrowdedRecord.write(allocator, &crowded.record, peptide_run, record.residues, &.{}, &.{}, crowded.spreads.items);
             _ = try crowded.runs.add(&.{}, &.{crowded.record.items});
             if (!with_decoy or found_forms.count == 0) continue;
             const decoy_forms = crowded.forms.?.decoy_forms.items;
-            if (decoy_forms.len > 0) try CrowdedRecord.write(allocator, &crowded.record, peptide_run, record.residues, decoy_forms, crowded.spreads.items);
+            if (decoy_forms.len > 0) try CrowdedRecord.write(allocator, &crowded.record, peptide_run, record.residues, decoy_forms, &.{}, crowded.spreads.items);
             try decoy_key.resize(allocator, 2 * record.residues.len + 1);
             const raw = decoy_key.items[record.residues.len + 1 ..];
             decoy.peptideDecoy(raw, record.residues, space.kept);
@@ -2313,7 +2445,7 @@ pub const Iterator = struct {
                 peptide_run.first = position;
                 peptide_run.side = @intFromEnum(fasta.Side.decoy);
                 peptide_run.collision = @intFromBool(collision);
-                try CrowdedRecord.write(allocator, &crowded.record, peptide_run, residues, record.decoy_forms, record.spreads);
+                try CrowdedRecord.write(allocator, &crowded.record, peptide_run, residues, record.decoy_forms, &.{}, record.spreads);
                 _ = try crowded.decoy_runs.add(&.{}, &.{crowded.record.items});
                 var key: [8]u8 = undefined;
                 std.mem.writeInt(u64, &key, peptide_run.target_first, .big);
@@ -2404,7 +2536,7 @@ pub const Iterator = struct {
                 record.run.collision = flag.value[0];
             }
             if (record.run.forms == 0) continue;
-            try CrowdedRecord.write(allocator, &crowded.current, record.run, record.residues, record.decoy_forms, record.spreads);
+            try CrowdedRecord.write(allocator, &crowded.current, record.run, record.residues, record.decoy_forms, &.{}, record.spreads);
             crowded.decoy_forms_at = 0;
             crowded.left = record.run.forms;
             crowded.current_pair = NO_PAIR;
@@ -2823,7 +2955,7 @@ const CrowdedForms = struct {
         _ = try self.forms.add(&.{}, &.{formBytes(&bytes, &form.placement, form.mass, form.mask)});
         if (!(self.spilled and self.with_decoy)) return;
         const peptide_run = iterator.runs.items[0];
-        const decoy_placement = mirror(form.placement, peptide_run.residues_len, iterator.space.kept);
+        const decoy_placement = mirror(&form.placement, peptide_run.residues_len, iterator.space.kept);
         var key: [PLACEMENT_BYTES]u8 = undefined;
         var value: [17]u8 = undefined;
         std.mem.writeInt(u64, value[0..8], index, .little);
@@ -3003,11 +3135,12 @@ const CrowdedRun = extern struct {
     decoy_offset: u64 = 0,
     target_first: u64 = 0,
     holders: u64,
+    inputs: u32 = 0,
     residues_len: u16,
+    decoy_forms_len: u16 = 0,
     side: u8,
     ends_present: u8,
     collision: u8 = 0,
-    decoy_forms_len: u16 = 0,
 };
 
 const CrowdedHolders = struct {
@@ -3020,21 +3153,25 @@ const CrowdedHolders = struct {
         self.residues.deinit(self.iterator.space.allocator);
     }
 
-    fn add(self: *CrowdedHolders, peptide_run: *const CrowdedRun, residues: []const u8) !void {
-        if (self.iterator.built.holdings == null) return;
-        const same = self.side == peptide_run.side and self.iterator.space.policy == .il and overlap.orderFolded(self.residues.items, residues) == .eq;
+    fn add(self: *CrowdedHolders, record: *const CrowdedRecord) !void {
+        const tally = if (self.iterator.tally) |*tally| tally else return;
+        const same = self.side == record.run.side and self.iterator.space.policy == .il and overlap.orderFolded(self.residues.items, record.residues) == .eq;
         if (!same) {
             self.end();
-            self.side = peptide_run.side;
+            self.side = record.run.side;
             self.residues.clearRetainingCapacity();
-            try self.residues.appendSlice(self.iterator.space.allocator, residues);
+            try self.residues.appendSlice(self.iterator.space.allocator, record.residues);
         }
-        self.holders |= peptide_run.holders;
+        self.holders |= record.run.holders;
+        var inputs = std.mem.window(u8, record.inputs, 2, 2);
+        if (record.inputs.len > 0) while (inputs.next()) |input| tally.hold(&self.iterator.space.parts, std.mem.readInt(u16, input[0..2], .little));
     }
 
     fn end(self: *CrowdedHolders) void {
-        if (self.holders != 0) self.iterator.built.holdings.?.add(&self.iterator.space.parts, self.holders, 1);
+        const tally = if (self.iterator.tally) |*tally| tally else return;
+        if (self.holders != 0) tally.add(&self.iterator.space.parts, self.holders, 1);
         self.holders = 0;
+        tally.endPeptide();
     }
 };
 
@@ -3055,22 +3192,25 @@ const CrowdedRecord = struct {
     run: CrowdedRun,
     residues: []const u8,
     decoy_forms: []const u8,
+    inputs: []const u8,
     spreads: []const u8,
 
     fn parse(bytes: []const u8) CrowdedRecord {
         const peptide_run = std.mem.bytesToValue(CrowdedRun, bytes[0..@sizeOf(CrowdedRun)]);
         const tail = bytes[@sizeOf(CrowdedRun)..];
         const forms = peptide_run.residues_len + @as(usize, peptide_run.decoy_forms_len);
-        return .{ .run = peptide_run, .residues = tail[0..peptide_run.residues_len], .decoy_forms = tail[peptide_run.residues_len..forms], .spreads = tail[forms..] };
+        return .{ .run = peptide_run, .residues = tail[0..peptide_run.residues_len], .decoy_forms = tail[peptide_run.residues_len..forms], .inputs = tail[forms..][0..peptide_run.inputs], .spreads = tail[forms + peptide_run.inputs ..] };
     }
 
-    fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), peptide_run: CrowdedRun, residues: []const u8, decoy_forms: []const u8, spreads: []const u8) !void {
+    fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), peptide_run: CrowdedRun, residues: []const u8, decoy_forms: []const u8, inputs: []const u8, spreads: []const u8) !void {
         var held = peptide_run;
         held.decoy_forms_len = @intCast(decoy_forms.len);
+        held.inputs = @intCast(inputs.len);
         out.clearRetainingCapacity();
         try out.appendSlice(allocator, std.mem.asBytes(&held));
         try out.appendSlice(allocator, residues);
         try out.appendSlice(allocator, decoy_forms);
+        try out.appendSlice(allocator, inputs);
         try out.appendSlice(allocator, spreads);
     }
 };
@@ -3160,12 +3300,17 @@ const CrowdedScan = struct {
     iterator: *Iterator,
     names: spill.Sorter,
     run: RunScan = .{},
+    inputs: std.ArrayList(u8) = .empty,
+    last_run: []u64 = &.{},
     runs: u64 = 0,
     spans: u64 = 0,
 
     fn deinit(self: *CrowdedScan) void {
+        const allocator = self.iterator.space.allocator;
         self.names.deinit();
-        self.run.residues.deinit(self.iterator.space.allocator);
+        self.run.residues.deinit(allocator);
+        self.inputs.deinit(allocator);
+        allocator.free(self.last_run);
     }
 
     fn add(self: *CrowdedScan, side: u8, residues: []const u8, occurrence: DiskOccurrence) !void {
@@ -3178,11 +3323,27 @@ const CrowdedScan = struct {
             try self.run.residues.appendSlice(self.iterator.space.allocator, residues);
         }
         self.run.add(occurrence);
-        if (self.iterator.built.holdings != null) self.run.holders |= self.iterator.space.parts.holder(occurrence.record);
+        if (self.iterator.tally) |*tally| {
+            const parts = &self.iterator.space.parts;
+            if (tally.many()) try self.holdInput(parts.at(occurrence.record)) else self.run.holders |= parts.holder(occurrence.record);
+        }
         self.spans += 1;
         if (!crowded.emit and !crowded.peptide_mode) return;
         var bytes: [12]u8 = undefined;
         _ = try crowded.occurrences.add(&.{}, &.{occurrence.bytes(&bytes)});
+    }
+
+    fn holdInput(self: *CrowdedScan, input: usize) !void {
+        const space = self.iterator.space;
+        if (self.last_run.len == 0) {
+            self.last_run = try space.allocator.alloc(u64, space.inputs);
+            @memset(self.last_run, 0);
+        }
+        if (self.last_run[input] == self.runs + 1) return;
+        self.last_run[input] = self.runs + 1;
+        var bytes: [2]u8 = undefined;
+        std.mem.writeInt(u16, &bytes, @intCast(input), .little);
+        try self.inputs.appendSlice(space.allocator, &bytes);
     }
 
     fn end(self: *CrowdedScan) !void {
@@ -3213,8 +3374,9 @@ const CrowdedScan = struct {
             .side = found.side,
             .ends_present = found.ends_present,
         };
-        try CrowdedRecord.write(allocator, &crowded.record, peptide_run, found.residues.items, &.{}, crowded.spreads.items);
+        try CrowdedRecord.write(allocator, &crowded.record, peptide_run, found.residues.items, &.{}, self.inputs.items, crowded.spreads.items);
         _ = try crowded.scanned.add(&.{}, &.{crowded.record.items});
+        self.inputs.clearRetainingCapacity();
         self.runs += 1;
     }
 
@@ -3409,7 +3571,7 @@ const Expansion = struct {
         const marks = placer.placement();
         const key = placementKey(marks);
         self.wide = self.wide or key == WIDE_KEY;
-        try self.iterator.pushForm(.{ .placement = marks.*, .key = key, .mass = @intCast(total), .mask = self.mask });
+        (try self.iterator.formSlot()).* = .{ .placement = marks.*, .key = key, .mass = @intCast(total), .mask = self.mask };
     }
 };
 
@@ -3595,7 +3757,7 @@ fn mirroredSlot(kept: decoy.Kept, slot: u32, len: u32) u32 {
     return @intCast(decoy.peptideReverse(kept, slot - 1, len) + 1);
 }
 
-fn mirror(source: mods.Placement, len: u32, kept: decoy.Kept) mods.Placement {
+fn mirror(source: *const mods.Placement, len: u32, kept: decoy.Kept) mods.Placement {
     var result: mods.Placement = .{};
     const slots = source.slots[0..source.len];
     var low: usize = 0;
@@ -3674,7 +3836,7 @@ const PackedBuild = struct {
 
     fn begin(space: *Space) !?PackedBuild {
         const tuning = space.tuning;
-        if (!tuning.packed_peptides or space.layout != .arena or space.decoy_input or space.inputs > streams.MAX_INPUTS) return null;
+        if (!tuning.packed_peptides or space.layout != .arena or space.decoy_input) return null;
         const longest = space.definition.length.max orelse return null;
         if (longest > PACKED_LETTERS or mods.LetterSpread.of(space.modifications).groups.count > PACKED_GROUPS) return null;
         if (space.file) |file| if (tuning.wide_file or file.sites.count > SiteColumns.LANES) return null;
@@ -3724,7 +3886,8 @@ const PackedBuild = struct {
         for (sizes, regions.items) |*size, region| size.* = region.spans * 8;
         var sites: ?SiteMap = if (space.file != null) try SiteMap.init(allocator, places) else null;
         errdefer if (sites) |*map| allocator.free(map.words);
-        var parts = space.parts;
+        var parts = try space.parts.clone(allocator);
+        errdefer parts.deinit(allocator);
         var spooled = try spill.Regions.init(allocator, space.scratch, sizes, buffer_bytes);
         errdefer spooled.deinit();
         try writeSpans(space, stream, region_of, regions.items, &spooled, place_bits, length_bits, &parts, if (sites) |*map| map else null);
@@ -3740,6 +3903,7 @@ const PackedBuild = struct {
     fn deinit(self: *PackedBuild) void {
         const allocator = self.space.allocator;
         self.spooled.deinit();
+        self.parts.deinit(allocator);
         if (self.sites) |*sites| allocator.free(sites.words);
         self.regions.deinit(allocator);
         allocator.free(self.region_of);
@@ -3757,7 +3921,7 @@ const PackedBuild = struct {
         while (try proteins.next()) |stored| {
             sink.first = letters.count;
             sink.len = stored.residues.len;
-            while (begun < parts.count and space.parts.starts[begun] <= stored.index) : (begun += 1) parts.starts[begun] = letters.count;
+            while (begun < parts.count() and space.parts.starts.items[begun] <= stored.index) : (begun += 1) parts.starts.items[begun] = letters.count;
             for (stored.residues) |letter| letters.put(letter);
             if (stored.residues.len > 0) {
                 try spans.prepare(stored.residues);
@@ -3767,7 +3931,7 @@ const PackedBuild = struct {
             if (sites) |map| if (stored.residues.len > 0) map.add(sink.first, spans.sites());
         }
         letters.close();
-        for (parts.starts[begun..parts.count]) |*start| start.* = letters.count;
+        for (parts.starts.items[begun..parts.count()]) |*start| start.* = letters.count;
     }
 
     fn counts(self: *PackedBuild) !Built {
@@ -3824,7 +3988,7 @@ const PackedBuild = struct {
         var masses = try Letters.Masses(@TypeOf(sink)).init(space, self.stream, &self.parts, if (self.sites) |*sites| sites else null, sink);
         defer masses.deinit();
         const planned = space.plan_counts;
-        masses.built = .{ .records = planned.records, .residues = planned.residues, .skipped = planned.skipped, .rejected = planned.rejected, .holdings = if (space.countsHoldings()) .{} else null };
+        masses.built = .{ .records = planned.records, .residues = planned.residues, .skipped = planned.skipped, .rejected = planned.rejected };
         const heads = try allocator.alloc(u32, (1 << PACKED_SPLIT_BITS) + 2);
         defer allocator.free(heads);
         const outer_shift: u6 = self.place_bits;
@@ -4071,7 +4235,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 stream: []const u8,
                 parts: *const InputParts,
                 sites: ?*const SiteMap,
-                apart: bool,
+                tally: ?InputTally,
                 source: u8,
                 by_holders: [256]u64 = @splat(0),
                 sink: Sink,
@@ -4124,6 +4288,8 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 const Tables = struct { two_letters: [1024]LetterSums, edges: Edges, forms: [1024]Forms };
 
                 fn init(space: *Space, stream: []const u8, parts: *const InputParts, sites: ?*const SiteMap, sink: Sink) !Self {
+                    var tally: ?InputTally = if (space.countsHoldings()) try .init(space.allocator, space.inputs) else null;
+                    errdefer if (tally) |*held| held.deinit(space.allocator);
                     const tables = try space.allocator.create(Tables);
                     const known: mods.LetterSpread = .of(space.modifications);
                     const residue_masses = &space.definition.residue_masses;
@@ -4153,13 +4319,14 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     const i = 'I' - 'A' + 1;
                     const l = 'L' - 'A' + 1;
                     const alike = std.meta.eql(tables.two_letters[i], tables.two_letters[l]) and tables.edges.first[i] + tables.edges.first[l] + tables.edges.last[i] + tables.edges.last[l] == 0;
-                    return .{ .space = space, .stream = stream, .parts = parts, .sites = sites, .apart = space.countsHoldings(), .source = parts.sources(1), .sink = sink, .tables = tables, .known = known, .placer = mods.Placer.init(space.allocator, space.modifications), .alike = alike };
+                    return .{ .space = space, .stream = stream, .parts = parts, .sites = sites, .tally = tally, .source = parts.sources(1), .sink = sink, .tables = tables, .known = known, .placer = mods.Placer.init(space.allocator, space.modifications), .alike = alike };
                 }
 
                 fn deinit(self: *Self) void {
                     const allocator = self.space.allocator;
                     inline for (.{ "items", "spare", "twins", "places", "merged", "filter" }) |name| allocator.free(@field(self, name));
                     allocator.destroy(self.tables);
+                    if (self.tally) |*tally| tally.deinit(allocator);
                     self.known.deinit(allocator);
                     self.placer.deinit();
                     self.learned.deinit(allocator);
@@ -4209,7 +4376,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     const merged = self.merged[0..peptides];
                     self.peptides += peptides;
                     if (self.space.decoy_method != .none and peptides > 0) try self.addDecoys(merged);
-                    if (self.apart) self.addHolders(merged);
+                    if (self.tally) |*tally| if (tally.many()) self.addInputs(merged, tally) else self.addHolders(merged);
                     if (Sink.writes) try self.writeMass(merged, base);
                 }
 
@@ -4264,18 +4431,41 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                     return true;
                 }
 
-                noinline fn addHolders(self: *Self, peptides: []Merged) void {
+                noinline fn addInputs(self: *Self, peptides: []Merged, tally: *InputTally) void {
                     const parts = self.parts;
+                    for (peptides, 0..) |*peptide, index| {
+                        if (index > 0 and !self.samePeptide(&peptides[index - 1], peptide)) tally.endPeptide();
+                        var roles: u8 = 0;
+                        for (self.places[peptide.from..peptide.to]) |placed| {
+                            const input = parts.at(placed & PLACE_MASK);
+                            roles |= @as(u8, 1) << @intCast(parts.roles.items[input]);
+                            tally.hold(parts, input);
+                        }
+                        peptide.holders = roles;
+                    }
+                    tally.endPeptide();
+                }
+
+                inline fn samePeptide(self: *const Self, a: *const Merged, b: *const Merged) bool {
+                    return self.space.policy == .il and a.folded == b.folded and (!long or self.restAlike(a, b));
+                }
+
+                inline fn sourcesOf(self: *const Self, peptide: *const Merged) u8 {
+                    const tally = if (self.tally) |*tally| tally else return self.source;
+                    return if (tally.many()) @intCast(peptide.holders) else self.parts.sources(peptide.holders);
+                }
+
+                noinline fn addHolders(self: *Self, peptides: []Merged) void {
+                    const starts = self.parts.starts.items;
                     const places = self.places;
-                    const il = self.space.policy == .il;
                     var holders: u64 = 0;
                     for (peptides, 0..) |*peptide, index| {
-                        if (index > 0 and !(il and peptide.folded == peptides[index - 1].folded and (!long or self.restAlike(&peptides[index - 1], peptide)))) {
+                        if (index > 0 and !self.samePeptide(&peptides[index - 1], peptide)) {
                             self.endHolders(holders);
                             holders = 0;
                         }
-                        var own = parts.holder(places[peptide.from] & PLACE_MASK);
-                        for (places[peptide.from + 1 .. peptide.to]) |placed| own |= parts.holder(placed & PLACE_MASK);
+                        var own = InputParts.holderAt(starts, places[peptide.from] & PLACE_MASK);
+                        for (places[peptide.from + 1 .. peptide.to]) |placed| own |= InputParts.holderAt(starts, placed & PLACE_MASK);
                         peptide.holders = own;
                         holders |= own;
                     }
@@ -4294,13 +4484,14 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                 }
 
                 inline fn endHolders(self: *Self, holders: u64) void {
-                    if (holders < self.by_holders.len) self.by_holders[@intCast(holders)] += 1 else self.built.holdings.?.add(self.parts, holders, 1);
+                    if (holders < self.by_holders.len) self.by_holders[@intCast(holders)] += 1 else self.tally.?.add(self.parts, holders, 1);
                 }
 
                 fn finish(self: *Self) Built {
-                    if (self.built.holdings) |*holdings| for (self.by_holders[1..], 1..) |peptides, holders| {
-                        if (peptides > 0) holdings.add(self.parts, holders, peptides);
+                    if (self.tally) |*tally| for (self.by_holders[1..], 1..) |peptides, holders| {
+                        if (peptides > 0) tally.add(self.parts, holders, peptides);
                     };
+                    self.space.keep(&self.tally);
                     return self.built;
                 }
 
@@ -4466,7 +4657,7 @@ fn Packed(comptime Key: type, comptime long: bool) type {
                             .starts_protein = outer & 1 != 0,
                             .ends_protein = outer & 2 != 0,
                         }),
-                        .sources = if (self.apart) self.parts.sources(peptide.holders) else self.source,
+                        .sources = self.sourcesOf(peptide),
                         .missed = self.sites.?.missed(first, peptide.len),
                         .slots = peptide.slots,
                         .forms = peptide.forms,
@@ -4738,6 +4929,7 @@ pub const Request = struct {
     identity: ?overlap.Policy = null,
     format: Format = .tsv,
     scratch: *spill.Scratch,
+    holdings: ?*?Holdings = null,
 };
 
 pub const Summary = union(enum) { plan: Plan, built: Built, file: Written };
@@ -4779,13 +4971,15 @@ fn runJob(allocator: std.mem.Allocator, io: std.Io, request: Request, writer: *s
         };
         if (built.file) |started| try started.input(input.role, opened.contentHash() orelse return error.PlanMismatch);
     }
-    return writeOutput(&built, request.format, job_inputs, writer) catch |err| {
+    const summary = writeOutput(&built, request.format, job_inputs, writer) catch |err| {
         if (built.stopped) |index| {
             const stored = built.record(index) catch return err;
             failure.* = .{ .path = job_inputs.items()[stored.input].path, .record = stored.ordinal, .identifier = .init(stored.identifier) };
         }
         return err;
     };
+    if (request.holdings) |wanted| wanted.* = if (built.holdings()) |held| try held.clone(allocator) else null;
+    return summary;
 }
 
 fn writeOutput(built: *Space, format: Format, inputs: *const streams.Inputs, writer: *std.Io.Writer) !Summary {
@@ -4798,7 +4992,7 @@ fn writeOutput(built: *Space, format: Format, inputs: *const streams.Inputs, wri
     if (format == .count) {
         const totals = try built.counts();
         try writeCounts(writer, totals, built.definition);
-        if (totals.holdings) |*holdings| try writeHoldings(writer, holdings, inputs);
+        if (built.holdings()) |held| try writeHoldings(writer, &held, inputs);
         return .{ .built = totals };
     }
     var entries = try built.iterator();
@@ -6058,7 +6252,6 @@ fn FileLayout(comptime wide_rows: bool) type {
                     .kept = .last,
                 };
                 const definition_bytes = frame.sectionBytes(@intFromEnum(Section.definition));
-                if (definition_bytes.len > definition.MAX_BYTES) return refuse(diagnostic, @intFromEnum(Section.definition), frame.entry(@intFromEnum(Section.definition)).offset);
                 reader.set = definition.parse(allocator, definition_bytes, null) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return refuse(diagnostic, @intFromEnum(Section.definition), frame.entry(@intFromEnum(Section.definition)).offset),
@@ -6260,42 +6453,51 @@ fn FileLayout(comptime wide_rows: bool) type {
                 try writeCounts(writer, self.counts, &self.set);
             }
 
-            pub fn holdings(self: *Reader) error{BadSpaceFile}!?Holdings {
-                const begun = try self.inputParts() orelse return null;
-                var result: Holdings = .{};
+            pub fn holdings(self: *Reader, allocator: std.mem.Allocator) error{ BadSpaceFile, OutOfMemory }!?Holdings {
+                if (self.input_roles.len < 2) return null;
+                var begun = try self.inputParts(allocator);
+                defer begun.deinit(allocator);
+                var tally = try InputTally.init(allocator, self.input_roles.len);
+                errdefer tally.deinit(allocator);
+                const many = tally.many();
                 var holders: u64 = 0;
                 var repeat_at: usize = 0;
                 for (0..self.row_count) |index| {
                     if (index > 0 and !try self.samePeptide(index - 1, index)) {
-                        result.add(&begun, holders, 1);
+                        if (many) tally.endPeptide() else tally.add(&begun, holders, 1);
                         holders = 0;
                     }
-                    holders |= begun.holder(self.rowStart(index));
-                    while (repeat_at < self.repeat_rows.len and self.repeat_rows[repeat_at] <= index) : (repeat_at += 1) holders |= begun.holder(self.repeat_starts[repeat_at]);
+                    var place: u64 = self.rowStart(index);
+                    while (true) : (repeat_at += 1) {
+                        if (many) tally.hold(&begun, begun.at(place)) else holders |= begun.holder(place);
+                        if (repeat_at == self.repeat_rows.len or self.repeat_rows[repeat_at] > index) break;
+                        place = self.repeat_starts[repeat_at];
+                    }
                 }
-                if (holders != 0) result.add(&begun, holders, 1);
-                return result;
+                if (many) tally.endPeptide() else if (holders != 0) tally.add(&begun, holders, 1);
+                return tally.take(allocator);
             }
 
-            fn inputParts(self: *Reader) error{BadSpaceFile}!?InputParts {
-                if (self.input_roles.len < 2 or self.input_roles.len > streams.MAX_INPUTS) return null;
+            fn inputParts(self: *Reader, allocator: std.mem.Allocator) error{ BadSpaceFile, OutOfMemory }!InputParts {
                 var begun: InputParts = .{};
+                errdefer begun.deinit(allocator);
                 var from: u64 = 0;
                 for (self.record_inputs, 0..) |input, index| {
-                    if (input >= self.input_roles.len or input + 1 < begun.count) return self.failAt(.record_inputs, index * 2);
-                    if (input < begun.count) continue;
+                    if (input >= self.input_roles.len or input + 1 < begun.count()) return self.failAt(.record_inputs, index * 2);
+                    if (input < begun.count()) continue;
                     const start = std.math.cast(u64, self.record_offsets[index]) orelse return self.failAt(.record_offsets, index * 8);
                     if (start < from) return self.failAt(.record_offsets, index * 8);
                     from = start;
-                    while (begun.count <= input) try self.addPart(&begun, start);
+                    while (begun.count() <= input) try self.addPart(allocator, &begun, start);
                 }
-                while (begun.count < self.input_roles.len) try self.addPart(&begun, self.residues.len);
+                while (begun.count() < self.input_roles.len) try self.addPart(allocator, &begun, self.residues.len);
                 return begun;
             }
 
-            fn addPart(self: *Reader, begun: *InputParts, start: u64) error{BadSpaceFile}!void {
-                const role = std.enums.fromInt(fasta.Role, self.input_roles[begun.count]) orelse return self.failAt(.input_roles, begun.count);
-                begun.add(start, role);
+            fn addPart(self: *Reader, allocator: std.mem.Allocator, begun: *InputParts, start: u64) error{ BadSpaceFile, OutOfMemory }!void {
+                const input = begun.count();
+                const role = std.enums.fromInt(fasta.Role, self.input_roles[input]) orelse return self.failAt(.input_roles, input);
+                try begun.add(allocator, start, role);
             }
 
             pub fn peptideSources(self: *Reader, index: usize) error{BadSpaceFile}!std.EnumSet(fasta.Role) {
@@ -6880,7 +7082,7 @@ fn FileLayout(comptime wide_rows: bool) type {
                     if (entry.rank != wanted.rank) continue;
                     if (!wanted.decoy) return Peptidoforms.give(&entry, false);
                     if (reader.decoy_method == .none or entry.side == .decoy) return null;
-                    const found = try generatedDecoy(&self.entries, &self.decoy_residues, entry);
+                    const found = try generatedDecoy(&self.entries, &self.decoy_residues, &entry);
                     return Peptidoforms.give(&found, true);
                 }
                 return null;
@@ -6925,8 +7127,8 @@ fn FileLayout(comptime wide_rows: bool) type {
             fn advance(self: *DeltaLane, generated: bool) !void {
                 self.head = null;
                 self.decoy = null;
-                const entry = (if (self.needs) |needs| try self.nextHeld(needs) else try self.entries.nextOfDelta(self.delta)) orelse return;
-                self.head = entry;
+                self.head = if (self.needs) |needs| try self.nextHeld(needs) else try self.entries.nextOfDelta(self.delta);
+                const entry = if (self.head) |*found| found else return;
                 if (generated and entry.side == .target) self.decoy = try generatedDecoy(&self.entries, &self.decoy_residues, entry);
             }
         };
@@ -6951,16 +7153,23 @@ fn FileLayout(comptime wide_rows: bool) type {
             };
         }
 
-        fn generatedDecoy(entries: *const Entries, buffer: *std.ArrayList(u8), target: FileEntry) !FileEntry {
+        fn generatedDecoy(entries: *const Entries, buffer: *std.ArrayList(u8), target: *const FileEntry) !FileEntry {
             const space = entries.space;
             try buffer.resize(space.allocator, target.residues.len);
             decoy.peptideDecoy(buffer.items, target.residues, space.kept);
-            var result = target;
-            result.side = .decoy;
-            result.residues = buffer.items;
-            result.placement = mirror(target.placement, @intCast(target.residues.len), space.kept);
-            result.collision = entries.reader.flagsOf(target.row).collision;
-            return result;
+            return .{
+                .id = target.id,
+                .side = .decoy,
+                .residues = buffer.items,
+                .placement = mirror(&target.placement, @intCast(target.residues.len), space.kept),
+                .mass = target.mass,
+                .base = target.base,
+                .pair = target.pair,
+                .collision = entries.reader.flagsOf(target.row).collision,
+                .row = target.row,
+                .rank = target.rank,
+                .mask = target.mask,
+            };
         }
 
         fn targetSide(allocator: std.mem.Allocator, io: std.Io, reader: *Reader, rows: RowRange) !Entries {
@@ -7228,7 +7437,7 @@ test "[property] - [search space]: placement keys order as placements, and mirro
                     }
                 }.lessThan);
                 for (moved[0..a.len]) |mark| want_mirror.push(mark[0], @enumFromInt(mark[1]));
-                const got = mirror(a.*, len, kept);
+                const got = mirror(a, len, kept);
                 try std.testing.expectEqual(mods.Placement.order(&want_mirror, &got), .eq);
             }
         }
@@ -7249,7 +7458,7 @@ test "[property] - [search space]: packed keys decode to their placements and mi
         const key = placementKey(&marks);
         try std.testing.expectEqual(.eq, mods.Placement.order(&marks, &decodeKey(key)));
         for ([_]decoy.Kept{ .last, .first, .both }) |kept| {
-            const mirrored = mirror(marks, len, kept);
+            const mirrored = mirror(&marks, len, kept);
             try std.testing.expectEqual(placementKey(&mirrored), mirroredKey(&marks, len, kept));
         }
     }
@@ -7694,44 +7903,53 @@ test "[property] - [packed peptides]: every count and file byte equals the slice
     try std.testing.expect(taken > 125 and given_up > 20 and crowded > 7);
 }
 
-fn recountHoldings(allocator: std.mem.Allocator, case: *const PackedCase, layout: Layout) !?Holdings {
-    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
-    defer scratch.deinit();
-    var built = try Space.initTuned(allocator, &case.settings, &scratch, .{ .layout = layout, .packed_peptides = false });
-    defer built.deinit();
-    for (case.inputs[0..case.len]) |input| try addText(&built, allocator, input.text, input.role);
-    if (case.len == 1) return null;
+fn expectHoldings(allocator: std.mem.Allocator, case: *const PackedCase, found: ?Holdings) !void {
+    return expectHoldingsOf(allocator, &case.settings, case.inputs[0..case.len], found);
+}
+
+fn expectHoldingsOf(allocator: std.mem.Allocator, settings: *const Definition, inputs: []const TestInput, found: ?Holdings) !void {
+    if (inputs.len == 1) return std.testing.expectEqual(null, found);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var holders: std.StringArrayHashMapUnmanaged(u64) = .empty;
-    const inputs_of = try arena.allocator().alloc(u6, built.stored);
-    for (inputs_of, 0..) |*input, index| input.* = @intCast((try built.record(@intCast(index))).input);
+    const held = arena.allocator();
+    var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+    defer scratch.deinit();
+    var built = try Space.initTuned(allocator, settings, &scratch, .{ .layout = .arena, .packed_peptides = false });
+    defer built.deinit();
+    for (inputs) |input| try addText(&built, allocator, input.text, input.role);
+    var holders: std.StringArrayHashMapUnmanaged(std.DynamicBitSetUnmanaged) = .empty;
+    const inputs_of = try held.alloc(usize, built.stored);
+    for (inputs_of, 0..) |*input, index| input.* = (try built.record(@intCast(index))).input;
     var entries = try built.iterator();
     defer entries.deinit();
     while (try entries.next()) |entry| {
         if (entry.side == .decoy and built.decoy_method != .none) continue;
-        const key = try arena.allocator().alloc(u8, entry.residues.len + 1);
+        const key = try held.alloc(u8, entry.residues.len + 1);
         key[0] = @intFromEnum(entry.side);
         for (key[1..], entry.residues) |*out, letter| out.* = if (built.policy == .il and letter == 'I') 'L' else letter;
-        const slot = try holders.getOrPutValue(arena.allocator(), key, 0);
+        const slot = try holders.getOrPut(held, key);
+        if (!slot.found_existing) slot.value_ptr.* = try .initEmpty(held, inputs.len);
         var each = entry.occurrences.iterator();
-        while (try each.next()) |occurrence| slot.value_ptr.* |= @as(u64, 1) << inputs_of[occurrence.record];
+        while (try each.next()) |occurrence| slot.value_ptr.set(inputs_of[occurrence.record]);
     }
-    var result: Holdings = .{};
-    for (holders.values()) |held| {
+    const counts = try held.alloc(Holding, inputs.len);
+    @memset(counts, .{});
+    var by_role: std.EnumArray(fasta.Role, Holding) = .initFill(.{});
+    for (holders.values()) |set| {
         var roles: std.EnumSet(fasta.Role) = .{};
-        for (case.inputs[0..case.len], 0..) |input, at| {
-            if (held >> @intCast(at) & 1 == 0) continue;
-            roles.insert(input.role);
-            result.inputs[at].peptides += 1;
-            result.inputs[at].only += @intFromBool(@popCount(held) == 1);
+        var each = set.iterator(.{});
+        while (each.next()) |input| {
+            roles.insert(inputs[input].role);
+            counts[input].peptides += 1;
+            counts[input].only += @intFromBool(set.count() == 1);
         }
         for (std.enums.values(fasta.Role)) |role| if (roles.contains(role)) {
-            result.roles.getPtr(role).peptides += 1;
-            result.roles.getPtr(role).only += @intFromBool(roles.count() == 1);
+            by_role.getPtr(role).peptides += 1;
+            by_role.getPtr(role).only += @intFromBool(roles.count() == 1);
         };
     }
-    return result;
+    try std.testing.expectEqualSlices(Holding, counts, found.?.inputs);
+    try std.testing.expectEqual(by_role, found.?.roles);
 }
 
 fn expectSourcesByRecount(allocator: std.mem.Allocator, reader: *FileReader, policy: overlap.Policy) !void {
@@ -7760,33 +7978,66 @@ test "[edge] - [peptides by input]: peptides of one mass that part only after 25
             .{ .role = .contaminant, .text = ">b\n" ++ start ++ "AGLIMNQRSTVW\n" },
             .{ .role = .entrapment, .text = ">c\n" ++ start ++ "GAILMNQRSTVW\n>d\n" ++ start ++ "AGILMNQRSTVW\n" },
         };
-        const holdings = (try case.counts(allocator, .{})).holdings.?;
-        try std.testing.expectEqual(try recountHoldings(allocator, &case, .arena), holdings);
+        var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+        defer scratch.deinit();
+        var built = try case.space(allocator, &scratch, .{});
+        defer built.deinit();
+        _ = try built.counts();
+        const holdings = built.holdings().?;
+        try expectHoldings(allocator, &case, holdings);
         try std.testing.expectEqual(Holding{ .peptides = 1, .only = @intFromBool(policy == .exact) }, holdings.inputs[1]);
         try std.testing.expectEqual(Holding{ .peptides = 2, .only = 1 }, holdings.inputs[2]);
     }
 }
 
-test "[edge] - [peptides by input]: one input, or more than the counts hold, gives none, and the last input that fits is counted" {
+test "[property] - [peptides by input]: one input gives no counts, and any number past the bits of a word is counted in every build" {
+    var prng = std.Random.DefaultPrng.init(0x401e);
+    const random = prng.random();
     const allocator = std.testing.allocator;
-    const settings = try definition.init(.{ .rule = try rules.resolve("no-cleavage"), .specificity = .none, .length = .{ .min = 2, .max = 3 } }, null);
-    for ([_]usize{ 1, 2, streams.MAX_INPUTS, streams.MAX_INPUTS + 1 }) |inputs| {
-        for ([_]Tuning{ .{ .layout = .arena }, .{ .layout = .arena, .packed_peptides = false }, .{ .layout = .store } }) |tuning| {
+    for ([_]usize{ 1, 2, 64, 65, 130, 1000 }) |count| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const supplied = random.boolean();
+        const settings = try definition.init(.{
+            .rule = try rules.resolve("no-cleavage"),
+            .specificity = .none,
+            .length = .{ .min = 2, .max = 4 },
+            .decoys = .{ .method = if (supplied) .none else .@"enzyme-reverse" },
+            .identity = if (random.boolean()) .il else .exact,
+        }, null);
+        const inputs = try arena.allocator().alloc(TestInput, count);
+        for (inputs, 0..) |*input, index| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..random.uintLessThan(usize, 3)) |record| {
+                try text.print(arena.allocator(), ">r{d}\n", .{record});
+                for (0..random.uintLessThan(usize, 9)) |_| try text.append(arena.allocator(), "AILKGSTV"[random.uintLessThan(usize, 8)]);
+                try text.append(arena.allocator(), '\n');
+            }
+            const roles = [_]fasta.Role{ .target, .contaminant, .entrapment, if (supplied) .decoy else .entrapment };
+            input.* = .{ .role = roles[index * roles.len / count], .text = text.items };
+        }
+        for ([_]Tuning{ .{ .layout = .arena }, .{ .layout = .arena, .packed_peptides = false }, .{ .layout = .store }, .{ .layout = .arena, .packed_peptides = false, .capacity = 3, .group_forms = 2, .sort_bytes = 1024, .spool_buffer = 64 } }) |tuning| {
             var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
             defer scratch.deinit();
             var built = try Space.initTuned(allocator, &settings, &scratch, tuning);
             defer built.deinit();
-            for (0..inputs) |input| try addText(&built, allocator, if (input == inputs - 1) ">a\nPEP\n>b\nWWW\n" else if (input % 2 == 0) ">a\nPEP\n" else "", .target);
-            const counts = try built.counts();
-            try std.testing.expectEqual(@as(u64, 5), counts.targets);
-            const holdings = counts.holdings orelse {
-                try std.testing.expect(inputs == 1 or inputs > streams.MAX_INPUTS);
-                continue;
-            };
-            try std.testing.expectEqual(Holding{ .peptides = 5, .only = 2 }, holdings.inputs[inputs - 1]);
-            try std.testing.expectEqual(Holding{ .peptides = 3, .only = 0 }, holdings.inputs[0]);
-            try std.testing.expectEqual(Holding{ .peptides = 5, .only = 5 }, holdings.roles.get(.target));
-            if (inputs > 2) try std.testing.expectEqual(Holding{}, holdings.inputs[1]);
+            for (inputs) |input| try addText(&built, allocator, input.text, input.role);
+            _ = try built.counts();
+            try expectHoldingsOf(allocator, &settings, inputs, built.holdings());
+        }
+        for ([_]Tuning{ .{ .layout = .arena }, .{ .layout = .arena, .packed_peptides = false } }) |tuning| {
+            const bytes = try testFile(allocator, &settings, inputs, null, tuning);
+            defer allocator.free(bytes);
+            const aligned = try allocator.alignedAlloc(u8, .fromByteUnits(mzpithos.SMALL_ALIGN), bytes.len);
+            defer allocator.free(aligned);
+            @memcpy(aligned, bytes);
+            var diagnostic: mzpithos.Diagnostic = .{};
+            var reader = try FileReader.open(allocator, aligned, &diagnostic);
+            defer reader.deinit();
+            var held = try reader.holdings(allocator);
+            defer if (held) |*found| found.deinit(allocator);
+            try expectHoldingsOf(allocator, &settings, inputs, held);
+            try expectSourcesByRecount(allocator, &reader, settings.identity.?);
         }
     }
 }
@@ -7827,9 +8078,17 @@ test "[property] - [peptides by input]: what each input and role holds, and hold
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const case = try PackedCase.init(arena.allocator(), random);
-        const wanted = try recountHoldings(allocator, &case, if (trial % 2 == 0) .arena else .store);
         for ([_]Tuning{ .{ .packed_peptides = false }, .{}, .{ .packed_peptides = false, .capacity = 3, .group_forms = 2, .sort_bytes = 1024, .spool_buffer = 64 }, .{ .packed_region = 40 } }) |tuning| {
-            try std.testing.expectEqual(wanted, (try case.counts(allocator, tuning)).holdings);
+            var scratch = spill.Scratch.init(allocator, std.testing.io, .memory);
+            defer scratch.deinit();
+            var built = try case.space(allocator, &scratch, tuning);
+            defer built.deinit();
+            _ = try built.counts();
+            try expectHoldings(allocator, &case, built.holdings());
+            if (built.holdings()) |found| for (found.inputs) |input| {
+                shared += input.peptides - input.only;
+                alone += input.only;
+            };
         }
         if (trial % 3 == 0) for ([_]Tuning{ .{ .packed_peptides = false }, .{} }) |tuning| {
             const bytes = try case.file(allocator, tuning);
@@ -7840,16 +8099,13 @@ test "[property] - [peptides by input]: what each input and role holds, and hold
             var diagnostic: mzpithos.Diagnostic = .{};
             var reader = try FileReader.open(allocator, aligned, &diagnostic);
             defer reader.deinit();
-            try std.testing.expectEqual(wanted, try reader.holdings());
+            var held = try reader.holdings(allocator);
+            defer if (held) |*found| found.deinit(allocator);
+            try expectHoldings(allocator, &case, held);
             try expectSourcesByRecount(allocator, &reader, case.settings.identity.?);
         };
-        const found = wanted orelse continue;
-        for (found.inputs[0..case.len]) |input| {
-            shared += input.peptides - input.only;
-            alone += input.only;
-        }
     }
-    try std.testing.expect(shared > 125 and alone > 1250);
+    try std.testing.expect(shared > 500 and alone > 5000);
 }
 
 test "[failure] - [packed peptides]: spans that come back from scratch changed, and letters changed in memory, stop the build" {
