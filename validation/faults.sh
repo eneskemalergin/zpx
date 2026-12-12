@@ -1,8 +1,9 @@
 # Faults: when the system refuses a job, the job stops with status 1 and the
 # diagnostic that names the fault, its cause, and the path it concerns, or with
-# 141 and nothing on stderr when the reader of its output leaves, and removes
-# its scratch directory either way. The stage runs the Debug build; the release
-# stage runs the same faults on the ReleaseFast build.
+# 141 and nothing on stderr when the reader of its output leaves, or by the
+# signal that stops it, and removes its scratch directory in every case. The
+# stage runs the Debug build; the release stage runs the same faults on the
+# ReleaseFast build.
 #
 # The whole of stderr, without its final newline, must match `pattern`, an
 # extended regular expression; a diagnostic that names the wrong cause or
@@ -84,6 +85,21 @@ faults_of() { # binary
         status="${PIPESTATUS[0]}"
         set -e
         fault_verdict "$name, reader leaves early" 141 "" "$status"
+        case_done
+    done
+
+    # The job is stopped by a signal while its scratch is on disk.
+    local signal pid
+    for signal in TERM HUP; do
+        case_begin
+        case_argv "${arguments[space]}" "$INPUT"
+        "$zpx" "${ARGV[@]}" >/dev/null 2>"$CASE_WORK/err" &
+        pid=$!
+        until scratch_left || ! kill -0 "$pid" 2>/dev/null; do sleep 0.02; done
+        kill -s "$signal" "$pid"
+        status=0
+        { wait "$pid"; } 2>/dev/null || status=$?
+        fault_verdict "space, stopped by SIG$signal" "$((128 + $(kill -l "$signal")))" "" "$status"
         case_done
     done
 

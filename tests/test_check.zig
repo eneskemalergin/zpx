@@ -243,6 +243,28 @@ test "[integration] - [check job]: library runs give the reviewed goldens for a 
     try std.testing.expectEqualStrings(@embedFile("golden/check/malformed.json"), malformed.output);
 }
 
+test "[integration] - [check job]: a translated proteome is valid, and each input counts the proteins that end in a stop and the stops inside" {
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(io, .{ .sub_path = "translated.fa", .data = ">YAL068C seripauperin\nMVKLTSK*\n>YAR061W pseudogene\nMK*AR*LK\n>WP_1.1 kinase\x01WP_2.1 kinase\nMK*\n" });
+    try directory.dir.writeFile(io, .{ .sub_path = "plain.fa", .data = ">P1\nMVKLTSK\n" });
+    var paths: [2][:0]u8 = undefined;
+    for ([_][]const u8{ "translated.fa", "plain.fa" }, &paths) |name, *path| path.* = try directory.dir.realPathFileAlloc(io, name, std.testing.allocator);
+    defer for (paths) |path| std.testing.allocator.free(path);
+    var buffer: [16384]u8 = undefined;
+    const found = try checkJob(&.{ .{ .path = paths[0], .role = .target }, .{ .path = paths[1], .role = .target } }, &.{}, null, null, &buffer);
+    try std.testing.expect(found.valid);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, found.output, .{});
+    defer parsed.deinit();
+    const report = parsed.value.object;
+    for (report.get("inputs").?.array.items, [_][3]i64{ .{ 2, 2, 17 }, .{ 0, 0, 7 } }) |input, counts| {
+        for ([_][]const u8{ "ending_stops", "inside_stops", "residues" }, counts) |key, count| try std.testing.expectEqual(count, input.object.get(key).?.integer);
+    }
+    try std.testing.expectEqual(@as(i64, 1), report.get("records_with").?.object.get("X").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), report.get("duplicates").?.object.get("sequences").?.integer);
+}
+
 test "[integration] - [check job]: a named pipe holding duplicates gives the report of its file" {
     const io = std.testing.io;
     const text = ">a first\nMKTAYIAK\n>b\nMKTAYIAK\n>a second\nPEPTIDER\n>c\nPEPTIDER\n";
@@ -301,7 +323,7 @@ test "[integration] - [check]: a decoy database gives the peptide section of its
 test "[integration] - [check job]: the report states the declared decoy tag, counts a bad description byte, and counts decoy peptides" {
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "marked.fa", .data = "\xEF\xBB\xBF>a one\x01two\nACDKAAK\n>rev_b\nKAADKCA\n" });
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "marked.fa", .data = "\xEF\xBB\xBF>a one\x02two\nACDKAAK\n>rev_b\nKAADKCA\n" });
     const path = try directory.dir.realPathFileAlloc(std.testing.io, "marked.fa", std.testing.allocator);
     defer std.testing.allocator.free(path);
     var buffer: [16384]u8 = undefined;
@@ -679,7 +701,7 @@ test "[edge] - [check job]: a path, a malformed record's input, and a tag that a
     const io = std.testing.io;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    try directory.dir.writeFile(io, .{ .sub_path = "bad\xff.fa", .data = ">a b\x01\nAK\n>x\xffP1\nAK\n" });
+    try directory.dir.writeFile(io, .{ .sub_path = "bad\xff.fa", .data = ">a b\x02\nAK\n>x\xffP1\nAK\n" });
     const path = try directory.dir.realPathFileAlloc(io, "bad\xff.fa", allocator);
     defer allocator.free(path);
     var buffer: [16384]u8 = undefined;

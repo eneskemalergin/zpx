@@ -31,7 +31,9 @@
       "residues": 115,
       "empty_records": 1,
       "shortest": 0,
-      "longest": 88
+      "longest": 88,
+      "ending_stops": 0,
+      "inside_stops": 0
     },
     {
       "path": "tests/data/decoy-contaminants.fa",
@@ -41,7 +43,9 @@
       "residues": 55,
       "empty_records": 0,
       "shortest": 12,
-      "longest": 43
+      "longest": 43,
+      "ending_stops": 0,
+      "inside_stops": 0
     },
     {
       "path": "tests/data/decoy-decoys.fa",
@@ -51,7 +55,9 @@
       "residues": 9,
       "empty_records": 0,
       "shortest": 4,
-      "longest": 5
+      "longest": 5,
+      "ending_stops": 0,
+      "inside_stops": 0
     }
   ],
   "roles": {

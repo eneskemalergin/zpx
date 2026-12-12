@@ -407,8 +407,8 @@ test "[failure] - [definition file]: a definition file names the field of each i
         .{ .document = prefix ++ "\"fixed\":[\"[Oxidation]@M^1\"]}", .field = "fixed[0]", .message = "a fixed modification takes no cap" },
         .{ .document = prefix ++ "\"variable\":[\"[Phospho]@G\"],\"max_variable\":1,\"strict_sites\":true}", .field = "variable[0]", .message = "a modification is declared outside its Unimod sites" },
         .{ .document = prefix ++ "\"strict_sites\":1}", .field = "strict_sites", .message = "expected true or false" },
-        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\",\"[Oxidation]@M\"],\"max_variable\":1}", .field = "variable[1]", .message = "declared twice" },
-        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M^1\",\"[Oxidation]@W^1\"],\"max_variable\":2}", .field = "variable[1]", .message = "declared twice" },
+        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M\",\"[Oxidation]@M\"],\"max_variable\":1}", .field = "variable[1]", .message = "declared twice; one declaration lists every site, as in [Phospho]@S,T,Y" },
+        .{ .document = prefix ++ "\"variable\":[\"[Oxidation]@M^1\",\"[Oxidation]@W^1\"],\"max_variable\":2}", .field = "variable[1]", .message = "declared twice; one declaration lists every site, as in [Phospho]@S,T,Y" },
         .{ .document = prefix ++ "\"fixed_mods\":{\"C\":57.021464}}", .field = "fixed_mods", .message = "unknown field" },
         .{ .document = "{\"schema\":\"zpx.definition.v1\",\"rule\":\"trypsin\",\"fixed\":[]}", .field = "schema", .message = "zpx.definition.v1 is not read; write zpx.definition.v3" },
     };

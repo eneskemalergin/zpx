@@ -406,7 +406,7 @@ fn modificationMessage(err: mods.Plan.AddError) []const u8 {
         error.DeltaTooLarge => "a mass delta lies within 576,460,752 Da of zero",
         error.ConflictingFixedModifications => "two fixed modifications on one position",
         error.CappedFixedModification => "a fixed modification takes no cap",
-        error.RepeatedModification => "declared twice",
+        error.RepeatedModification => "declared twice; one declaration lists every site, as in [Phospho]@S,T,Y",
         error.TooManyModifications => "too many modifications",
         error.ModificationTextTooLong => "the declarations hold more than 4,096 bytes of text",
     };

@@ -61,6 +61,7 @@ The report counts every problem and gives the place of the first 100.
   - `path`, `role`, and whether the file starts with a byte-order mark: a UTF-8 mark as the first three bytes of a file is skipped, is not a problem, and is reported here
   - records, residues, and empty records
   - the shortest and the longest sequence
+  - the proteins that end in a `*`, and the `*` inside a protein: the [stop codons](Digestion#stop-codons) of translated sequences, which are not a problem
 - **`roles`**: records and residues for each role: target, contaminant, entrapment (see [Decoys](Decoys#entrapment)), and decoy. A record counts under the role of its input, whatever its identifier.
 - **`residues`**: how often each letter A to Z occurs.
 - **`records_with`**: how many records hold B, J, O, U, X, or Z, the six letters outside the twenty standard amino acids. A peptide holding B, J, X, or Z has no mass ([Modifications and masses](Modifications-and-Masses)).
@@ -88,7 +89,7 @@ Peak memory follows the longest record, which is held whole while it is read. Me
 - The 300,000-record row gave 3.6 MiB for `>R<n>` headers and for `>P<n> protein <k>` headers, with random residues.
 - [Memory and disk](Memory-and-Disk) compares the commands.
 
-Scratch is a temporary directory on disk, under `$TMPDIR`, else `/var/tmp`, where `check` keeps data that does not fit its in-memory buffers: the duplicate tables, and with `--definition`, the peptide table past 16 MiB. A small input needs no scratch. A file of a million records does, and if the scratch directory cannot be used, the check fails with a `system.scratch` error and status 1. The directory is removed when the check exits with status 0, 1, or 3; a killed check leaves it behind.
+Scratch is a temporary directory on disk, under `$TMPDIR`, else `/var/tmp`, where `check` keeps data that does not fit its in-memory buffers: the duplicate tables, and with `--definition`, the peptide table past 16 MiB. A small input needs no scratch. A file of a million records does, and if the scratch directory cannot be used, the check fails with a `system.scratch` error and status 1. The directory is removed when the check ends, also when it is interrupted.
 
 `--in-memory` keeps that data in memory instead. For a file of 1,000,000 records of 10 residues on one line each, the peak was 3.6 MiB with scratch and 34.1 MiB with `--in-memory`.
 
@@ -138,10 +139,10 @@ $ jq .malformed report.json
 | `sequence_before_header`   | a non-blank line before the first `>`            | skips the line            |
 | `empty_identifier`         | nothing but blanks after the `>`                 | keeps the record as read  |
 | `invalid_identifier_byte`  | a control byte in an identifier                  | keeps the record as read  |
-| `invalid_description_byte` | a control byte other than tab in a description   | keeps the record as read  |
-| `invalid_sequence_byte`    | a byte in a sequence that is not a letter        | drops the byte            |
+| `invalid_description_byte` | a control byte in a description                  | keeps the record as read  |
+| `invalid_sequence_byte`    | a byte in a sequence that is no letter and no `*` | drops the byte            |
 
-A control byte is a byte below 0x20 other than tab, or 0x7F. A blank is a space or a tab. Lines and columns count from 1, and `byte` is the offending byte's value: 49 is the digit `1`. `byte` is `null` for `sequence_before_header` and `empty_identifier`. Lowercase letters are read as capitals. A space inside a sequence line is an `invalid_sequence_byte`; spaces at the ends of a line are not.
+A control byte is a byte below 0x20 other than tab, or 0x7F. In a description, 0x01 is none: it stands between the merged headers of an NCBI nr record. A blank is a space or a tab. Lines and columns count from 1, and `byte` is the offending byte's value: 49 is the digit `1`. `byte` is `null` for `sequence_before_header` and `empty_identifier`. Lowercase letters are read as capitals. A space inside a sequence line is an `invalid_sequence_byte`; spaces at the ends of a line are not.
 
 A carriage return that ends a line is not part of the line, whether a line feed follows it or the file ends there. A carriage return elsewhere in a sequence line is an `invalid_sequence_byte`, and one in a header is a control byte:
 

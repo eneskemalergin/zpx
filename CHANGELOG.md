@@ -6,6 +6,22 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- **Stop codons counted** (`zpx check`): each input of the report has `ending_stops`, the proteins that end in a `*`, and `inside_stops`, the `*` inside a protein.
+
+### Fixed
+
+- **Translated databases** (every command that reads FASTA): a `*`, the stop codon, no longer stops a job. Protein files of Ensembl, SGD, PomBase, and others hold it, so zpx refused them.
+  - A `*` at the end of a protein is left out.
+  - A `*` inside one is read as X. The peptide that holds it has no mass, and coordinates stay those of the file.
+- **NCBI nr** (every command that reads FASTA): the 0x01 between the merged headers of one sequence is kept in the description. Before, it stopped the job.
+- **One modification declared twice** (`--fixed`, `--variable`, definition files): the message says how to write it, with every site in one declaration.
+- **Outputs that are inputs** (`zpx digest`, `zpx decoy`, `zpx check`, `zpx space`): a job stops with status 2 when its output would go into a file it reads.
+  - `--report` or `--output` with the path of an input replaced that input.
+  - `zpx decoy db.fasta --order targets-first >> db.fasta` and `zpx digest db.fasta --format fasta >> db.fasta` read their own output without end and filled the disk.
+- **Interrupted jobs**: a job stopped by Ctrl-C, `kill`, or a closed terminal removes its scratch files and its unfinished output. Before, it left them behind.
+
 ## [0.3.0] - 2026-12-10
 
 zpx builds search spaces without an enzyme, as searches for HLA peptides need them, and counts how many peptides only one input holds. It writes and reads space files faster, and keeps to its stated memory on databases where many peptides share a mass. Space files, tables, and definitions made with 0.2.0 stay valid, and the same settings give the same peptides, masses, and decoys.

@@ -21,9 +21,12 @@
 //!   pipe, or a symbolic link is written in place, as `/dev/stdout` must be. `publish` syncs the
 //!   file's bytes, renames it over the path, then syncs the directory's entry, so after a crash the
 //!   path names the old file or the whole new one. `createWhole` refuses any path but a regular
-//!   file or nothing yet, for a file written out of order.
+//!   file or nothing yet, for a file written out of order. `FileKey` names a regular file by its
+//!   device and inode, the same through every path and link to it, so a command can tell that a
+//!   file it would write is one it reads.
 
 const std = @import("std");
+const linux = std.os.linux;
 
 const Failure = @import("failure.zig").Failure;
 const fasta = @import("fasta.zig");
@@ -329,8 +332,36 @@ pub const Output = struct {
         try (std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(io);
     }
 
+    pub fn unlinkUnfinished(self: *const Output) void {
+        const atomic = if (self.atomic) |*atomic| atomic else return;
+        if (!atomic.file_exists) return;
+        const name = std.fmt.hex(atomic.file_basename_hex) ++ [1]u8{0};
+        _ = linux.unlinkat(atomic.dir.handle, name[0 .. name.len - 1 :0], 0);
+    }
+
     pub fn deinit(self: *Output, io: std.Io) void {
         if (self.atomic) |*atomic| atomic.deinit(io) else self.file.close(io);
+    }
+};
+
+pub const FileKey = struct {
+    device: [2]u32,
+    inode: u64,
+
+    pub fn at(path: []const u8) ?FileKey {
+        const name = std.posix.toPosixPath(path) catch return null;
+        return find(linux.AT.FDCWD, &name, 0);
+    }
+
+    pub fn of(file: std.Io.File) ?FileKey {
+        return find(file.handle, "", linux.AT.EMPTY_PATH);
+    }
+
+    fn find(handle: std.posix.fd_t, name: [*:0]const u8, flags: u32) ?FileKey {
+        var found: linux.Statx = undefined;
+        if (linux.errno(linux.statx(handle, name, flags, .{ .TYPE = true, .INO = true }, &found)) != .SUCCESS) return null;
+        if (found.mode & linux.S.IFMT != linux.S.IFREG) return null;
+        return .{ .device = .{ found.dev_major, found.dev_minor }, .inode = found.ino };
     }
 };
 
@@ -340,6 +371,34 @@ fn regularOrAbsent(io: std.Io, path: []const u8) bool {
 }
 
 // --- Tests ---
+
+test "[unit] - [outputs]: a file has one key by every path, link, and handle, and only a regular file has one" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(io, .{ .sub_path = "a.fa", .data = ">a\nMK\n" });
+    try directory.dir.writeFile(io, .{ .sub_path = "b.fa", .data = ">a\nMK\n" });
+    try directory.dir.symLink(io, "a.fa", "link.fa", .{});
+    try directory.dir.hardLink("a.fa", directory.dir, "hard.fa", io, .{});
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    var keys: [4]?FileKey = undefined;
+    for (&keys, [_][]const u8{ "a.fa", "link.fa", "hard.fa", "b.fa" }) |*key, name| {
+        const path = try std.fs.path.join(allocator, &.{ parent, name });
+        defer allocator.free(path);
+        key.* = FileKey.at(path);
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        try std.testing.expectEqual(key.*.?, FileKey.of(file).?);
+    }
+    try std.testing.expectEqual(keys[0], keys[1]);
+    try std.testing.expectEqual(keys[0], keys[2]);
+    try std.testing.expect(!std.meta.eql(keys[0], keys[3]));
+    try std.testing.expectEqual(null, FileKey.at(parent));
+    try std.testing.expectEqual(null, FileKey.at("/dev/null"));
+    try std.testing.expectEqual(null, FileKey.at("no/such/file"));
+}
 
 test "[unit] - [inputs]: inputs keep reading order by role, each role in the order added" {
     var list: Inputs = .{};
@@ -454,4 +513,22 @@ test "[failure] - [inputs]: a stream whose reading fails halfway is refused, not
     var log = try spill.Log.init(std.testing.allocator, &scratch, READ_BYTES);
     defer log.deinit();
     try std.testing.expectError(error.ReadFailed, spool(&source, &log));
+}
+
+test "[unit] - [outputs]: an unfinished file is unlinked by its handle alone, and the path it would replace stays" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    try directory.dir.writeFile(io, .{ .sub_path = "r.json", .data = "kept" });
+    const path = try directory.dir.realPathFileAlloc(io, "r.json", allocator);
+    defer allocator.free(path);
+    var output = try Output.create(io, path);
+    defer output.deinit(io);
+    output.unlinkUnfinished();
+    var entries = directory.dir.iterate();
+    try std.testing.expectEqualStrings("r.json", (try entries.next(io)).?.name);
+    try std.testing.expectEqual(null, try entries.next(io));
+    var held: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("kept", try directory.dir.readFile(io, "r.json", &held));
 }

@@ -6,8 +6,12 @@
 //!   A reader owns its current header and sequence; a returned record borrows them until the next
 //!   call to `next`. Strict reading stops at the first malformed record and gives where as a value
 //!   (`failure`); lenient reading, which `zpx check` uses, logs it and goes on. The mode is chosen
-//!   when the reader is made. A UTF-8 byte-order mark at the very start of an input is skipped in
-//!   both modes, and the input reads as without it. Opening an input is `streams.zig`'s.
+//!   when the reader is made. Three things common in published databases are no fault in either
+//!   mode: a UTF-8 byte-order mark at the very start of an input is skipped, and the input reads as
+//!   without it; a `*`, the stop codon of a translated sequence, ends the protein when no residue
+//!   follows it and reads as X, a residue nobody knows, when one does, so coordinates stay those of
+//!   the file (`stops` counts both); and the 0x01 between the merged headers of an NCBI nr record
+//!   stays in its description. Opening an input is `streams.zig`'s.
 //! - Roles: the role an input is declared with (target, contaminant, entrapment, decoy), the side
 //!   it falls on, whether a record was read or generated, and whether an identifier carries a
 //!   declared decoy tag.
@@ -183,6 +187,11 @@ pub const IssueLog = struct {
     }
 };
 
+pub const Stops = struct {
+    ending: u64 = 0,
+    inside: u64 = 0,
+};
+
 pub const Reader = struct {
     allocator: std.mem.Allocator,
     reader: *std.Io.Reader,
@@ -202,6 +211,8 @@ pub const Reader = struct {
     failed: ?Error = null,
     failed_header: ?Stopped = null,
     byte_order_mark: bool = false,
+    stops: Stops = .{},
+    holds_stop: bool = false,
     uses_crlf: bool = false,
     line_letters: usize = 0,
     at: Location = .{},
@@ -232,6 +243,7 @@ pub const Reader = struct {
         self.failed = null;
         self.failed_header = null;
         self.at = .{};
+        self.holds_stop = false;
         self.consumed = offset;
     }
 
@@ -380,6 +392,7 @@ pub const Reader = struct {
 
     inline fn currentRecord(self: *Reader) Error!Record {
         if (self.number == std.math.maxInt(u32)) return error.TooManyRecords;
+        if (self.holds_stop) self.readStops();
         const header = self.header.items;
         const split = self.header_split;
         const record = Record{
@@ -392,6 +405,18 @@ pub const Reader = struct {
         };
         self.number += 1;
         return record;
+    }
+
+    noinline fn readStops(self: *Reader) void {
+        self.holds_stop = false;
+        const end = std.mem.trimEnd(u8, self.sequence.items, &.{STOP}).len;
+        self.stops.ending += @intFromBool(end < self.sequence.items.len);
+        self.sequence.items.len = end;
+        for (self.sequence.items) |*letter| {
+            if (letter.* != STOP) continue;
+            letter.* = 'X';
+            self.stops.inside += 1;
+        }
     }
 
     fn readLine(self: *Reader) Error!?[]const u8 {
@@ -587,7 +612,9 @@ pub const Reader = struct {
         }
         for (trimmed[pos..], pos..) |byte, index| {
             const normalized = if (byte >= 'a' and byte <= 'z') byte - ('a' - 'A') else byte;
-            if (normalized < 'A' or normalized > 'Z') {
+            if (normalized == STOP) {
+                self.holds_stop = true;
+            } else if (normalized < 'A' or normalized > 'Z') {
                 if (self.issueLog()) |issues| return self.finishLineLeniently(issues, trimmed, continued + first, index, start);
                 self.sequence.items.len = start;
                 self.at.column = continued + first + index + 1;
@@ -603,7 +630,9 @@ pub const Reader = struct {
         var kept = index;
         for (trimmed[index..], index..) |byte, at| {
             const normalized = if (byte >= 'a' and byte <= 'z') byte - ('a' - 'A') else byte;
-            if (normalized < 'A' or normalized > 'Z') {
+            if (normalized == STOP) {
+                self.holds_stop = true;
+            } else if (normalized < 'A' or normalized > 'Z') {
                 issues.add(.{ .kind = .invalid_sequence_byte, .input = self.input, .line = self.at.line, .column = first + at + 1, .byte = byte });
                 continue;
             }
@@ -625,6 +654,9 @@ pub fn writeRecord(writer: *std.Io.Writer, identifier_parts: []const []const u8,
     try writer.writeAll(sequence);
     try writer.writeByte('\n');
 }
+
+const STOP = '*';
+const HEADER_SEPARATOR = 0x01;
 
 const SIMD_CHUNK: usize = 32;
 const SimdBytes = @Vector(SIMD_CHUNK, u8);
@@ -651,10 +683,21 @@ inline fn findNewline(bytes: []const u8) ?usize {
     return null;
 }
 
+inline fn isControl(byte: u8) bool {
+    return (byte < 0x20 and byte != '\t') or byte == 0x7f;
+}
+
+fn refusedAt(bytes: []const u8, start: usize, identifier_end: usize, end: usize) ?usize {
+    for (bytes[start..end], start..) |byte, index| {
+        if (isControl(byte) and (byte != HEADER_SEPARATOR or index < identifier_end)) return index;
+    }
+    return null;
+}
+
 inline fn findControlByte(bytes: []const u8) ?usize {
     if (bytes.len < SIMD_CHUNK) {
         for (bytes, 0..) |byte, index| {
-            if ((byte < 0x20 and byte != '\t') or byte == 0x7f) return index;
+            if (isControl(byte)) return index;
         }
         return null;
     }
@@ -703,7 +746,8 @@ fn splitHeader(bytes: []const u8, invalid_offset: *usize) error{ EmptyIdentifier
     const split = splitHeaderAsRead(bytes);
     invalid_offset.* = split.identifier_start;
     if (split.identifier_start == split.identifier_end) return error.EmptyIdentifier;
-    const at = split.identifier_start + (findControlByte(bytes[split.identifier_start..split.description_end]) orelse return split);
+    const control = split.identifier_start + (findControlByte(bytes[split.identifier_start..split.description_end]) orelse return split);
+    const at = refusedAt(bytes, control, split.identifier_end, split.description_end) orelse return split;
     invalid_offset.* = at;
     return if (at < split.identifier_end) error.InvalidIdentifierByte else error.InvalidDescriptionByte;
 }
@@ -743,10 +787,10 @@ fn copySplitHeader(out: []u8, bytes: []const u8, invalid_offset: *usize) error{ 
     const identifier_end = token_end orelse end;
     var description_start = identifier_end;
     while (description_start < end and isBlank(bytes[description_start])) : (description_start += 1) {}
-    if (control) |offset| {
+    if (control) |first| if (refusedAt(bytes, first, identifier_end, end)) |offset| {
         invalid_offset.* = offset;
         return if (offset < identifier_end) error.InvalidIdentifierByte else error.InvalidDescriptionByte;
-    }
+    };
     return .{ .identifier_start = begin, .identifier_end = identifier_end, .description_start = description_start, .description_end = end };
 }
 

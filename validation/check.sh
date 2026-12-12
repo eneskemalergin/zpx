@@ -97,6 +97,16 @@ table_rows() {
     tail -n +2 -- "$table" >"${table%.out}.rows"
 }
 
+# A job whose output goes into its own input would read what it writes without end, so it is
+# refused; the size limit holds the damage if it is not.
+cp -- tests/data/digest.fa "$check_dir/own.fa"
+set +e
+(ulimit -f 1024; "$binary" decoy "$check_dir/own.fa" --order targets-first >>"$check_dir/own.fa" 2>"$check_dir/own.err")
+own_status=$?
+set -e
+[[ $own_status -eq 2 && "$(<"$check_dir/own.err")" == *'a file this job reads [usage.output]' ]]
+cmp -- tests/data/digest.fa "$check_dir/own.fa"
+
 "$binary" digest tests/data/mods.fa --digest trypsin --missed 1 --fixed '[Carbamidomethyl]@C' \
     --variable '[Oxidation]@M' --variable '[Phospho]@S,T,Y' --variable '[Acetyl]@Protein-N-term' \
     --variable '[Gln->pyro-Glu]@N-term:Q' --max-variable 2 --format forms >"$check_dir/forms.out" 2>"$check_dir/forms.err"

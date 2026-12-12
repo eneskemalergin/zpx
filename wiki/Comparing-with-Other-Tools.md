@@ -148,22 +148,22 @@ flowchart TD
 
 ## Malformed input
 
-The digest, decoy, space, and check suites each run their peers on the same 33 small edge files, where FASTA readers disagree. Twelve are malformed: a line before the first header, an empty identifier, a control byte, a digit in a sequence, and so on. Sixteen are valid. The other five have no single right answer, because FASTA leaves them to the tool: a stop `*` ending a sequence, a gap `-`, a `;` comment line inside a record, a space between `>` and the identifier, and a record already named `rev_`. On these files the space suite's peer is Sage alone.
+The digest, decoy, space, and check suites each run their peers on the same 34 small edge files, where FASTA readers disagree. Eleven are malformed: a line before the first header, an empty identifier, a control byte, a digit in a sequence, and so on. Seventeen are valid. The other six have no single right answer, because FASTA leaves them to the tool: a stop `*` ending a sequence, one inside it, a gap `-`, a `;` comment line inside a record, a space between `>` and the identifier, and a record already named `rev_`. On these files the space suite's peer is Sage alone.
 
-zpx refuses all 12 malformed files and accepts all 16 valid ones, in every suite. On the five, zpx's answers are checked against the verdict its suite sets for it, and a peer's answers are counted as its choice. In the digest, space, and check suites, zpx accepts two of the five (the space before the identifier, and the `rev_` record) and refuses three. The decoy suite refuses the `rev_` record too, because `decoy` stops at a record that already carries its tag (`--tagged fail`), so zpx accepts only one of the five there. The README's "Tool's choice" column counts five for each peer and zero for zpx.
+zpx refuses the 11 malformed files and accepts the 17 valid ones, in every suite. On the six, zpx's answers are checked against the verdict its suite sets for it, and a peer's answers are counted as its choice. In the digest, space, and check suites, zpx accepts four of the six (both [stops](Digestion#stop-codons), the space before the identifier, and the `rev_` record) and refuses the gap and the comment line. The decoy suite refuses the `rev_` record too, because `decoy` stops at a record that already carries its tag (`--tagged fail`). The peers of the digest, decoy, space, and check suites all accept both stops.
 
 | Tool                 | Digest | Decoy | Space | Check |
 | -------------------- | -----: | ----: | ----: | ----: |
-| seqkit               | -      | -     | -     | 12    |
-| Pyteomics            | 11     | 11    | -     | 11    |
-| OpenMS FileInfo      | -      | -     | -     | 7     |
-| OpenMS Digestor      | 4      | -     | -     | -     |
-| OpenMS DecoyDatabase | -      | 7     | -     | -     |
-| pyOpenMS             | 4      | 8     | -     | -     |
-| Sage                 | 8      | -     | 7     | -     |
+| seqkit               | -      | -     | -     | 11    |
+| Pyteomics            | 10     | 10    | -     | 10    |
+| OpenMS FileInfo      | -      | -     | -     | 6     |
+| OpenMS Digestor      | 3      | -     | -     | -     |
+| OpenMS DecoyDatabase | -      | 6     | -     | -     |
+| pyOpenMS             | 3      | 7     | -     | -     |
+| Sage                 | 7      | -     | 6     | -     |
 
-- Each cell counts the malformed files that the tool accepted with exit status 0, out of 12. `-` means the suite did not run that tool.
-- Sage also crashed (signal 6) on 4 of the 33 digest edge files and on 6 of the 33 space edge files. No other tool crashed on these files.
+- Each cell counts the malformed files that the tool accepted with exit status 0, out of 11. `-` means the suite did not run that tool.
+- Sage also crashed (signal 6) on 4 of the digest edge files and on 6 of the space edge files. No other tool crashed on these files.
 - A peer that exits 0 on a malformed file passes it on, so a pipeline that reads only the exit status takes its output as good. zpx exits 1 on each malformed file it refuses, and 3 in `check` ([Errors and exit codes](Errors-and-Exit-Codes#exit-status)).
 
 ## When another tool fits better

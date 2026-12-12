@@ -28,9 +28,9 @@ The hard bounds on what zpx accepts. Passing one is an error, and a setting outs
 - `space --in-memory` holds its proteins in memory with 32-bit offsets; past 4 GiB of residues or of identifiers it keeps them in memory the way it would spool them to scratch, so no limit applies.
 - A peptide section is what `decoy --overlap` and `check --definition` count; its records include the decoys and entrapment proteins `decoy` writes.
 - The mass of one protein, its residues and one water, summed when a job needs masses, ends near 1.8 × 10^10 Da: one record of 90 million W passes `digest --mass`, and one of 100 million fails with `input.protein-mass`. `space` always sums masses.
-- Spaces and tabs at either end of a sequence line, and a carriage return before its line feed, are dropped. Any other byte in a sequence line that is not a letter fails the job, except in `check`, which logs it, drops it, and reads on ([Checking a database](Checking-a-Database#malformed-records)).
+- Spaces and tabs at either end of a sequence line, and a carriage return before its line feed, are dropped. A `*` is a [stop codon](Digestion#stop-codons). Any other byte in a sequence line that is not a letter fails the job, except in `check`, which logs it, drops it, and reads on ([Checking a database](Checking-a-Database#malformed-records)).
 - Standard input and named pipes, such as `<(zcat db.fa.gz)`, cannot be read twice, so `check`, `decoy --order targets-first`, and `decoy --entrapment-copies` copy them to scratch first and read the copy. `space` reads each input once.
-- A byte-order mark at the very start of an input is skipped.
+- A byte-order mark at the very start of an input is skipped. The byte 0x01, which stands between the merged headers of an NCBI nr record, is kept in the description.
 - Lowercase residues are read as uppercase. Every letter is literal: B, J, X, and Z are not expanded into the residues they stand for.
 
 ## Settings

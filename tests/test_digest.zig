@@ -1108,7 +1108,7 @@ test "[integration] - [digest]: a malformed later record fails the run and write
         .{ .tail = "> \t\r\nKKKK", .err = error.EmptyIdentifier },
         .{ .tail = ">bad\x00id\nAK\n", .err = error.InvalidIdentifierByte },
         .{ .tail = ">bad\x7fid\nAK\n", .err = error.InvalidIdentifierByte },
-        .{ .tail = ">bad\nAC*\n", .err = error.InvalidSequenceByte, .valid_header = true },
+        .{ .tail = ">bad\nAC1\n", .err = error.InvalidSequenceByte, .valid_header = true },
         .{ .tail = ">bad\nAC D\n", .err = error.InvalidSequenceByte, .valid_header = true },
         .{ .tail = ">bad\nAC1\n", .err = error.InvalidSequenceByte, .valid_header = true },
     };
@@ -1979,7 +1979,7 @@ test "[cli] - [digest]: rejects malformed command options with usage status" {
         },
         .{
             .args = &[_][]const u8{ "digest", "tests/data/digest.fa", "--digest", "trypsin", "--variable", "[Oxidation]@M^1", "--variable", "[Oxidation]@W^1", "--max-variable", "2", "--format", "count" },
-            .message = "zpx: --variable [Oxidation]@W^1: settings error: declared twice [settings.repeated-modification]\n",
+            .message = "zpx: --variable [Oxidation]@W^1: settings error: declared twice; one declaration lists every site, as in [Phospho]@S,T,Y [settings.repeated-modification]\n",
         },
     };
 

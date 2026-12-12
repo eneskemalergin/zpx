@@ -67,6 +67,8 @@ const InputCounts = struct {
     empty_records: u64 = 0,
     shortest: ?usize = null,
     longest: ?usize = null,
+    ending_stops: u64 = 0,
+    inside_stops: u64 = 0,
 
     pub fn jsonStringify(self: InputCounts, jw: anytype) !void {
         try jw.beginObject();
@@ -156,6 +158,8 @@ const Checker = struct {
             }
         }
         counts.byte_order_mark = reader.byteOrderMark();
+        counts.ending_stops = reader.stops.ending;
+        counts.inside_stops = reader.stops.inside;
     }
 
     noinline fn countWideLetters(self: *Checker, sequence: []const u8) void {

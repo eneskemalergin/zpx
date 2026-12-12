@@ -7,6 +7,10 @@
 //!   and returns the status `run` gives: 0 success, 1 failure, 2 usage error, 3 when `check` logs
 //!   a problem, 141 when the reader closes standard output early. Returning, never exiting, lets
 //!   the Debug build's allocator report a leak on every path, a failed job's included.
+//! - Interrupts (`interrupts`): a job stopped by SIGINT, SIGTERM, or SIGHUP removes its scratch and
+//!   its unfinished output, then ends by that signal, as it would without the handler; a signal the
+//!   caller ignores stays ignored. The library never touches signals: `Scratch.unlinkAll` and
+//!   `Output.unlinkUnfinished` only make system calls, so a caller's own handler may use them.
 //! - Command line (`cli`): `run` takes the scratch parent from `TMPDIR` (`/var/tmp` when it is
 //!   unset or empty), runs the command the first argument names, and prints the failure a job
 //!   stopped on as its line; the library's catalog (`zpx.failure`) gives each error its text and
@@ -25,9 +29,65 @@
 //!   any output, and a regular file's report replaces it only when the job succeeds.
 
 const std = @import("std");
+const linux = std.os.linux;
 
 const zpx = @import("zpx");
 const Failure = zpx.failure.Failure;
+
+// --- Interrupts ---
+
+const interrupts = struct {
+    const SIGNALS = [_]std.posix.SIG{ .INT, .TERM, .HUP };
+    var scratch: ?*const zpx.spill.Scratch = null;
+    var output: ?*const ?zpx.streams.Output = null;
+
+    fn clean(job_scratch: *const zpx.spill.Scratch, job_output: ?*const ?zpx.streams.Output) void {
+        scratch = job_scratch;
+        output = job_output;
+        for (SIGNALS) |signal| {
+            var before: std.posix.Sigaction = undefined;
+            std.posix.sigaction(signal, null, &before);
+            if (before.handler.handler == std.posix.SIG.IGN) continue;
+            std.posix.sigaction(signal, &.{ .handler = .{ .handler = stop }, .mask = blocked(), .flags = linux.SA.RESETHAND }, null);
+        }
+    }
+
+    fn done() void {
+        _ = hold();
+        scratch = null;
+        output = null;
+    }
+
+    fn hold() std.posix.sigset_t {
+        return change(&blocked());
+    }
+
+    fn held() std.posix.sigset_t {
+        return change(&std.posix.sigemptyset());
+    }
+
+    fn change(more: *const std.posix.sigset_t) std.posix.sigset_t {
+        var before: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, more, &before);
+        return before;
+    }
+
+    fn release(before: std.posix.sigset_t) void {
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, &before, null);
+    }
+
+    fn blocked() std.posix.sigset_t {
+        var set = std.posix.sigemptyset();
+        for (SIGNALS) |signal| std.posix.sigaddset(&set, signal);
+        return set;
+    }
+
+    fn stop(signal: std.posix.SIG) callconv(.c) void {
+        if (output) |file| if (file.*) |*unfinished| unfinished.unlinkUnfinished();
+        if (scratch) |files| files.unlinkAll();
+        _ = linux.kill(linux.getpid(), signal);
+    }
+};
 
 // --- Main ---
 
@@ -68,6 +128,7 @@ pub const cli = struct {
     const mods = zpx.mods;
     const rules = zpx.rules;
     const spill = zpx.spill;
+    const streams = zpx.streams;
 
     pub const Status = enum(u8) {
         success = 0,
@@ -109,6 +170,8 @@ pub const cli = struct {
         stderr: *std.Io.Writer,
     ) Status {
         var cursor = Args.init(args);
+        const signals = interrupts.held();
+        defer interrupts.release(signals);
         return dispatch(allocator, io, &cursor, scratchParent(tmpdir), stdout, stdout_error, stderr) catch .failure;
     }
 
@@ -422,6 +485,32 @@ pub const cli = struct {
         return if (in_memory) .memory else .{ .disk = parent };
     }
 
+    const Written = struct { option: []const u8, path: []const u8 };
+
+    fn keepReadFiles(inputs: []const streams.Input, documents: []const ?[]const u8, written: ?Written, failure: *Failure) error{OutputIsInput}!void {
+        const targets = [_]struct { []const u8, ?streams.FileKey }{
+            .{ "standard output", .of(std.Io.File.stdout()) },
+            if (written) |file| .{ file.option, .at(file.path) } else .{ "", null },
+        };
+        for (targets) |target| {
+            const option, const key = target;
+            const output = key orelse continue;
+            for (inputs) |input| {
+                const piped = std.mem.eql(u8, input.path, "-");
+                const read = (if (piped) streams.FileKey.of(std.Io.File.stdin()) else streams.FileKey.at(input.path)) orelse continue;
+                if (!std.meta.eql(output, read)) continue;
+                failure.* = .{ .option = option, .value = input.path };
+                return error.OutputIsInput;
+            }
+            for (documents) |document| {
+                const path = document orelse continue;
+                if (!std.meta.eql(output, streams.FileKey.at(path) orelse continue)) continue;
+                failure.* = .{ .option = option, .value = path };
+                return error.OutputIsInput;
+            }
+        }
+    }
+
     const ROLE_OPTIONS = [_]cli.Option{
         .{ .name = "--contaminants", .value = .{ .input = .contaminant }, .field = "inputs" },
         .{ .name = "--entrapment", .value = .{ .input = .entrapment }, .field = "inputs" },
@@ -732,6 +821,7 @@ pub const digest_command = struct {
         defer arguments.set.deinit(allocator);
         try cli.parse(GRAMMAR, allocator, args, &arguments, failure);
         const made = try arguments.set.finish(allocator, io, GRAMMAR.options, args, &owned_definition, failure);
+        try cli.keepReadFiles(&.{.{ .path = arguments.input.?, .role = .target }}, &.{ arguments.set.definition_path, arguments.set.rule.rule_file }, null, failure);
         return digest.run(allocator, io, .{ .input = arguments.input.?, .definition = made.definition, .format = arguments.format orelse .tsv }, writer, failure);
     }
 
@@ -784,7 +874,7 @@ pub const digest_command = struct {
         "--format count writes one line: records, residues, sites (internal cleavage sites), and occurrences (spans written); with --mass, skipped (occurrences left out for B, J, X, or Z); with --ambiguity reject, rejected (records). Modifications other than fixed ones on residues anywhere add skipped, peptidoforms, modifiable (occurrences a variable modification may take), and most_forms (the most forms of one occurrence).\n" ++
         "tsv and fasta write peptides, not peptidoforms: they take fixed modifications on residues anywhere, and only with --mass, whose masses those modifications shift. Other modifications need forms or count.\n" ++
         "Rows come in input order, then by start, then by end; a peptide that occurs twice is written twice.\n" ++
-        "Lowercase letters are read as uppercase; A-Z are literal residues, not wildcards.\n" ++
+        "Lowercase letters are read as uppercase; A-Z are literal residues, not wildcards. A * at the end of a protein, the stop codon of a translated sequence, is left out; one inside it is read as X.\n" ++
         "Record numbers and coordinates are zero-based; a peptide spans [start, end) of its protein.\n" ++
         "One protein is held at a time, so memory grows only with the longest: about 2 bytes per residue, 10 to 20 with --mass or variable modifications, about 18 with --format forms.\n" ++
         "Output from a failed command may be partial and must be discarded.\n" ++
@@ -927,11 +1017,17 @@ pub const decoy_command = struct {
         defer if (owned_definition) |*parsed| parsed.deinit();
         const set = if (request.overlap) |path| try cli.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
+        try cli.keepReadFiles(request.inputs.items(), &.{request.overlap}, if (request.report) |path| .{ .option = "--report", .path = path } else null, failure);
+
         var report_buffer: [16 << 10]u8 = undefined;
         var report_file: ?streams.Output = null;
         defer if (report_file) |*output| output.deinit(io);
         var report: ?std.Io.File.Writer = null;
+        interrupts.clean(&scratch, &report_file);
+        defer interrupts.done();
         if (request.report) |path| {
+            const held = interrupts.hold();
+            defer interrupts.release(held);
             report_file = streams.Output.create(io, path) catch |err| {
                 failure.* = .{ .path = path, .cause = err };
                 return error.ReportWriteFailed;
@@ -986,16 +1082,16 @@ pub const decoy_command = struct {
         "Contaminants get decoys unless --contaminant-decoys no. Decoy-input records are written as decoys, with the tag in front when they lack it, and never transformed.\n" ++
         "--tagged fail stops at a target-side record whose identifier already carries a decoy tag: the tag given, or a common one (prefixes rev_, REV_, DECOY_, decoy_, XXX_, ##, shuffled_, random_; suffixes _REVERSED, -REVERSED, _reversed, _DECOY, _decoy, _shuffled, _random); pass writes such a record where the target-side records go, never decoys it again. The report counts it under tagged_records, not among the decoys of its role; with --overlap, its peptides count as decoys.\n" ++
         "--order interleaved writes each target-side record, then its decoy; targets-first writes every target-side record, then every decoy; decoys-only writes the decoys alone. Decoy-input records come last in every order.\n" ++
-        "Records are written as >IDENTIFIER, a space and the description when there is one, then the uppercase sequence on one line.\n" ++
+        "Records are written as >IDENTIFIER, a space and the description when there is one, then the uppercase sequence on one line. A * at the end of a protein, the stop codon of a translated sequence, is left out; one inside it is read as X.\n" ++
         "\n" ++
         "--entrapment-copies N (1 to " ++ cli.number(zpx.decoy.MAX_ENTRAPMENT_COPIES) ++ ") writes N shuffled-peptide entrapment proteins after each target, named TAG, the copy number, _, and the target's identifier (--entrapment-tag), each with its decoy. It needs the RULE of the search, and --digest no-cleavage for a search without an enzyme: each piece between sites is shuffled among letters the rule treats alike, so sites, lengths, and composition stay; a piece of 5 or more residues equal to a target-side piece under I = L is shuffled again, up to 20 draws in all, else left as the target's.\n" ++
         "--order targets-first and --entrapment-copies read the target-side inputs more than once: standard input and any named pipe, such as <(zcat db.fa.gz), are first copied to scratch disk, as many bytes as each holds (in memory with --in-memory), and each pass reads the copy.\n" ++
-        "Entrapment generation sorts the target side's pieces, and the shuffles that may equal one, on scratch disk in under 55 MiB of memory on a typical proteome, less for a small target side (its filter of the target side's pieces takes two bits per input byte, up to " ++ cli.number(zpx.decoy.ENTRAPMENT_FILTER_BYTES >> 20) ++ " MiB), and more with one very long protein: about 1 byte per target-side residue, and 1 to 1.6 bytes per target residue for each copy, in a directory under $TMPDIR, else /var/tmp, removed at exit (a killed job leaves it behind); --in-memory keeps them in memory instead.\n" ++
+        "Entrapment generation sorts the target side's pieces, and the shuffles that may equal one, on scratch disk in under 55 MiB of memory on a typical proteome, less for a small target side (its filter of the target side's pieces takes two bits per input byte, up to " ++ cli.number(zpx.decoy.ENTRAPMENT_FILTER_BYTES >> 20) ++ " MiB), and more with one very long protein: about 1 byte per target-side residue, and 1 to 1.6 bytes per target residue for each copy, in a directory under $TMPDIR, else /var/tmp, removed at exit, also when the job is interrupted; --in-memory keeps them in memory instead.\n" ++
         "\n" ++
         "--report PATH writes a zpx.decoy-report.v4 JSON document: the set definition of --overlap, written out whole, or null; the settings; per role, the records and residues read and the decoys written; the tagged records passed; the entrapment pieces shuffled; and with --overlap, the peptide and duplicates sections.\n" ++
         "--overlap DEFINITION adds the peptide section to the report (it needs --report). DEFINITION is a zpx.definition.v3 file (v2 is also read), as --definition elsewhere; every record read and every decoy written is digested under it.\n" ++
         "The section gives per role the occurrences, distinct peptides, peptides shared by two or more records, and unique ones; distinct peptides per side; target-side peptides also among the decoys, exactly and under I = L; distinct decoy peptides over distinct target-side peptides; the total variation distance between their length distributions; and with entrapment, its peptides also among the targets and contaminants and the entrapment ratio. The duplicates section counts duplicate identifiers and sequences.\n" ++
-        "Equal peptides are grouped exactly in a " ++ cli.number(zpx.overlap.Analysis.PEPTIDE_TABLE_BYTES >> 20) ++ " MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 15 bytes per input residue full tryptic and 470 semi-specific, since decoys double what is written. Duplicates are counted the same way, every identifier and sequence in tables of " ++ cli.number(zpx.overlap.DuplicateTally.TABLE_BYTES >> 20) ++ " MiB, past which they go there too, about 2.4 bytes per input residue. The job holds under 40 MiB of memory on a typical proteome, and one very long protein raises it; it writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
+        "Equal peptides are grouped exactly in a " ++ cli.number(zpx.overlap.Analysis.PEPTIDE_TABLE_BYTES >> 20) ++ " MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 15 bytes per input residue full tryptic and 470 semi-specific, since decoys double what is written. Duplicates are counted the same way, every identifier and sequence in tables of " ++ cli.number(zpx.overlap.DuplicateTally.TABLE_BYTES >> 20) ++ " MiB, past which they go there too, about 2.4 bytes per input residue. The job holds under 40 MiB of memory on a typical proteome, and one very long protein raises it; it writes into a directory under $TMPDIR, else /var/tmp, removed at exit, also when the job is interrupted. It reads and writes at disk speed: use a fast SSD.\n" ++
         "--in-memory keeps that scratch data in memory instead, as much memory as the disk it saves; use it only where the scratch disk is slow or small.\n" ++
         "Output from a failed command may be partial and must be discarded.\n";
 
@@ -1137,6 +1233,9 @@ pub const check_command = struct {
         defer if (owned_definition) |*parsed| parsed.deinit();
         const set = if (arguments.definition_path) |path| try cli.loadDefinition(allocator, io, path, &owned_definition, failure) else null;
 
+        try cli.keepReadFiles(arguments.inputs.items(), &.{arguments.definition_path}, null, failure);
+        interrupts.clean(&scratch, null);
+        defer interrupts.done();
         const request = check.Request{ .inputs = &arguments.inputs, .extra_tags = arguments.tags.items, .decoy_tag = arguments.decoy_tag, .definition = set, .scratch = &scratch };
         const summary = check.run(allocator, io, request, writer, failure) catch |err| {
             switch (err) {
@@ -1172,10 +1271,10 @@ pub const check_command = struct {
         "\n" ++
         "Reads every input to the end and writes a zpx.check-report.v4 JSON report: the set definition of --definition, written out whole, or null; the declared decoy tag; per input, whether it starts with a byte-order mark, its records, residues, empty records, and shortest and longest sequence; records and residues per role; the residue census and the records holding B, J, O, U, X, or Z; malformed records with their locations; duplicate identifiers and sequences; records carrying decoy tags; and valid, whether no problem is logged.\n" ++
         "Each INPUT is a target input, read in the order given; --contaminants, --entrapment, and --decoy-input add inputs with those roles. Each may repeat. One input may be - for standard input.\n" ++
-        "Malformed records are logged, not fatal: a non-blank line before the first header is skipped, a blank or control-byte identifier and a description with a control byte other than tab are kept as read, and a byte that is not a letter in a sequence is dropped. All are counted; the first " ++ cli.number(zpx.fasta.IssueLog.CAPACITY) ++ " are listed with input, line, column, and byte. A UTF-8 byte-order mark at the start of an input is skipped.\n" ++
+        "Malformed records are logged, not fatal: a non-blank line before the first header is skipped, a blank or control-byte identifier and a description with a control byte other than tab are kept as read, and a byte that is not a letter in a sequence is dropped. All are counted; the first " ++ cli.number(zpx.fasta.IssueLog.CAPACITY) ++ " are listed with input, line, column, and byte. A UTF-8 byte-order mark at the start of an input is skipped, and so is a * that ends a protein, the stop codon of a translated sequence; a * inside one is read as X. Neither is malformed: ending_stops and inside_stops count them for each input.\n" ++
         "Common decoy tags are the prefixes rev_, REV_, DECOY_, decoy_, XXX_, ##, shuffled_, and random_ and the suffixes _REVERSED, -REVERSED, _reversed, _DECOY, _decoy, _shuffled, and _random; --tag adds a prefix to look for, up to " ++ cli.number(zpx.check.MAX_EXTRA_TAGS) ++ " of them. A tag found is counted; it moves no record unless --decoy-tag declares it.\n" ++
         "--definition PATH digests every record under a zpx.definition.v3 file (v2 is also read) and adds the peptide section of zpx decoy --overlap: counts per role (occurrences, distinct, shared by two or more records, unique), distinct peptides per side, collisions between them exactly and under I = L, the distinct ratio, the length distance, and with entrapment, its known peptides and ratio. The decoy side there is the decoy inputs and, with --decoy-tag TEXT, the records whose identifier starts with TEXT; tags found otherwise are reported, never acted on. Equal peptides are grouped exactly in a " ++ cli.number(zpx.overlap.Analysis.PEPTIDE_TABLE_BYTES >> 20) ++ " MiB table; past it, every peptide occurrence goes to scratch disk in partitions by hash, about 25 bytes each: about 6.4 bytes per residue full tryptic, 118 semi-specific.\n" ++
-        "Duplicates are counted in two reads. The first sorts a 16-byte pair for each identifier and each sequence, its hash and its record's place, on scratch disk; the second reads again only the records whose hash another record shares, and counts their bytes, so the counts are exact and a hash collision costs time, never a count. An input that changes between the reads fails the check. Standard input and any named pipe, such as <(zcat db.fa.gz), are first copied to the scratch, as many bytes as each holds, and then read twice like a path. Without --definition the check holds under 6 MiB of memory on a proteome of typical protein lengths; with it, under 24 MiB. Memory also grows with the longest record, so one very long protein raises the peak. It writes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed check leaves it behind. It reads and writes at disk speed: use a fast SSD.\n" ++
+        "Duplicates are counted in two reads. The first sorts a 16-byte pair for each identifier and each sequence, its hash and its record's place, on scratch disk; the second reads again only the records whose hash another record shares, and counts their bytes, so the counts are exact and a hash collision costs time, never a count. An input that changes between the reads fails the check. Standard input and any named pipe, such as <(zcat db.fa.gz), are first copied to the scratch, as many bytes as each holds, and then read twice like a path. Without --definition the check holds under 6 MiB of memory on a proteome of typical protein lengths; with it, under 24 MiB. Memory also grows with the longest record, so one very long protein raises the peak. It writes into a directory under $TMPDIR, else /var/tmp, removed at exit, also when the check is interrupted. It reads and writes at disk speed: use a fast SSD.\n" ++
         "--in-memory keeps that scratch data in memory instead, as much memory as the disk it saves; use it only where the scratch disk is slow or small.\n" ++
         std.fmt.comptimePrint("Exit status: {d} when no problem is logged, {d} when the report is complete but a problem is logged, {d} when the check fails, {d} for usage errors, {d} when the reader closes the output early.\n", .{ @intFromEnum(cli.Status.success), @intFromEnum(cli.Status.findings), @intFromEnum(cli.Status.failure), @intFromEnum(cli.Status.usage), @intFromEnum(cli.Status.closed) }) ++
         "Output from a failed command may be partial and must be discarded.\n";
@@ -1286,11 +1385,14 @@ pub const space_command = struct {
         const made = try arguments.set.finish(allocator, io, GRAMMAR.options, args, &owned_definition, failure);
         const format = arguments.format orelse .tsv;
         if (arguments.output != null and format != .mzpithos) return error.OutputWithoutMzpithos;
+        try cli.keepReadFiles(arguments.inputs.items(), &.{ arguments.set.definition_path, arguments.set.rule.rule_file }, if (arguments.output) |path| .{ .option = "--output", .path = path } else null, failure);
 
         var scratch = spill.Scratch.init(allocator, io, cli.scratchPlace(scratch_parent, arguments.in_memory));
         defer scratch.deinit();
         var output: ?streams.Output = null;
         defer if (output) |*file| file.deinit(io);
+        interrupts.clean(&scratch, &output);
+        defer interrupts.done();
         const job = space.Request{
             .inputs = &arguments.inputs,
             .definition = made.definition,
@@ -1323,6 +1425,8 @@ pub const space_command = struct {
             failure.value = path;
             return error.OutputNotRegularFile;
         }
+        const held = interrupts.hold();
+        defer interrupts.release(held);
         const created = streams.Output.createWhole(io, path) catch |err| {
             if (err == error.NotRegularFile) {
                 failure.value = path;
@@ -1376,7 +1480,7 @@ pub const space_command = struct {
         "--decoys enzyme-reverse gives each distinct target peptidoform one decoy: its residues reversed with the cleavage-side residue kept in place (the C-terminal one for rules that cut after a residue, the N-terminal one for rules that cut before), modifications moving with their residues and terminal group modifications staying. It needs a rule with one cleavage side. --decoys both-ends-reverse keeps both the first and the last residue in place and reverses the rest, with any rule; a peptide of three residues or fewer is its own decoy, flagged as a collision. --decoys none makes no decoys.\n" ++
         "A decoy whose residues equal a target's is kept and flagged as a collision; modifications are not compared. --identity il reads I as L in that comparison, exact compares the residues as written; entries stay distinct by their residues as written either way.\n" ++
         "Peptides containing B, J, X, or Z have no mass and are left out and counted as skipped; under --ambiguity reject, the records holding them are left out whole and counted as rejected. The space holds peptides of at most " ++ cli.number(zpx.mods.MAX_PEPTIDE_LEN) ++ " residues: an open --length maximum ends there, and a larger one is refused.\n" ++
-        "The proteins and their identifiers are spooled to scratch disk, about 1 byte per residue, and the space is built in slices of peptide mass in under 40 MiB of memory. One very long protein raises the peak, and so do very long identifiers when the table is written, which names the proteins of a slice. A peptide mass that a slice's " ++ cli.number(zpx.space.SLICE_BYTES >> 20) ++ " MiB cannot hold, or whose peptides and forms take more than " ++ cli.number(zpx.space.GROUP_BYTES >> 20) ++ " MiB more, is sorted on scratch and built one peptide at a time. One pass over the proteins serves up to " ++ cli.number(zpx.space.PASS_SLICES) ++ " slices: it keeps the first in memory and writes each span occurrence of the others to scratch, " ++ cli.number(zpx.space.HEADER_BYTES) ++ " bytes and its residues, and each slice is read back in turn; with trypsin, 2 missed cleavages, and lengths 7 to 50, about 9 bytes per residue in all full tryptic and 160 semi-specific, at most " ++ cli.number(zpx.space.PASS_BYTES >> 30) ++ " GiB per pass, or " ++ cli.number(zpx.space.PASS_SPOOL_FACTOR) ++ " times the spooled proteins on a larger input. --format count and --format mzpithos build most spaces of peptides of at most " ++ cli.number(zpx.space.PACKED_LETTERS) ++ " residues without slices, and write 8 bytes a span occurrence instead, all in one pass: about 1.3 GB for the human proteome at lengths 12 to 25 without an enzyme. Scratch goes into a directory under $TMPDIR, else /var/tmp, removed at exit; a killed job leaves it behind. The output is the same whatever the slices and passes.\n" ++
+        "The proteins and their identifiers are spooled to scratch disk, about 1 byte per residue, and the space is built in slices of peptide mass in under 40 MiB of memory. One very long protein raises the peak, and so do very long identifiers when the table is written, which names the proteins of a slice. A peptide mass that a slice's " ++ cli.number(zpx.space.SLICE_BYTES >> 20) ++ " MiB cannot hold, or whose peptides and forms take more than " ++ cli.number(zpx.space.GROUP_BYTES >> 20) ++ " MiB more, is sorted on scratch and built one peptide at a time. One pass over the proteins serves up to " ++ cli.number(zpx.space.PASS_SLICES) ++ " slices: it keeps the first in memory and writes each span occurrence of the others to scratch, " ++ cli.number(zpx.space.HEADER_BYTES) ++ " bytes and its residues, and each slice is read back in turn; with trypsin, 2 missed cleavages, and lengths 7 to 50, about 9 bytes per residue in all full tryptic and 160 semi-specific, at most " ++ cli.number(zpx.space.PASS_BYTES >> 30) ++ " GiB per pass, or " ++ cli.number(zpx.space.PASS_SPOOL_FACTOR) ++ " times the spooled proteins on a larger input. --format count and --format mzpithos build most spaces of peptides of at most " ++ cli.number(zpx.space.PACKED_LETTERS) ++ " residues without slices, and write 8 bytes a span occurrence instead, all in one pass: about 1.3 GB for the human proteome at lengths 12 to 25 without an enzyme. Scratch goes into a directory under $TMPDIR, else /var/tmp, removed at exit, also when the job is interrupted. The output is the same whatever the slices and passes.\n" ++
         "--in-memory holds the proteins in memory instead (one byte per residue, their identifiers, and 16 bytes per record) and reads them again for each slice, writing nothing to disk; past 4 GiB of residues or of identifiers it keeps them in memory as it would spool them to scratch. Use it only where the scratch disk is slow or small.\n" ++
         "\n" ++
         "Entries are ordered by peptide mass without variable modifications and terminal ones (residues, fixed modifications on residues anywhere, and water), then targets before decoys, then residues, then modifications by position.\n" ++

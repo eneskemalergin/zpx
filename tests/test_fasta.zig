@@ -140,13 +140,62 @@ test "[edge] - [protein reader]: a byte-order mark at the start is skipped in bo
     try std.testing.expect(!later.byteOrderMark());
 }
 
+test "[unit] - [protein reader]: a stop at the end of a protein is read past, one inside it reads as X, and both are counted" {
+    const Case = struct { text: []const u8, sequences: []const []const u8, ending: u64 = 0, inside: u64 = 0 };
+    const cases = [_]Case{
+        .{ .text = ">a\nMKAAK*\n>b\nMR\n", .sequences = &.{ "MKAAK", "MR" }, .ending = 1 },
+        .{ .text = ">a\nMKAAK\n*\n>b\nmr*", .sequences = &.{ "MKAAK", "MR" }, .ending = 2 },
+        .{ .text = ">a\r\nMKAAK*\r\n\r\n>b\r\nMR* \t\r\n", .sequences = &.{ "MKAAK", "MR" }, .ending = 2 },
+        .{ .text = ">a\nMK**AAK\nR*\nMK***\n", .sequences = &.{"MKXXAAKRXMK"}, .ending = 1, .inside = 3 },
+        .{ .text = ">a\n*MK\n>b\n*\n>c\n\n", .sequences = &.{ "XMK", "", "" }, .ending = 1, .inside = 1 },
+        .{ .text = ">a\n" ++ "K" ** 100 ++ "*" ++ "r" ** 100 ++ "*\n>b\n" ++ "A" ** 60 ++ "\n*\n" ++ "A" ** 60 ++ "\n", .sequences = &.{ "K" ** 100 ++ "X" ++ "R" ** 100, "A" ** 60 ++ "X" ++ "A" ** 60 }, .ending = 1, .inside = 2 },
+    };
+    for (cases) |case| for ([_]usize{ 0, 64, 4096 }) |capacity| for ([_]bool{ false, true }) |lenient| {
+        var backing: [4096]u8 = undefined;
+        var source = std.testing.Reader.init(backing[0..capacity], &.{.{ .buffer = case.text }});
+        var log: fasta.IssueLog = .{};
+        var reader = fasta.Reader.init(std.testing.allocator, &source.interface, 0, if (lenient) .{ .lenient = &log } else .strict);
+        defer reader.deinit();
+        for (case.sequences) |sequence| try std.testing.expectEqualStrings(sequence, (try reader.next()).?.sequence);
+        try std.testing.expect((try reader.next()) == null);
+        try std.testing.expectEqual(fasta.Stops{ .ending = case.ending, .inside = case.inside }, reader.stops);
+        try std.testing.expectEqual(@as(usize, 0), log.total());
+    };
+}
+
+test "[unit] - [protein reader]: the 0x01 between the merged headers of an NCBI nr record stays in its description, and is refused in an identifier" {
+    const merged = "kinase [Escherichia coli]\x01WP_2.1 kinase [Salmonella enterica]\x01WP_3.1 kinase";
+    for ([_][]const u8{ merged, "a\x01b" }) |description| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ ">WP_1.1 ", description, "\nMK\n" });
+        defer std.testing.allocator.free(text);
+        var input = std.Io.Reader.fixed(text);
+        var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
+        defer reader.deinit();
+        const record = (try reader.next()).?;
+        try std.testing.expectEqualStrings("WP_1.1", record.identifier);
+        try std.testing.expectEqualStrings(description, record.description);
+    }
+    const Refused = struct { text: []const u8, err: fasta.Error, column: usize, byte: u8 };
+    for ([_]Refused{
+        .{ .text = ">WP_1.1\x01WP_2.1 " ++ merged ++ "\nMK\n", .err = error.InvalidIdentifierByte, .column = 8, .byte = 0x01 },
+        .{ .text = ">WP_1.1 a\x01b\x02\nMK\n", .err = error.InvalidDescriptionByte, .column = 12, .byte = 0x02 },
+        .{ .text = ">WP_1.1 " ++ merged ++ "\x7f\nMK\n", .err = error.InvalidDescriptionByte, .column = 9 + merged.len, .byte = 0x7f },
+    }) |case| {
+        var input = std.Io.Reader.fixed(case.text);
+        var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
+        defer reader.deinit();
+        try std.testing.expectError(case.err, reader.next());
+        try std.testing.expectEqual(fasta.Location{ .line = 1, .column = case.column, .byte = case.byte }, reader.failedAt().?);
+    }
+}
+
 test "[failure] - [protein reader]: a control byte in a description is refused strictly and logged leniently; a tab is not one" {
     var tabbed_input = std.Io.Reader.fixed(">a one\ttwo\nK\n");
     var tabbed = fasta.Reader.init(std.testing.allocator, &tabbed_input, 0, .strict);
     defer tabbed.deinit();
     try std.testing.expectEqualStrings("one\ttwo", (try tabbed.next()).?.description);
 
-    for ([_]u8{ 0x01, 0x0b, 0x1f, 0x7f }) |byte| {
+    for ([_]u8{ 0x02, 0x0b, 0x1f, 0x7f }) |byte| {
         const text = [_]u8{ '>', 'a', ' ', 'o', byte, 'k', '\n', 'K', '\n', '>', 'b', '\n', 'R', '\n' };
         var strict_input = std.Io.Reader.fixed(&text);
         var strict = fasta.Reader.init(std.testing.allocator, &strict_input, 0, .strict);
@@ -168,7 +217,7 @@ test "[failure] - [protein reader]: a control byte in a description is refused s
 
 test "[failure] - [protein reader]: a control byte anywhere in a long description is found where it is, and a long description without one reads whole" {
     var text: [90]u8 = undefined;
-    for ([_]u8{ 0x01, 0x1f, 0x7f }) |byte| {
+    for ([_]u8{ 0x02, 0x1f, 0x7f }) |byte| {
         for (0..80) |position| {
             @memcpy(text[0..3], ">a ");
             for (text[3..83], 0..) |*slot, at| slot.* = if (at == position) byte else if (at % 7 == 3) '\t' else 'a' + @as(u8, @intCast(at % 26));
@@ -188,7 +237,7 @@ test "[failure] - [protein reader]: a control byte anywhere in a long descriptio
 }
 
 test "[failure] - [protein reader]: keeps byte locations across short reads and retries" {
-    const input = ">first\r\nAK\r\n>next\r\n  " ++ "A" ** 40 ++ "*\r\n>last\nR\n";
+    const input = ">first\r\nAK\r\n>next\r\n  " ++ "A" ** 40 ++ "-\r\n>last\nR\n";
     for ([_]usize{ 0, 1, 2, 64 }) |capacity| {
         var backing: [64]u8 = undefined;
         const calls = [_]std.testing.Reader.Call{.{ .buffer = input }};
@@ -199,7 +248,7 @@ test "[failure] - [protein reader]: keeps byte locations across short reads and 
         try std.testing.expectEqualStrings("first", (try reader.next()).?.identifier);
         for (0..3) |_| {
             try std.testing.expectError(error.InvalidSequenceByte, reader.next());
-            try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 43, .byte = '*' }, reader.failedAt().?);
+            try std.testing.expectEqual(fasta.Location{ .line = 4, .column = 43, .byte = '-' }, reader.failedAt().?);
         }
     }
 }
@@ -264,7 +313,7 @@ test "[property] - [protein reader]: random line layouts read back as the genera
                 const upper = 'A' + random.uintLessThan(u8, 26);
                 if (index == bad_at) {
                     bad_column = pad_front + index + 1;
-                    try text.append(allocator, "1*-.@[`{"[random.uintLessThan(usize, 8)]);
+                    try text.append(allocator, "1+-.@[`{"[random.uintLessThan(usize, 8)]);
                 } else if (mixed_case and random.uintLessThan(usize, 10) == 0) {
                     try text.append(allocator, upper + ('a' - 'A'));
                 } else {
@@ -424,7 +473,7 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
                 for (0..pad) |_| try text.append(allocator, ' ');
                 for (0..len) |column| {
                     if (random.uintLessThan(usize, 25) == 0) {
-                        const bad = "1*-.@[`{"[random.uintLessThan(usize, 8)];
+                        const bad = "1+-.@[`{"[random.uintLessThan(usize, 8)];
                         try text.append(allocator, bad);
                         try issues.append(allocator, .{ .kind = .invalid_sequence_byte, .input = 0, .line = line, .column = pad + column + 1, .byte = bad });
                     } else {
@@ -458,15 +507,15 @@ test "[property] - [protein reader]: lenient reading logs every fault where it i
 
 test "[edge] - [protein reader]: lenient logging keeps the first IssueLog.CAPACITY issues and counts all 150" {
     var log: fasta.IssueLog = .{};
-    var input = std.Io.Reader.fixed(">a\n" ++ "*" ** 150 ++ "\n");
+    var input = std.Io.Reader.fixed(">a\n" ++ "-" ** 150 ++ "\n");
     var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .{ .lenient = &log });
     defer reader.deinit();
     try std.testing.expectEqualStrings("", (try reader.next()).?.sequence);
     try std.testing.expect((try reader.next()) == null);
     try std.testing.expectEqual(@as(usize, 150), log.total());
     try std.testing.expectEqual(@as(usize, fasta.IssueLog.CAPACITY), log.len);
-    try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 0, .line = 2, .column = 1, .byte = '*' }, log.first[0]);
-    try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 0, .line = 2, .column = fasta.IssueLog.CAPACITY, .byte = '*' }, log.first[fasta.IssueLog.CAPACITY - 1]);
+    try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 0, .line = 2, .column = 1, .byte = '-' }, log.first[0]);
+    try std.testing.expectEqual(fasta.Issue{ .kind = .invalid_sequence_byte, .input = 0, .line = 2, .column = fasta.IssueLog.CAPACITY, .byte = '-' }, log.first[fasta.IssueLog.CAPACITY - 1]);
 }
 
 fn readPathWithAllocator(allocator: std.mem.Allocator, path: []const u8) !void {
@@ -492,12 +541,12 @@ test "[integration] - [protein reader]: releases owned file buffers on allocatio
 test "[failure] - [protein reader]: repeats the first error without consuming more input" {
     const cases = [_]struct { input: []const u8, err: anyerror }{
         .{ .input = ">first\nAK\n>\nAA\n>third\nR\n", .err = error.EmptyIdentifier },
-        .{ .input = ">first\nAK*\nAA\n>third\nR\n", .err = error.InvalidSequenceByte },
+        .{ .input = ">first\nAK-\nAA\n>third\nR\n", .err = error.InvalidSequenceByte },
         .{ .input = "AK\n>next\nAA\n", .err = error.SequenceBeforeHeader },
         .{ .input = ">bad\x01\nAA\n>next\nR\n", .err = error.InvalidIdentifierByte },
         .{ .input = "ACD\n>id\nK\n", .err = error.SequenceBeforeHeader },
         .{ .input = "  >id\nACD\n", .err = error.SequenceBeforeHeader },
-        .{ .input = ">id\nAC*\n", .err = error.InvalidSequenceByte },
+        .{ .input = ">id\nAC-\n", .err = error.InvalidSequenceByte },
         .{ .input = ">   \n", .err = error.EmptyIdentifier },
     };
     for (cases) |case| {
@@ -613,7 +662,7 @@ test "[edge] - [protein reader]: preserves long headers across buffers and subse
 test "[property] - [protein reader]: accepts exactly the alphabet, in either case" {
     for (0..256) |value| {
         const byte: u8 = @intCast(value);
-        if (byte == '\n' or byte == '\r' or byte == '>' or byte == ' ' or byte == '\t') continue;
+        if (byte == '\n' or byte == '\r' or byte == '>' or byte == ' ' or byte == '\t' or byte == '*') continue;
         const text = [_]u8{ '>', 'p', '\n', 'A', byte, 'A', '\n' };
         var input = std.Io.Reader.fixed(&text);
         var reader = fasta.Reader.init(std.testing.allocator, &input, 0, .strict);
@@ -705,10 +754,10 @@ test "[cli] - [protein reader]: names each input error with its line and column,
 
     const cases = [_]struct { input: []const u8, line: []const u8 }{
         .{ .input = "\n \tAC\n", .line = ":2:3: input error: sequence before the first header [input.sequence-before-header]\n" },
-        .{ .input = ">id\r\n \tAc* \r\n", .line = ":2:5: input error: byte '*' is not a residue, in record 1 (id) [input.sequence-byte]\n" },
+        .{ .input = ">id\r\n \tAc- \r\n", .line = ":2:5: input error: byte '-' is not a residue, in record 1 (id) [input.sequence-byte]\n" },
         .{ .input = ">bad\x7f\nA\n", .line = ":1:5: input error: identifier byte 0x7f, in record 1 (bad\\x7f) [input.identifier-byte]\n" },
         .{ .input = "\n> \t\n", .line = ":2:4: input error: record 1 has an empty identifier [input.empty-identifier]\n" },
-        .{ .input = ">a\nK\n>b c\x01\nR\n", .line = ":3:5: input error: description byte 0x01, in record 2 (b) [input.description-byte]\n" },
+        .{ .input = ">a\nK\n>b c\x02\nR\n", .line = ":3:5: input error: description byte 0x02, in record 2 (b) [input.description-byte]\n" },
         .{ .input = ">first\r\nAK\r\n>next\r\nAT\x00\r\n", .line = ":4:3: input error: byte 0x00 is not a residue, in record 2 (next) [input.sequence-byte]\n" },
         .{ .input = ">id\nA\xc3", .line = ":2:2: input error: byte 0xc3 is not a residue, in record 1 (id) [input.sequence-byte]\n" },
     };

@@ -43,7 +43,7 @@ $ cat status.txt
 $ python3 -I -c "import os, subprocess; r, w = os.pipe(); os.close(r); print(subprocess.run(['zpx', 'digest', 'example.fasta', '--digest', 'trypsin'], stdout=w, stderr=subprocess.PIPE).returncode)"
 141
 $ python3 -I -c "import os, subprocess; r, w = os.pipe(); os.close(r); p = subprocess.run(['zpx', 'digest', 'two-records.fasta', '--digest', 'trypsin'], stdout=w, stderr=subprocess.PIPE); print(p.returncode, p.stderr)"
-1 b"zpx: two-records.fasta:4:3: input error: byte '*' is not a residue, in record 2 (P2) [input.sequence-byte]\n"
+1 b"zpx: two-records.fasta:4:3: input error: byte '-' is not a residue, in record 2 (P2) [input.sequence-byte]\n"
 ```
 
 Both Python runs close the read end of a pipe before zpx writes to it, so zpx's first write fails. The second run is a job that fails on its input (`two-records.fasta` has a bad byte on line 4) before its output leaves the buffer: it keeps its status, 1, and its diagnostic.
@@ -71,7 +71,7 @@ Paths and values print in these forms:
 - A path or value prints as given. It is quoted when it is empty or holds a space, a quote, a backslash, a control byte, or bytes that are not UTF-8, and a path is also quoted when it holds a colon. Inside the quotes, `"` and `\` gain a backslash, and other unprintable bytes print as `\xNN`.
 - Standard input prints as `(standard input)`.
 - A record prints counted from 1, with its identifier, as `record 2 (P2)`. An identifier longer than 64 bytes prints its first 64 bytes, then `...; N bytes` with its full length.
-- A visible byte prints as its character in quotes, as `'*'`. Any other byte prints in hex, as `0x01`.
+- A visible byte prints as its character in quotes, as `'-'`. Any other byte prints in hex, as `0x7f`.
 - A system cause prints in words: `no such file`, `is a directory`, `permission denied`, `no space left on device`.
 - An unknown option, an unknown digest profile, and an unknown Unimod name within two edits of a known one add `did you mean X?`.
 
@@ -277,7 +277,17 @@ Status 2. `-` was given for two inputs, and standard input can be read once. Giv
 
 ### `usage.output`
 
-Status 2. `space --format mzpithos` writes its file under a temporary name and renames it over `--output`, and it writes the file's header last, so `--output` must name a regular file or nothing yet. Standard output (`-`), a device such as `/dev/stdout`, a pipe, a directory, or a symbolic link is refused before the build. Give a file path; for a link, give the path it points to ([Search space](Search-Space#save-it-as-a-file)).
+Status 2, before anything is written. The output is refused for one of two reasons:
+
+- **It is a file the job reads:** an input, or its rule or definition file, given to `--report` or `--output`, or standard output sent into it. A job would replace its own database, or read what it writes without end. A link, or another path to the same file, is recognized too:
+
+  ```console
+  $ zpx decoy example.fasta --order decoys-only >> example.fasta
+  zpx: usage error: standard output is example.fasta, a file this job reads [usage.output]
+  ```
+
+  To add decoys to a database, write a new file: `zpx decoy db.fasta > db-with-decoys.fasta` holds both the targets and their decoys.
+- **It cannot hold a space file.** `space --format mzpithos` writes its file under a temporary name and renames it over `--output`, and it writes the file's header last, so `--output` must name a regular file or nothing yet. Standard output (`-`), a device such as `/dev/stdout`, a pipe, a directory, or a symbolic link is refused. Give a file path; for a link, give the path it points to ([Search space](Search-Space#save-it-as-a-file)).
 
 ## Settings
 
@@ -327,7 +337,7 @@ zpx: --fixed [Nope]@K: settings error: no Unimod record has this name [settings.
 $ zpx digest example.fasta --digest trypsin --fixed "[Phosphoo]@S" --format count
 zpx: --fixed [Phosphoo]@S: settings error: no Unimod record has this name; did you mean Phospho? [settings.unknown-modification]
 $ zpx digest example.fasta --digest trypsin --fixed "[Oxidation]@M" --fixed "[Oxidation]@M" --format count
-zpx: --fixed [Oxidation]@M: settings error: declared twice [settings.repeated-modification]
+zpx: --fixed [Oxidation]@M: settings error: declared twice; one declaration lists every site, as in [Phospho]@S,T,Y [settings.repeated-modification]
 $ zpx digest example.fasta --digest trypsin --fixed "[Carbamidomethyl]@C" --fixed "[Oxidation]@C" --format count
 zpx: --fixed [Oxidation]@C: settings error: a position already carries another fixed modification [settings.fixed-clash]
 $ zpx digest example.fasta --digest trypsin --fixed "[Oxidation]@M^1" --format count
@@ -495,11 +505,11 @@ zpx: empty-identifier.fasta:1:2: input error: record 1 has an empty identifier [
 $ printf '>bad\177\nA\n' > bad-identifier.fasta
 $ zpx digest bad-identifier.fasta --digest trypsin --format count
 zpx: bad-identifier.fasta:1:5: input error: identifier byte 0x7f, in record 1 (bad\x7f) [input.identifier-byte]
-$ printf '>P1\tbad\001\nAK\n' > bad-description.fasta
+$ printf '>P1\tbad\002\nAK\n' > bad-description.fasta
 $ zpx digest bad-description.fasta --digest trypsin --format count
-zpx: bad-description.fasta:1:8: input error: description byte 0x01, in record 1 (P1) [input.description-byte]
+zpx: bad-description.fasta:1:8: input error: description byte 0x02, in record 1 (P1) [input.description-byte]
 $ zpx digest two-records.fasta --digest trypsin > out.tsv; echo $?
-zpx: two-records.fasta:4:3: input error: byte '*' is not a residue, in record 2 (P2) [input.sequence-byte]
+zpx: two-records.fasta:4:3: input error: byte '-' is not a residue, in record 2 (P2) [input.sequence-byte]
 1
 $ sed 1d out.tsv | column -t -s $'\t'
 record  identifier  start  end  missed  peptide
@@ -537,7 +547,7 @@ MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
 >P1 example protein
 MSGKLDECRPAEYVKQTMNLRGWSFKADLTR
 >P2
-AK*
+AK-
 ```
 
 <!-- file: example-tagged.fasta -->
@@ -568,11 +578,11 @@ Status 1. The identifier, the first word after the `>` and any spaces or tabs be
 
 ### `input.description-byte`
 
-Status 1. The description, the text after the identifier, holds a control byte (0x00 to 0x1f) other than tab, or DEL (0x7f). A tab is allowed there.
+Status 1. The description, the text after the identifier, holds a control byte (0x00 to 0x1f) other than a tab and 0x01, or DEL (0x7f). NCBI's nr puts 0x01 between the merged headers of one sequence, so it is kept as part of the description.
 
 ### `input.sequence-byte`
 
-Status 1. A sequence line holds a byte that is not a letter, such as `*`, or a space between two letters. Spaces and tabs at the start and end of a line are skipped. The rows of the records before the bad one are written. The bad record's rows are not, and the reader stops there, as the run above shows.
+Status 1. A sequence line holds a byte that is not a letter, such as the gap `-` of an alignment, or a space between two letters. Spaces and tabs at the start and end of a line are skipped, and a `*` is a [stop codon](Digestion#stop-codons). The rows of the records before the bad one are written. The bad record's rows are not, and the reader stops there, as the run above shows.
 
 ### `input.decoy-tag`
 
@@ -700,7 +710,7 @@ Status 1. Writing the output or the decoy report failed. `cannot write the outpu
 
 Status 1. The scratch directory could not be made under `TMPDIR`, or a write to it failed. WHERE names the parent directory, and WHAT gives the reason: `no such file` or `permission denied` for a parent that is missing or not writable, or the write's own error. Point `TMPDIR` at an existing writable directory with room, or add `--in-memory` where the machine has the memory.
 
-A job stopped by SIGKILL (`kill -9`), SIGTERM, or SIGINT cannot remove its scratch directory, since zpx installs no signal handler. The directory is named `zpx-` followed by 16 hexadecimal digits, under `TMPDIR` or `/var/tmp`, and holds `run-N` files. A `space` run stopped by a signal during a spill leaves one behind. No command is shown, because the stop has to land during the spill. `pgrep -x zpx` prints the process IDs of running zpx jobs, and prints nothing when none runs. Once it prints nothing, such a directory holds only scratch: its `run-N` files and the directory can be deleted.
+A job stopped by Ctrl-C, by `kill`, or by a closed terminal removes its scratch directory and any unfinished output, then ends by that signal. Only `kill -9` (SIGKILL) gives it no chance. It then leaves a directory named `zpx-` followed by 16 hexadecimal digits, under `TMPDIR` or `/var/tmp`, that holds `run-N` files. `pgrep -x zpx` prints the process IDs of running zpx jobs. Once it prints nothing, such a directory holds only scratch and can be deleted.
 
 ### `system.memory`
 

@@ -144,7 +144,7 @@ entry  role    peptidoform                   mass            pair  collision  re
 
 `--decoys enzyme-reverse`, the default, gives each distinct target peptidoform one decoy: its residues reversed, with the cleavage-side residue kept in place. For trypsin that is the C-terminal residue, so `TLDER` becomes `EDLTR`, which keeps its R at the end. A modification moves with its residue, and one on a terminus stays on the terminus.
 
-The default needs a rule with one cleavage side: each of its patterns reaches further on the same side of the bond, where its cut residue lies. Trypsin's cut residues all lie before the bond. `formic-acid`, which cuts both after and before D, B, and X, is refused, and so is `hydroxylamine`, whose N\|G pattern reaches one residue each way (rules are listed on [Enzyme rules](Enzyme-Rules)):
+The default needs a rule with one cleavage side. The cut residue of a pattern is on the side of the bond where fewer letters are allowed next to it, and it has to be the same side in every pattern. Trypsin's cut residues all lie before the bond. `formic-acid`, which cuts both after and before D, B, and X, is refused, and so is `hydroxylamine`, whose N\|G pattern allows one letter on each side (rules are listed on [Enzyme rules](Enzyme-Rules)):
 
 ```console
 $ zpx space two.fasta --digest formic-acid --format count; echo $?

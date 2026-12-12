@@ -15,6 +15,7 @@
 //!   a reader that finds other bytes than were written reports them as such a failure (`damaged`).
 
 const std = @import("std");
+const linux = std.os.linux;
 
 const Failure = @import("failure.zig").Failure;
 const tsv = @import("tsv.zig");
@@ -239,6 +240,18 @@ pub const Scratch = struct {
         if (self.parent) |parent| parent.close(self.io);
         self.files.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    pub fn unlinkAll(self: *const Scratch) void {
+        const parent = self.parent orelse return;
+        if (self.dir) |dir| for (0..self.files.items.len) |id| {
+            var name: [17]u8 = @splat(0);
+            _ = runName(name[0..16], @intCast(id));
+            _ = linux.unlinkat(dir.handle, name[0..16 :0], 0);
+        };
+        var name: [self.name.len + 1]u8 = @splat(0);
+        name[0..self.name.len].* = self.name;
+        _ = linux.unlinkat(parent.handle, name[0..self.name.len :0], linux.AT.REMOVEDIR);
     }
 
     pub fn describe(self: *const Scratch, failure: *Failure) void {
@@ -2110,6 +2123,23 @@ test "[edge] - [introsort]: with its depth budget spent, still sorts a reversed 
     for (&values, 0..) |*value, index| value.* = @intCast(64 - index);
     introsortDepth(u32, &values, AscendingU32{}, 0);
     for (values, 1..) |value, want| try std.testing.expectEqual(@as(u32, @intCast(want)), value);
+}
+
+test "[unit] - [scratch]: a scratch directory is unlinked whole while its runs are open, and its end finds nothing to do" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    var scratch = Scratch.init(allocator, io, .{ .disk = parent });
+    defer scratch.deinit();
+    scratch.unlinkAll();
+    for (0..12) |_| _ = try scratch.newRun();
+    scratch.freeRun(3);
+    scratch.unlinkAll();
+    var entries = directory.dir.iterate();
+    try std.testing.expectEqual(null, try entries.next(io));
 }
 
 test "[failure] - [sorter]: a sort and a spool in memory failing at any allocation free what they made" {

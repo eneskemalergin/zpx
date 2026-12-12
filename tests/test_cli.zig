@@ -177,7 +177,7 @@ test "[cli] - [errors]: each failure prints one line, where, its fault, what, an
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Formula:C2H3NQ]@K", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Formula:C2H3NQ]@K: settings error: expected elements with counts, such as Formula:C2H3NO [settings.formula]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--variable", "[Oxydation]@M", "--max-variable", "1", "--format", "count" }, .status = .usage, .stderr = "zpx: --variable [Oxydation]@M: settings error: no Unimod record has this name; did you mean Oxidation? [settings.unknown-modification]\n" },
         .{ .args = &.{ "mods", "--explain", "Oxydation" }, .status = .usage, .stderr = "zpx: --explain Oxydation: settings error: no Unimod record has this name; did you mean Oxidation? [settings.unknown-modification]\n" },
-        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C", "--fixed", "[Carbamidomethyl]@C", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Carbamidomethyl]@C: settings error: declared twice [settings.repeated-modification]\n" },
+        .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C", "--fixed", "[Carbamidomethyl]@C", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Carbamidomethyl]@C: settings error: declared twice; one declaration lists every site, as in [Phospho]@S,T,Y [settings.repeated-modification]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Carbamidomethyl]@C", "--fixed", "[Oxidation]@C", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Oxidation]@C: settings error: a position already carries another fixed modification [settings.fixed-clash]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Oxidation]@M^2", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Oxidation]@M^2: settings error: a fixed modification takes no cap [settings.fixed-cap]\n" },
         .{ .args = &.{ "digest", "%seq.fa", "--digest", "trypsin", "--fixed", "[Phospho]@G", "--strict-sites", "--mass", "1:" }, .status = .usage, .stderr = "zpx: --fixed [Phospho]@G: settings error: Unimod lists no such site for it, and --strict-sites is on [settings.outside-sites]\n" },
@@ -671,6 +671,43 @@ test "[failure] - [decoy report]: a report that cannot be made, written, or put 
         try std.testing.expectEqualStrings(wanted, result.stderr);
     }
     try command.expectNames(&directory.dir, &.{"taken"});
+}
+
+test "[cli] - [outputs]: a job refuses to write a file it reads, through any path to it, and leaves it as it was" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const files = [_][2][]const u8{ .{ "db.fa", ">a\nMKWVTFISLLK\n" }, .{ "c.fa", ">c\nPEPTIDEK\n" }, .{ "d.json", "{\"schema\":\"zpx.definition.v3\",\"rule\":\"trypsin\"}" } };
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    for (files) |file| try directory.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    try directory.dir.symLink(io, "db.fa", "link.fa", .{});
+    const parent = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    const cases = [_]struct { args: []const []const u8, option: []const u8, output: []const u8, read: []const u8 }{
+        .{ .args = &.{ "decoy", "%db.fa" }, .option = "--report", .output = "%db.fa", .read = "%db.fa" },
+        .{ .args = &.{ "decoy", "%db.fa" }, .option = "--report", .output = "%link.fa", .read = "%db.fa" },
+        .{ .args = &.{ "decoy", "%db.fa", "--contaminants", "%c.fa" }, .option = "--report", .output = "%./c.fa", .read = "%c.fa" },
+        .{ .args = &.{ "decoy", "%db.fa", "--overlap", "%d.json" }, .option = "--report", .output = "%d.json", .read = "%d.json" },
+        .{ .args = &.{ "space", "%db.fa", "--digest", "trypsin", "--format", "mzpithos" }, .option = "--output", .output = "%db.fa", .read = "%db.fa" },
+        .{ .args = &.{ "space", "%db.fa", "--definition", "%d.json", "--format", "mzpithos" }, .option = "--output", .output = "%d.json", .read = "%d.json" },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var args: [10][]const u8 = undefined;
+        var count: usize = 0;
+        for ([_][]const []const u8{ case.args, &.{ case.option, case.output } }) |part| for (part) |arg| {
+            args[count] = try std.mem.replaceOwned(u8, arena.allocator(), arg, "%", try std.fmt.allocPrint(arena.allocator(), "{s}/", .{parent}));
+            count += 1;
+        };
+        const message = try std.fmt.allocPrint(arena.allocator(), "zpx: usage error: {s} is {s}/{s}, a file this job reads [usage.output]\n", .{ case.option, parent, case.read[1..] });
+        try command.expectUsageRefusal(args[0..count], message);
+        for (files) |file| {
+            var held: [64]u8 = undefined;
+            try std.testing.expectEqualStrings(file[1], try directory.dir.readFile(io, file[0], &held));
+        }
+    }
+    try command.expectNames(&directory.dir, &.{ "db.fa", "c.fa", "d.json", "link.fa" });
 }
 
 test "[cli] - [help]: each command's --help is its usage on standard output alone, and takes nothing after it" {

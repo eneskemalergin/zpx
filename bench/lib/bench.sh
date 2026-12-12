@@ -1168,6 +1168,7 @@ long-line	valid	accept	clean	One sequence line of 8 MiB
 long-header	valid	accept	clean	A header of 1 MiB
 utf8-description	valid	accept	clean	UTF-8 text in a description
 tab-description	valid	accept	clean	A tab inside a description
+merged-headers	valid	accept	clean	Headers merged with 0x01, as in NCBI nr
 text-before-header	malformed	reject	sequence_before_header	A sequence line before the first header
 empty-identifier	malformed	reject	empty_identifier	A header of spaces and a tab after >
 bare-header	malformed	reject	empty_identifier	A header of > alone
@@ -1178,9 +1179,9 @@ digit-in-sequence	malformed	reject	invalid_sequence_byte	A digit in a sequence
 space-in-sequence	malformed	reject	invalid_sequence_byte	A space inside a sequence line
 nul-in-sequence	malformed	reject	invalid_sequence_byte	A NUL byte in a sequence
 non-ascii-sequence	malformed	reject	invalid_sequence_byte	A non-ASCII byte in a sequence
-internal-stop	malformed	reject	invalid_sequence_byte	A stop * inside a sequence
 gzip-bytes	malformed	reject	sequence_before_header	A gzip file read as text
-terminal-stop	policy	reject	invalid_sequence_byte	A stop * ending a sequence
+terminal-stop	policy	accept	clean	A stop * ending a sequence
+internal-stop	policy	accept	clean	A stop * inside a sequence
 gap	policy	reject	invalid_sequence_byte	A gap - in a sequence
 comment-line	policy	reject	invalid_sequence_byte	A ; comment line inside a record
 space-before-identifier	policy	accept	clean	A space between > and the identifier
@@ -1211,6 +1212,7 @@ edge_bytes() { # name
         long-line) printf "$EDGE_ONE"'>sp|E2|EDGE_2 One long line\n'; edge_residues 8388608 ;;
         long-header) printf '>sp|E1|EDGE_1 '; awk 'BEGIN { while (n++ < 1048576 / 8) printf "longtext" }'; printf '\nMKRAPEPTIDEK\n'"$EDGE_TWO" ;;
         utf8-description) printf '>sp|E1|EDGE_1 Prot\xc3\xa9ine \xce\xb1-chain\nMKRAPEPTIDEK\n'"$EDGE_TWO" ;;
+        merged-headers) printf '>E1.1 First edge record\x01E1.2 First record elsewhere\nMKRAPEPTIDEK\n'"$EDGE_TWO" ;;
         tab-description) printf '>sp|E1|EDGE_1 First\tedge record\nMKRAPEPTIDEK\n'"$EDGE_TWO" ;;
         text-before-header) printf 'MKRAPEPTIDEK\n'"$EDGE_ONE$EDGE_TWO" ;;
         empty-identifier) printf "$EDGE_ONE"'>  \t\nMAAKLLSTRWQ\n' ;;

@@ -10,16 +10,18 @@
       "role": "target",
       "byte_order_mark": false,
       "records": 5,
-      "residues": 40,
+      "residues": 41,
       "empty_records": 0,
       "shortest": 4,
-      "longest": 11
+      "longest": 11,
+      "ending_stops": 0,
+      "inside_stops": 1
     }
   ],
   "roles": {
     "target": {
       "records": 5,
-      "residues": 40
+      "residues": 41
     },
     "contaminant": {
       "records": 0,
@@ -58,7 +60,7 @@
     "U": 0,
     "V": 2,
     "W": 2,
-    "X": 1,
+    "X": 2,
     "Y": 0,
     "Z": 1
   },
@@ -67,7 +69,7 @@
     "J": 0,
     "O": 0,
     "U": 0,
-    "X": 1,
+    "X": 2,
     "Z": 1
   },
   "malformed": {
@@ -76,7 +78,7 @@
       "empty_identifier": 1,
       "invalid_identifier_byte": 1,
       "invalid_description_byte": 0,
-      "invalid_sequence_byte": 2
+      "invalid_sequence_byte": 1
     },
     "first": [
       {
@@ -99,13 +101,6 @@
         "column": 5,
         "kind": "invalid_identifier_byte",
         "byte": 1
-      },
-      {
-        "input": "tests/data/check-malformed.fa",
-        "line": 7,
-        "column": 3,
-        "kind": "invalid_sequence_byte",
-        "byte": 42
       },
       {
         "input": "tests/data/check-malformed.fa",

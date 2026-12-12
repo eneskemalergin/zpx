@@ -50,7 +50,7 @@ The rows that say "the definition below" use this set definition, which `--defin
 ## Where scratch goes
 
 - A job makes one directory under `$TMPDIR`, or under `/var/tmp` when `TMPDIR` is unset or empty, and removes it when the job ends. A job that fails while writing its output removes it too; a test with the output on a full device confirmed this.
-- A job that is killed cannot clean up ([Errors and exit codes](Errors-and-Exit-Codes#systemscratch)).
+- A job stopped by Ctrl-C or `kill` removes it as well. Only `kill -9` leaves it behind ([Errors and exit codes](Errors-and-Exit-Codes#systemscratch)).
 - The help says scratch is read and written at disk speed, and to use a fast SSD.
 
 A job uses scratch only when its data does not fit in its buffers. The table gives each buffer and the first input that needs scratch, measured with `TMPDIR` set to a directory that does not exist, so that the job fails when it needs scratch:

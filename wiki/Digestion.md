@@ -11,7 +11,7 @@ A proteomics search looks for peptides, and `zpx digest` turns a protein databas
 </p>
 <p align="center"><sub><b>Figure 1.</b> The example protein cut by trypsin. The catalog <code>trypsin</code>, <code>trypsin-low</code>, and <code>--cut-after KR --restrict P</code> give the same peptides here. The rule cuts after K or R, but not when P follows, so the bond after the first R stays whole; the last R ends the protein, so no bond follows it. Each row holds the peptides with that many cleavage sites left uncut inside them: the number of dashed lines a bar crosses is its <code>missed</code> value. Four sites give 5 peptides, then 4 more, then 3 more.</sub></p>
 
-[Run it](#run-it) | [Missed cleavages and length](#missed-cleavages-and-length) | [Specificity](#specificity) | [Coordinates](#coordinates) | [Output formats](#output-formats) | [Mass window](#mass-window) | [Ambiguity codes](#ambiguity-codes) | [Order](#order)
+[Run it](#run-it) | [Missed cleavages and length](#missed-cleavages-and-length) | [Specificity](#specificity) | [Coordinates](#coordinates) | [Output formats](#output-formats) | [Mass window](#mass-window) | [Ambiguity codes](#ambiguity-codes) | [Stop codons](#stop-codons) | [Order](#order)
 
 ## Run it
 
@@ -459,6 +459,34 @@ record  identifier  start  end  missed  peptide
 0       A1          0      4    0       AAKX
 0       A1          4      11   0       ELRBPEK
 ```
+
+## Stop codons
+
+Databases translated from genes, such as those of Ensembl, SGD, and PomBase, write the stop codon as `*`. Usually it ends the protein. A pseudogene or a disrupted gene can also have one inside:
+
+<!-- file: translated.fasta -->
+```text
+>Y1 ends in a stop
+MAAKLDER*
+>Y2 a stop inside
+MAAKLD*ERGGK*
+```
+
+```console
+$ zpx digest translated.fasta --digest trypsin | sed 1d | column -t -s $'\t'
+record  identifier  start  end  missed  peptide
+0       Y1          0      4    0       MAAK
+0       Y1          4      8    0       LDER
+1       Y2          0      4    0       MAAK
+1       Y2          4      9    0       LDXER
+1       Y2          9      12   0       GGK
+```
+
+- A `*` at the end of a protein is left out, so its last peptide is the one that ends there.
+- A `*` inside a protein is read as X, a residue nobody knows. It keeps its place, so the coordinates are those of the file. The peptide that holds it has no mass, so it is left out as [any peptide with an X](#ambiguity-codes) is, and `--ambiguity reject` leaves out the whole protein. The two shorter peptides that would end and start at the stop are not made.
+- A rule that cuts at X, such as `trypsin-with-x`, cuts there too.
+
+[`zpx check`](Checking-a-Database#what-is-checked) counts both kinds for each input.
 
 ## Order
 
