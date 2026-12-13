@@ -6,33 +6,45 @@ All notable changes to zpx are documented here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
+zpx no longer overwrites or floods a file it is reading, and it reads databases that it refused before: those with stop codons, such as Ensembl's, and NCBI's nr. Jobs take more input files and more modifications on a peptide. Space files, tables, and definitions made with 0.3.0 stay valid, and the same settings give the same peptides, masses, and decoys.
+
+Two changes need action:
+
+- **Check every database whose path you also gave as an output.** Versions 0.2.0 and 0.3.0 replaced it with the report or the space file, and ended with exit status 0.
+- **Change library calls that list inputs or read the peptides of each input.** The entries under Changed name the new calls.
+
 ### Added
 
-- **More input files** (`zpx decoy`, `zpx check`, `zpx space`): a job takes up to 65,535 files instead of 64, such as a metaproteome with one file an organism. `zpx space` counts the peptides of each file, and the peptides only that file holds, for any number of them.
-- **More modifications** (`--max-variable`, `^N`): a peptide may carry up to 12 variable modifications instead of 5. Searches with 5 or fewer take the same time.
-- **Stop codons counted** (`zpx check`): each input of the report has `ending_stops`, the proteins that end in a `*`, and `inside_stops`, the `*` inside a protein.
+- **More input files** (`zpx decoy`, `zpx check`, `zpx space`): a job takes up to 65,535 files instead of 64, such as a metaproteome with one file an organism. `zpx space` counts the peptides of each file, and those that only this file holds, for all of them.
+- **More modifications** (`--max-variable`, `^N`): a peptide carries up to 12 variable modifications instead of 5. Version 0.3.0 cannot read a definition or a space file that allows more than 5.
+- **Stop codons counted** (`zpx check`): each input in the report has `ending_stops`, the proteins that end in a `*`, and `inside_stops`, the `*` inside a protein.
 
 ### Changed
 
-- **Lifted limits**: rule files and definition files may be of any size, a rule may have any number of patterns and positions, and a tag may be of any length. `--entrapment-copies` takes up to 255, and `zpx check` up to 49 extra tags.
-- **Largest mass change**: a modification may change the mass by up to 288,230,376 Da. It was twice that.
+- **Lifted limits**:
+  - Rule files and definition files may be of any size, and a rule may have any number of patterns and positions.
+  - A decoy or entrapment tag may be of any length.
+  - `--entrapment-copies` takes up to 255, and `zpx check` takes up to 49 tags of your own.
+- **Largest mass change** (`--fixed`, `--variable`): a modification changes a mass by at most 288,230,376 Da, half of what it was.
+- **Modification declared twice** (`--fixed`, `--variable`): the message now says to give all the sites in one declaration.
 - **Library**:
-  - `streams.Inputs` points at the caller's list, which has to be in the order of the roles. `Inputs.order` sorts one, and takes the place of `Inputs.add`.
-  - `space.Space.holdings` takes the place of `space.Built.holdings`. `space.run` copies the counts to `Request.holdings`, and `space.FileReader.holdings` takes an allocator. `Holdings.deinit` frees them.
-  - `mods.Placement` has 16 places instead of 9.
-  - `space.FilePeptidoforms` reads faster.
+  - `streams.Inputs` points at the caller's list, which has to be in the order of the roles. `streams.Inputs.order` sorts a list, and takes the place of `streams.Inputs.add`.
+  - `space.Space.holdings` takes the place of `space.Built.holdings`. `space.run` copies the counts to `space.Request.holdings`, and `space.FileReader.holdings` takes an allocator. The caller frees both with `space.Holdings.deinit`.
+  - `mods.Placement` has room for 16 modifications instead of 9.
+  - `space.FilePeptidoforms` reads a space file faster.
 
 ### Fixed
 
-- **Translated databases** (every command that reads FASTA): a `*`, the stop codon, no longer stops a job. Protein files of Ensembl, SGD, PomBase, and others hold it, so zpx refused them.
-  - A `*` at the end of a protein is left out.
-  - A `*` inside one is read as X. The peptide that holds it has no mass, and coordinates stay those of the file.
-- **NCBI nr** (every command that reads FASTA): the 0x01 between the merged headers of one sequence is kept in the description. Before, it stopped the job.
-- **One modification declared twice** (`--fixed`, `--variable`, definition files): the message says how to write it, with every site in one declaration.
-- **Outputs that are inputs** (`zpx digest`, `zpx decoy`, `zpx check`, `zpx space`): a job stops with status 2 when its output would go into a file it reads.
-  - `--report` or `--output` with the path of an input replaced that input.
-  - `zpx decoy db.fasta --order targets-first >> db.fasta` and `zpx digest db.fasta --format fasta >> db.fasta` read their own output without end and filled the disk.
+- **Outputs that are inputs** (`zpx digest`, `zpx decoy`, `zpx check`, `zpx space`): a job stops with status 2, before it writes anything, when an output would go into a file it reads.
+  - Before, `--report` or `--output` with the path of an input replaced that input.
+  - Before, a job that appended to its own input read its own output without end and filled the disk.
 - **Interrupted jobs**: a job stopped by Ctrl-C, `kill`, or a closed terminal removes its scratch files and its unfinished output. Before, it left them behind.
+- **Stop codons** (every command that reads FASTA): a `*` no longer stops a job, so the protein files of Ensembl, SGD, and PomBase can be read.
+  - A `*` at the end of a protein is left out.
+  - A `*` inside a protein is read as X. The peptide that holds it has no mass, and coordinates stay those of the file.
+- **NCBI nr** (every command that reads FASTA): the byte 0x01 between the merged headers of one sequence is kept in the description. Before, it stopped the job.
 
 ## [0.3.0] - 2026-12-10
 
@@ -95,6 +107,7 @@ The first public release of zpx, a streaming Zig library and command line that t
 - **Bounded buffers**: a job whose answer spans the whole database groups and sorts on scratch disk in buffers of fixed size; `--in-memory` keeps that data in memory instead.
 - **Errors**: every failure prints one line, `zpx: [WHERE: ]FAULT error: WHAT [CODE]`, naming the file and position or the option at fault, whose fault it is, and a code a script can read, then a hint line where the fix is known; the exit status follows the fault. A library caller gets the same line from `failure.Failure.write`.
 
-[Unreleased]: https://github.com/eneskemalergin/zpx/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/eneskemalergin/zpx/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/eneskemalergin/zpx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/eneskemalergin/zpx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/eneskemalergin/zpx/releases/tag/v0.2.0

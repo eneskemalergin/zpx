@@ -21,7 +21,7 @@ The executable is `zig-out/bin/zpx`. Copy it wherever your `PATH` looks, or run 
 
 ```console
 $ zpx --version
-0.3.0
+0.3.1
 $ zpx --help | head -n 3
 Usage: zpx COMMAND [OPTIONS]
        zpx --help | --version
