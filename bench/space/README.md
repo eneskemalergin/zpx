@@ -3,9 +3,9 @@
 # Search spaces
 > <sub>`zpx space` against other tools that build a target-decoy peptide database: 1 of 2 candidates, kept after a screening run. A tool is timed only where its output passes the check: every target peptidoform, the proteins holding it, and its mass, the same as zpx's, and the decoys zpx's targets give in the tool's convention. Time and memory come from the same run, on one CPU.</sub>
 
-- `zpx`: *0.3.0, source at e370321*
+- `zpx`: *0.3.1, source at 7a68723*
 - `machine`: *AMD Ryzen 9 3950X 16-Core Processor, Linux 7.3.10-300.fc45.x86_64; one CPU per run*
-- `runner`: *zebrac 0.6.2 with zexec*
+- `runner`: *zebrac 0.7.0 with zexec*
 - `level`: *routine: the families run on every version; the large inputs run with BENCH_LEVEL=heavy*
 - `data`:
   - **Reference proteomes**
@@ -13,19 +13,19 @@
     - `mouse`: *Mouse reference proteome, every ambiguity code (UniProt UP000000589); 21,860 proteins, 14 MiB*
   - **Swiss-Prot**
     - `swissprot`: *All of UniProtKB/Swiss-Prot, release 2026_03; nested tiers of 1 MiB and 10 MiB, 20,940 proteins in all*
-- `date`: *2026-12-27*
+- `date`: *2027-01-01*
 
 ## Findings
 
 - **Right answers:** every compared tool writes the peptidoforms zpx writes under the matching settings, on all 10 checks ([Right answers](#right-answers)).
-- **Speed:** zpx builds the search space of the human proteome in 1.39 s and the mouse proteome in 1.30 s, every target peptidoform and its decoy written. The fastest other tool, Sage, takes 14x as long ([Speed and memory](#speed-and-memory)).
+- **Speed:** zpx builds the search space of the human proteome in 1.35 s and the mouse proteome in 1.27 s, every target peptidoform and its decoy written. The fastest other tool, Sage, takes 15x as long ([Speed and memory](#speed-and-memory)).
 - **Memory:** zpx peaks at 17.9 MiB; the other tools peak at 121x to 122x as much.
-- **Variable modifications:** from 0 to 3, zpx's time grows 1.3x for 1.5x as many peptidoforms, and its memory stays at 17.7 MiB ([Variable modifications](#variable-modifications)).
-- **Database size:** from 1 MiB to 10 MiB of Swiss-Prot, zpx peaks at 12.1 MiB to 17.7 MiB; Sage grows from 176 MiB to 1,530 MiB ([Database size](#database-size)).
-- **Without an enzyme, class I:** zpx takes 1.87 s and 15.3 MiB on the Swiss-Prot, 1 MiB; the fastest other tool, Sage, takes 12x as long ([Without an enzyme, class I](#without-an-enzyme-class-i)).
-- **Without an enzyme, whole proteome:** zpx takes 25.78 s and 18.8 MiB on the Human proteome; no other tool is timed there ([Without an enzyme, whole proteome](#without-an-enzyme-whole-proteome)).
-- **The space file:** zpx takes 532 ms and 19.2 MiB on the Human proteome; no other tool is timed there ([The space file](#the-space-file)).
-- **Malformed input:** zpx is right on 33 of 33 edge inputs. Other tools accept malformed inputs and exit 0: Sage 7. Sage crashes on 6.
+- **Variable modifications:** from 0 to 3, zpx's time grows 1.1x for 1.5x as many peptidoforms, and its memory stays at 17.7 MiB ([Variable modifications](#variable-modifications)).
+- **Database size:** from 1 MiB to 10 MiB of Swiss-Prot, zpx peaks at 12.0 MiB to 17.5 MiB; Sage grows from 176 MiB to 1,530 MiB ([Database size](#database-size)).
+- **Without an enzyme, class I:** zpx takes 1.60 s and 15.5 MiB on the Swiss-Prot, 1 MiB; the fastest other tool, Sage, takes 16x as long ([Without an enzyme, class I](#without-an-enzyme-class-i)).
+- **Without an enzyme, whole proteome:** zpx takes 24.29 s and 18.8 MiB on the Human proteome; no other tool is timed there ([Without an enzyme, whole proteome](#without-an-enzyme-whole-proteome)).
+- **The space file:** zpx takes 496 ms and 19.4 MiB on the Human proteome; no other tool is timed there ([The space file](#the-space-file)).
+- **Malformed input:** zpx is right on 34 of 34 edge inputs. Other tools accept malformed inputs and exit 0: Sage 6. Sage crashes on 6.
 - **Where zpx is not fastest or smallest:** nowhere. On every timed input, every other tool takes longer and peaks higher.
 
 ## Screening
@@ -39,9 +39,9 @@
 
 | Tool | Time | Memory | Kept |
 | --- | ---: | ---: | --- |
-| zpx | 836 ms | 17.7 MiB | yes |
-| Sage | 15x | 86x | yes |
-| Crux | 40x | 203x | **no** |
+| zpx | 845 ms | 17.7 MiB | yes |
+| Sage | 16x | 87x | yes |
+| Crux | 38x | 203x | **no** |
 
 zpx's row is its own time and peak memory; every other row is a multiple of it, from the same batch. Every candidate's peptidoforms were checked against zpx's on this input first, and all 2 match.
 
@@ -51,7 +51,7 @@ zpx's row is its own time and peak memory; every other row is a multiple of it, 
 ## Compared tools
 > <sub>A search space is one definition applied to a whole database: the rule, missed cleavages, lengths, the mass window, and the modifications give every target peptidoform, each with its exact mass and the proteins holding it, then one decoy per target. zpx builds it in peptide-mass slices in fixed memory and writes it in mass order; Sage, the search engine it is compared with, holds the whole space in memory first. Every tool is given Sage's defaults, but for the spaces without an enzyme, whose settings are given with them; decoy conventions differ, so zpx's targets are turned into each tool's decoys before comparing.</sub>
 
-- `zpx 0.3.0` **(subject)**; *writes every distinct target peptidoform with its exact mass, the proteins holding it, its decoy, and a collision flag, as a table*
+- `zpx 0.3.1` **(subject)**; *writes every distinct target peptidoform with its exact mass, the proteins holding it, its decoy, and a collision flag, as a table*
 - `Sage 0.15.0-beta.2` **(same output)**; *compared with `zpx space, then space_facts.py sage`*
 
 ## Right answers
@@ -79,8 +79,8 @@ Rows that differ by a declared cause, which the check accepts, summed over each 
 
 | Tool | Right | Refused valid | Passed malformed | Crashed | Tool's choice |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| zpx | 33 | 0 | 0 | 0 | 0 |
-| Sage | 15 | 0 | 7 | 6 | 5 |
+| zpx | 34 | 0 | 0 | 0 | 0 |
+| Sage | 16 | 0 | 6 | 6 | 6 |
 
 > [!NOTE]
 > A cell is `accept` or `reject` (the exit status), `wrong: accept` (a malformed input passed with exit 0), or `crash (signal N)`. The last rows have no single right answer: FASTA leaves them to the tool, and zpx's choice is shown beside the others'.
@@ -112,12 +112,12 @@ Each tool is compared with zpx under the settings that match its own, so the row
   <img src="results/figures/overview-light.png" alt="Time and memory relative to zpx" width="100%">
 </picture>
 
-zpx itself takes 1.39 s and 17.7 MiB on human, 1.30 s and 17.9 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 1344.0 ms on human, 1289.8 ms on mouse; wall time also holds starting the process and writing the output.
+zpx itself takes 1.35 s and 17.7 MiB on human, 1.27 s and 17.9 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 1333.4 ms on human, 1256.9 ms on mouse; wall time also holds starting the process and writing the output.
 
 | Tool | Human time | Human memory | Mouse time | Mouse memory |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 1.39 s | 17.7 MiB | 1.30 s | 17.9 MiB |
-| Sage | 14x | 121x | 14x | 122x |
+| zpx | 1.35 s | 17.7 MiB | 1.27 s | 17.9 MiB |
+| Sage | 15x | 121x | 14x | 122x |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="results/figures/ratios-dark.png">
@@ -129,10 +129,10 @@ zpx itself takes 1.39 s and 17.7 MiB on human, 1.30 s and 17.9 MiB on mouse; the
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 1.39 s | 1.31 s to 1.41 s | 1x | 17.7 MiB | 1x | 5 |
-| Sage | Human proteome | 18.93 s | 18.36 s to 19.76 s | 14x | 2,142 MiB | 121x | 5 |
-| zpx | Mouse proteome | 1.30 s | 1.26 s to 1.33 s | 1x | 17.9 MiB | 1x | 5 |
-| Sage | Mouse proteome | 17.70 s | 17.15 s to 20.28 s | 14x | 2,189 MiB | 122x | 5 |
+| zpx | Human proteome | 1.35 s | 1.22 s to 1.35 s | 1x | 17.7 MiB | 1x | 5 |
+| Sage | Human proteome | 20.86 s | 18.38 s to 21.91 s | 15x | 2,142 MiB | 121x | 5 |
+| zpx | Mouse proteome | 1.27 s | 1.26 s to 1.28 s | 1x | 17.9 MiB | 1x | 5 |
+| Sage | Mouse proteome | 17.93 s | 17.91 s to 18.22 s | 14x | 2,189 MiB | 122x | 5 |
 
 </details>
 
@@ -149,21 +149,21 @@ zpx writes 4,664,589 peptidoforms at 0 variable modifications and 7,145,818 at 3
 
 | Tool | Time, fewest | Time, most | Growth | Memory, fewest | Memory, most | Growth |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | 983 ms | 1.28 s | 1.3x | 17.7 MiB | 17.7 MiB | 1x |
-| Sage | 12.14 s | 17.40 s | 1.4x | 1,550 MiB | 2,177 MiB | 1.4x |
+| zpx | 1.15 s | 1.28 s | 1.1x | 17.7 MiB | 17.7 MiB | 1x |
+| Sage | 13.87 s | 20.29 s | 1.5x | 1,550 MiB | 2,177 MiB | 1.4x |
 
 <details><summary>Every timed tool and value</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome, 0 maxvar | 983 ms | 948 ms to 1.01 s | 1x | 17.7 MiB | 1x | 5 |
-| Sage | Human proteome, 0 maxvar | 12.14 s | 11.64 s to 12.43 s | 12x | 1,550 MiB | 88x | 5 |
-| zpx | Human proteome, 1 maxvar | 1.18 s | 1.17 s to 1.51 s | 1x | 17.7 MiB | 1x | 5 |
-| Sage | Human proteome, 1 maxvar | 15.76 s | 15.39 s to 16.63 s | 13x | 2,006 MiB | 113x | 5 |
-| zpx | Human proteome, 2 maxvar | 1.39 s | 1.31 s to 1.41 s | 1x | 17.7 MiB | 1x | 5 |
-| Sage | Human proteome, 2 maxvar | 18.93 s | 18.36 s to 19.76 s | 14x | 2,142 MiB | 121x | 5 |
-| zpx | Human proteome, 3 maxvar | 1.28 s | 1.27 s to 1.37 s | 1x | 17.7 MiB | 1x | 5 |
-| Sage | Human proteome, 3 maxvar | 17.40 s | 17.11 s to 18.08 s | 14x | 2,177 MiB | 123x | 5 |
+| zpx | Human proteome, 0 maxvar | 1.15 s | 1.03 s to 1.15 s | 1x | 17.7 MiB | 1x | 5 |
+| Sage | Human proteome, 0 maxvar | 13.87 s | 13.52 s to 14.30 s | 12x | 1,550 MiB | 88x | 5 |
+| zpx | Human proteome, 1 maxvar | 1.22 s | 1.21 s to 1.71 s | 1x | 17.7 MiB | 1x | 5 |
+| Sage | Human proteome, 1 maxvar | 17.99 s | 16.74 s to 18.30 s | 15x | 2,006 MiB | 114x | 5 |
+| zpx | Human proteome, 2 maxvar | 1.35 s | 1.22 s to 1.35 s | 1x | 17.7 MiB | 1x | 5 |
+| Sage | Human proteome, 2 maxvar | 20.86 s | 18.38 s to 21.91 s | 15x | 2,142 MiB | 121x | 5 |
+| zpx | Human proteome, 3 maxvar | 1.28 s | 1.28 s to 1.35 s | 1x | 17.7 MiB | 1x | 5 |
+| Sage | Human proteome, 3 maxvar | 20.29 s | 18.59 s to 20.41 s | 16x | 2,177 MiB | 123x | 5 |
 
 </details>
 
@@ -178,17 +178,17 @@ zpx writes 4,664,589 peptidoforms at 0 variable modifications and 7,145,818 at 3
 
 | Tool | Throughput, smallest | Throughput, largest | Memory, smallest | Memory, largest |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 12 MiB/s | 10 MiB/s | 12.1 MiB | 17.7 MiB |
+| zpx | 11 MiB/s | 10 MiB/s | 12.0 MiB | 17.5 MiB |
 | Sage | 1 MiB/s | 1 MiB/s | 176 MiB | 1,530 MiB |
 
 <details><summary>Every timed tool and size</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Swiss-Prot, 1 MiB | 83.4 ms | 82.6 ms to 90.5 ms | 1x | 12.1 MiB | 1x | 3 |
-| Sage | Swiss-Prot, 1 MiB | 886 ms | 883 ms to 901 ms | 11x | 176 MiB | 15x | 3 |
-| zpx | Swiss-Prot, 10 MiB | 980 ms | 835 ms to 1.51 s | 1x | 17.7 MiB | 1x | 3 |
-| Sage | Swiss-Prot, 10 MiB | 15.51 s | 15.21 s to 16.35 s | 16x | 1,530 MiB | 86x | 3 |
+| zpx | Swiss-Prot, 1 MiB | 89.3 ms | 87.3 ms to 95.2 ms | 1x | 12.0 MiB | 1x | 3 |
+| Sage | Swiss-Prot, 1 MiB | 1.09 s | 1.07 s to 1.13 s | 12x | 176 MiB | 15x | 3 |
+| zpx | Swiss-Prot, 10 MiB | 1.02 s | 948 ms to 1.55 s | 1x | 17.5 MiB | 1x | 3 |
+| Sage | Swiss-Prot, 10 MiB | 14.78 s | 14.51 s to 16.05 s | 15x | 1,530 MiB | 88x | 3 |
 
 </details>
 
@@ -199,15 +199,15 @@ zpx writes 8,997,654 peptidoforms here. The table gives zpx's own time and memor
 
 | Tool | Swiss-Prot time | Swiss-Prot memory |
 | --- | ---: | ---: |
-| zpx | 1.87 s | 15.3 MiB |
-| Sage | 12x | 159x |
+| zpx | 1.60 s | 15.5 MiB |
+| Sage | 16x | 156x |
 
 <details><summary>Every timed tool</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Swiss-Prot, 1 MiB | 1.87 s | 1.76 s to 2.00 s | 1x | 15.3 MiB | 1x | 3 |
-| Sage | Swiss-Prot, 1 MiB | 23.36 s | 21.72 s to 25.40 s | 12x | 2,420 MiB | 159x | 3 |
+| zpx | Swiss-Prot, 1 MiB | 1.60 s | 1.54 s to 1.61 s | 1x | 15.5 MiB | 1x | 3 |
+| Sage | Swiss-Prot, 1 MiB | 25.00 s | 24.97 s to 25.96 s | 16x | 2,420 MiB | 156x | 3 |
 
 </details>
 
@@ -218,13 +218,13 @@ The table gives zpx's own time and memory; no other tool is timed here.
 
 | Tool | Human time | Human memory |
 | --- | ---: | ---: |
-| zpx | 25.78 s | 18.8 MiB |
+| zpx | 24.29 s | 18.8 MiB |
 
 <details><summary>Every timed tool</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 25.78 s | 25.64 s to 41.50 s | 1x | 18.8 MiB | 1x | 3 |
+| zpx | Human proteome | 24.29 s | 24.15 s to 38.63 s | 1x | 18.8 MiB | 1x | 3 |
 
 </details>
 
@@ -235,13 +235,13 @@ The table gives zpx's own time and memory; no other tool is timed here.
 
 | Tool | Human time | Human memory |
 | --- | ---: | ---: |
-| zpx | 532 ms | 19.2 MiB |
+| zpx | 496 ms | 19.4 MiB |
 
 <details><summary>Every timed tool</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 532 ms | 530 ms to 577 ms | 1x | 19.2 MiB | 1x | 5 |
+| zpx | Human proteome | 496 ms | 467 ms to 516 ms | 1x | 19.4 MiB | 1x | 5 |
 
 </details>
 
@@ -285,12 +285,12 @@ Every tool runs through `zexec` inside one zebrac batch per case, in rotating or
 
 <details><summary>Identity</summary>
 
-- `zpx`: *0.3.0, source at e370321*
+- `zpx`: *0.3.1, source at 7a68723*
 - `zig`: *0.16.0*
-- `zebrac`: *0.6.2*
+- `zebrac`: *0.7.0*
 - `cpu`: *AMD Ryzen 9 3950X 16-Core Processor*
 - `kernel`: *Linux 7.3.10-300.fc45.x86_64*
-- `load at batch start`: *8.88 to 27.36*
+- `load at batch start`: *5.89 to 12.95*
 - `Sage`: *0.15.0-beta.2*
 - `Crux`: *4.3.2*
 
@@ -321,7 +321,7 @@ Every tool runs through `zexec` inside one zebrac batch per case, in rotating or
 
 | Tool | Instructions per residue | Instructions per cycle | Cache misses per MiB | Branch misses per MiB |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 898.5 | 2.03 | 1,040,533 | 2,720,926 |
-| Sage | 6251.6 | 1.07 | 31,060,052 | 11,500,557 |
+| zpx | 895.4 | 2.08 | 953,506 | 2,706,548 |
+| Sage | 6251.6 | 1.01 | 30,574,170 | 11,478,189 |
 
 </details>

@@ -2,7 +2,7 @@
 
 The bench suites in the repository's `bench/` folder compare zpx with other tools for four jobs: digestion (`bench/digest`), decoys (`bench/decoy`), search spaces (`bench/space`), and database checks (`bench/check`). In each suite, a tool's output is compared with zpx's under the zpx settings that reproduce it. The differences that remain are declared with a cause in the suite's `run.sh`. Each suite's `README.md` reports the settings, the row counts, and the malformed-input rows. Those files are in the repository, not on this wiki.
 
-The comparisons were made with zpx 0.3.0 at e370321, one CPU per run, and the transcripts on this page run on the same version. This page gives the settings that match each tool, and where the outputs still differ, the declared reason.
+The comparisons were made with zpx 0.3.1 at 7a68723, one CPU per run, and the transcripts on this page run on the same version. This page gives the settings that match each tool, and where the outputs still differ, the declared reason.
 
 ```mermaid
 flowchart TD

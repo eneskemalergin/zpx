@@ -3,9 +3,9 @@
 # Decoys
 > <sub>`zpx decoy` against other tools that write decoy protein databases: 5 of 5 candidates, kept after a screening run. A tool is timed only where its output passes the check: each protein's decoy, the same as zpx's under the zpx settings that reproduce the tool's method, and each target unchanged. Time and memory come from the same run, on one CPU.</sub>
 
-- `zpx`: *0.3.0, source at e370321*
+- `zpx`: *0.3.1, source at 7a68723*
 - `machine`: *AMD Ryzen 9 3950X 16-Core Processor, Linux 7.3.10-300.fc45.x86_64; one CPU per run*
-- `runner`: *zebrac 0.6.2 with zexec*
+- `runner`: *zebrac 0.7.0 with zexec*
 - `level`: *routine: every family runs on every version; the suite has no heavy families*
 - `data`:
   - **Reference proteomes**
@@ -13,18 +13,18 @@
     - `mouse`: *Mouse reference proteome, every ambiguity code (UniProt UP000000589); 21,860 proteins, 14 MiB*
   - **Swiss-Prot**
     - `swissprot`: *All of UniProtKB/Swiss-Prot, release 2026_03; nested tiers of 1 MiB, 10 MiB, 100 MiB and 275 MiB, 575,748 proteins in all*
-- `date`: *2026-12-27*
+- `date`: *2027-01-01*
 
 ## Findings
 
 - **Right answers:** every compared tool writes the decoys zpx writes under the matching settings, on all 41 checks ([Right answers](#right-answers)).
-- **Speed:** zpx writes the target-decoy database of the human proteome in 7.5 ms and the mouse proteome in 7.3 ms, every target followed by its decoy. The fastest other tool, OpenMS DecoyDatabase, takes 33x as long ([Reversed proteins](#reversed-proteins)); over every decoy method, the closest any other tool comes is 32x.
-- **Memory:** zpx peaks at 1.3 MiB; the other tools peak at 38x to 188x as much.
-- **Database size:** from 1 MiB to 275 MiB of Swiss-Prot, zpx peaks at 1.3 MiB at every size; OpenMS DecoyDatabase grows from 40.5 MiB to 515 MiB ([Database size](#database-size)).
-- **Peptide overlap by database size:** from 1 MiB to 275 MiB of Swiss-Prot, zpx peaks at 10.3 MiB to 19.1 MiB; DecoyPyrat grows from 26.9 MiB to 1,458 MiB ([Peptide overlap by database size](#peptide-overlap-by-database-size)).
-- **Peptide overlap:** zpx takes 818 ms and 15.8 MiB on the Human proteome; the fastest other tool, Pyteomics, takes 13x as long ([Peptide overlap](#peptide-overlap)).
-- **Entrapment proteins:** zpx takes 317 ms and 15.6 MiB on the Human proteome; pyOpenMS shufflePeptides, descriptive, takes 16x as long ([Entrapment proteins](#entrapment-proteins)).
-- **Malformed input:** zpx is right on 33 of 33 edge inputs. Other tools accept malformed inputs and exit 0: Pyteomics 11, pyOpenMS 8, OpenMS DecoyDatabase 7.
+- **Speed:** zpx writes the target-decoy database of the human proteome in 7.5 ms and the mouse proteome in 8.0 ms, every target followed by its decoy. The fastest other tool, OpenMS DecoyDatabase, takes 31x as long ([Reversed proteins](#reversed-proteins)); over every decoy method, the closest any other tool comes is 30x.
+- **Memory:** zpx peaks at 1.3 MiB; the other tools peak at 39x to 192x as much.
+- **Database size:** from 1 MiB to 275 MiB of Swiss-Prot, zpx peaks at 1.3 MiB at every size; OpenMS DecoyDatabase grows from 40.8 MiB to 515 MiB ([Database size](#database-size)).
+- **Peptide overlap by database size:** from 1 MiB to 275 MiB of Swiss-Prot, zpx peaks at 10.1 MiB to 19.1 MiB; DecoyPyrat grows from 26.9 MiB to 1,459 MiB ([Peptide overlap by database size](#peptide-overlap-by-database-size)).
+- **Peptide overlap:** zpx takes 979 ms and 15.7 MiB on the Human proteome; the fastest other tool, Pyteomics, takes 11x as long ([Peptide overlap](#peptide-overlap)).
+- **Entrapment proteins:** zpx takes 378 ms and 15.5 MiB on the Human proteome; pyOpenMS shufflePeptides, descriptive, takes 13x as long ([Entrapment proteins](#entrapment-proteins)).
+- **Malformed input:** zpx is right on 34 of 34 edge inputs. Other tools accept malformed inputs and exit 0: Pyteomics 10, pyOpenMS 7, OpenMS DecoyDatabase 6.
 - **Where zpx is not fastest or smallest:** nowhere. On every timed input, every other tool takes longer and peaks higher.
 
 ## Screening
@@ -38,11 +38,11 @@
 
 | Tool | Time | Memory | Kept |
 | --- | ---: | ---: | --- |
-| zpx | 6.4 ms | 1.3 MiB | yes |
-| OpenMS DecoyDatabase | 31x | 42x | yes |
-| Pyteomics | 70x | 87x | yes |
-| pyOpenMS | 101x | 125x | yes |
-| DecoyPyrat | 221x | 81x | yes |
+| zpx | 7.5 ms | 1.3 MiB | yes |
+| OpenMS DecoyDatabase | 28x | 43x | yes |
+| Pyteomics | 66x | 88x | yes |
+| pyOpenMS | 97x | 127x | yes |
+| DecoyPyrat | 223x | 82x | yes |
 
 zpx's row is its own time and peak memory; every other row is a multiple of it, from the same batch. Every candidate's decoys were checked against zpx's on this input first, and all 4 match.
 
@@ -52,7 +52,7 @@ zpx's row is its own time and peak memory; every other row is a multiple of it, 
 ## Compared tools
 > <sub>A decoy method is a family of rules: tools differ on terminal residues, on where a cleavage residue goes, and on how they shuffle. Each tool is compared with the zpx settings that reproduce its method.</sub>
 
-- `zpx 0.3.0` **(subject)**; *writes each target and its decoy as FASTA*
+- `zpx 0.3.1` **(subject)**; *writes each target and its decoy as FASTA*
 - `OpenMS DecoyDatabase 3.6.0` **(same output)**; *compared with `zpx decoy --method reverse --order decoys-only`, `zpx decoy --method pseudo-reverse --cut-after KRX --order decoys-only`, `zpx decoy --method shuffle --order decoys-only`*
 - `Pyteomics 5.0.2` **(same output)**; *compared with `zpx decoy --method reverse`, `zpx decoy --method shuffle`, `zpx decoy after-kr-missed-2`*
 - `pyOpenMS 3.6.0` **(same output)**; *compared with `zpx decoy --method reverse`, `zpx decoy --method pseudo-reverse --cut-after KRX`, `zpx decoy --method shuffle`, `zpx decoy after-krx-missed-2`*
@@ -86,10 +86,10 @@ Rows that differ by a declared cause, which the check accepts, summed over each 
 
 | Tool | Right | Refused valid | Passed malformed | Crashed | Tool's choice |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| zpx | 33 | 0 | 0 | 0 | 0 |
-| OpenMS DecoyDatabase | 18 | 3 | 7 | 0 | 5 |
-| Pyteomics | 17 | 0 | 11 | 0 | 5 |
-| pyOpenMS | 20 | 0 | 8 | 0 | 5 |
+| zpx | 34 | 0 | 0 | 0 | 0 |
+| OpenMS DecoyDatabase | 19 | 3 | 6 | 0 | 6 |
+| Pyteomics | 18 | 0 | 10 | 0 | 6 |
+| pyOpenMS | 21 | 0 | 7 | 0 | 6 |
 
 > [!NOTE]
 > A cell is `accept` or `reject` (the exit status), `wrong: accept` (a malformed input passed with exit 0), or `crash (signal N)`. The last rows have no single right answer: FASTA leaves them to the tool, and zpx's choice is shown beside the others'.
@@ -152,47 +152,47 @@ Each tool is compared with zpx under the settings that match its own, so the row
 ### Reversed proteins
 > <sub>Each protein read backwards, the decoy method most search engines default to.</sub>
 
-zpx itself takes 7.5 ms and 1.3 MiB on human, 7.3 ms and 1.3 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 6.9 ms on human, 6.6 ms on mouse; wall time also holds starting the process and writing the output.
+zpx itself takes 7.5 ms and 1.3 MiB on human, 8.0 ms and 1.3 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 7.0 ms on human, 7.5 ms on mouse; wall time also holds starting the process and writing the output.
 
 | Tool | Human time | Human memory | Mouse time | Mouse memory |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 7.5 ms | 1.3 MiB | 7.3 ms | 1.3 MiB |
-| OpenMS DecoyDatabase | 32x | 46x | 34x | 46x |
-| Pyteomics | 63x | 87x | 66x | 87x |
-| pyOpenMS | 99x | 125x | 102x | 125x |
+| zpx | 7.5 ms | 1.3 MiB | 8.0 ms | 1.3 MiB |
+| OpenMS DecoyDatabase | 33x | 46x | 30x | 47x |
+| Pyteomics | 68x | 88x | 60x | 88x |
+| pyOpenMS | 103x | 127x | 90x | 127x |
 
 ### Peptide-level reversal
 > <sub>Each segment between Trypsin/P sites read backwards, its cleavage residue kept in place, so a decoy peptide keeps its target's mass and terminal residue.</sub>
 
-zpx itself takes 18.5 ms and 1.6 MiB on human, 18.8 ms and 1.6 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 17.8 ms on human, 18.1 ms on mouse; wall time also holds starting the process and writing the output.
+zpx itself takes 18.5 ms and 1.5 MiB on human, 19.0 ms and 1.5 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 17.7 ms on human, 18.3 ms on mouse; wall time also holds starting the process and writing the output.
 
 | Tool | Human time | Human memory | Mouse time | Mouse memory |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 18.5 ms | 1.6 MiB | 18.8 ms | 1.6 MiB |
-| OpenMS DecoyDatabase | 103x | 38x | 99x | 39x |
-| pyOpenMS | 82x | 106x | 79x | 106x |
+| zpx | 18.5 ms | 1.5 MiB | 19.0 ms | 1.5 MiB |
+| OpenMS DecoyDatabase | 96x | 39x | 95x | 39x |
+| pyOpenMS | 81x | 108x | 80x | 107x |
 
 ### Shuffled proteins
 > <sub>Each protein's residues permuted; every tool draws its own permutation, so the check holds each decoy to its target's residues.</sub>
 
-zpx itself takes 39.3 ms and 1.3 MiB on human; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 27.6 ms on human; wall time also holds starting the process and writing the output.
+zpx itself takes 36.2 ms and 1.3 MiB on human; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 28.5 ms on human; wall time also holds starting the process and writing the output.
 
 | Tool | Human time | Human memory |
 | --- | ---: | ---: |
-| zpx | 39.3 ms | 1.3 MiB |
-| OpenMS DecoyDatabase | 216x | 46x |
-| Pyteomics | 83x | 87x |
-| pyOpenMS | 197x | 188x |
+| zpx | 36.2 ms | 1.3 MiB |
+| OpenMS DecoyDatabase | 168x | 46x |
+| Pyteomics | 68x | 89x |
+| pyOpenMS | 161x | 192x |
 
 ### Reverse and switch
 > <sub>Each protein reversed, then each K and R moved past its neighbor back to the C-terminal side of its bond: DecoyPyrat's method, made without its shuffling or isobaric changes.</sub>
 
-zpx itself takes 12.1 ms and 1.6 MiB on human, 12.0 ms and 1.6 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 11.3 ms on human, 11.2 ms on mouse; wall time also holds starting the process and writing the output.
+zpx itself takes 14.0 ms and 1.5 MiB on human, 12.7 ms and 1.5 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 13.2 ms on human, 12.0 ms on mouse; wall time also holds starting the process and writing the output.
 
 | Tool | Human time | Human memory | Mouse time | Mouse memory |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 12.1 ms | 1.6 MiB | 12.0 ms | 1.6 MiB |
-| DecoyPyrat | 191x | 111x | 188x | 111x |
+| zpx | 14.0 ms | 1.5 MiB | 12.7 ms | 1.5 MiB |
+| DecoyPyrat | 214x | 113x | 197x | 113x |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="results/figures/ratios-dark.png">
@@ -204,37 +204,37 @@ zpx itself takes 12.1 ms and 1.6 MiB on human, 12.0 ms and 1.6 MiB on mouse; the
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 7.5 ms | 7.3 ms to 8.1 ms | 1x | 1.3 MiB | 1x | 5 |
-| OpenMS DecoyDatabase | Human proteome | 236 ms | 233 ms to 251 ms | 32x | 59.3 MiB | 46x | 5 |
-| Pyteomics | Human proteome | 472 ms | 471 ms to 485 ms | 63x | 113 MiB | 87x | 5 |
-| pyOpenMS | Human proteome | 744 ms | 706 ms to 761 ms | 99x | 163 MiB | 125x | 5 |
-| zpx | Mouse proteome | 7.3 ms | 7.1 ms to 7.3 ms | 1x | 1.3 MiB | 1x | 5 |
-| OpenMS DecoyDatabase | Mouse proteome | 248 ms | 247 ms to 272 ms | 34x | 60.0 MiB | 46x | 5 |
-| Pyteomics | Mouse proteome | 481 ms | 478 ms to 580 ms | 66x | 113 MiB | 87x | 5 |
-| pyOpenMS | Mouse proteome | 742 ms | 727 ms to 791 ms | 102x | 163 MiB | 125x | 5 |
+| zpx | Human proteome | 7.5 ms | 7.4 ms to 7.8 ms | 1x | 1.3 MiB | 1x | 5 |
+| OpenMS DecoyDatabase | Human proteome | 248 ms | 240 ms to 255 ms | 33x | 59.0 MiB | 46x | 5 |
+| Pyteomics | Human proteome | 512 ms | 498 ms to 514 ms | 68x | 113 MiB | 88x | 5 |
+| pyOpenMS | Human proteome | 773 ms | 770 ms to 781 ms | 103x | 163 MiB | 127x | 5 |
+| zpx | Mouse proteome | 8.0 ms | 7.9 ms to 8.3 ms | 1x | 1.3 MiB | 1x | 5 |
+| OpenMS DecoyDatabase | Mouse proteome | 239 ms | 238 ms to 245 ms | 30x | 59.7 MiB | 47x | 5 |
+| Pyteomics | Mouse proteome | 484 ms | 480 ms to 498 ms | 60x | 113 MiB | 88x | 5 |
+| pyOpenMS | Mouse proteome | 722 ms | 720 ms to 763 ms | 90x | 163 MiB | 127x | 5 |
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 18.5 ms | 18.5 ms to 20.4 ms | 1x | 1.6 MiB | 1x | 5 |
-| OpenMS DecoyDatabase | Human proteome | 1.90 s | 1.88 s to 2.49 s | 103x | 59.6 MiB | 38x | 5 |
-| pyOpenMS | Human proteome | 1.53 s | 1.52 s to 1.58 s | 82x | 164 MiB | 106x | 5 |
-| zpx | Mouse proteome | 18.8 ms | 18.6 ms to 20.4 ms | 1x | 1.6 MiB | 1x | 5 |
-| OpenMS DecoyDatabase | Mouse proteome | 1.85 s | 1.83 s to 2.32 s | 99x | 60.3 MiB | 39x | 5 |
-| pyOpenMS | Mouse proteome | 1.48 s | 1.48 s to 1.49 s | 79x | 164 MiB | 106x | 5 |
+| zpx | Human proteome | 18.5 ms | 18.4 ms to 18.6 ms | 1x | 1.5 MiB | 1x | 5 |
+| OpenMS DecoyDatabase | Human proteome | 1.77 s | 1.76 s to 1.78 s | 96x | 59.3 MiB | 39x | 5 |
+| pyOpenMS | Human proteome | 1.50 s | 1.48 s to 1.50 s | 81x | 164 MiB | 108x | 5 |
+| zpx | Mouse proteome | 19.0 ms | 18.8 ms to 19.0 ms | 1x | 1.5 MiB | 1x | 5 |
+| OpenMS DecoyDatabase | Mouse proteome | 1.80 s | 1.79 s to 1.81 s | 95x | 60.1 MiB | 39x | 5 |
+| pyOpenMS | Mouse proteome | 1.51 s | 1.49 s to 1.51 s | 80x | 164 MiB | 107x | 5 |
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 39.3 ms | 32.9 ms to 49.0 ms | 1x | 1.3 MiB | 1x | 5 |
-| OpenMS DecoyDatabase | Human proteome | 8.48 s | 5.43 s to 8.84 s | 216x | 59.6 MiB | 46x | 5 |
-| Pyteomics | Human proteome | 3.26 s | 2.04 s to 3.56 s | 83x | 113 MiB | 87x | 5 |
-| pyOpenMS | Human proteome | 7.72 s | 4.90 s to 8.69 s | 197x | 245 MiB | 188x | 5 |
+| zpx | Human proteome | 36.2 ms | 33.7 ms to 36.9 ms | 1x | 1.3 MiB | 1x | 5 |
+| OpenMS DecoyDatabase | Human proteome | 6.08 s | 6.01 s to 6.13 s | 168x | 59.3 MiB | 46x | 5 |
+| Pyteomics | Human proteome | 2.44 s | 2.40 s to 2.53 s | 68x | 113 MiB | 89x | 5 |
+| pyOpenMS | Human proteome | 5.80 s | 5.57 s to 6.06 s | 161x | 245 MiB | 192x | 5 |
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 12.1 ms | 11.9 ms to 13.5 ms | 1x | 1.6 MiB | 1x | 5 |
-| DecoyPyrat | Human proteome | 2.30 s | 2.23 s to 2.38 s | 191x | 172 MiB | 111x | 5 |
-| zpx | Mouse proteome | 12.0 ms | 11.8 ms to 14.3 ms | 1x | 1.6 MiB | 1x | 5 |
-| DecoyPyrat | Mouse proteome | 2.26 s | 2.24 s to 2.44 s | 188x | 173 MiB | 111x | 5 |
+| zpx | Human proteome | 14.0 ms | 12.6 ms to 15.3 ms | 1x | 1.5 MiB | 1x | 5 |
+| DecoyPyrat | Human proteome | 2.99 s | 2.95 s to 3.23 s | 214x | 172 MiB | 113x | 5 |
+| zpx | Mouse proteome | 12.7 ms | 12.6 ms to 12.8 ms | 1x | 1.5 MiB | 1x | 5 |
+| DecoyPyrat | Mouse proteome | 2.50 s | 2.45 s to 2.54 s | 197x | 173 MiB | 113x | 5 |
 
 </details>
 
@@ -249,31 +249,31 @@ zpx itself takes 12.1 ms and 1.6 MiB on human, 12.0 ms and 1.6 MiB on mouse; the
 
 | Tool | Throughput, smallest | Throughput, largest | Memory, smallest | Memory, largest |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 565 MiB/s | 1854 MiB/s | 1.3 MiB | 1.3 MiB |
-| OpenMS DecoyDatabase | 19 MiB/s | 42 MiB/s | 40.5 MiB | 515 MiB |
-| Pyteomics | 3 MiB/s | 90 MiB/s | 113 MiB | 113 MiB |
-| pyOpenMS | 2 MiB/s | 48 MiB/s | 162 MiB | 164 MiB |
+| zpx | 466 MiB/s | 1890 MiB/s | 1.3 MiB | 1.3 MiB |
+| OpenMS DecoyDatabase | 20 MiB/s | 46 MiB/s | 40.8 MiB | 515 MiB |
+| Pyteomics | 2 MiB/s | 105 MiB/s | 113 MiB | 113 MiB |
+| pyOpenMS | 2 MiB/s | 51 MiB/s | 162 MiB | 163 MiB |
 
 <details><summary>Every timed tool and size</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Swiss-Prot, 1 MiB | 1.8 ms | 1.7 ms to 2.5 ms | 1x | 1.3 MiB | 1x | 3 |
-| OpenMS DecoyDatabase | Swiss-Prot, 1 MiB | 51.6 ms | 47.0 ms to 58.9 ms | 29x | 40.5 MiB | 31x | 3 |
-| Pyteomics | Swiss-Prot, 1 MiB | 380 ms | 340 ms to 387 ms | 215x | 113 MiB | 87x | 3 |
-| pyOpenMS | Swiss-Prot, 1 MiB | 529 ms | 486 ms to 571 ms | 299x | 162 MiB | 125x | 3 |
-| zpx | Swiss-Prot, 10 MiB | 6.2 ms | 6.0 ms to 6.2 ms | 1x | 1.3 MiB | 1x | 3 |
-| OpenMS DecoyDatabase | Swiss-Prot, 10 MiB | 194 ms | 192 ms to 207 ms | 31x | 54.8 MiB | 42x | 3 |
-| Pyteomics | Swiss-Prot, 10 MiB | 427 ms | 421 ms to 498 ms | 69x | 113 MiB | 87x | 3 |
-| pyOpenMS | Swiss-Prot, 10 MiB | 709 ms | 697 ms to 727 ms | 115x | 162 MiB | 125x | 3 |
-| zpx | Swiss-Prot, 100 MiB | 57.9 ms | 52.4 ms to 70.5 ms | 1x | 1.3 MiB | 1x | 3 |
-| OpenMS DecoyDatabase | Swiss-Prot, 100 MiB | 2.46 s | 2.37 s to 2.98 s | 43x | 210 MiB | 161x | 3 |
-| Pyteomics | Swiss-Prot, 100 MiB | 1.42 s | 1.35 s to 1.77 s | 24x | 113 MiB | 87x | 3 |
-| pyOpenMS | Swiss-Prot, 100 MiB | 3.03 s | 2.81 s to 3.28 s | 52x | 163 MiB | 125x | 3 |
-| zpx | Swiss-Prot, all | 148 ms | 127 ms to 199 ms | 1x | 1.3 MiB | 1x | 3 |
-| OpenMS DecoyDatabase | Swiss-Prot, all | 6.50 s | 6.18 s to 7.05 s | 44x | 515 MiB | 396x | 3 |
-| Pyteomics | Swiss-Prot, all | 3.04 s | 2.64 s to 3.12 s | 21x | 113 MiB | 87x | 3 |
-| pyOpenMS | Swiss-Prot, all | 5.68 s | 5.39 s to 6.05 s | 38x | 164 MiB | 126x | 3 |
+| zpx | Swiss-Prot, 1 MiB | 2.1 ms | 1.8 ms to 2.3 ms | 1x | 1.3 MiB | 1x | 3 |
+| OpenMS DecoyDatabase | Swiss-Prot, 1 MiB | 50.1 ms | 50.0 ms to 62.1 ms | 23x | 40.8 MiB | 32x | 3 |
+| Pyteomics | Swiss-Prot, 1 MiB | 439 ms | 433 ms to 456 ms | 204x | 113 MiB | 88x | 3 |
+| pyOpenMS | Swiss-Prot, 1 MiB | 574 ms | 572 ms to 700 ms | 267x | 162 MiB | 127x | 3 |
+| zpx | Swiss-Prot, 10 MiB | 9.2 ms | 8.5 ms to 10.4 ms | 1x | 1.3 MiB | 1x | 3 |
+| OpenMS DecoyDatabase | Swiss-Prot, 10 MiB | 233 ms | 215 ms to 282 ms | 25x | 54.6 MiB | 43x | 3 |
+| Pyteomics | Swiss-Prot, 10 MiB | 649 ms | 565 ms to 727 ms | 71x | 113 MiB | 88x | 3 |
+| pyOpenMS | Swiss-Prot, 10 MiB | 1.01 s | 953 ms to 1.03 s | 110x | 162 MiB | 127x | 3 |
+| zpx | Swiss-Prot, 100 MiB | 82.0 ms | 72.0 ms to 91.2 ms | 1x | 1.3 MiB | 1x | 3 |
+| OpenMS DecoyDatabase | Swiss-Prot, 100 MiB | 2.38 s | 2.22 s to 2.53 s | 29x | 210 MiB | 164x | 3 |
+| Pyteomics | Swiss-Prot, 100 MiB | 1.39 s | 1.38 s to 1.40 s | 17x | 113 MiB | 88x | 3 |
+| pyOpenMS | Swiss-Prot, 100 MiB | 2.88 s | 2.78 s to 3.00 s | 35x | 163 MiB | 127x | 3 |
+| zpx | Swiss-Prot, all | 145 ms | 140 ms to 181 ms | 1x | 1.3 MiB | 1x | 3 |
+| OpenMS DecoyDatabase | Swiss-Prot, all | 5.97 s | 5.16 s to 6.60 s | 41x | 515 MiB | 403x | 3 |
+| Pyteomics | Swiss-Prot, all | 2.61 s | 2.53 s to 2.62 s | 18x | 113 MiB | 88x | 3 |
+| pyOpenMS | Swiss-Prot, all | 5.41 s | 5.13 s to 5.71 s | 37x | 163 MiB | 128x | 3 |
 
 </details>
 
@@ -284,20 +284,20 @@ The table gives zpx's own time and memory and every other tool as a multiple.
 
 | Tool | Human time | Human memory | Mouse time | Mouse memory |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 818 ms | 15.8 MiB | 1.10 s | 15.8 MiB |
-| Pyteomics | 13x | 70x | 10x | 70x |
-| pyOpenMS | 15x | 73x | 13x | 73x |
+| zpx | 979 ms | 15.7 MiB | 997 ms | 15.8 MiB |
+| Pyteomics | 11x | 70x | 10x | 71x |
+| pyOpenMS | 12x | 73x | 12x | 73x |
 
 <details><summary>Every timed tool</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 818 ms | 801 ms to 927 ms | 1x | 15.8 MiB | 1x | 3 |
-| Pyteomics | Human proteome | 10.44 s | 10.31 s to 11.07 s | 13x | 1,104 MiB | 70x | 3 |
-| pyOpenMS | Human proteome | 11.98 s | 9.77 s to 11.99 s | 15x | 1,146 MiB | 73x | 3 |
-| zpx | Mouse proteome | 1.10 s | 967 ms to 1.40 s | 1x | 15.8 MiB | 1x | 3 |
-| Pyteomics | Mouse proteome | 11.00 s | 9.72 s to 12.92 s | 10x | 1,112 MiB | 70x | 3 |
-| pyOpenMS | Mouse proteome | 14.77 s | 12.15 s to 17.81 s | 13x | 1,153 MiB | 73x | 3 |
+| zpx | Human proteome | 979 ms | 913 ms to 3.86 s | 1x | 15.7 MiB | 1x | 3 |
+| Pyteomics | Human proteome | 10.29 s | 9.99 s to 11.17 s | 11x | 1,104 MiB | 70x | 3 |
+| pyOpenMS | Human proteome | 11.34 s | 10.03 s to 14.69 s | 12x | 1,146 MiB | 73x | 3 |
+| zpx | Mouse proteome | 997 ms | 824 ms to 1.08 s | 1x | 15.8 MiB | 1x | 3 |
+| Pyteomics | Mouse proteome | 10.17 s | 9.62 s to 12.45 s | 10x | 1,112 MiB | 71x | 3 |
+| pyOpenMS | Mouse proteome | 11.61 s | 10.11 s to 12.95 s | 12x | 1,153 MiB | 73x | 3 |
 
 </details>
 
@@ -312,21 +312,21 @@ The table gives zpx's own time and memory and every other tool as a multiple.
 
 | Tool | Throughput, smallest | Throughput, largest | Memory, smallest | Memory, largest |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 30 MiB/s | 40 MiB/s | 10.3 MiB | 19.1 MiB |
-| DecoyPyrat | 9 MiB/s | 13 MiB/s | 26.9 MiB | 1,458 MiB |
+| zpx | 28 MiB/s | 39 MiB/s | 10.1 MiB | 19.0 MiB |
+| DecoyPyrat | 9 MiB/s | 12 MiB/s | 26.9 MiB | 1,459 MiB |
 
 <details><summary>Every timed tool and size</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Swiss-Prot, 1 MiB | 33.5 ms | 30.1 ms to 35.5 ms | 1x | 10.3 MiB | 1x | 3 |
-| DecoyPyrat | Swiss-Prot, 1 MiB | 112 ms | 111 ms to 158 ms | 3.4x | 26.9 MiB | 2.6x | 3 |
-| zpx | Swiss-Prot, 10 MiB | 286 ms | 268 ms to 286 ms | 1x | 19.1 MiB | 1x | 3 |
-| DecoyPyrat | Swiss-Prot, 10 MiB | 950 ms | 901 ms to 1.01 s | 3.3x | 104 MiB | 5.4x | 3 |
-| zpx | Swiss-Prot, 100 MiB | 2.52 s | 2.37 s to 2.66 s | 1x | 19.1 MiB | 1x | 3 |
-| DecoyPyrat | Swiss-Prot, 100 MiB | 8.70 s | 8.07 s to 8.86 s | 3.5x | 700 MiB | 37x | 3 |
-| zpx | Swiss-Prot, all | 6.85 s | 6.43 s to 6.94 s | 1x | 19.1 MiB | 1x | 3 |
-| DecoyPyrat | Swiss-Prot, all | 20.66 s | 20.57 s to 22.21 s | 3x | 1,458 MiB | 76x | 3 |
+| zpx | Swiss-Prot, 1 MiB | 35.9 ms | 32.5 ms to 41.0 ms | 1x | 10.1 MiB | 1x | 3 |
+| DecoyPyrat | Swiss-Prot, 1 MiB | 107 ms | 105 ms to 125 ms | 3x | 26.9 MiB | 2.7x | 3 |
+| zpx | Swiss-Prot, 10 MiB | 238 ms | 231 ms to 251 ms | 1x | 19.1 MiB | 1x | 3 |
+| DecoyPyrat | Swiss-Prot, 10 MiB | 826 ms | 782 ms to 1.01 s | 3.5x | 104 MiB | 5.4x | 3 |
+| zpx | Swiss-Prot, 100 MiB | 3.38 s | 2.65 s to 3.99 s | 1x | 19.1 MiB | 1x | 3 |
+| DecoyPyrat | Swiss-Prot, 100 MiB | 11.96 s | 9.85 s to 12.08 s | 3.5x | 700 MiB | 37x | 3 |
+| zpx | Swiss-Prot, all | 7.04 s | 7.03 s to 7.36 s | 1x | 19.0 MiB | 1x | 3 |
+| DecoyPyrat | Swiss-Prot, all | 22.72 s | 22.46 s to 23.86 s | 3.2x | 1,459 MiB | 77x | 3 |
 
 </details>
 
@@ -337,17 +337,17 @@ The table gives zpx's own time and memory and every other tool as a multiple.
 
 | Tool | Human time | Human memory | Swiss-Prot time | Swiss-Prot memory |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 317 ms | 15.6 MiB | 230 ms | 15.3 MiB |
-| pyOpenMS shufflePeptides | 16x | 16x | 15x | 14x |
+| zpx | 378 ms | 15.5 MiB | 275 ms | 15.3 MiB |
+| pyOpenMS shufflePeptides | 13x | 16x | 14x | 14x |
 
 <details><summary>Every timed tool</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 317 ms | 316 ms to 333 ms | 1x | 15.6 MiB | 1x | 5 |
-| pyOpenMS shufflePeptides | Human proteome | 5.05 s | 4.71 s to 5.39 s | 16x | 245 MiB | 16x | 5 |
-| zpx | Swiss-Prot, 10 MiB | 230 ms | 216 ms to 274 ms | 1x | 15.3 MiB | 1x | 5 |
-| pyOpenMS shufflePeptides | Swiss-Prot, 10 MiB | 3.43 s | 3.34 s to 3.45 s | 15x | 220 MiB | 14x | 5 |
+| zpx | Human proteome | 378 ms | 372 ms to 598 ms | 1x | 15.5 MiB | 1x | 5 |
+| pyOpenMS shufflePeptides | Human proteome | 5.05 s | 4.99 s to 5.26 s | 13x | 245 MiB | 16x | 5 |
+| zpx | Swiss-Prot, 10 MiB | 275 ms | 274 ms to 295 ms | 1x | 15.3 MiB | 1x | 5 |
+| pyOpenMS shufflePeptides | Swiss-Prot, 10 MiB | 3.88 s | 3.83 s to 3.92 s | 14x | 220 MiB | 14x | 5 |
 
 </details>
 
@@ -392,12 +392,12 @@ Every tool runs through `zexec` inside one zebrac batch per case, in rotating or
 
 <details><summary>Identity</summary>
 
-- `zpx`: *0.3.0, source at e370321*
+- `zpx`: *0.3.1, source at 7a68723*
 - `zig`: *0.16.0*
-- `zebrac`: *0.6.2*
+- `zebrac`: *0.7.0*
 - `cpu`: *AMD Ryzen 9 3950X 16-Core Processor*
 - `kernel`: *Linux 7.3.10-300.fc45.x86_64*
-- `load at batch start`: *11.43 to 30.56*
+- `load at batch start`: *5.46 to 15.39*
 - `OpenMS DecoyDatabase`: *3.6.0*
 - `Pyteomics`: *5.0.2*
 - `pyOpenMS`: *3.6.0*
@@ -436,9 +436,9 @@ Every tool runs through `zexec` inside one zebrac batch per case, in rotating or
 
 | Tool | Instructions per residue | Instructions per cycle | Cache misses per MiB | Branch misses per MiB |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 4.3 | 2.54 | 1,712 | 11,311 |
-| OpenMS DecoyDatabase | 109.5 | 2.07 | 167,921 | 162,583 |
-| Pyteomics | 192.8 | 1.35 | 2,189,539 | 773,038 |
-| pyOpenMS | 358.9 | 1.56 | 2,801,987 | 1,010,506 |
+| zpx | 4.3 | 2.36 | 1,602 | 11,337 |
+| OpenMS DecoyDatabase | 109.5 | 2.02 | 161,093 | 163,094 |
+| Pyteomics | 192.9 | 1.25 | 2,071,288 | 765,372 |
+| pyOpenMS | 359.0 | 1.51 | 2,726,341 | 1,007,411 |
 
 </details>

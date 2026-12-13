@@ -3,9 +3,9 @@
 # Database checks
 > <sub>`zpx check` against other tools that report the facts of a protein FASTA: 4 of 4 candidates, kept after a screening run. A tool is timed only where its output passes the check: every fact the tool reports, the same as zpx's: records, residues, each letter's count, duplicates, and the shortest and longest sequence. Time and memory come from the same run, on one CPU.</sub>
 
-- `zpx`: *0.3.0, source at e370321*
+- `zpx`: *0.3.1, source at 7a68723*
 - `machine`: *AMD Ryzen 9 3950X 16-Core Processor, Linux 7.3.10-300.fc45.x86_64; one CPU per run*
-- `runner`: *zebrac 0.6.2 with zexec*
+- `runner`: *zebrac 0.7.0 with zexec*
 - `level`: *routine: every family runs on every version; the suite has no heavy families*
 - `data`:
   - **Reference proteomes**
@@ -16,15 +16,15 @@
   - **Target-decoy databases**
     - `human-decoys`: *Human with each protein followed by its reverse, tagged rev_; 41,304 proteins, 26 MiB*
     - `decoy-mixed`: *Every second record the reversed previous one, tagged rev_; 22,597 proteins, 10 MiB*
-- `date`: *2026-12-27*
+- `date`: *2027-01-01*
 
 ## Findings
 
 - **Right answers:** every compared tool writes the facts zpx writes under the matching settings, on all 25 checks ([Right answers](#right-answers)).
-- **Speed:** zpx checks the human proteome in 21.7 ms and the mouse proteome in 18.5 ms, reading every record. The fastest other tool, OpenMS FileInfo, takes 22x as long ([Speed and memory](#speed-and-memory)).
-- **Memory:** zpx peaks at 2.6 MiB; the other tools peak at 24x to 50x as much.
-- **Database size:** from 1 MiB to 275 MiB of Swiss-Prot, zpx peaks at 1.3 MiB to 4.0 MiB; OpenMS FileInfo grows from 41.0 MiB to 605 MiB; Pyteomics grows from 114 MiB to 381 MiB ([Database size](#database-size)).
-- **Malformed input:** zpx is right on 33 of 33 edge inputs. Other tools accept malformed inputs and exit 0: seqkit 12, Pyteomics 11, OpenMS FileInfo 7.
+- **Speed:** zpx checks the human proteome in 12.4 ms and the mouse proteome in 13.4 ms, reading every record. The fastest other tool, OpenMS FileInfo, takes 24x as long ([Speed and memory](#speed-and-memory)).
+- **Memory:** zpx peaks at 2.8 MiB; the other tools peak at 22x to 46x as much.
+- **Database size:** from 1 MiB to 275 MiB of Swiss-Prot, zpx peaks at 1.5 MiB to 4.2 MiB; OpenMS FileInfo grows from 40.6 MiB to 605 MiB; Pyteomics grows from 114 MiB to 381 MiB ([Database size](#database-size)).
+- **Malformed input:** zpx is right on 34 of 34 edge inputs. Other tools accept malformed inputs and exit 0: seqkit 11, Pyteomics 10, OpenMS FileInfo 6.
 - **Where zpx is not fastest or smallest:** nowhere. On every timed input, every other tool takes longer and peaks higher.
 
 ## Screening
@@ -38,10 +38,10 @@
 
 | Tool | Time | Memory | Kept |
 | --- | ---: | ---: | --- |
-| zpx | 14.3 ms | 2.6 MiB | yes |
-| seqkit | 3.3x | 13x | yes |
-| OpenMS FileInfo | 22x | 23x | yes |
-| Pyteomics | 64x | 49x | yes |
+| zpx | 10.4 ms | 2.8 MiB | yes |
+| seqkit | 3.4x | 12x | yes |
+| OpenMS FileInfo | 22x | 21x | yes |
+| Pyteomics | 59x | 45x | yes |
 
 zpx's row is its own time and peak memory; every other row is a multiple of it, from the same batch. Every candidate's facts were checked against zpx's on this input first, and all 3 match.
 
@@ -51,7 +51,7 @@ zpx's row is its own time and peak memory; every other row is a multiple of it, 
 ## Compared tools
 > <sub>Each tool reports its own subset of a database's facts: OpenMS FileInfo counts records, residues, letters, and duplicate sequences; the Pyteomics recount adds duplicate identifiers; seqkit counts records, residues, and lengths. Each is compared with zpx on the facts it reports, named after it.</sub>
 
-- `zpx 0.3.0` **(subject)**; *reports records, residues, each letter's count, duplicates, lengths, decoy tags, and every malformed record, as JSON*
+- `zpx 0.3.1` **(subject)**; *reports records, residues, each letter's count, duplicates, lengths, decoy tags, and every malformed record, as JSON*
 - `OpenMS FileInfo 3.6.0` **(same output)**; *compared with `zpx check, on records,residues,letters,duplicate-sequences`*
 - `Pyteomics 5.0.2` **(same output)**; *compared with `zpx check, on records,residues,letters,duplicate-sequences,duplicate-identifiers`, `zpx check, on after-kr-missed-2`*
 - `pyOpenMS 3.6.0` **(same output)**; *compared with `zpx check, on after-krx-missed-2`*
@@ -76,10 +76,10 @@ Every compared tool wrote zpx's facts on all 25 checks, up to 29 rows on the lar
 
 | Tool | Right | Refused valid | Passed malformed | Crashed | Tool's choice |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| zpx | 33 | 0 | 0 | 0 | 0 |
-| OpenMS FileInfo | 18 | 3 | 7 | 0 | 5 |
-| Pyteomics | 17 | 0 | 11 | 0 | 5 |
-| seqkit | 16 | 0 | 12 | 0 | 5 |
+| zpx | 34 | 0 | 0 | 0 | 0 |
+| OpenMS FileInfo | 19 | 3 | 6 | 0 | 6 |
+| Pyteomics | 18 | 0 | 10 | 0 | 6 |
+| seqkit | 17 | 0 | 11 | 0 | 6 |
 
 > [!NOTE]
 > A cell is `accept` or `reject` (the exit status), `wrong: accept` (a malformed input passed with exit 0), or `crash (signal N)`. The last rows have no single right answer: FASTA leaves them to the tool, and zpx's choice is shown beside the others'.
@@ -124,14 +124,14 @@ Each tool is compared with zpx under the settings that match its own, so the row
   <img src="results/figures/overview-light.png" alt="Time and memory relative to zpx" width="100%">
 </picture>
 
-zpx itself takes 21.7 ms and 2.6 MiB on human, 18.5 ms and 2.6 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 17.1 ms on human, 17.4 ms on mouse; wall time also holds starting the process and writing the output.
+zpx itself takes 12.4 ms and 2.8 MiB on human, 13.4 ms and 2.8 MiB on mouse; the table gives every other tool as a multiple of that, from the same batch. Its process CPU time is 11.9 ms on human, 12.5 ms on mouse; wall time also holds starting the process and writing the output.
 
 | Tool | Human time | Human memory | Mouse time | Mouse memory |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 21.7 ms | 2.6 MiB | 18.5 ms | 2.6 MiB |
-| OpenMS FileInfo | 22x | 24x | 23x | 25x |
-| Pyteomics | 72x | 50x | 58x | 50x |
-| seqkit | 2.9x | 9.2x | 3.2x | 9.1x |
+| zpx | 12.4 ms | 2.8 MiB | 13.4 ms | 2.8 MiB |
+| OpenMS FileInfo | 25x | 22x | 24x | 23x |
+| Pyteomics | 62x | 46x | 56x | 46x |
+| seqkit | 2.8x | 8.7x | 3x | 11x |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="results/figures/ratios-dark.png">
@@ -143,14 +143,14 @@ zpx itself takes 21.7 ms and 2.6 MiB on human, 18.5 ms and 2.6 MiB on mouse; the
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Human proteome | 21.7 ms | 19.1 ms to 31.4 ms | 1x | 2.6 MiB | 1x | 5 |
-| OpenMS FileInfo | Human proteome | 469 ms | 456 ms to 685 ms | 22x | 62.1 MiB | 24x | 5 |
-| Pyteomics | Human proteome | 1.56 s | 1.44 s to 2.20 s | 72x | 129 MiB | 50x | 5 |
-| seqkit | Human proteome | 63.6 ms | 63.5 ms to 96.8 ms | 2.9x | 23.4 MiB | 9.2x | 5 |
-| zpx | Mouse proteome | 18.5 ms | 18.2 ms to 19.0 ms | 1x | 2.6 MiB | 1x | 5 |
-| OpenMS FileInfo | Mouse proteome | 417 ms | 408 ms to 431 ms | 23x | 63.6 MiB | 25x | 5 |
-| Pyteomics | Mouse proteome | 1.07 s | 1.06 s to 1.28 s | 58x | 129 MiB | 50x | 5 |
-| seqkit | Mouse proteome | 58.3 ms | 57.6 ms to 61.9 ms | 3.2x | 23.2 MiB | 9.1x | 5 |
+| zpx | Human proteome | 12.4 ms | 12.4 ms to 12.5 ms | 1x | 2.8 MiB | 1x | 5 |
+| OpenMS FileInfo | Human proteome | 308 ms | 307 ms to 308 ms | 25x | 62.1 MiB | 22x | 5 |
+| Pyteomics | Human proteome | 770 ms | 755 ms to 789 ms | 62x | 129 MiB | 46x | 5 |
+| seqkit | Human proteome | 34.5 ms | 33.8 ms to 34.5 ms | 2.8x | 24.1 MiB | 8.7x | 5 |
+| zpx | Mouse proteome | 13.4 ms | 13.1 ms to 13.6 ms | 1x | 2.8 MiB | 1x | 5 |
+| OpenMS FileInfo | Mouse proteome | 325 ms | 323 ms to 326 ms | 24x | 63.6 MiB | 23x | 5 |
+| Pyteomics | Mouse proteome | 751 ms | 751 ms to 778 ms | 56x | 128 MiB | 46x | 5 |
+| seqkit | Mouse proteome | 40.9 ms | 35.2 ms to 43.9 ms | 3x | 31.7 MiB | 11x | 5 |
 
 </details>
 
@@ -165,31 +165,31 @@ zpx itself takes 21.7 ms and 2.6 MiB on human, 18.5 ms and 2.6 MiB on mouse; the
 
 | Tool | Throughput, smallest | Throughput, largest | Memory, smallest | Memory, largest |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 349 MiB/s | 792 MiB/s | 1.3 MiB | 3.9 MiB |
-| OpenMS FileInfo | 17 MiB/s | 49 MiB/s | 41.0 MiB | 605 MiB |
-| Pyteomics | 2 MiB/s | 24 MiB/s | 114 MiB | 381 MiB |
-| seqkit | 33 MiB/s | 667 MiB/s | 32.4 MiB | 23.4 MiB |
+| zpx | 493 MiB/s | 597 MiB/s | 1.5 MiB | 4.0 MiB |
+| OpenMS FileInfo | 20 MiB/s | 43 MiB/s | 40.6 MiB | 605 MiB |
+| Pyteomics | 3 MiB/s | 26 MiB/s | 114 MiB | 381 MiB |
+| seqkit | 56 MiB/s | 587 MiB/s | 23.7 MiB | 24.0 MiB |
 
 <details><summary>Every timed tool and size</summary>
 
 | Tool | Input | Time | q1 to q3 | x zpx | Memory | x zpx | Runs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| zpx | Swiss-Prot, 1 MiB | 2.9 ms | 2.2 ms to 3.1 ms | 1x | 1.3 MiB | 1x | 3 |
-| OpenMS FileInfo | Swiss-Prot, 1 MiB | 60.5 ms | 54.0 ms to 61.5 ms | 21x | 41.0 MiB | 31x | 3 |
-| Pyteomics | Swiss-Prot, 1 MiB | 551 ms | 483 ms to 591 ms | 192x | 114 MiB | 87x | 3 |
-| seqkit | Swiss-Prot, 1 MiB | 30.1 ms | 22.8 ms to 33.8 ms | 11x | 32.4 MiB | 25x | 3 |
-| zpx | Swiss-Prot, 10 MiB | 15.2 ms | 15.2 ms to 20.4 ms | 1x | 2.6 MiB | 1x | 3 |
-| OpenMS FileInfo | Swiss-Prot, 10 MiB | 306 ms | 292 ms to 480 ms | 20x | 58.3 MiB | 23x | 3 |
-| Pyteomics | Swiss-Prot, 10 MiB | 949 ms | 860 ms to 1.19 s | 62x | 125 MiB | 49x | 3 |
-| seqkit | Swiss-Prot, 10 MiB | 49.2 ms | 46.1 ms to 75.1 ms | 3.2x | 31.2 MiB | 12x | 3 |
-| zpx | Swiss-Prot, 100 MiB | 144 ms | 137 ms to 149 ms | 1x | 4.0 MiB | 1x | 3 |
-| OpenMS FileInfo | Swiss-Prot, 100 MiB | 2.70 s | 2.57 s to 2.92 s | 19x | 245 MiB | 61x | 3 |
-| Pyteomics | Swiss-Prot, 100 MiB | 4.33 s | 4.11 s to 4.56 s | 30x | 219 MiB | 54x | 3 |
-| seqkit | Swiss-Prot, 100 MiB | 226 ms | 219 ms to 233 ms | 1.6x | 31.8 MiB | 7.9x | 3 |
-| zpx | Swiss-Prot, all | 347 ms | 330 ms to 367 ms | 1x | 3.9 MiB | 1x | 3 |
-| OpenMS FileInfo | Swiss-Prot, all | 5.58 s | 5.52 s to 5.97 s | 16x | 605 MiB | 156x | 3 |
-| Pyteomics | Swiss-Prot, all | 11.32 s | 9.28 s to 11.93 s | 33x | 381 MiB | 98x | 3 |
-| seqkit | Swiss-Prot, all | 412 ms | 376 ms to 442 ms | 1.2x | 23.4 MiB | 6x | 3 |
+| zpx | Swiss-Prot, 1 MiB | 2.0 ms | 2.0 ms to 2.2 ms | 1x | 1.5 MiB | 1x | 3 |
+| OpenMS FileInfo | Swiss-Prot, 1 MiB | 49.4 ms | 49.1 ms to 49.6 ms | 24x | 40.6 MiB | 27x | 3 |
+| Pyteomics | Swiss-Prot, 1 MiB | 368 ms | 367 ms to 390 ms | 181x | 114 MiB | 74x | 3 |
+| seqkit | Swiss-Prot, 1 MiB | 17.7 ms | 17.4 ms to 23.1 ms | 8.7x | 23.7 MiB | 16x | 3 |
+| zpx | Swiss-Prot, 10 MiB | 10.7 ms | 10.7 ms to 11.5 ms | 1x | 2.8 MiB | 1x | 3 |
+| OpenMS FileInfo | Swiss-Prot, 10 MiB | 236 ms | 235 ms to 238 ms | 22x | 58.1 MiB | 21x | 3 |
+| Pyteomics | Swiss-Prot, 10 MiB | 619 ms | 611 ms to 640 ms | 58x | 125 MiB | 45x | 3 |
+| seqkit | Swiss-Prot, 10 MiB | 30.0 ms | 29.8 ms to 36.8 ms | 2.8x | 23.7 MiB | 8.5x | 3 |
+| zpx | Swiss-Prot, 100 MiB | 178 ms | 137 ms to 191 ms | 1x | 4.2 MiB | 1x | 3 |
+| OpenMS FileInfo | Swiss-Prot, 100 MiB | 2.99 s | 2.43 s to 3.59 s | 17x | 245 MiB | 58x | 3 |
+| Pyteomics | Swiss-Prot, 100 MiB | 4.21 s | 3.64 s to 4.24 s | 24x | 219 MiB | 52x | 3 |
+| seqkit | Swiss-Prot, 100 MiB | 177 ms | 170 ms to 198 ms | 1x | 23.7 MiB | 5.7x | 3 |
+| zpx | Swiss-Prot, all | 461 ms | 428 ms to 549 ms | 1x | 4.0 MiB | 1x | 3 |
+| OpenMS FileInfo | Swiss-Prot, all | 6.39 s | 5.69 s to 7.26 s | 14x | 605 MiB | 150x | 3 |
+| Pyteomics | Swiss-Prot, all | 10.38 s | 9.36 s to 11.06 s | 23x | 381 MiB | 94x | 3 |
+| seqkit | Swiss-Prot, all | 468 ms | 445 ms to 484 ms | 1x | 24.0 MiB | 5.9x | 3 |
 
 </details>
 
@@ -209,12 +209,12 @@ Every tool runs through `zexec` inside one zebrac batch per case, in rotating or
 
 <details><summary>Identity</summary>
 
-- `zpx`: *0.3.0, source at e370321*
+- `zpx`: *0.3.1, source at 7a68723*
 - `zig`: *0.16.0*
-- `zebrac`: *0.6.2*
+- `zebrac`: *0.7.0*
 - `cpu`: *AMD Ryzen 9 3950X 16-Core Processor*
 - `kernel`: *Linux 7.3.10-300.fc45.x86_64*
-- `load at batch start`: *20.96 to 23.31*
+- `load at batch start`: *10.20 to 12.68*
 - `OpenMS FileInfo`: *3.6.0*
 - `Pyteomics`: *5.0.2*
 - `pyOpenMS`: *3.6.0*
@@ -253,9 +253,9 @@ Every tool runs through `zexec` inside one zebrac batch per case, in rotating or
 
 | Tool | Instructions per residue | Instructions per cycle | Cache misses per MiB | Branch misses per MiB |
 | --- | ---: | ---: | ---: | ---: |
-| zpx | 9.3 | 1.99 | 9,726 | 9,332 |
-| OpenMS FileInfo | 107.4 | 0.86 | 175,508 | 1,625,640 |
-| Pyteomics | 606.9 | 1.62 | 2,935,683 | 1,096,101 |
-| seqkit | 30.4 | 1.97 | 42,964 | 26,108 |
+| zpx | 9.3 | 2.74 | 6,403 | 9,119 |
+| OpenMS FileInfo | 107.4 | 1.06 | 106,597 | 1,616,674 |
+| Pyteomics | 606.4 | 2.47 | 2,163,440 | 963,190 |
+| seqkit | 30.5 | 3.13 | 25,326 | 23,624 |
 
 </details>
