@@ -604,7 +604,8 @@ run_init() {
     for c in awk cksum flock git systemd-run taskset zebrac zig; do
         builtin command -v "$c" >/dev/null || issue stop "$c not found"
     done
-    [[ "$(zebrac --version 2>/dev/null)" == "zebrac 0.6."* ]] || issue stop "zebrac 0.6.x expected"
+    # 0.6.0 and 0.6.1 count the CPU events of earlier runs too.
+    [[ "$(zebrac --version 2>/dev/null)" =~ ^zebrac\ 0\.(6\.[2-9]|7\.[0-9]+)$ ]] || issue stop "zebrac 0.6.2 to 0.7.x expected"
     [[ "$(zig version 2>/dev/null)" == 0.16.0 ]] || issue stop "zig 0.16.0 expected"
     read -r paranoid </proc/sys/kernel/perf_event_paranoid
     ((paranoid <= 2)) || issue stop "perf_event_paranoid is $paranoid; zebrac needs 2 or lower"
@@ -1587,7 +1588,7 @@ TIME_MODE=run N_TIMED=0 N_CACHED=0
 CURRENT_BATCHES=()
 run_timing() {
     STAGE=time
-    local fam case path params runs lanes line
+    local fam case path params runs lanes line planned=0
     ensure_zexec
     mkdir -p -- "$BATCHES"
     local -a all
@@ -1595,10 +1596,14 @@ run_timing() {
     for line in "${all[@]}"; do
         IFS=$'\t' read -r fam case path _ _ _ _ _ _ params <<<"$line"
         [[ "${FAM_TIMING[$fam]}" == on ]] || continue
+        planned=$((planned + 1))
         case_batch "$fam" "$case" "$path" "$params"
         run_batch "$fam" "$case" "$path" "$params" "$CASE_RUNS" "$CASE_LANES"
         [[ -z "$BATCH_DIR" ]] || CURRENT_BATCHES+=("$fam"$'\t'"$case"$'\t'"$BATCH_DIR")
     done
+    # A report never drops all its timings because another zebrac is installed.
+    ((planned == 0 || ${#CURRENT_BATCHES[@]} > 0)) || [[ "$TIME_MODE" == run ]] ||
+        die "no stored timings of $(zebrac --version); time the suite again, or put the zebrac that timed it first in PATH"
     log time DONE "$N_TIMED batches timed, $N_CACHED reused"
 }
 
